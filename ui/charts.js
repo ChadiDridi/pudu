@@ -81,8 +81,8 @@ export function legend(series, line) {
     h('span', {}, h('i', { class: `key ${line ? 'line' : ''} c${x.slot}` }), x.name)));
 }
 
-/** Values over time. `series`: [{name, slot, points: [{t, v}]}], all with the same times. */
-export function timeChart(series, { type = 'bar', height = 160, step, onRange, label, format }) {
+/** Values over time. `series`: [{name, slot, points: [{t, v}]}], all with the same times. `limits`: [{name, v}]. */
+export function timeChart(series, { type = 'bar', height = 160, step, onRange, label, format, limits = [] }) {
   const box = h('div', {});
   const draw = () => {
     const W = Math.max(280, box.clientWidth || 600), H = height, L = 44, B = 20, T = 8, R = 8;
@@ -92,7 +92,8 @@ export function timeChart(series, { type = 'bar', height = 160, step, onRange, l
     const add = (i, sign) => series.reduce((a, x) => a + Math.max(0, (x.points[i].v || 0) * sign), 0) * sign;
     const tops = times.map((_, i) => (stacked ? add(i, 1) : Math.max(...series.map((x) => x.points[i].v ?? 0))));
     const lows = times.map((_, i) => (stacked ? add(i, -1) : Math.min(...series.map((x) => x.points[i].v ?? 0))));
-    const ys = ticks(Math.min(0, ...lows), Math.max(0, ...tops), !format && [...tops, ...lows].every(Number.isInteger));
+    const lines = limits.map((l) => l.v);
+    const ys = ticks(Math.min(0, ...lows, ...lines), Math.max(0, ...tops, ...lines), !format && [...tops, ...lows].every(Number.isInteger));
     const [yMin, yMax] = [ys[0], ys[ys.length - 1]];
     const y = (v) => T + (H - T - B) * (1 - (v - yMin) / (yMax - yMin));
     const slot = (W - L - R) / times.length;
@@ -202,6 +203,10 @@ export function timeChart(series, { type = 'bar', height = 160, step, onRange, l
       },
       onblur: leave,
     });
+    for (const l of limits) {
+      svg.append(s('line', { class: 'limit', x1: L, x2: W - R, y1: y(l.v), y2: y(l.v) }),
+        s('text', { class: 'val', x: W - R, y: y(l.v) - 5 < T + 6 ? y(l.v) + 14 : y(l.v) - 5, 'text-anchor': 'end' }, l.name));
+    }
     svg.append(sel, cross, hit);
     box.replaceChildren(svg, legend(series, !stacked) || '');
   };

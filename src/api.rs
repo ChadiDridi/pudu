@@ -25,6 +25,7 @@ use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::storage::{self, glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome};
 use crate::{ingest, lifecycle, pipeline, ui};
 
+mod alert;
 mod compat;
 
 /// The Elasticsearch version whose API this follows. Clients refuse to talk to unknown ones.
@@ -55,6 +56,10 @@ pub struct App {
     tasks: Mutex<BTreeMap<u64, (String, Value)>>,
     /// Finished asynchronous searches.
     kept: Mutex<HashMap<String, compat::Kept>>,
+    /// The last run of each alert rule.
+    lasts: Mutex<crate::alerts::Lasts>,
+    /// Held while the state of a rule is read, changed and stored.
+    alerting: Mutex<()>,
     /// Large bodies being processed at once are what could exhaust memory.
     slots: tokio::sync::Semaphore,
     /// Kilobytes of request bodies that may be in memory at once.
@@ -73,6 +78,8 @@ impl App {
             pits: Mutex::new(HashMap::new()),
             tasks: Mutex::default(),
             kept: Mutex::default(),
+            lasts: Mutex::default(),
+            alerting: Mutex::default(),
             slots: tokio::sync::Semaphore::new(16),
             bodies: tokio::sync::Semaphore::new(bodies_kb as usize),
             bodies_kb,
@@ -541,6 +548,7 @@ impl<'a> Call<'a> {
                 app.run_lifecycle();
                 acknowledged()
             }
+            (_, ["_pudu", "alert", rest @ ..]) => self.alert(app, role, m, rest),
             ("GET", ["_pudu", "saved", kind]) => ok(json!(e.state_list(&format!("saved_{kind}")))),
             ("PUT", ["_pudu", "saved", kind @ ("dashboard" | "search"), id]) => {
                 e.state_put(&format!("saved_{kind}"), id, Some(self.json()?))?;

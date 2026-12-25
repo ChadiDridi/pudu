@@ -19,7 +19,7 @@ pub struct Server {
     stop: Arc<AtomicBool>,
     http: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
-    upkeep: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 pub async fn start(cfg: Config) -> Result<Server> {
@@ -63,6 +63,17 @@ pub async fn start(cfg: Config) -> Result<Server> {
             }
         }
     })?;
+    let mut threads = vec![upkeep];
+    // Apart from each other: a mail server that does not answer must not delay the next check.
+    for (name, f) in [("alerts", App::run_alerts as fn(&App)), ("messages", App::send_alerts)] {
+        let (s, a) = (stop.clone(), app.clone());
+        threads.push(std::thread::Builder::new().name(name.into()).spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                f(&a);
+            }
+        })?);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let done = async {
         let _ = rx.await;
@@ -78,7 +89,7 @@ pub async fn start(cfg: Config) -> Result<Server> {
             tokio::spawn(async move { s.await })
         }
     };
-    Ok(Server { addr, app, https, stop, http: Some(tx), task, upkeep: Some(upkeep) })
+    Ok(Server { addr, app, https, stop, http: Some(tx), task, threads })
 }
 
 impl Server {
@@ -90,11 +101,17 @@ impl Server {
         // Idle keep-alive connections would hold this up forever.
         let _ = tokio::time::timeout(Duration::from_secs(3), &mut self.task).await;
         self.stop.store(true, Ordering::Relaxed);
-        let (app, upkeep) = (self.app.clone(), self.upkeep.take());
+        let (app, threads) = (self.app.clone(), std::mem::take(&mut self.threads));
         let _ = tokio::task::spawn_blocking(move || {
             app.pipelines.lock().iter_mut().for_each(pipeline::Running::stop);
-            if let Some(u) = upkeep {
-                let _ = u.join();
+            // A message may still wait for an answer. It is sent again after the next start.
+            let end = std::time::Instant::now() + Duration::from_secs(4);
+            for t in threads {
+                while !t.is_finished()
+                    && (std::time::Instant::now() < end || t.thread().name() != Some("messages"))
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
             app.engine.shutdown();
         })

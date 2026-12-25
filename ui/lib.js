@@ -116,3 +116,47 @@ export function pick(o, path) {
 }
 
 export const show = (v) => (typeof v === 'string' ? v : Array.isArray(v) && v.every((x) => typeof x !== 'object') ? v.join(', ') : JSON.stringify(v));
+
+// ---- Messages --------------------------------------------------------------
+
+const toastBox = document.getElementById('toast');
+let toastTimer;
+
+export function toast(text) {
+  toastBox.textContent = text;
+  toastBox.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastBox.hidden = true; }, 6000);
+}
+
+export function guard(f) {
+  return async (...a) => {
+    try { return await f(...a); } catch (e) { toast(e.message); }
+  };
+}
+
+// ---- Index patterns and fields ---------------------------------------------
+
+export async function indexNames() {
+  const l = await api('GET', '/_cat/indices/*?format=json&bytes=b');
+  return l.map((i) => i.index);
+}
+
+export function patterns(names) {
+  const out = new Set(['*']);
+  for (const n of names) {
+    const base = n.replace(/[-_.]\d{4}[.\-_]\d{2}([.\-_]\d{2})?.*$|-\d+$/, '');
+    if (base !== n) out.add(`${base}-*`);
+  }
+  names.forEach((n) => out.add(n));
+  return [...out];
+}
+
+export async function fieldsOf(index) {
+  const c = await api('GET', `/${idx(index)}/_field_caps?fields=*`);
+  const f = Object.entries(c.fields).map(([name, t]) => ({ name, type: Object.keys(t)[0] }));
+  const names = new Set(f.map((x) => x.name));
+  // `x.keyword` is how `x` is counted and filtered, not a field of its own.
+  for (const x of f) x.agg = x.type !== 'text' ? x.name : names.has(`${x.name}.keyword`) ? `${x.name}.keyword` : null;
+  return f.filter((x) => !(x.name.endsWith('.keyword') && names.has(x.name.slice(0, -8)))).sort((a, b) => a.name.localeCompare(b.name));
+}

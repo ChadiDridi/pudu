@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod aggs;
+pub mod alerts;
 pub mod api;
 pub mod auth;
 pub mod beats;

@@ -16,6 +16,8 @@ pub struct Config {
     pub auth: Auth,
     pub tls: Tls,
     pub retention: Vec<Retention>,
+    /// Lets alerts send mail.
+    pub smtp: Option<Smtp>,
 }
 
 impl Default for Config {
@@ -28,6 +30,7 @@ impl Default for Config {
             auth: Auth::default(),
             tls: Tls::default(),
             retention: vec![],
+            smtp: None,
         }
     }
 }
@@ -88,6 +91,37 @@ pub struct Tls {
     pub key: Option<PathBuf>,
     /// Refuse clients without a certificate signed by this authority.
     pub client_ca: Option<PathBuf>,
+}
+
+/// A server that takes mail from alerts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smtp {
+    pub host: String,
+    /// 465 is encrypted from the start, the others with `starttls`.
+    #[serde(default = "submission")]
+    pub port: u16,
+    pub from: String,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    #[serde(default = "yes")]
+    pub starttls: bool,
+    /// Trust only this authority, instead of the public ones.
+    pub ca: Option<PathBuf>,
+    /// Take any certificate.
+    #[serde(default)]
+    pub insecure: bool,
+    /// The name this server introduces itself with.
+    #[serde(default)]
+    pub domain: String,
+}
+
+fn submission() -> u16 {
+    587
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -196,6 +230,13 @@ impl Config {
                 && (self.tls.cert.is_some() || self.tls.client_ca.is_none()),
             "tls.cert and tls.key belong together, and tls.client_ca needs both"
         );
+        if let Some(s) = &self.smtp {
+            anyhow::ensure!(s.from.contains('@'), "smtp.from must be a mail address");
+            anyhow::ensure!(
+                s.user.is_some() == s.password.is_some(),
+                "smtp.user and smtp.password belong together"
+            );
+        }
         for r in &self.retention {
             if let Some(a) = &r.max_age {
                 anyhow::ensure!(

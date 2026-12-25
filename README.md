@@ -99,8 +99,9 @@ distinct counts are estimates in both and may differ by a few percent.
 | Logstash inputs | `beats`, `file`, `http`, `syslog`, `tcp`, `udp`, `stdin`, `generator`; codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
 | Logstash filters | `cidr`, `clone`, `csv`, `date`, `dissect`, `drop`, `fingerprint`, `geoip`, `grok`, `json`, `kv`, `mutate`, `prune`, `ruby` ([a subset](docs/PIPELINES.md#ruby)), `split`, `syslog_pri`, `translate`, `truncate`, `urldecode`, `useragent` |
 | Logstash outputs | `elasticsearch` (this server or others), `email`, `file`, `http`, `kafka`, `null`, `redis`, `stdout`, `syslog`, `tcp`, `udp` |
+| Alerts | [rules on searches](docs/ALERTS.md), messages by webhook, Slack and mail |
 | Security | HTTPS, client certificates, TLS for inputs and outputs, users with roles |
-| Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management |
+| Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; alert rules |
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
 
 Unknown options are errors, not silently ignored, so a query never quietly means something else.
@@ -108,7 +109,7 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 ### What is missing
 
 - **More than one node.** No replicas, no sharding. Back up the data directory.
-- Alerting, SQL and ES|QL.
+- SQL and ES|QL.
 - Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
   other suggesters, `percolator`.
 - Aggregations: `matrix_stats`, `string_stats`, `boxplot`, `t_test`, `rate`,

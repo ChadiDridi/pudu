@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::{config, dir, wait, T};
 use pudu::net::{ClientTls, Http};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn target(var: &str) -> Option<String> {
     let v = std::env::var(var).ok();
@@ -118,4 +118,46 @@ fn email() {
     assert_eq!((m["To"].as_array().unwrap().len(), m["Bcc"].as_array().unwrap().len()), (2, 1), "{m}");
     let m = get(&format!("/api/v1/message/{}", m["ID"].as_str().unwrap()));
     assert_eq!(m["Text"].as_str().unwrap().trim(), "Now: disk full ü");
+}
+
+#[test]
+fn alerts_by_mail() {
+    let Some(addr) = target("PUDU_TEST_SMTP") else { return };
+    let Some(web) = target("PUDU_TEST_MAILPIT") else { return };
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let d = dir();
+    let mut cfg = config(&d);
+    cfg.smtp = Some(
+        toml::from_str(&format!(
+            "host = {host:?}\nport = {port}\nstarttls = false\nfrom = \"Pudu <pudu@example.org>\""
+        ))
+        .unwrap(),
+    );
+    let t = T::with(cfg, d);
+    let name = unique("Fehler im Büro");
+    let rule = json!({
+        "name": name, "index": "app", "above": 1, "window": "1h", "every": "1s", "documents": 1,
+        "actions": [{"type": "email", "to": ["ada@example.org", "bob@example.org"]}]
+    });
+    t.ok("PUT", "/_pudu/alert/mail", rule);
+    let ago = |s: i64| (chrono::Utc::now() - chrono::Duration::seconds(s)).to_rfc3339();
+    t.bulk(
+        "app",
+        &[json!({"@timestamp": ago(9), "message": "one"}), json!({"@timestamp": ago(1), "message": "ü"})],
+    );
+    let h = Http::new(&ClientTls::default(), Duration::from_secs(5)).unwrap();
+    let get = |p: &str| -> Value {
+        serde_json::from_slice(&h.send("GET", &format!("{web}{p}"), &[], b"").unwrap().body).unwrap()
+    };
+    let find = |s: &str| {
+        let l = get("/api/v1/messages");
+        l["messages"].as_array().unwrap().iter().find(|m| m["Subject"] == *s).cloned()
+    };
+    wait("the mail", || find(&format!("[ALERT] {name}")).is_some());
+    let m = find(&format!("[ALERT] {name}")).unwrap();
+    assert_eq!(m["To"].as_array().unwrap().len(), 2, "{m}");
+    let text = get(&format!("/api/v1/message/{}", m["ID"].as_str().unwrap()))["Text"].to_string();
+    assert!(text.contains("2 documents in 1h, above 1") && text.contains("> ü"), "{text}");
+    t.ok("POST", "/app/_delete_by_query", json!({"query": {"match": {"message": "one"}}}));
+    wait("the end", || find(&format!("[OK] {name}")).is_some());
 }
