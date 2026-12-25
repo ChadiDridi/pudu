@@ -53,6 +53,8 @@ head -3 access.log | pudu pipeline test examples/apache.conf           # see the
 pudu --pipeline examples/apache.conf                                   # run it
 ```
 
+![A dashboard, in dark mode](docs/dashboard.png)
+
 ## How it compares
 
 One million synthetic log events (419 MB of JSON), default mappings and settings, both servers in
@@ -187,9 +189,9 @@ Bug reports are most useful with the request, what Elasticsearch answers and wha
 
 [Quickwit](https://github.com/quickwit-oss/quickwit) and
 [OpenObserve](https://github.com/openobserve/openobserve) are for much larger volumes on object
-storage, [ZincSearch](https://github.com/zincsearch/zincsearch) is a light search server with part of
-the Elasticsearch API, and [Vector](https://github.com/vectordotdev/vector) is a mature pipeline with
-its own language. Pudu is for running existing Elasticsearch clients and Logstash files on one small
+storage, and [Vector](https://github.com/vectordotdev/vector) is a mature pipeline with its own
+language. [ZincSearch](https://github.com/zincsearch/zincsearch), a light search server with part of
+the Elasticsearch API, is no longer maintained. Pudu is for running existing Elasticsearch clients and Logstash files on one small
 machine.
 
 ## License
