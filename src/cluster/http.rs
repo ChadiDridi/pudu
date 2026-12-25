@@ -82,6 +82,10 @@ impl Cluster {
                     Err(_) => Err((503, "is stopping".into())),
                 }
             }
+            "told" => match self.told() {
+                Some(n) => Ok(n.to_string().into_bytes()),
+                None => Err((421, "does not lead".into())),
+            },
             "submit" => {
                 let (tx, rx) = oneshot::channel();
                 self.propose(body, Box::new(move |r| drop(tx.send(r))));

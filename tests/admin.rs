@@ -156,3 +156,21 @@ fn rollover_with_alias_and_stream_retention() {
     run();
     assert_eq!(t.find("m-1", json!({"match_all": {}})), [0i64; 0]);
 }
+
+#[test]
+fn many_begin_a_data_stream_at_once() {
+    let t = T::new();
+    t.ok("PUT", "/_index_template/s", json!({"index_patterns": ["s-*"], "data_stream": {}}));
+    for n in 0..30 {
+        let doc = json!({"@timestamp": "2024-01-01T00:00:00Z", "n": 1});
+        let write = || t.req("POST", &format!("/s-{n}/_doc"), doc.clone());
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(write)).collect();
+            all.into_iter().map(|w| w.join().unwrap()).for_each(|(st, r)| assert_eq!(st, 201, "{r}"));
+        });
+        assert_eq!(
+            t.ok("GET", &format!("/_data_stream/s-{n}"), Value::Null)["data_streams"][0]["generation"],
+            1
+        );
+    }
+}

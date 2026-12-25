@@ -1,6 +1,8 @@
 //! What is different about requests when there are several nodes: which of them has to answer,
 //! and which changes all of them have to make.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use axum::http::Method;
 use serde_json::{json, Value};
@@ -126,7 +128,7 @@ impl Call<'_> {
             // One node checks the rules, so it is the one that knows about them.
             let one = matches!((m, p), ("GET", ["_pudu", "alert", ..]) | ("POST", ["_pudu", "lifecycle"]));
             if one {
-                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let end = Instant::now() + Duration::from_secs(10);
                 match c.ask_leader(&self.request(), role, end) {
                     Ok(Some(r)) => return Some(reply(r)),
                     Ok(None) => {}
@@ -139,15 +141,24 @@ impl Call<'_> {
                 return Some(ok(if self.param(HERE).is_some() { c.about_here() } else { c.about() }));
             }
             (_, ["_pudu", "cluster", ..]) => return Some(Err(not_found().into())),
-            // Finds documents and writes them again one by one, so they have to be here.
-            ("POST", [_, "_update_by_query"] | ["_reindex"]) => {
-                if let Err(e) = c.catch_up() {
-                    return Some(Err(e));
-                }
-            }
             _ => {}
         }
-        self.is_shared(m, p).then(|| self.share(app, c, p))
+        if self.is_shared(m, p) {
+            return Some(self.share(app, c, p));
+        }
+        let about_itself = match p {
+            [] | ["_cat", "nodes" | "health"] => true,
+            [i, ..] => matches!(*i, "_ui" | "favicon.ico" | "_cluster" | "_nodes" | "_license" | "_xpack"),
+        };
+        if about_itself || self.param(HERE).is_some() || c.fresh() {
+            return None;
+        }
+        // It was away for long, or is new. The leader has everything.
+        match c.ask_leader(&self.request(), role, Instant::now() + Duration::from_secs(10)) {
+            Ok(None) => None,
+            Ok(Some(r)) => Some(reply(r)),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// Whether every node has to carry out a request. That is so for all that are not known to

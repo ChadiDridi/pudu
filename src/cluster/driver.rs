@@ -132,6 +132,9 @@ impl Cluster {
                         None => eprintln!("cluster: no leader"),
                     }
                 }
+                if raft.is_sure() && !s.sure {
+                    s.floor = raft.commit;
+                }
                 (s.leader, s.sure, s.last, s.commit, s.term) = new;
                 s.wanted |= wanted;
                 s.copying = copying;

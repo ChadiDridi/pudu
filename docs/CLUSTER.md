@@ -59,7 +59,11 @@ output.elasticsearch:
 ```
 
 - A write is answered when most nodes have it on disk. It is then not lost, whichever node fails.
-- The node that answered a write finds it at once. The others follow within milliseconds.
+- Every node finds a write once it is answered, whichever node took it. A node that is not the leader
+  asks the leader how far it is before it answers a search, and catches up first. If it is too far
+  behind, the leader answers in its place.
+- While there is no leader, and on a node that is cut off, searches are answered from what that node
+  has, which may be a little old.
 - When the leader fails, the others elect another one, which takes 2 to 4 seconds. Requests wait for
   it, for up to 30 seconds.
 - An answer with status 503 and `timeout_exception` means that nobody knows whether the write will

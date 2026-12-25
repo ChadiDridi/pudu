@@ -79,6 +79,8 @@ enum Event {
 struct Shared {
     leader: Option<Id>,
     sure: bool,
+    /// What was decided when this node had become sure.
+    floor: u64,
     term: u64,
     /// The last entry that is in the log, that is decided, and that is carried out.
     last: u64,
@@ -105,7 +107,8 @@ pub struct Cluster {
     pub me: Id,
     dir: PathBuf,
     app: Arc<App>,
-    /// For messages that have to be quick, and for others.
+    /// For questions while a client waits, for messages that have to be quick, and for others.
+    fast: Http,
     quick: Http,
     slow: Http,
     /// Settings that must be the same everywhere.
@@ -120,7 +123,18 @@ pub struct Cluster {
     room_max: usize,
     said: Mutex<HashMap<Id, String>>,
     asked: AtomicBool,
+    rounds: Mutex<Rounds>,
+    round_over: Condvar,
     began: Instant,
+}
+
+/// Questions to the leader about how far it is.
+#[derive(Default)]
+struct Rounds {
+    begun: u64,
+    done: u64,
+    running: bool,
+    index: Option<u64>,
 }
 
 /// Gives the room back when a write is done with.
@@ -195,6 +209,7 @@ impl Cluster {
             insecure: cfg.insecure,
             identity: mine.client_ca.as_ref().and(mine.cert.clone().zip(mine.key.clone())),
         };
+        let fast = Http::new(&tls, Duration::from_millis(cfg.timeout_ms))?;
         let quick = Http::new(&tls, Duration::from_millis((cfg.timeout_ms * 4).max(10_000)))?;
         let slow = Http::new(&tls, PATIENCE + Duration::from_secs(15))?;
         let (events, inbox) = mpsc::channel();
@@ -209,8 +224,11 @@ impl Cluster {
         let c = Arc::new(Cluster {
             rules: format!("1;{}", engine.cfg.storage.dynamic_strings),
             room_max: (config::available_memory() / 16).clamp(16 << 20, 256 << 20) as usize,
+            fast,
             quick,
             slow,
+            rounds: Default::default(),
+            round_over: Condvar::new(),
             dir,
             app,
             names,
@@ -441,19 +459,56 @@ impl Cluster {
         }
     }
 
-    /// Waits until everything is done here that was decided before this was called.
-    pub fn catch_up(&self) -> Result<()> {
-        let end = Instant::now() + PATIENCE;
-        let r =
-            Request { method: "GET".into(), path: vec!["_pudu".into(), "cluster".into()], ..http::here() };
-        let commit = match self.ask_leader(&r, Role::Admin, end)? {
-            None => self.shared.lock().commit,
-            Some(r) => serde_json::from_slice::<Value>(&r.body)?["commit"].as_u64().unwrap_or(0),
-        };
-        if self.wait_for(commit, end) {
-            return Ok(());
+    /// The entry that covers every write anybody was told about. `None` if this node does not lead,
+    /// or cannot know yet.
+    fn told(&self) -> Option<u64> {
+        let s = self.shared.lock();
+        // Writes are acknowledged when the leader carried them out. A new one has to do first what
+        // earlier leaders did.
+        s.sure.then_some(if s.applied >= s.floor { s.applied } else { s.commit })
+    }
+
+    /// Asks the leader for the same. Many requests that wait at once share one question, but only
+    /// one that is sent after they came.
+    fn told_by(&self, leader: Id) -> Option<u64> {
+        let mut r = self.rounds.lock();
+        let need = r.begun + 1;
+        while r.done < need {
+            if r.running {
+                self.round_over.wait(&mut r);
+                continue;
+            }
+            r.running = true;
+            r.begun += 1;
+            let this = r.begun;
+            drop(r);
+            let a = self.post(&self.fast, leader, "told", &[], b"").ok().filter(|a| a.status == 200);
+            r = self.rounds.lock();
+            (r.running, r.done) = (false, this);
+            r.index = a.and_then(|a| String::from_utf8(a.body).ok()?.parse().ok());
+            self.round_over.notify_all();
         }
-        Err(unavailable("this node is too far behind the others"))
+        r.index
+    }
+
+    /// Waits until this node knows every write that was acknowledged before, by whichever node.
+    /// `false` when it is too far behind, so that the leader should answer. While there is no
+    /// leader, what is here has to do.
+    pub fn fresh(&self) -> bool {
+        for _ in 0..10 {
+            let leader = self.shared.lock().leader;
+            let index = match leader {
+                None => return true,
+                Some(l) if l == self.me => self.told(),
+                Some(l) => self.told_by(l),
+            };
+            if let Some(i) = index {
+                return self.wait_for(i, Instant::now() + Duration::from_secs(1));
+            }
+            // It is just beginning to lead, or gone.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
     }
 
     /// What there is to know about the cluster, from its leader if there is one.

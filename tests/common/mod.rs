@@ -125,8 +125,18 @@ impl Drop for T {
     }
 }
 
+/// A port nobody has. Below those the system gives to outgoing connections, or one of these may
+/// take it while the server that listens on it is being restarted.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let first = std::process::id().wrapping_mul(97);
+    loop {
+        let n = first.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + (n % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 pub fn wait(what: &str, f: impl Fn() -> bool) {

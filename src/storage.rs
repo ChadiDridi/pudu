@@ -1289,6 +1289,10 @@ pub fn glob(pat: &str, s: &str) -> bool {
     rest.len() >= last.len() && rest.ends_with(last)
 }
 
+fn uuids(l: &BTreeMap<String, Arc<Idx>>) -> Value {
+    l.iter().map(|(n, i)| (n.clone(), json!(i.uuid))).collect::<Map<_, _>>().into()
+}
+
 /// Directories of indices being created or deleted.
 const TMP: &str = ".tmp-";
 const DEL: &str = ".del-";
@@ -1389,8 +1393,13 @@ impl Engine {
             Self::adopt(&cfg.data, &incoming)?;
         }
         let cfg = Arc::new(cfg);
-        let state = Self::load_state(&cfg)?;
+        let mut state = Self::load_state(&cfg)?;
         let indices = Self::load_indices(&cfg, &state, &exec)?;
+        if cfg.cluster.is_some() {
+            // So that a crash in the very first entry can be told from what was there before it.
+            let about = state.sections.entry("cluster".into()).or_default();
+            about.entry("indices".into()).or_insert_with(|| uuids(&indices));
+        }
         let e = Engine {
             cfg,
             started: Instant::now(),
@@ -1517,11 +1526,10 @@ impl Engine {
     /// again for.
     fn stamp(&self, index: u64) -> Result<()> {
         self.sync()?;
-        let list: Map<String, Value> =
-            self.indices.read().iter().map(|(n, i)| (n.clone(), json!(i.uuid))).collect();
+        let list = uuids(&self.indices.read());
         let mut s = self.state.write();
         let about = s.sections.entry("cluster".into()).or_default();
-        about.insert("indices".into(), list.into());
+        about.insert("indices".into(), list);
         about.insert("applied".into(), json!(index));
         write_atomic(&self.cfg.data.join("state.json"), &serde_json::to_vec(&s.sections)?)
     }
@@ -1748,17 +1756,12 @@ impl Engine {
             "indices": [], "generation": 0, "hidden": t["data_stream"]["hidden"] == true,
             "template": t["_name"], "lifecycle": t["template"]["lifecycle"], "meta": t["_meta"],
         });
-        self.state_put("data_stream", name, Some(def))?;
-        let r = self.next_backing(name);
-        if r.is_err() {
-            self.state_put("data_stream", name, None)?;
-        }
-        r
+        // Others see the stream when it has an index, not before.
+        self.next_backing(name, def)
     }
 
-    /// Adds the next backing index to a data stream.
-    fn next_backing(&self, name: &str) -> Result<Arc<Idx>> {
-        let mut d = self.state_get("data_stream", name).unwrap_or_default();
+    /// Adds the next backing index to a data stream, given its definition so far.
+    fn next_backing(&self, name: &str, mut d: Value) -> Result<Arc<Idx>> {
         let generation = d["generation"].as_u64().unwrap_or(0) + 1;
         let day = dates::to_utc(dates::now_ms()).format("%Y.%m.%d");
         let index = format!(".ds-{name}-{day}-{generation:06}");
@@ -1790,7 +1793,8 @@ impl Engine {
         let _r = self.roll.lock();
         let old = self.existing_target(target)?.ok_or_else(|| EsError::index_not_found(target))?;
         if self.stream(target).is_some() {
-            let new = self.next_backing(target)?;
+            let d = self.state_get("data_stream", target).unwrap_or_default();
+            let new = self.next_backing(target, d)?;
             self.mark_rolled(&old)?;
             return Ok((old.name.clone(), new.name.clone()));
         }
@@ -2036,5 +2040,41 @@ impl Engine {
         for i in self.all() {
             i.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_of_the_first_entry_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("pudu-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = |cluster: bool| {
+            let nodes = "[cluster]\nname = \"a\"\nsecret = \"0123456789abcdef\"\n[cluster.nodes]\na = \"http://127.0.0.1:1\"\n";
+            let mut c: Config = toml::from_str(if cluster { nodes } else { "" }).unwrap();
+            c.data = dir.clone();
+            c
+        };
+        let names = |e: &Engine| e.all().iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        // What a single server had stays when it becomes a node.
+        let e = Engine::open(cfg(false)).unwrap();
+        e.create("before", &json!({})).unwrap();
+        drop(e);
+        // Killed in the middle of the first entry, so `finish` is never called.
+        let e = Engine::open(cfg(true)).unwrap();
+        let uuid = entry::run(1, 1000, || e.create("half", &json!({})).unwrap().uuid.clone()).unwrap();
+        assert_eq!(names(&e), ["before", "half"]);
+        drop(e);
+        let e = Engine::open(cfg(true)).unwrap();
+        assert_eq!(names(&e), ["before"]);
+        // The second time it gets done.
+        let i = entry::run(1, 1000, || e.create("half", &json!({})).unwrap()).unwrap();
+        assert_eq!(i.uuid, uuid);
+        e.finish(1).unwrap();
+        drop((i, e));
+        assert_eq!(names(&Engine::open(cfg(true)).unwrap()), ["before", "half"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

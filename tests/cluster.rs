@@ -580,3 +580,17 @@ fn grows_and_shrinks() {
     l[0].bulk("logs", &docs(500, 10));
     l.same();
 }
+
+#[test]
+fn what_one_node_took_all_others_know() {
+    let l = Nodes::new(3);
+    for n in 0..150 {
+        let (w, r) = (&l[n % 3], &l[(n + 1) % 3]);
+        w.ok("PUT", &format!("/logs/_doc/{n}?refresh=true"), json!({"n": n}));
+        r.ok("GET", &format!("/logs/_doc/{n}"), Value::Null);
+        assert_eq!(l[(n + 2) % 3].ok("GET", "/logs/_count", Value::Null)["count"], n + 1);
+        w.ok("PUT", "/_ingest/pipeline/p", json!({"processors": [{"set": {"field": "seen", "value": n}}]}));
+        let d = r.ok("PUT", &format!("/piped/_doc/{n}?pipeline=p&_source=true"), json!({}));
+        assert_eq!(d["get"]["_source"]["seen"], n, "{d}");
+    }
+}
