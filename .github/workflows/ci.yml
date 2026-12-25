@@ -12,10 +12,24 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    env:
+      PUDU_TEST_REDIS: 127.0.0.1:6379
+      PUDU_TEST_KAFKA: 127.0.0.1:19093
+      PUDU_TEST_KAFKA_PROXY: http://127.0.0.1:18082
+      PUDU_TEST_SMTP: 127.0.0.1:11025
+      PUDU_TEST_MAILPIT: http://127.0.0.1:18025
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Start what pipelines send events to
+        run: |
+          docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
+          docker run -d -p 127.0.0.1:11025:1025 -p 127.0.0.1:18025:8025 axllent/mailpit
+          docker run -d -p 127.0.0.1:19093:19093 -p 127.0.0.1:18082:18082 redpandadata/redpanda:v24.2.7 \
+            redpanda start --mode dev-container --smp 1 --memory 512M \
+            --kafka-addr 0.0.0.0:19093 --advertise-kafka-addr 127.0.0.1:19093 \
+            --pandaproxy-addr 0.0.0.0:18082 --advertise-pandaproxy-addr 127.0.0.1:18082
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

@@ -28,7 +28,9 @@ impl Path {
 
     /// Ingest pipeline notation: `a.b`.
     pub fn dotted(s: &str) -> Path {
-        Path(s.split('.').map(str::to_string).collect())
+        let s = s.strip_prefix("_source.").unwrap_or(s);
+        let meta = ["_index", "_id", "_ingest", "_routing"].contains(&s.split('.').next().unwrap_or(""));
+        Path(meta.then_some("@metadata").into_iter().chain(s.split('.')).map(str::to_string).collect())
     }
 
     pub fn name(&self) -> String {
@@ -184,11 +186,16 @@ impl Template {
         Self::parse(s, "%{", "}", Path::new)
     }
 
-    /// `{{field}}` as used by ingest pipelines.
+    /// `{{field}}` as used by ingest pipelines, where a missing field is empty text.
     pub fn mustache(s: &str) -> Result<Template> {
-        Self::parse(&s.replace("{{{", "{{").replace("}}}", "}}"), "{{", "}}", |n| {
-            Path::dotted(n.trim().trim_start_matches("_source."))
-        })
+        let s = s.replace("{{{", "{{").replace("}}}", "}}");
+        let mut t = Self::parse(&s, "{{", "}}", |n| Path::dotted(n.trim()))?;
+        for p in &mut t.0 {
+            if let Part::Field(raw, _) = p {
+                raw.clear();
+            }
+        }
+        Ok(t)
     }
 
     fn parse(s: &str, open: &str, close: &str, path: fn(&str) -> Path) -> Result<Template> {

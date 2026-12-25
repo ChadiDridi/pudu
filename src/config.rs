@@ -14,6 +14,7 @@ pub struct Config {
     pub pipelines: Vec<PathBuf>,
     pub storage: Storage,
     pub auth: Auth,
+    pub tls: Tls,
     pub retention: Vec<Retention>,
 }
 
@@ -25,6 +26,7 @@ impl Default for Config {
             pipelines: vec![],
             storage: Storage::default(),
             auth: Auth::default(),
+            tls: Tls::default(),
             retention: vec![],
         }
     }
@@ -75,6 +77,17 @@ impl Default for Storage {
 pub enum Durability {
     Request,
     Async,
+}
+
+/// HTTPS instead of HTTP. The files are in PEM format, and read again when they change.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tls {
+    /// The certificate of this server, followed by the ones that lead to a known authority.
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    /// Refuse clients without a certificate signed by this authority.
+    pub client_ca: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -177,6 +190,11 @@ impl Config {
         anyhow::ensure!(
             matches!(self.storage.dynamic_strings.as_str(), "text_keyword" | "keyword"),
             "storage.dynamic_strings must be \"text_keyword\" or \"keyword\""
+        );
+        anyhow::ensure!(
+            self.tls.cert.is_some() == self.tls.key.is_some()
+                && (self.tls.cert.is_some() || self.tls.client_ca.is_none()),
+            "tls.cert and tls.key belong together, and tls.client_ca needs both"
         );
         for r in &self.retention {
             if let Some(a) = &r.max_age {

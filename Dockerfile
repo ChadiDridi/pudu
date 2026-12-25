@@ -4,6 +4,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY ui ui
+COPY assets assets
 RUN cargo build --release --locked && mkdir /empty \
   && printf 'listen = "0.0.0.0:9200"\ndata = "/data"\n\n[auth]\n# The container decides who can connect: publish the port on 127.0.0.1, or add users.\nallow_anonymous = true\n' >/pudu.toml
 

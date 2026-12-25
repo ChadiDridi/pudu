@@ -20,6 +20,12 @@ use crate::dates;
 pub const DEFAULT_MAX_FIELDS: usize = 1000;
 const DEFAULT_IGNORE_ABOVE: usize = 256;
 
+/// Columns every document has beside its own fields.
+pub const SEQ_NO: &str = "_seq_no";
+/// Left out when it is 1.
+pub const VERSION: &str = "_version";
+const METADATA: [&str; 7] = ["_id", "_index", "_source", "_routing", "_ignored", SEQ_NO, VERSION];
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldType {
     /// `keyword` is the `ignore_above` of the `.keyword` sub-field, if there is one.
@@ -155,6 +161,7 @@ impl Mapping {
             Some(_) => (name, false),
             None => match name.strip_suffix(".keyword") {
                 Some(p) => (p, true),
+                None if name == SEQ_NO => return Target::Long(name.into()),
                 None => return Target::Unmapped,
             },
         };
@@ -323,6 +330,9 @@ impl Mapping {
         let mut changed = false;
         let mut path = String::new();
         for (k, v) in doc {
+            if METADATA.contains(&k.as_str()) {
+                bail!("Field [{k}] is a metadata field and cannot be added inside a document. Use the index API request parameters.");
+            }
             path.clear();
             path.push_str(k);
             self.visit(&mut path, v, out, &mut changed, 0)?;

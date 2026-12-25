@@ -27,6 +27,13 @@ The web UI is at http://127.0.0.1:9200/_ui/
 /// system. The default of one second keeps a peak around for much longer than it lasts.
 const PURGE_DELAY: i32 = 15;
 
+/// What pipelines find around them when no server runs.
+fn env() -> Result<pudu::filters::Env> {
+    let p = std::path::Path::new("pudu.toml");
+    let cfg = if p.is_file() { Config::load(p)? } else { Config::default() };
+    Ok(pudu::filters::Env { geoip: cfg.data.join("geoip"), ..Default::default() })
+}
+
 fn main() -> Result<()> {
     let small = pudu::config::available_memory() < 512 << 20;
     // SAFETY: only sets a number in the allocator's option table; no other thread runs yet.
@@ -49,14 +56,15 @@ fn main() -> Result<()> {
         }
         ["pipeline", "check", ref files @ ..] if !files.is_empty() => {
             for f in files {
-                pudu::pipeline::check(&std::fs::read_to_string(f).with_context(|| f.to_string())?)
+                pudu::pipeline::check(&std::fs::read_to_string(f).with_context(|| f.to_string())?, &env()?)
                     .with_context(|| f.to_string())?;
                 println!("{f}: ok");
             }
         }
         ["pipeline", "test", f] => {
             let text = std::fs::read_to_string(f).with_context(|| f.to_string())?;
-            pudu::pipeline::test_run(&text, std::io::stdin().lock()).with_context(|| f.to_string())?;
+            pudu::pipeline::test_run(&text, std::io::stdin().lock(), &env()?)
+                .with_context(|| f.to_string())?;
         }
         ["serve", ref rest @ ..] => serve(rest)?,
         ref rest if rest.first().is_none_or(|a| a.starts_with("--")) => serve(rest)?,
@@ -101,8 +109,9 @@ fn serve(args: &[&str]) -> Result<()> {
         let mut term = signal(SignalKind::terminate())?;
         let data = cfg.data.display().to_string();
         let s = pudu::server::start(cfg).await?;
+        let scheme = if s.https { "https" } else { "http" };
         eprintln!(
-            "pudu {} on http://{} (UI: http://{}/_ui/), data in {data}",
+            "pudu {} on {scheme}://{} (UI: {scheme}://{}/_ui/), data in {data}",
             env!("CARGO_PKG_VERSION"),
             s.addr,
             s.addr

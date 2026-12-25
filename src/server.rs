@@ -9,11 +9,12 @@ use anyhow::{bail, Context, Result};
 
 use crate::api::{router, App};
 use crate::config::Config;
-use crate::pipeline;
 use crate::storage::Engine;
+use crate::{net, pipeline};
 
 pub struct Server {
     pub addr: SocketAddr,
+    pub https: bool,
     app: Arc<App>,
     stop: Arc<AtomicBool>,
     http: Option<tokio::sync::oneshot::Sender<()>>,
@@ -33,11 +34,17 @@ pub async fn start(cfg: Config) -> Result<Server> {
              Add a user (see `pudu hash-password`), or set auth.allow_anonymous = true if the network is trusted."
         );
     }
+    let tls = match (&cfg.tls.cert, &cfg.tls.key) {
+        (Some(c), Some(k)) => Some(net::server_config(c, k, cfg.tls.client_ca.as_deref())?),
+        _ => None,
+    };
+    let https = tls.is_some();
     let paths = cfg.pipelines.clone();
     let engine = Arc::new(tokio::task::spawn_blocking(move || Engine::open(cfg)).await??);
+    engine.register();
     let app = Arc::new(App::new(engine.clone()));
     for p in &paths {
-        let r = pipeline::start(&engine, p)?;
+        let r = pipeline::start(&engine, p, addr.port())?;
         app.pipelines.lock().push(r);
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -52,19 +59,26 @@ pub async fn start(cfg: Config) -> Result<Server> {
                 a.expire_cursors();
             }
             if ticks % 240 == 20 {
-                match a.engine.apply_retention() {
-                    Ok(gone) => gone.iter().for_each(|i| eprintln!("retention: deleted index {i}")),
-                    Err(e) => eprintln!("error: retention: {e:#}"),
-                }
+                a.run_lifecycle();
             }
         }
     })?;
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let service = axum::serve(l, router(app.clone())).with_graceful_shutdown(async {
+    let done = async {
         let _ = rx.await;
-    });
-    let task = tokio::spawn(async move { service.await });
-    Ok(Server { addr, app, stop, http: Some(tx), task, upkeep: Some(upkeep) })
+    };
+    let r = router(app.clone());
+    let task = match tls {
+        Some(t) => {
+            let s = axum::serve(net::TlsListener::new(l, t)?, r).with_graceful_shutdown(done);
+            tokio::spawn(async move { s.await })
+        }
+        None => {
+            let s = axum::serve(l, r).with_graceful_shutdown(done);
+            tokio::spawn(async move { s.await })
+        }
+    };
+    Ok(Server { addr, app, https, stop, http: Some(tx), task, upkeep: Some(upkeep) })
 }
 
 impl Server {

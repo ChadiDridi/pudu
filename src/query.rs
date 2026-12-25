@@ -14,7 +14,7 @@ use tantivy::query::{
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{BitSet, DocId, Score, SegmentReader, Term};
 
-use crate::dates;
+use crate::dates::{self, Zone};
 use crate::error::EsError;
 use crate::mapping::{Mapping, Target};
 use crate::qstring::{self, Ast, Leaf};
@@ -26,6 +26,8 @@ pub struct Ctx<'a> {
     pub fields: Fields,
     pub mapping: &'a Mapping,
     pub now: i64,
+    /// For dates in a `query_string` that have none.
+    pub zone: Zone,
 }
 
 fn perr<T>(msg: impl Into<String>) -> Result<T> {
@@ -269,14 +271,10 @@ impl Ctx<'_> {
                 };
                 let secs = m.get("format").and_then(Value::as_str) == Some("epoch_second");
                 let tz = match m.get("time_zone").and_then(Value::as_str) {
-                    None => 0,
-                    Some(z) => match dates::parse_offset(z) {
+                    None => Zone::UTC,
+                    Some(z) => match Zone::parse(z) {
                         Some(o) => o,
-                        None => {
-                            return perr(format!(
-                                "time_zone [{z}] is not supported, use an offset like +01:00"
-                            ))
-                        }
+                        None => return perr(format!("unknown time_zone [{z}]")),
                     },
                 };
                 self.range(
@@ -438,11 +436,19 @@ impl Ctx<'_> {
                     (_, Some(f)) if text(f) != "*" => Some(vec![text(f)]),
                     _ => None,
                 };
+                let zone = match b.get("time_zone").map(text) {
+                    None => self.zone,
+                    Some(z) => match Zone::parse(&z) {
+                        Some(z) => z,
+                        None => return perr(format!("unknown time_zone [{z}]")),
+                    },
+                };
+                let zoned = Ctx { zone, ..*self };
                 if name.starts_with("simple") {
                     return self.ast(&qstring::parse_simple(&q, and), fields.as_deref());
                 }
                 match qstring::parse(&q, and) {
-                    Ok(ast) => self.ast(&ast, fields.as_deref()),
+                    Ok(ast) => zoned.ast(&ast, fields.as_deref()),
                     Err(e) => Err(EsError::bad("query_shard_exception", e.to_string()).into()),
                 }
             }
@@ -538,22 +544,13 @@ impl Ctx<'_> {
         }
     }
 
-    fn date(&self, s: &str, round_up: bool, secs: bool, tz: i64) -> Result<i64> {
+    fn date(&self, s: &str, round_up: bool, secs: bool, tz: Zone) -> Result<i64> {
         if secs {
             if let Ok(n) = s.parse::<i64>() {
                 return Ok(n * 1000);
             }
         }
-        match dates::parse_math(s, self.now, round_up) {
-            // The zone applies to dates that do not carry their own.
-            Some(ms)
-                if tz != 0
-                    && dates::parse_iso(s).is_some()
-                    && !s.ends_with('Z')
-                    && !s[10..].contains(['+', '-']) =>
-            {
-                Ok(ms - tz)
-            }
+        match dates::parse_math_in(s, self.now, round_up, tz) {
             Some(ms) => Ok(ms),
             None => perr(format!("failed to parse date field [{s}]")),
         }
@@ -590,7 +587,7 @@ impl Ctx<'_> {
             }
             Target::Date(_) => {
                 let b = Some((v.to_string(), true));
-                return self.range(f, b.clone(), b, false, 0);
+                return self.range(f, b.clone(), b, false, Zone::UTC);
             }
             Target::Ip(p) => {
                 if let Some((net, bits)) = v.split_once('/') {
@@ -629,7 +626,7 @@ impl Ctx<'_> {
         lo: Option<(String, bool)>,
         hi: Option<(String, bool)>,
         secs: bool,
-        tz: i64,
+        tz: Zone,
     ) -> Result<Q> {
         if lo.is_none() && hi.is_none() {
             return self.exists(f);
@@ -899,7 +896,7 @@ impl Ctx<'_> {
             Leaf::Wildcard(p) => self.wildcard(f, p, false),
             Leaf::Regex(p) => self.regexp(f, p, false),
             Leaf::Fuzzy(s, d) => self.fuzzy(f, s, *d),
-            Leaf::Range(lo, hi) => self.range(f, lo.clone(), hi.clone(), false, 0),
+            Leaf::Range(lo, hi) => self.range(f, lo.clone(), hi.clone(), false, self.zone),
             Leaf::Exists => self.exists(f),
         }
     }

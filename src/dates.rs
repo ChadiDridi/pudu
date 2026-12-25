@@ -3,7 +3,87 @@
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
 pub fn now_ms() -> i64 {
-    Utc::now().timestamp_millis()
+    crate::entry::now().unwrap_or_else(|| Utc::now().timestamp_millis())
+}
+
+/// A time zone: a fixed offset, or a named one with its daylight saving rules.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Zone {
+    /// Milliseconds east of UTC.
+    Fixed(i64),
+    Named(chrono_tz::Tz),
+}
+
+impl Default for Zone {
+    fn default() -> Self {
+        Zone::UTC
+    }
+}
+
+impl Zone {
+    pub const UTC: Zone = Zone::Fixed(0);
+
+    /// `+01:00`, `Z` or `Europe/Paris`.
+    pub fn parse(s: &str) -> Option<Zone> {
+        parse_offset(s).map(Zone::Fixed).or_else(|| s.parse().ok().map(Zone::Named))
+    }
+
+    /// Milliseconds to add to a UTC time to get the local one.
+    pub fn offset(&self, utc: i64) -> i64 {
+        match self {
+            Zone::Fixed(o) => *o,
+            Zone::Named(z) => {
+                use chrono::Offset;
+                i64::from(z.offset_from_utc_datetime(&to_utc(utc).naive_utc()).fix().local_minus_utc()) * 1000
+            }
+        }
+    }
+
+    pub fn to_local(&self, utc: i64) -> i64 {
+        utc.saturating_add(self.offset(utc))
+    }
+
+    /// The UTC time of a local one. Of two that fit, when clocks go back, the first; in the
+    /// gap when they go forward, the moment they do.
+    pub fn from_local(&self, local: i64) -> i64 {
+        let Zone::Named(z) = self else {
+            return local.saturating_sub(self.offset(0));
+        };
+        match z.offset_from_local_datetime(&to_utc(local).naive_utc()) {
+            chrono::LocalResult::Single(o) | chrono::LocalResult::Ambiguous(o, _) => {
+                use chrono::Offset;
+                local - i64::from(o.fix().local_minus_utc()) * 1000
+            }
+            chrono::LocalResult::None => {
+                // The clocks changed within the last three hours: find the minute.
+                let (mut lo, mut hi) = (local - 27 * 3_600_000, local + 27 * 3_600_000);
+                let before = self.offset(lo);
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.offset(mid) == before {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                hi
+            }
+        }
+    }
+
+    /// `+01:00`, or `Z` for UTC itself.
+    pub fn suffix(&self, utc: i64) -> String {
+        let m = self.offset(utc) / 60_000;
+        if *self == Zone::UTC {
+            return "Z".into();
+        }
+        format!("{}{:02}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60)
+    }
+
+    pub fn format_ms(&self, utc: i64) -> String {
+        let s = format_ms(self.to_local(utc));
+        format!("{}{}", s.trim_end_matches('Z'), self.suffix(utc))
+    }
 }
 
 pub fn to_utc(ms: i64) -> DateTime<Utc> {
@@ -46,6 +126,21 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     None
 }
 
+/// The offset at the end of an ISO-8601 date.
+pub fn offset_of(s: &str) -> Option<Zone> {
+    let t = s.get(11..)?;
+    if t.ends_with('Z') {
+        return Some(Zone::UTC);
+    }
+    parse_offset(&t[t.rfind(['+', '-'])?..]).map(Zone::Fixed)
+}
+
+/// Like [`parse_iso`], but a date without an offset is in `zone`.
+pub fn parse_date_in(s: &str, zone: Zone) -> Option<i64> {
+    let ms = parse_iso(s)?;
+    Some(if offset_of(s).is_some() { ms } else { zone.from_local(ms) })
+}
+
 /// A date value as it appears in a document or query: ISO-8601 or epoch milliseconds.
 pub fn parse_date(s: &str) -> Option<i64> {
     parse_iso(s).or_else(|| s.parse::<i64>().ok())
@@ -54,13 +149,24 @@ pub fn parse_date(s: &str) -> Option<i64> {
 /// Date math: `now-15m`, `now/d`, `2024-01-01||+1M/d`. With `round_up`, a rounding step
 /// resolves to the last millisecond of the unit (what `lte` and `gt` need).
 pub fn parse_math(s: &str, now: i64, round_up: bool) -> Option<i64> {
+    parse_math_in(s, now, round_up, Zone::UTC)
+}
+
+/// Like [`parse_math`], with days that start at midnight in `zone`. Dates that carry no
+/// offset of their own are in that zone too.
+pub fn parse_math_in(s: &str, now: i64, round_up: bool, zone: Zone) -> Option<i64> {
+    let base = |d: &str| {
+        let ms = parse_date(d)?;
+        let own = d.ends_with('Z') || d.get(10..).is_some_and(|t| t.contains(['+', '-']));
+        Some(if own || parse_iso(d).is_none() { ms } else { zone.from_local(ms) })
+    };
     let s = s.trim();
     let (mut t, ops) = if let Some(rest) = s.strip_prefix("now") {
         (to_utc(now), rest)
-    } else if let Some((base, ops)) = s.split_once("||") {
-        (to_utc(parse_date(base)?), ops)
+    } else if let Some((date, ops)) = s.split_once("||") {
+        (to_utc(base(date)?), ops)
     } else {
-        let ms = parse_date(s)?;
+        let ms = base(s)?;
         // A bare day used as an inclusive upper bound covers the whole day.
         return Some(if round_up && s.len() == 10 && parse_iso(s).is_some() {
             ms + 86_400_000 - 1
@@ -76,10 +182,9 @@ pub fn parse_math(s: &str, now: i64, round_up: bool) -> Option<i64> {
         if op == b'/' {
             let unit = *b.get(i)? as char;
             i += 1;
-            t = floor(t, unit)?;
-            if round_up {
-                t = add(t, 1, unit)? - Duration::milliseconds(1);
-            }
+            let local = floor(to_utc(zone.to_local(t.timestamp_millis())), unit)?;
+            let edge = if round_up { add(local, 1, unit)? } else { local };
+            t = to_utc(zone.from_local(edge.timestamp_millis()) - i64::from(round_up));
             continue;
         }
         let sign = match op {
@@ -158,7 +263,7 @@ pub fn parse_duration(s: &str) -> Option<i64> {
     n.checked_mul(mult)
 }
 
-/// `+01:00`, `-0530`, `Z`, `UTC` to an offset in milliseconds. Named zones are not supported.
+/// `+01:00`, `-0530`, `Z`, `UTC` to an offset in milliseconds.
 pub fn parse_offset(s: &str) -> Option<i64> {
     if matches!(s, "Z" | "UTC" | "GMT" | "Etc/UTC") {
         return Some(0);
@@ -254,8 +359,8 @@ pub fn joda_to_chrono(p: &str) -> String {
 }
 
 /// Parses `s` with a chrono format. Dates with no year get the most recent matching one,
-/// dates with no offset are shifted by `default_offset_ms`.
-pub fn parse_with(s: &str, fmt: &str, default_offset_ms: i64) -> Option<i64> {
+/// dates with no offset are in `zone`.
+pub fn parse_with(s: &str, fmt: &str, zone: Zone) -> Option<i64> {
     if fmt.contains("%z") {
         if let Ok(d) = DateTime::parse_from_str(s, fmt) {
             return Some(d.timestamp_millis());
@@ -269,7 +374,7 @@ pub fn parse_with(s: &str, fmt: &str, default_offset_ms: i64) -> Option<i64> {
             .ok()
             .or_else(|| NaiveDate::parse_from_str(s, fmt).ok()?.and_hms_opt(0, 0, 0))?
     } else {
-        let now = Utc::now();
+        let now = to_utc(now_ms());
         let with_year =
             |y: i32| NaiveDateTime::parse_from_str(&format!("{y} {s}"), &format!("%Y {fmt}")).ok();
         match with_year(now.year()) {
@@ -279,7 +384,7 @@ pub fn parse_with(s: &str, fmt: &str, default_offset_ms: i64) -> Option<i64> {
             None => with_year(now.year() - 1)?,
         }
     };
-    Some(local.and_utc().timestamp_millis() - default_offset_ms)
+    Some(zone.from_local(local.and_utc().timestamp_millis()))
 }
 
 #[cfg(test)]
@@ -313,13 +418,16 @@ mod tests {
     fn joda() {
         let f = joda_to_chrono("dd/MMM/yyyy:HH:mm:ss Z");
         assert_eq!(f, "%d/%b/%Y:%H:%M:%S %z");
-        assert_eq!(parse_with("10/Oct/2000:13:55:36 -0700", &f, 0), parse_iso("2000-10-10T20:55:36Z"));
+        assert_eq!(
+            parse_with("10/Oct/2000:13:55:36 -0700", &f, Zone::UTC),
+            parse_iso("2000-10-10T20:55:36Z")
+        );
         let f = joda_to_chrono("yyyy-MM-dd'T'HH:mm:ss.SSS");
         assert_eq!(
-            parse_with("2024-01-02T03:04:05.678", &f, 3_600_000),
+            parse_with("2024-01-02T03:04:05.678", &f, Zone::Fixed(3_600_000)),
             parse_iso("2024-01-02T02:04:05.678Z")
         );
-        assert!(parse_with("Jan 12 06:49:42", &joda_to_chrono("MMM dd HH:mm:ss"), 0).is_some());
+        assert!(parse_with("Jan 12 06:49:42", &joda_to_chrono("MMM dd HH:mm:ss"), Zone::UTC).is_some());
     }
 
     #[test]
@@ -327,5 +435,21 @@ mod tests {
         assert_eq!(parse_offset("+01:30"), Some(5_400_000));
         assert_eq!(parse_offset("Europe/Paris"), None);
         assert_eq!(parse_duration("90s"), Some(90_000));
+    }
+
+    #[test]
+    fn zones() {
+        let z = Zone::parse("Europe/Paris").unwrap();
+        let t = |s: &str| parse_iso(s).unwrap();
+        assert_eq!(z.format_ms(t("2024-07-01T10:00:00Z")), "2024-07-01T12:00:00.000+02:00");
+        assert_eq!(z.from_local(t("2024-01-01T00:00:00Z")), t("2023-12-31T23:00:00Z"));
+        // 02:30 did not exist on that day, and 02:30 happened twice on the other.
+        assert_eq!(z.from_local(t("2024-03-31T02:30:00Z")), t("2024-03-31T01:00:00Z"));
+        assert_eq!(z.from_local(t("2024-10-27T02:30:00Z")), t("2024-10-27T00:30:00Z"));
+        let now = t("2024-07-01T22:30:00Z");
+        assert_eq!(parse_math_in("now/d", now, false, z), Some(t("2024-07-01T22:00:00Z")));
+        assert_eq!(parse_math_in("2024-07-01", now, false, z), Some(t("2024-06-30T22:00:00Z")));
+        assert_eq!(parse_math_in("2024-07-01T00:00:00Z", now, false, z), Some(t("2024-07-01T00:00:00Z")));
+        assert_eq!(Zone::parse("Nowhere/Else"), None);
     }
 }

@@ -1,15 +1,27 @@
 //! Pipeline filters, and the programs (filters plus conditionals) built from them.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::conf::{CmpOp, Cond, Plugin, RVal, Stmt};
-use crate::dates;
+use crate::dates::{self, Zone};
 use crate::event::{display, Event, Path, Template};
+use crate::geoip;
 use crate::grok::Grok;
+use crate::script::{self, event as scripted, Script};
+use crate::storage::Engine;
+
+/// What filters and processors need from the server around them.
+#[derive(Clone, Default)]
+pub struct Env {
+    /// Where databases for `geoip` are.
+    pub geoip: PathBuf,
+    pub engine: Weak<Engine>,
+}
 
 /// The options of a plugin. Everything has to be read, so that typos and options that are not
 /// implemented are reported instead of being ignored.
@@ -334,7 +346,7 @@ enum Kind {
         source: Path,
         formats: Vec<String>,
         target: Path,
-        offset: i64,
+        zone: Zone,
     },
     Mutate(Vec<Mutate>),
     Json {
@@ -391,6 +403,48 @@ enum Kind {
         strict: bool,
     },
     Append(Path, Vec<Template>),
+    Geoip {
+        source: Path,
+        target: Path,
+        db: geoip::Db,
+        /// Classic Logstash names instead of those of the ingest processor.
+        classic: bool,
+        fields: Vec<String>,
+    },
+    UserAgent {
+        source: Path,
+        target: Option<Path>,
+        classic: bool,
+        fields: Vec<String>,
+    },
+    Ruby {
+        init: Option<Script>,
+        code: Script,
+        /// `@name` variables, and whether `init` has run.
+        kept: parking_lot::Mutex<HashMap<String, Value>>,
+        started: std::sync::Once,
+    },
+    Script {
+        code: Script,
+        params: Value,
+    },
+    Foreach(Path, Program),
+    Pipeline {
+        name: Template,
+        ignore_missing: bool,
+        engine: Weak<Engine>,
+    },
+    FailWith(Template),
+    Bytes(Path, Path),
+    Sort(Path, Path, bool),
+    /// Fields with dots in their names become objects.
+    Expand(Option<String>),
+    /// Only these fields stay.
+    Keep(Vec<Path>),
+    /// Only where the field has no value yet.
+    Default(Path, Box<Kind>),
+    /// Unless the text would be empty.
+    NonEmpty(Path, Template),
 }
 
 pub enum Outcome {
@@ -407,6 +461,8 @@ pub struct Filter {
     kind: Kind,
     /// Without this field the filter fails.
     required: Option<Path>,
+    /// `if` of an ingest processor.
+    only: Option<(Script, Value)>,
     add_field: Vec<(Path, Template)>,
     remove_field: Vec<Path>,
     add_tag: Vec<Template>,
@@ -434,15 +490,15 @@ fn unescape(s: &str) -> String {
     s.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
 }
 
-const SUPPORTED: &str = "cidr, clone, csv, date, dissect, drop, fingerprint, grok, json, kv, mutate, prune, split, syslog_pri, translate, truncate, urldecode";
+const SUPPORTED: &str = "cidr, clone, csv, date, dissect, drop, fingerprint, geoip, grok, json, kv, mutate, prune, ruby, split, syslog_pri, translate, truncate, urldecode, useragent";
 
 impl Filter {
-    pub fn new(p: &Plugin) -> Result<Filter> {
-        Self::build(&p.name, Opts::new(p.opts.clone()))
+    pub fn new(p: &Plugin, env: &Env) -> Result<Filter> {
+        Self::build(&p.name, Opts::new(p.opts.clone()), env)
             .with_context(|| format!("line {}: filter '{}'", p.line, p.name))
     }
 
-    fn build(name: &str, mut o: Opts) -> Result<Filter> {
+    fn build(name: &str, mut o: Opts, env: &Env) -> Result<Filter> {
         o.ignore(&["id", "enable_metric", "periodic_flush"]);
         let message = |o: &mut Opts, k: &str| o.field(k).unwrap_or_else(|| Path::new("message"));
         let mut failure = o.strs("tag_on_failure");
@@ -455,12 +511,7 @@ impl Filter {
             "grok" => {
                 fail_default("_grokparsefailure");
                 o.ignore(&["timeout_millis", "tag_on_timeout", "timeout_scope"]);
-                match o.str("ecs_compatibility").as_deref() {
-                    None | Some("disabled") => {}
-                    Some(v) => {
-                        bail!("ecs_compatibility => {v} is not supported, only the classic field names")
-                    }
-                }
+                classic(&mut o)?;
                 let defs =
                     o.pairs("pattern_definitions")?.into_iter().map(|(k, v)| (k, display(&v))).collect();
                 let named = o.bool("named_captures_only", true)?;
@@ -489,14 +540,9 @@ impl Filter {
                 let mut m = o.strs("match").into_iter();
                 let Some(source) = m.next() else { bail!("missing required option 'match'") };
                 let formats = date_formats(m)?;
-                let offset = match o.str("timezone") {
-                    None => 0,
-                    Some(z) => dates::parse_offset(&z).ok_or_else(|| {
-                        anyhow!("timezone '{z}' is not supported, use an offset like +01:00")
-                    })?,
-                };
+                let zone = zone(o.str("timezone"))?;
                 let target = o.field("target").unwrap_or_else(|| Path::new("@timestamp"));
-                Kind::Date { source: (o.path)(&source), formats, target, offset }
+                Kind::Date { source: (o.path)(&source), formats, target, zone }
             }
             "mutate" => Kind::Mutate(mutate(&mut o)?),
             "json" => {
@@ -644,11 +690,59 @@ impl Filter {
                 keep: regexes(o.strs("whitelist_names"))?,
                 drop: regexes(o.strs("blacklist_names"))?,
             },
+            "geoip" => {
+                fail_default("_geoip_lookup_failure");
+                o.ignore(&["cache_size"]);
+                classic(&mut o)?;
+                let kind = match o.str("default_database_type").as_deref() {
+                    None | Some("City") => "GeoLite2-City.mmdb",
+                    Some("ASN") => "GeoLite2-ASN.mmdb",
+                    Some(t) => bail!("default_database_type => {t}: expected City or ASN"),
+                };
+                let db = geoip::Db::new(&env.geoip, &o.str("database").unwrap_or_else(|| kind.into()));
+                db.check()?;
+                Kind::Geoip {
+                    source: (o.path)(&o.need("source")?),
+                    target: o.field("target").unwrap_or_else(|| Path::new("geoip")),
+                    db,
+                    classic: true,
+                    fields: o.strs("fields").iter().map(|f| f.to_lowercase()).collect(),
+                }
+            }
+            "useragent" => {
+                o.ignore(&["lru_cache_size"]);
+                classic(&mut o)?;
+                Kind::UserAgent {
+                    source: (o.path)(&o.need("source")?),
+                    target: o.field("target"),
+                    classic: true,
+                    fields: vec![],
+                }
+            }
+            "ruby" => {
+                if failure.is_empty() {
+                    failure = o.strs("tag_on_exception");
+                }
+                if failure.is_empty() {
+                    failure.push("_rubyexception".into());
+                }
+                if o.str("path").is_some() {
+                    bail!("script files (path) are not supported, put the code into 'code'");
+                }
+                let read = |s: String| script::ruby::parse(&s, scripted::RUBY).map_err(anyhow::Error::msg);
+                Kind::Ruby {
+                    init: o.str("init").map(read).transpose().context("init")?,
+                    code: read(o.need("code")?).context("code")?,
+                    kept: Default::default(),
+                    started: std::sync::Once::new(),
+                }
+            }
             _ => bail!("not supported. Available: {SUPPORTED}"),
         };
         let f = Filter {
             kind,
             required: None,
+            only: None,
             add_field: o
                 .templates("add_field")?
                 .into_iter()
@@ -667,6 +761,7 @@ impl Filter {
         Filter {
             kind,
             required: None,
+            only: None,
             add_field: vec![],
             remove_field: vec![],
             add_tag: vec![],
@@ -692,10 +787,23 @@ impl Filter {
     }
 
     pub fn run(&self, e: &mut Event) -> Outcome {
+        if let Some((s, params)) = &self.only {
+            match scripted::condition(s, e, params) {
+                Ok(true) => {}
+                Ok(false) => return Outcome::Skip,
+                Err(m) => return Outcome::Fail(format!("if: {m}")),
+            }
+        }
         if let Some(p) = self.required.as_ref().filter(|p| e.get(p).is_none_or(Value::is_null)) {
             return Outcome::Fail(format!("field [{}] not present as part of path", p.name()));
         }
-        match &self.kind {
+        self.kind.run(e)
+    }
+}
+
+impl Kind {
+    fn run(&self, e: &mut Event) -> Outcome {
+        match self {
             Kind::Grok { rules, overwrite, break_on_match, keep_empty, dotted } => {
                 let mut hit = false;
                 for (field, groks) in rules {
@@ -730,7 +838,7 @@ impl Filter {
                     Outcome::Fail("Provided Grok expressions do not match field value".into())
                 }
             }
-            Kind::Date { source, formats, target, offset } => {
+            Kind::Date { source, formats, target, zone } => {
                 let Some(s) = e.text(source) else {
                     return Outcome::Skip;
                 };
@@ -739,12 +847,12 @@ impl Filter {
                         if s.ends_with('Z') || s.get(10..).is_some_and(|t| t.contains(['+', '-'])) {
                             ms
                         } else {
-                            ms - offset
+                            zone.from_local(ms)
                         }
                     }),
                     "UNIX" => s.parse::<f64>().ok().map(|f| (f * 1000.0).round() as i64),
                     "UNIX_MS" => s.parse().ok(),
-                    f => dates::parse_with(&s, f, *offset),
+                    f => dates::parse_with(&s, f, *zone),
                 });
                 match ms {
                     Some(ms) => {
@@ -954,8 +1062,240 @@ impl Filter {
                 }
                 Outcome::Ok
             }
+            Kind::Geoip { source, target, db, classic, fields } => {
+                let Some(v) = e.get(source).filter(|v| !v.is_null()).cloned() else {
+                    return if *classic { Outcome::Fail("no address".into()) } else { Outcome::Skip };
+                };
+                if !*classic && !db.exists() {
+                    // Documents should not get lost because a database is not there yet.
+                    e.tag("_geoip_database_unavailable");
+                    return Outcome::Skip;
+                }
+                let mut found = Map::new();
+                for a in list(v) {
+                    let text = display(&a);
+                    let Ok(ip) = text.trim().parse() else {
+                        if *classic {
+                            continue;
+                        }
+                        return Outcome::Fail(format!("'{text}' is not an IP string literal."));
+                    };
+                    match if *classic { db.logstash(ip) } else { db.lookup(ip) } {
+                        Ok(m) => found = m,
+                        Err(err) => return Outcome::Fail(format!("{err:#}")),
+                    }
+                    if !found.is_empty() {
+                        break;
+                    }
+                }
+                if !fields.is_empty() {
+                    found.retain(|k, _| fields.contains(k));
+                } else if !*classic {
+                    found.retain(|k, _| db.default_properties().contains(&k.as_str()));
+                }
+                if found.is_empty() {
+                    return if *classic { Outcome::Fail("address not found".into()) } else { Outcome::Skip };
+                }
+                e.set(target, Value::Object(found));
+                Outcome::Ok
+            }
+            Kind::UserAgent { source, target, classic, fields } => {
+                let Some(s) = e.text(source).filter(|s| !s.is_empty()) else {
+                    return Outcome::Skip;
+                };
+                let a = crate::agent::parse(&s);
+                let mut m = if *classic { a.logstash() } else { a.ecs(&s) };
+                if !fields.is_empty() {
+                    m.retain(|k, _| fields.contains(k));
+                }
+                match target {
+                    Some(t) => e.set(t, Value::Object(m)),
+                    None => e.data.extend(m),
+                }
+                Outcome::Ok
+            }
+            Kind::Ruby { init, code, kept, started } => {
+                let mut failed = None;
+                started.call_once(|| {
+                    if let Some(i) = init {
+                        failed = scripted::ruby(i, &mut Event::default(), kept).err();
+                    }
+                });
+                if let Some(m) = failed {
+                    eprintln!("error: ruby filter: init: {m}");
+                }
+                match scripted::ruby(code, e, kept) {
+                    Ok(r) if r.more.is_empty() => {
+                        if r.cancelled {
+                            Outcome::Drop
+                        } else {
+                            Outcome::Ok
+                        }
+                    }
+                    Ok(mut r) => {
+                        if !r.cancelled {
+                            r.more.insert(0, std::mem::take(e));
+                        }
+                        Outcome::Many(r.more)
+                    }
+                    Err(m) => {
+                        use std::sync::atomic::{AtomicU64, Ordering};
+                        static SAID: AtomicU64 = AtomicU64::new(0);
+                        // The same mistake for every event would fill the disk.
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 20 {
+                            eprintln!("error: ruby filter: {m}");
+                        }
+                        Outcome::Fail(m)
+                    }
+                }
+            }
+            Kind::Script { code, params } => match scripted::ingest(code, e, params) {
+                Ok(()) => Outcome::Ok,
+                Err(m) => Outcome::Fail(m),
+            },
+            Kind::Foreach(p, inner) => {
+                let Some(v) = e.get(p).cloned() else { return Outcome::Skip };
+                let value = Path::dotted("_ingest._value");
+                let mut out = Vec::new();
+                let pairs: Vec<Value> = match &v {
+                    Value::Array(a) => a.clone(),
+                    Value::Object(o) => o.iter().map(|(k, v)| json!({"key": k, "value": v})).collect(),
+                    _ => return Outcome::Fail(format!("field [{}] is not a list or object", p.name())),
+                };
+                for x in pairs {
+                    e.set(&value, x);
+                    let mut r = Vec::new();
+                    if let Err(m) = inner.one(std::mem::take(e), 0, &mut r) {
+                        return Outcome::Fail(m);
+                    }
+                    let Some(n) = r.pop() else { return Outcome::Drop };
+                    *e = n;
+                    out.extend(e.remove(&value));
+                }
+                let new = match v {
+                    Value::Array(_) => Value::Array(out),
+                    _ => out
+                        .into_iter()
+                        .filter_map(|mut v| Some((display(v.get("key")?), v.get_mut("value")?.take())))
+                        .collect::<Map<_, _>>()
+                        .into(),
+                };
+                e.set(p, new);
+                Outcome::Ok
+            }
+            Kind::Pipeline { name, ignore_missing, engine } => {
+                thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+                let name = name.render(e);
+                let Some(engine) = engine.upgrade() else { return Outcome::Fail("no pipelines here".into()) };
+                if *ignore_missing && engine.state_get("ingest_pipeline", &name).is_none() {
+                    return Outcome::Skip;
+                }
+                let p = match crate::ingest::pipeline(&engine, &name) {
+                    Ok(p) => p,
+                    Err(m) => return Outcome::Fail(format!("{m:#}")),
+                };
+                if DEPTH.get() >= 10 {
+                    return Outcome::Fail(format!("Cycle detected for pipeline: {name}"));
+                }
+                DEPTH.set(DEPTH.get() + 1);
+                let mut r = Vec::new();
+                let done = p.0.one(std::mem::take(e), 0, &mut r);
+                DEPTH.set(DEPTH.get() - 1);
+                match (done, r.pop()) {
+                    (Err(m), _) => Outcome::Fail(m),
+                    (_, None) => Outcome::Drop,
+                    (_, Some(n)) => {
+                        *e = n;
+                        Outcome::Ok
+                    }
+                }
+            }
+            Kind::FailWith(t) => Outcome::Fail(t.render(e)),
+            Kind::Bytes(p, to) => {
+                let Some(s) = e.text(p) else { return Outcome::Skip };
+                let t = s.trim().to_lowercase();
+                let n = t.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                let unit = match &t[n.len()..] {
+                    "b" | "" => 0,
+                    "kb" | "k" => 10,
+                    "mb" | "m" => 20,
+                    "gb" | "g" => 30,
+                    "tb" | "t" => 40,
+                    "pb" | "p" => 50,
+                    _ => return Outcome::Fail(format!("failed to parse [{s}] as a size")),
+                };
+                match n.trim().parse::<f64>() {
+                    Ok(v) => {
+                        e.set(to, json!((v * 2f64.powi(unit)) as i64));
+                        Outcome::Ok
+                    }
+                    Err(_) => Outcome::Fail(format!("failed to parse [{s}] as a size")),
+                }
+            }
+            Kind::Sort(p, to, desc) => {
+                let Some(Value::Array(a)) = e.get(p) else {
+                    return Outcome::Fail(format!("field [{}] is not a list", p.name()));
+                };
+                let mut a = a.clone();
+                a.sort_by(|x, y| match (x.as_f64(), y.as_f64()) {
+                    (Some(x), Some(y)) => x.total_cmp(&y),
+                    _ => display(x).cmp(&display(y)),
+                });
+                if *desc {
+                    a.reverse();
+                }
+                e.set(to, Value::Array(a));
+                Outcome::Ok
+            }
+            Kind::Expand(only) => {
+                let dotted: Vec<String> = e
+                    .data
+                    .keys()
+                    .filter(|k| k.contains('.') && only.as_ref().is_none_or(|o| o == *k))
+                    .cloned()
+                    .collect();
+                for k in dotted {
+                    if let Some(v) = e.data.shift_remove(&k) {
+                        e.append(&Path::dotted(&k), v);
+                    }
+                }
+                Outcome::Ok
+            }
+            Kind::Keep(fields) => {
+                let old = e.clone();
+                e.data.clear();
+                for f in fields {
+                    if let Some(v) = old.get(f) {
+                        e.set(f, v.clone());
+                    }
+                }
+                Outcome::Ok
+            }
+            Kind::Default(p, k) => match e.get(p) {
+                None | Some(Value::Null) => k.run(e),
+                _ => Outcome::Skip,
+            },
+            Kind::NonEmpty(p, t) => {
+                let s = t.render(e);
+                if !s.is_empty() {
+                    e.set(p, json!(s));
+                }
+                Outcome::Ok
+            }
         }
     }
+}
+
+/// Only the names of fields from before the Elastic Common Schema.
+fn classic(o: &mut Opts) -> Result<()> {
+    match o.str("ecs_compatibility").as_deref() {
+        None | Some("disabled") => Ok(()),
+        Some(v) => bail!("ecs_compatibility => {v} is not supported, only the classic field names"),
+    }
+}
+
+fn zone(name: Option<String>) -> Result<Zone> {
+    name.map_or(Ok(Zone::UTC), |z| Zone::parse(&z).ok_or_else(|| anyhow!("unknown timezone '{z}'")))
 }
 
 fn date_formats(m: impl Iterator<Item = String>) -> Result<Vec<String>> {
@@ -1182,14 +1522,16 @@ enum OnFail {
 pub struct Program(Vec<Step>);
 
 impl Program {
-    pub fn new(stmts: &[Stmt]) -> Result<Program> {
+    pub fn new(stmts: &[Stmt], env: &Env) -> Result<Program> {
         let mut out = Vec::new();
         for s in stmts {
             out.push(match s {
-                Stmt::Plugin(p) => Step::Filter(Box::new(Filter::new(p)?), OnFail::Tag),
+                Stmt::Plugin(p) => Step::Filter(Box::new(Filter::new(p, env)?), OnFail::Tag),
                 Stmt::If(arms, other) => Step::If(
-                    arms.iter().map(|(c, b)| Ok((c.clone(), Program::new(b)?))).collect::<Result<_>>()?,
-                    Program::new(other)?,
+                    arms.iter()
+                        .map(|(c, b)| Ok((c.clone(), Program::new(b, env)?)))
+                        .collect::<Result<_>>()?,
+                    Program::new(other, env)?,
                 ),
             });
         }
@@ -1217,6 +1559,7 @@ impl Program {
                         OnFail::Ignore => {}
                         OnFail::Reject => return Err(m),
                         OnFail::Run(p) => {
+                            e.set(&Path::dotted("_ingest.on_failure_message"), json!(m));
                             let mut v = Vec::new();
                             p.one(e, 0, &mut v)?;
                             for e in v {
@@ -1306,16 +1649,27 @@ fn value(v: &RVal, e: &Event) -> Option<Value> {
 /// An Elasticsearch ingest pipeline.
 pub struct Ingest(Program);
 
+/// A document on its way through ingest pipelines: `_index` and `_id` are in `meta`.
+pub fn ingested(doc: Map<String, Value>, index: &str, id: Option<&str>) -> Event {
+    let now = dates::format_ms(dates::now_ms());
+    let mut meta = Map::new();
+    meta.insert("_index".into(), json!(index));
+    meta.insert("_id".into(), json!(id));
+    meta.insert("_ingest".into(), json!({"timestamp": now}));
+    // `Event::from_map` would add a timestamp, which Elasticsearch does not do.
+    Event { data: doc, meta }
+}
+
 impl Ingest {
-    pub fn new(body: &Value) -> Result<Ingest> {
+    pub fn new(body: &Value, env: &Env) -> Result<Ingest> {
         let Some(list) = body.get("processors").and_then(Value::as_array) else {
             bail!("[processors] required property is missing");
         };
-        let mut p = processors(list)?;
+        let mut p = processors(list, env)?;
         if let Some(h) = body.get("on_failure").and_then(Value::as_array) {
             for s in &mut p.0 {
                 if let Step::Filter(_, f @ OnFail::Reject) = s {
-                    *f = OnFail::Run(processors(h)?);
+                    *f = OnFail::Run(processors(h, env)?);
                 }
             }
         }
@@ -1323,34 +1677,41 @@ impl Ingest {
     }
 
     /// `None` when the document was dropped.
-    pub fn run(&self, doc: Map<String, Value>) -> Result<Option<Map<String, Value>>, String> {
-        // `Event::from_map` would add a timestamp, which Elasticsearch does not do.
-        let e = Event { data: doc, meta: Map::new() };
-        Ok(self.0.run(vec![e])?.pop().map(|e| e.data))
+    pub fn run(&self, doc: Event) -> Result<Option<Event>, String> {
+        Ok(self.0.run(vec![doc])?.pop())
     }
 }
 
-fn processors(list: &[Value]) -> Result<Program> {
+fn processors(list: &[Value], env: &Env) -> Result<Program> {
     let mut out = Vec::new();
     for p in list {
         let Some((name, body)) = p.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next()) else {
             bail!("each processor must be an object with one key");
         };
         let Some(body) = body.as_object() else { bail!("[{name}] must be an object") };
-        out.push(processor(name, body.clone()).with_context(|| format!("processor [{name}]"))?);
+        out.push(processor(name, body.clone(), env).with_context(|| format!("processor [{name}]"))?);
     }
     Ok(Program(out))
 }
 
-fn processor(name: &str, body: Map<String, Value>) -> Result<Step> {
+/// Compiles a script given in JSON.
+fn painless(v: &Value, env: &Env) -> Result<(Script, Value)> {
+    let stored = |id: &str| env.engine.upgrade()?.state_get("script", id);
+    let g = scripted::given(v, stored).map_err(anyhow::Error::msg)?;
+    Ok((script::painless::parse(&g.source, scripted::INGEST, &[]).map_err(anyhow::Error::msg)?, g.params))
+}
+
+fn processor(name: &str, body: Map<String, Value>, env: &Env) -> Result<Step> {
+    let script = body.clone();
     let mut o = Opts { map: body, path: Path::dotted };
-    if o.take("if").is_some() {
-        bail!("[if] is not supported, there is no script engine");
-    }
+    let only = o.take("if").map(|v| painless(&v, env)).transpose().context("if")?;
     o.ignore(&["tag", "description"]);
     let ignore_failure = o.bool("ignore_failure", false)?;
-    let on_failure = o.take("on_failure").and_then(|v| v.as_array().map(|a| processors(a))).transpose()?;
+    let on_failure =
+        o.take("on_failure").and_then(|v| v.as_array().map(|a| processors(a, env))).transpose()?;
     let ignore_missing = o.bool("ignore_missing", false)?;
+    // `remove` takes several.
+    let several = if name == "remove" { o.fields("field") } else { vec![] };
     let field = o.field("field");
     let need = || field.clone().ok_or_else(|| anyhow!("[field] required property is missing"));
     let target = o.field("target_field");
@@ -1364,15 +1725,25 @@ fn processor(name: &str, body: Map<String, Value>) -> Result<Step> {
     };
     let to = || target.clone().map_or_else(need, Ok);
     let kind = match name {
-        "set" => match (o.take("value"), o.field("copy_from"), o.bool("override", true)?) {
-            (_, _, false) => bail!("[override] is not supported"),
-            (Some(Value::String(s)), None, _) => {
-                Kind::Mutate(vec![Mutate::Replace(need()?, Template::mustache(&s)?)])
+        "set" => {
+            o.ignore(&["media_type"]);
+            let replace = o.bool("override", true)?;
+            let some = o.bool("ignore_empty_value", false)?;
+            let k = match (o.take("value"), o.field("copy_from")) {
+                (Some(Value::String(s)), None) if some => Kind::NonEmpty(need()?, Template::mustache(&s)?),
+                (Some(Value::String(s)), None) => {
+                    Kind::Mutate(vec![Mutate::Replace(need()?, Template::mustache(&s)?)])
+                }
+                (Some(v), None) => Kind::Mutate(vec![Mutate::Const(need()?, v)]),
+                (None, Some(c)) => Kind::Mutate(vec![Mutate::Copy(c, need()?)]),
+                _ => bail!("[value] required property is missing"),
+            };
+            if replace {
+                k
+            } else {
+                Kind::Default(need()?, Box::new(k))
             }
-            (Some(v), None, _) => Kind::Mutate(vec![Mutate::Const(need()?, v)]),
-            (None, Some(c), _) => Kind::Mutate(vec![Mutate::Copy(c, need()?)]),
-            _ => bail!("[value] required property is missing"),
-        },
+        }
         "append" => {
             let vals = list(o.take("value").ok_or_else(|| anyhow!("[value] required property is missing"))?);
             Kind::Append(
@@ -1381,11 +1752,12 @@ fn processor(name: &str, body: Map<String, Value>) -> Result<Step> {
             )
         }
         "remove" => {
-            let fields = match &field {
-                Some(_) => vec![need()?],
-                None => bail!("[field] required property is missing"),
-            };
-            Kind::Remove { fields, strict: !ignore_missing }
+            let keep = o.fields("keep");
+            match (several.is_empty(), keep.is_empty()) {
+                (false, true) => Kind::Remove { fields: several, strict: !ignore_missing },
+                (true, false) => Kind::Keep(keep),
+                _ => bail!("[field] or [keep] is required"),
+            }
         }
         "rename" => Kind::Mutate(vec![Mutate::Rename(
             need()?,
@@ -1417,13 +1789,13 @@ fn processor(name: &str, body: Map<String, Value>) -> Result<Step> {
         }
         "date" => {
             let f = o.strs("formats").into_iter().map(|f| f.trim_matches('\'').to_string());
-            let offset = o.str("timezone").map_or(Some(0), |z| dates::parse_offset(&z));
+            let zone = zone(o.str("timezone"))?;
             o.ignore(&["locale"]);
             Kind::Date {
                 source: need()?,
                 formats: date_formats(f)?,
                 target: target.clone().unwrap_or_else(|| Path::new("@timestamp")),
-                offset: offset.ok_or_else(|| anyhow!("[timezone] must be an offset like +01:00"))?,
+                zone,
             }
         }
         "grok" => {
@@ -1456,11 +1828,82 @@ fn processor(name: &str, body: Map<String, Value>) -> Result<Step> {
             trim_key: o.str("trim_key").unwrap_or_default(),
             trim_value: o.str("trim_value").unwrap_or_default(),
         })),
+        "script" => {
+            o.ignore(&["source", "inline", "id", "lang", "params"]);
+            let (code, params) = painless(&Value::Object(script), env)?;
+            Kind::Script { code, params }
+        }
+        "geoip" | "ip_location" => {
+            o.ignore(&["first_only", "download_database_on_pipeline_creation"]);
+            let db = geoip::Db::new(
+                &env.geoip,
+                &o.str("database_file").unwrap_or_else(|| "GeoLite2-City.mmdb".into()),
+            );
+            Kind::Geoip {
+                source: need()?,
+                target: target.clone().unwrap_or_else(|| Path::dotted(name)),
+                db,
+                classic: false,
+                fields: o.strs("properties").iter().map(|p| p.to_lowercase()).collect(),
+            }
+        }
+        "user_agent" => {
+            o.ignore(&["extract_device_type"]);
+            Kind::UserAgent {
+                source: need()?,
+                target: Some(target.clone().unwrap_or_else(|| Path::dotted("user_agent"))),
+                classic: false,
+                fields: o.strs("properties").iter().map(|p| p.to_lowercase()).collect(),
+            }
+        }
+        "foreach" => {
+            let p = o.take("processor").ok_or_else(|| anyhow!("[processor] required property is missing"))?;
+            Kind::Foreach(need()?, processors(&[p], env)?)
+        }
+        "pipeline" => Kind::Pipeline {
+            name: Template::mustache(&o.need("name")?)?,
+            ignore_missing: o.bool("ignore_missing_pipeline", false)?,
+            engine: env.engine.clone(),
+        },
+        "fail" => Kind::FailWith(Template::mustache(&o.need("message")?)?),
+        "urldecode" => match &target {
+            Some(t) => {
+                // Decodes a copy.
+                let copy = Mutate::Copy(need()?, t.clone());
+                let text = Mutate::Text(t.clone(), |s| url_decode(s, false).unwrap_or_else(|| s.into()));
+                Kind::Mutate(vec![copy, text])
+            }
+            None => Kind::UrlDecode(need()?),
+        },
+        "bytes" => Kind::Bytes(need()?, to()?),
+        "sort" => {
+            let desc = match o.str("order").as_deref() {
+                None | Some("asc") => false,
+                Some("desc") => true,
+                Some(s) => bail!("[order] unknown value [{s}]"),
+            };
+            Kind::Sort(need()?, to()?, desc)
+        }
+        "csv" => Kind::Csv {
+            source: need()?,
+            target: None,
+            columns: o.strs("target_fields"),
+            sep: o.str("separator").and_then(|s| s.chars().next()).unwrap_or(','),
+            convert: vec![],
+            skip_empty: o.str("empty_value").is_none(),
+        },
+        "dot_expander" => {
+            o.ignore(&["path", "override"]);
+            let f = need()?.name();
+            Kind::Expand((f != "*").then(|| f.trim_matches(['[', ']']).replace("][", ".")))
+        }
         _ => bail!("No processor type exists with name [{name}]"),
     };
     o.done()?;
     let mut f = Filter::bare(kind);
-    if !ignore_missing && !matches!(name, "set" | "append" | "drop" | "remove") {
+    f.only = only;
+    let own = ["set", "append", "drop", "remove", "script", "pipeline", "fail", "dot_expander"];
+    if !ignore_missing && !own.contains(&name) {
         f.required = Some(need()?);
     }
     let on_fail = match on_failure {
@@ -1479,9 +1922,20 @@ mod tests {
     use super::*;
     use crate::conf;
 
+    fn env() -> Env {
+        let geoip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        Env { geoip, engine: Weak::new() }
+    }
+
+    fn ingest(def: Value, doc: Value) -> Result<Option<Value>, String> {
+        let p = Ingest::new(&def, &env()).unwrap();
+        let d = p.run(ingested(doc.as_object().unwrap().clone(), "i", Some("1")))?;
+        Ok(d.map(|e| Value::Object(e.data)))
+    }
+
     fn run(conf: &str, doc: Value) -> Vec<Value> {
         let c = conf::parse(&format!("filter {{ {conf} }}")).unwrap();
-        let p = Program::new(&c.filters).unwrap();
+        let p = Program::new(&c.filters, &env()).unwrap();
         let mut d = doc.as_object().unwrap().clone();
         d.entry("@timestamp").or_insert(json!("2024-01-01T00:00:00.000Z"));
         p.run(vec![Event::from_map(d)]).unwrap().into_iter().map(|e| Value::Object(e.data)).collect()
@@ -1572,33 +2026,163 @@ mod tests {
         for (c, m) in [
             ("grok { mtach => {} }", "match"),
             ("mutate { lowercase => ['a'] nope => 1 }", "nope"),
-            ("ruby { code => 'x' }", "not supported"),
-            ("date { match => ['a', 'ISO8601'] timezone => 'Europe/Paris' }", "timezone"),
+            ("ruby { code => 'x' }", "undefined variable"),
+            ("throttle { }", "not supported"),
+            ("geoip { source => 'x' database => 'none.mmdb' }", "not found"),
+            ("date { match => ['a', 'ISO8601'] timezone => 'Europe/Pariss' }", "timezone"),
         ] {
             let c = conf::parse(&format!("filter {{ {c} }}")).unwrap();
-            let e = format!("{:#}", Program::new(&c.filters).err().unwrap());
+            let e = format!("{:#}", Program::new(&c.filters, &env()).err().unwrap());
             assert!(e.contains(m), "{e}");
         }
     }
 
     #[test]
     fn ingest_pipeline() {
-        let p = Ingest::new(&json!({"processors": [
+        let def = json!({"processors": [
             {"grok": {"field": "message", "patterns": ["%{IP:client.ip} %{NUMBER:ms:int}"]}},
             {"set": {"field": "env", "value": "prod-{{client.ip}}"}},
             {"set": {"field": "n", "value": 5}},
             {"rename": {"field": "gone", "target_field": "x", "ignore_missing": true}},
             {"remove": {"field": "message"}}
-        ]}))
-        .unwrap();
-        let d = p.run(json!({"message": "10.0.0.1 55"}).as_object().unwrap().clone()).unwrap().unwrap();
+        ]});
         assert_eq!(
-            Value::Object(d),
+            ingest(def.clone(), json!({"message": "10.0.0.1 55"})).unwrap().unwrap(),
             json!({"client": {"ip": "10.0.0.1"}, "ms": 55, "env": "prod-10.0.0.1", "n": 5})
         );
-        assert!(p.run(json!({"message": "nope"}).as_object().unwrap().clone()).is_err());
-        assert!(Ingest::new(&json!({"processors": [{"script": {}}]})).is_err());
-        let p = Ingest::new(&json!({"processors": [{"json": {"field": "m"}}], "on_failure": [{"set": {"field": "err", "value": "bad"}}]})).unwrap();
-        assert_eq!(p.run(json!({"m": "{"}).as_object().unwrap().clone()).unwrap().unwrap()["err"], "bad");
+        assert!(ingest(def, json!({"message": "nope"})).is_err());
+        assert!(Ingest::new(&json!({"processors": [{"script": {}}]}), &env()).is_err());
+        let def = json!({"processors": [{"json": {"field": "m"}}], "on_failure": [{"set": {"field": "err", "value": "bad {{_ingest.on_failure_message}}"}}]});
+        let d = ingest(def, json!({"m": "{"})).unwrap().unwrap();
+        assert!(d["err"].as_str().unwrap().starts_with("bad invalid JSON"), "{d}");
+    }
+
+    #[test]
+    fn more_processors() {
+        let run = |p: Value, d: Value| ingest(json!({"processors": [p]}), d).unwrap();
+        assert_eq!(
+            run(
+                json!({"script": {"source": "ctx.b = ctx.a * params.f; ctx.remove('a'); ctx._index = 'x'", "params": {"f": 3}}}),
+                json!({"a": 2})
+            ),
+            Some(json!({"b": 6}))
+        );
+        let only = json!({"set": {"if": "ctx.user?.name == 'ada' && ctx.containsKey('n')", "field": "hit", "value": true}});
+        assert_eq!(run(only.clone(), json!({"user": {"name": "ada"}, "n": 1})).unwrap()["hit"], true);
+        assert_eq!(run(only, json!({"n": 1})), Some(json!({"n": 1})));
+        assert_eq!(run(json!({"drop": {"if": "ctx.n > 5"}}), json!({"n": 6})), None);
+        assert_eq!(
+            run(
+                json!({"foreach": {"field": "l", "processor": {"uppercase": {"field": "_ingest._value"}}}}),
+                json!({"l": ["a", "b"]})
+            ),
+            Some(json!({"l": ["A", "B"]}))
+        );
+        assert_eq!(
+            run(
+                json!({"foreach": {"field": "l", "processor": {"remove": {"field": "_ingest._value.x"}}}}),
+                json!({"l": [{"x": 1, "y": 2}]})
+            ),
+            Some(json!({"l": [{"y": 2}]}))
+        );
+        assert_eq!(
+            run(json!({"set": {"field": "a", "value": 1, "override": false}}), json!({"a": 5})),
+            Some(json!({"a": 5}))
+        );
+        assert_eq!(
+            run(json!({"set": {"field": "a", "value": "{{b}}", "ignore_empty_value": true}}), json!({})),
+            Some(json!({}))
+        );
+        assert_eq!(
+            run(json!({"remove": {"field": ["a", "b"]}}), json!({"a": 1, "b": 1, "c": 1})),
+            Some(json!({"c": 1}))
+        );
+        assert_eq!(
+            run(json!({"remove": {"keep": ["a.x"]}}), json!({"a": {"x": 1, "y": 2}, "b": 1})),
+            Some(json!({"a": {"x": 1}}))
+        );
+        assert_eq!(run(json!({"bytes": {"field": "s"}}), json!({"s": "1.5kb"})), Some(json!({"s": 1536})));
+        assert_eq!(
+            run(json!({"sort": {"field": "l", "order": "desc"}}), json!({"l": [1, 10, 9]})),
+            Some(json!({"l": [10, 9, 1]}))
+        );
+        assert_eq!(
+            run(json!({"dot_expander": {"field": "a.b"}}), json!({"a.b": 1})),
+            Some(json!({"a": {"b": 1}}))
+        );
+        assert_eq!(
+            run(json!({"csv": {"field": "m", "target_fields": ["a", "b"]}}), json!({"m": "1,x"})),
+            Some(json!({"m": "1,x", "a": "1", "b": "x"}))
+        );
+        let e = ingest(json!({"processors": [{"fail": {"message": "no {{a}}"}}]}), json!({"a": 1}));
+        assert_eq!(e.unwrap_err(), "no 1");
+        let d = run(json!({"geoip": {"field": "ip"}}), json!({"ip": "89.160.20.112"})).unwrap();
+        assert_eq!((&d["geoip"]["country_iso_code"], d["geoip"].get("timezone")), (&json!("SE"), None));
+        let d = run(
+            json!({"geoip": {"field": "ip", "database_file": "missing.mmdb"}}),
+            json!({"ip": "89.160.20.112"}),
+        );
+        assert_eq!(d.unwrap()["tags"][0], "_geoip_database_unavailable");
+        assert_eq!(
+            run(json!({"geoip": {"field": "ip"}}), json!({"ip": "10.0.0.1"})),
+            Some(json!({"ip": "10.0.0.1"}))
+        );
+        let d = run(
+            json!({"user_agent": {"field": "ua"}}),
+            json!({"ua": "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (&d["user_agent"]["name"], &d["user_agent"]["version"]),
+            (&json!("Firefox"), &json!("120.0"))
+        );
+    }
+
+    #[test]
+    fn geoip_and_useragent() {
+        let e = one(r#"geoip { source => "ip" }"#, json!({"ip": "89.160.20.112"}));
+        assert_eq!(
+            (&e["geoip"]["city_name"], &e["geoip"]["country_code2"]),
+            (&json!("Linköping"), &json!("SE"))
+        );
+        let e = one(
+            r#"geoip { source => "ip" target => "g" fields => ["city_name"] }"#,
+            json!({"ip": "89.160.20.112"}),
+        );
+        assert_eq!(e["g"], json!({"city_name": "Linköping"}));
+        let e =
+            one(r#"geoip { source => "ip" default_database_type => "ASN" }"#, json!({"ip": "89.160.20.112"}));
+        assert_eq!(e["geoip"]["asn"], 29518);
+        assert_eq!(
+            one(r#"geoip { source => "ip" }"#, json!({"ip": "10.0.0.1"}))["tags"][0],
+            "_geoip_lookup_failure"
+        );
+        let e = one(r#"useragent { source => "ua" target => "b" }"#, json!({"ua": "curl/8.5.0"}));
+        assert_eq!((&e["b"]["name"], &e["b"]["major"]), (&json!("curl"), &json!("8")));
+    }
+
+    #[test]
+    fn ruby() {
+        let e = one(
+            r#"ruby { init => "@n = 10" code => "
+                 @n += 1
+                 event.set('total', event.get('[a][b]').to_i * 2 + @n)
+                 event.remove('x')
+                 event.tag('seen') if event.get('total') > 5
+                 event.set('age', event.timestamp.year)
+               " add_field => { "ok" => "yes" } }"#,
+            json!({"a": {"b": "4"}, "x": 1}),
+        );
+        assert_eq!((&e["total"], &e["age"], &e["ok"]), (&json!(19), &json!(2024), &json!("yes")));
+        assert!(e.get("x").is_none() && e["tags"][0] == "seen");
+        assert!(run(r#"ruby { code => "event.cancel if event.get('n') == 1" }"#, json!({"n": 1})).is_empty());
+        let v = run(
+            r#"ruby { code => "event.get('l').each { |x| e = event.clone; e.set('l', x); new_event_block.call(e) }; event.cancel" }
+               mutate { add_field => { "k" => "%{l}" } }"#,
+            json!({"l": [1, 2]}),
+        );
+        assert_eq!((v.len(), &v[1]["k"]), (2, &json!("2")));
+        let e = one(r#"ruby { code => "event.set('y', event.get('nope') + 1)" }"#, json!({"z": 1}));
+        assert_eq!((&e["tags"][0], &e["z"]), (&json!("_rubyexception"), &json!(1)));
     }
 }

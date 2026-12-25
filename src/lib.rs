@@ -1,5 +1,6 @@
 //! Pudu: search, log pipelines and a web UI in one small binary.
 
+pub mod agent;
 pub mod aggs;
 pub mod api;
 pub mod auth;
@@ -8,16 +9,24 @@ pub mod columns;
 pub mod conf;
 pub mod config;
 pub mod dates;
+pub mod entry;
 pub mod error;
 pub mod event;
 pub mod filters;
+pub mod geo;
+pub mod geoip;
 pub mod grok;
 pub mod ingest;
 pub mod inputs;
+pub mod kafka;
+pub mod lifecycle;
 pub mod mapping;
+pub mod net;
+pub mod outputs;
 pub mod pipeline;
 pub mod qstring;
 pub mod query;
+pub mod script;
 pub mod search;
 pub mod server;
 pub mod sketch;

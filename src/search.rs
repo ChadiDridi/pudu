@@ -15,11 +15,12 @@ use tantivy::{DocAddress, DocId, Score, Searcher, SegmentOrdinal, SegmentReader}
 
 use crate::aggs::{self, Partial, Plan, Run};
 use crate::columns::{self, Col};
+use crate::dates;
+use crate::dates::Zone;
 use crate::error::EsError;
 use crate::mapping::Target;
 use crate::query::{term_word, Ctx};
 use crate::storage::{analyzer, glob, stored, Idx};
-use crate::{dates, storage};
 
 /// Same default as `index.max_result_window`.
 pub const MAX_WINDOW: usize = 10_000;
@@ -107,6 +108,9 @@ pub struct Request {
     highlight: Option<Highlight>,
     fields: Vec<String>,
     min_score: Option<f32>,
+    /// Show `_version`, and `_seq_no` with `_primary_term`.
+    version: bool,
+    seq_no: bool,
     now: i64,
 }
 
@@ -209,6 +213,8 @@ impl Request {
             highlight: o.get("highlight").and_then(Highlight::parse),
             fields: [names("fields"), names("docvalue_fields")].concat(),
             min_score: o.get("min_score").and_then(Value::as_f64).map(|s| s as f32),
+            version: o.get("version") == Some(&json!(true)),
+            seq_no: o.get("seq_no_primary_term") == Some(&json!(true)),
             now,
         })
     }
@@ -604,7 +610,7 @@ impl Response {
 
 fn build(idx: &Idx, q: &Value, now: i64) -> Result<Box<dyn Query>> {
     let m = idx.mapping.read();
-    Ctx { fields: idx.fields, mapping: &m, now }.parse(q)
+    Ctx { fields: idx.fields, mapping: &m, now, zone: Zone::UTC }.parse(q)
 }
 
 pub fn count(snap: &Snapshot, q: &Value) -> Result<u64> {
@@ -630,7 +636,7 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
     for (n, (idx, s)) in snap.iter().enumerate() {
         let main = {
             let m = idx.mapping.read();
-            let ctx = Ctx { fields: idx.fields, mapping: &m, now: req.now };
+            let ctx = Ctx { fields: idx.fields, mapping: &m, now: req.now, zone: Zone::UTC };
             queries.push(ctx.parse(&req.query)?);
             let mut sort = Vec::new();
             for s in &req.sort {
@@ -662,7 +668,11 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
         if !req.globals.is_empty() {
             let plans = {
                 let m = idx.mapping.read();
-                aggs::plan(&req.globals, &Ctx { fields: idx.fields, mapping: &m, now: req.now }, s)?
+                aggs::plan(
+                    &req.globals,
+                    &Ctx { fields: idx.fields, mapping: &m, now: req.now, zone: Zone::UTC },
+                    s,
+                )?
             };
             let all =
                 Main { index: n, sort: vec![], top: 0, after: None, aggs: Arc::new(plans), min_score: None };
@@ -707,6 +717,15 @@ fn render_hit(snap: &Snapshot, req: &Request, queries: &[Box<dyn Query>], h: &Hi
     let (id, src) = stored(s, &idx.fields, h.addr)?;
     let score = h.score.map_or("null".into(), |s| json!(s).to_string());
     let mut o = format!("{{\"_index\":{},\"_id\":{},\"_score\":{score}", json!(idx.name), json!(id));
+    if req.version || req.seq_no {
+        let st = idx.stamp(s, h.addr)?;
+        if req.version {
+            let _ = write!(o, ",\"_version\":{}", st.version);
+        }
+        if req.seq_no {
+            let _ = write!(o, ",\"_seq_no\":{},\"_primary_term\":1", st.seq);
+        }
+    }
     let parsed: Option<Value> =
         if req.highlight.is_some() || !req.fields.is_empty() || req.source.needs_parsing() {
             Some(serde_json::from_str(&src)?)
@@ -753,7 +772,7 @@ pub fn all_matches(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<(
     let mut hits = Vec::new();
     for (n, (idx, s)) in snap.iter().enumerate() {
         let m = idx.mapping.read();
-        let q = Ctx { fields: idx.fields, mapping: &m, now: req.now }.parse(&req.query)?;
+        let q = Ctx { fields: idx.fields, mapping: &m, now: req.now, zone: Zone::UTC }.parse(&req.query)?;
         let sort: Vec<_> = req
             .sort
             .iter()
@@ -976,9 +995,4 @@ impl Highlight {
         }
         out
     }
-}
-
-/// Reads one document the way the get API does.
-pub fn get(idx: &storage::Idx, id: &str) -> Result<Option<String>> {
-    idx.get(id)
 }

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,9 +15,10 @@ use serde_json::{json, Value};
 
 use crate::conf::{self, Cond, Plugin, Stmt};
 use crate::event::{Event, Template};
-use crate::filters::{eval, Opts, Program};
+use crate::filters::{eval, Env, Opts, Program};
 use crate::inputs;
-use crate::storage::{Engine, Op};
+use crate::outputs::{self, Elastic, Format, Remote, Target};
+use crate::storage::{Check, Engine, Op};
 
 pub type Ack = Box<dyn FnOnce() + Send>;
 
@@ -55,54 +56,15 @@ pub struct Stats {
 }
 
 enum Output {
-    Store(Box<Store>),
+    Store(Box<Target>),
     Stdout(Format),
-    File { path: Template, format: Format },
+    File {
+        path: Template,
+        format: Format,
+    },
+    /// With a number to tell them apart.
+    Remote(usize, Box<dyn Remote>),
     Null,
-}
-
-struct Store {
-    index: Template,
-    id: Option<Template>,
-    action: Template,
-    pipeline: Option<Template>,
-}
-
-#[derive(Clone)]
-enum Format {
-    Json,
-    Pretty,
-    Dots,
-    Line(Template),
-}
-
-impl Format {
-    fn new(v: Option<Value>, d: Format) -> Result<Format> {
-        let Some(v) = v else { return Ok(d) };
-        let name = v.get("@plugin").unwrap_or(&v).as_str().unwrap_or_default().to_string();
-        Ok(match name.as_str() {
-            "json" | "json_lines" => Format::Json,
-            "rubydebug" => Format::Pretty,
-            "dots" => Format::Dots,
-            "line" | "plain" => {
-                Format::Line(Template::new(v.get("format").and_then(Value::as_str).unwrap_or("%{message}"))?)
-            }
-            c => bail!("codec '{c}' is not supported"),
-        })
-    }
-
-    fn write(&self, e: &Event, out: &mut Vec<u8>) {
-        let _ = match self {
-            Format::Json => {
-                serde_json::to_writer(&mut *out, &e.data).map_err(Into::into).and_then(|()| writeln!(out))
-            }
-            Format::Pretty => serde_json::to_writer_pretty(&mut *out, &e.data)
-                .map_err(Into::into)
-                .and_then(|()| writeln!(out)),
-            Format::Dots => write!(out, "."),
-            Format::Line(t) => writeln!(out, "{}", t.render(e)),
-        };
-    }
 }
 
 /// Outputs with their conditions.
@@ -111,59 +73,76 @@ enum OutStep {
     If(Vec<(Cond, Vec<OutStep>)>, Vec<OutStep>),
 }
 
-fn outputs(stmts: &[Stmt]) -> Result<Vec<OutStep>> {
+fn build_outputs(stmts: &[Stmt], port: u16) -> Result<Vec<OutStep>> {
     stmts
         .iter()
         .map(|s| {
             Ok(match s {
-                Stmt::Plugin(p) => {
-                    OutStep::Out(output(p).with_context(|| format!("line {}: output '{}'", p.line, p.name))?)
-                }
+                Stmt::Plugin(p) => OutStep::Out(
+                    output(p, port).with_context(|| format!("line {}: output '{}'", p.line, p.name))?,
+                ),
                 Stmt::If(arms, other) => OutStep::If(
-                    arms.iter().map(|(c, b)| Ok((c.clone(), outputs(b)?))).collect::<Result<_>>()?,
-                    outputs(other)?,
+                    arms.iter()
+                        .map(|(c, b)| Ok((c.clone(), build_outputs(b, port)?)))
+                        .collect::<Result<_>>()?,
+                    build_outputs(other, port)?,
                 ),
             })
         })
         .collect()
 }
 
-fn output(p: &Plugin) -> Result<Output> {
+/// Whether `hosts` of an `elasticsearch` output means this server, whose API is on `port`.
+fn is_here(host: &str, own: u16) -> bool {
+    let h = host.split("://").last().unwrap_or("").split('/').next().unwrap_or("");
+    let h = h.rsplit_once('@').map_or(h, |(_, h)| h);
+    let (name, port) = match h.rsplit_once(':') {
+        Some((n, p)) if p.parse::<u16>().is_ok() => (n, p.parse().unwrap_or(0)),
+        _ => (h, 9200),
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "[::1]") && port == own
+}
+
+fn remote(r: Box<dyn Remote>) -> Output {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    Output::Remote(N.fetch_add(1, Ordering::Relaxed), r)
+}
+
+fn output(p: &Plugin, port: u16) -> Result<Output> {
     let mut o = Opts::new(p.opts.clone());
     o.ignore(&["id", "enable_metric"]);
     let out = match p.name.as_str() {
         "elasticsearch" | "pudu" => {
-            for h in o.strs("hosts") {
-                let host = h.split("://").last().unwrap_or("");
-                if !["localhost", "127.0.0.1", "[::1]"].iter().any(|l| host.starts_with(l)) {
-                    bail!("hosts => {h}: events are stored in this Pudu server, sending them elsewhere is not supported");
-                }
-            }
-            // About the connection and template setup of a real cluster.
+            // About the setup of a real cluster.
             o.ignore(&[
-                "user",
-                "password",
-                "api_key",
-                "ssl",
-                "ssl_enabled",
-                "cacert",
-                "ssl_certificate_verification",
                 "manage_template",
                 "template",
                 "template_name",
                 "template_overwrite",
+                "template_api",
                 "ilm_enabled",
+                "ilm_rollover_alias",
+                "ilm_pattern",
+                "ilm_policy",
                 "sniffing",
                 "ecs_compatibility",
                 "document_type",
-                "data_stream",
+                "doc_as_upsert",
+                "retry_on_conflict",
+                "resurrect_delay",
+                "retry_initial_interval",
+                "retry_max_interval",
             ]);
-            Output::Store(Box::new(Store {
-                index: Template::new(&o.str("index").unwrap_or_else(|| "logstash-%{+YYYY.MM.dd}".into()))?,
-                id: o.str("document_id").map(|s| Template::new(&s)).transpose()?,
-                action: Template::new(&o.str("action").unwrap_or_else(|| "index".into()))?,
-                pipeline: o.str("pipeline").map(|s| Template::new(&s)).transpose()?,
-            }))
+            let hosts = o.strs("hosts");
+            let target = Target::new(&mut o)?;
+            if hosts.is_empty() || p.name == "pudu" || hosts.iter().any(|h| is_here(h, port)) {
+                o.ignore(&["user", "password", "api_key", "ssl", "ssl_enabled", "cacert"]);
+                o.ignore(&["ssl_certificate_verification", "ssl_verification_mode"]);
+                o.ignore(&["ssl_certificate_authorities", "timeout", "http_compression"]);
+                Output::Store(Box::new(target))
+            } else {
+                remote(Box::new(Elastic::new(&mut o, &hosts, target)?))
+            }
         }
         "stdout" => Output::Stdout(Format::new(o.take("codec"), Format::Pretty)?),
         "file" => {
@@ -174,17 +153,20 @@ fn output(p: &Plugin) -> Result<Output> {
             }
         }
         "null" | "sink" => Output::Null,
-        _ => bail!("not supported. Available: elasticsearch, file, null, stdout"),
+        name => match outputs::new(name, &mut o)? {
+            Some(r) => remote(r),
+            None => bail!("not supported. Available: {}", outputs::NAMES),
+        },
     };
     o.done()?;
     Ok(out)
 }
 
 /// Checks a configuration without running it.
-pub fn check(text: &str) -> Result<()> {
+pub fn check(text: &str, env: &Env) -> Result<()> {
     let c = conf::parse(text)?;
-    Program::new(&c.filters)?;
-    outputs(&c.outputs)?;
+    Program::new(&c.filters, env)?;
+    build_outputs(&c.outputs, 9200)?;
     c.inputs.iter().try_for_each(|p| inputs::Input::new(p).map(|_| ()))
 }
 
@@ -205,13 +187,13 @@ impl Running {
     }
 }
 
-/// Starts the pipeline in `path`. Every mistake in the file is reported before anything starts.
-pub fn start(engine: &Arc<Engine>, path: &FsPath) -> Result<Running> {
+/// Starts the pipeline in `path`; `port` is the one of our API. Every mistake in the file is reported before anything starts.
+pub fn start(engine: &Arc<Engine>, path: &FsPath, port: u16) -> Result<Running> {
     let ctx = || format!("pipeline {}", path.display());
     let text = std::fs::read_to_string(path).with_context(ctx)?;
     let c = conf::parse(&text).with_context(ctx)?;
-    let program = Program::new(&c.filters).with_context(ctx)?;
-    let outs = outputs(&c.outputs).with_context(ctx)?;
+    let program = Program::new(&c.filters, &engine.env()).with_context(ctx)?;
+    let outs = build_outputs(&c.outputs, port).with_context(ctx)?;
     if outs.is_empty() {
         bail!("{}: no output", path.display());
     }
@@ -253,8 +235,12 @@ pub fn start(engine: &Arc<Engine>, path: &FsPath) -> Result<Running> {
                 continue;
             }
         };
+        let mut p = Pending::default();
+        for e in &events {
+            route(&outs, e, &mut p);
+        }
         let mut wait = 1;
-        while let Err(e) = emit(&engine, &outs, &events, &st, &label) {
+        while let Err(e) = p.deliver(&engine, &st, &label) {
             eprintln!("error: pipeline {label}: {e:#}; retrying in {wait}s");
             for _ in 0..wait * 5 {
                 std::thread::sleep(Duration::from_millis(200));
@@ -270,20 +256,24 @@ pub fn start(engine: &Arc<Engine>, path: &FsPath) -> Result<Running> {
 }
 
 /// Index name and ingest pipeline.
-type Target = (String, Option<String>);
+type Key = (String, Option<String>);
 
+/// What a batch still has to do. Whatever is done is taken out, so that trying again after a
+/// failure does not repeat it.
 #[derive(Default)]
 struct Pending<'a> {
-    stores: BTreeMap<Target, Vec<(Op, &'a Event)>>,
+    stores: BTreeMap<Key, Vec<(&'a Target, &'a Event)>>,
     files: BTreeMap<String, Vec<u8>>,
+    remotes: BTreeMap<usize, (&'a dyn Remote, Vec<&'a Event>)>,
     stdout: Vec<u8>,
+    dead: Vec<(String, &'a Event)>,
 }
 
-fn route<'a>(steps: &[OutStep], e: &'a Event, p: &mut Pending<'a>) -> Result<()> {
+fn route<'a>(steps: &'a [OutStep], e: &'a Event, p: &mut Pending<'a>) {
     for s in steps {
         match s {
             OutStep::If(arms, other) => {
-                route(arms.iter().find(|(c, _)| eval(c, e)).map_or(other, |(_, b)| b), e, p)?;
+                route(arms.iter().find(|(c, _)| eval(c, e)).map_or(other, |(_, b)| b), e, p);
             }
             OutStep::Out(Output::Null) => {}
             OutStep::Out(Output::Stdout(f)) => f.write(e, &mut p.stdout),
@@ -296,68 +286,88 @@ fn route<'a>(steps: &[OutStep], e: &'a Event, p: &mut Pending<'a>) -> Result<()>
                 }
                 format.write(e, p.files.entry(path).or_default());
             }
+            OutStep::Out(Output::Remote(n, r)) => {
+                p.remotes.entry(*n).or_insert_with(|| (&**r, vec![])).1.push(e);
+            }
             OutStep::Out(Output::Store(s)) => {
-                let id = s.id.as_ref().map(|t| t.render(e));
-                let source = Value::Object(e.data.clone()).to_string();
-                let op = match (s.action.render(e).as_str(), id) {
-                    ("delete", Some(id)) => Op::Delete { id },
-                    ("update", Some(id)) => {
-                        Op::Update { id, body: json!({"doc": e.data, "doc_as_upsert": true}) }
-                    }
-                    (a, id) => Op::Index { id, source, create: a == "create" },
-                };
                 let key = (s.index.render(e).to_lowercase(), s.pipeline.as_ref().map(|t| t.render(e)));
-                p.stores.entry(key).or_default().push((op, e));
+                p.stores.entry(key).or_default().push((&**s, e));
             }
         }
     }
-    Ok(())
 }
 
-fn emit(engine: &Engine, outs: &[OutStep], events: &[Event], st: &Stats, label: &str) -> Result<()> {
-    let mut p = Pending::default();
-    events.iter().try_for_each(|e| route(outs, e, &mut p))?;
-    let mut dead: Vec<(String, &Event)> = Vec::new();
-    for ((index, pipeline), ops) in p.stores {
-        let (ops, evs): (Vec<Op>, Vec<&Event>) = ops.into_iter().unzip();
-        let results = match crate::ingest::write(engine, &index, pipeline.as_deref(), ops) {
-            Ok(r) => r,
-            // An index that cannot exist will not exist later either.
-            Err(e) if e.downcast_ref::<crate::error::EsError>().is_some() => {
-                dead.extend(evs.iter().map(|ev| (format!("[{index}] {e}"), *ev)));
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        for (r, ev) in results.into_iter().zip(evs) {
-            match r {
-                Ok(_) => {
-                    st.stored.fetch_add(1, Ordering::Relaxed);
+fn operation(t: &Target, e: &Event) -> Op {
+    let id = t.id.as_ref().map(|t| t.render(e));
+    let check = Check::default();
+    match (t.action.render(e).as_str(), id) {
+        ("delete", Some(id)) => Op::Delete { id, check },
+        ("update", Some(id)) => Op::Update { id, body: json!({"doc": e.data, "doc_as_upsert": true}), check },
+        (a, id) => {
+            Op::Index { id, source: Value::Object(e.data.clone()).to_string(), create: a == "create", check }
+        }
+    }
+}
+
+impl Pending<'_> {
+    fn deliver(&mut self, engine: &Engine, st: &Stats, label: &str) -> Result<()> {
+        while let Some(entry) = self.stores.first_entry() {
+            let (index, pipeline) = entry.key();
+            let ops = entry.get().iter().map(|(t, e)| operation(t, e)).collect();
+            match crate::ingest::write(engine, index, pipeline.as_deref(), ops) {
+                Ok(results) => {
+                    for (r, (_, ev)) in results.into_iter().zip(entry.get()) {
+                        match r {
+                            Ok(_) => {
+                                st.stored.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => self.dead.push((format!("[{index}] {e}"), ev)),
+                        }
+                    }
                 }
-                Err(e) => dead.push((format!("[{index}] {e}"), ev)),
+                // An index that cannot exist will not exist later either.
+                Err(e) if e.downcast_ref::<crate::error::EsError>().is_some() => {
+                    self.dead.extend(entry.get().iter().map(|(_, ev)| (format!("[{index}] {e}"), *ev)));
+                }
+                Err(e) => return Err(e),
             }
+            entry.remove();
         }
-    }
-    for (path, bytes) in p.files {
-        if let Some(d) = FsPath::new(&path).parent() {
-            std::fs::create_dir_all(d)?;
+        while let Some(entry) = self.files.first_entry() {
+            let path = entry.key();
+            if let Some(d) = FsPath::new(path).parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(entry.get()))
+                .with_context(|| format!("cannot write {path}"))?;
+            entry.remove();
         }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(&bytes))
-            .with_context(|| format!("cannot write {path}"))?;
+        if !self.stdout.is_empty() {
+            let mut o = std::io::stdout().lock();
+            let _ = o.write_all(&self.stdout).and_then(|()| o.flush());
+            self.stdout.clear();
+        }
+        // Each one gets its turn even when another is down.
+        let mut failed = None;
+        for (r, left) in self.remotes.values_mut() {
+            let (n, d) = (left.len(), self.dead.len());
+            let res = r.send(left, &mut self.dead);
+            let sent = n - left.len() - (self.dead.len() - d);
+            st.stored.fetch_add(sent as u64, Ordering::Relaxed);
+            failed = failed.or(res.err());
+        }
+        self.remotes.retain(|_, (_, left)| !left.is_empty());
+        if !self.dead.is_empty() {
+            st.rejected.fetch_add(self.dead.len() as u64, Ordering::Relaxed);
+            dead_letter(engine, label, &self.dead)?;
+            self.dead.clear();
+        }
+        failed.map_or(Ok(()), Err)
     }
-    if !p.stdout.is_empty() {
-        let mut o = std::io::stdout().lock();
-        let _ = o.write_all(&p.stdout).and_then(|()| o.flush());
-    }
-    if !dead.is_empty() {
-        st.rejected.fetch_add(dead.len() as u64, Ordering::Relaxed);
-        dead_letter(engine, label, &dead)?;
-    }
-    Ok(())
 }
 
 /// Keeps rejected events in a file instead of losing them.
@@ -383,10 +393,10 @@ fn dead_letter(engine: &Engine, label: &str, dead: &[(String, &Event)]) -> Resul
 }
 
 /// `pudu pipeline test`: filters standard input and prints the result.
-pub fn test_run(text: &str, input: impl std::io::BufRead) -> Result<()> {
+pub fn test_run(text: &str, input: impl std::io::BufRead, env: &Env) -> Result<()> {
     let c = conf::parse(text)?;
-    let p = Program::new(&c.filters)?;
-    outputs(&c.outputs)?;
+    let p = Program::new(&c.filters, env)?;
+    build_outputs(&c.outputs, 9200)?;
     let codec = c.inputs.first().map(|i| inputs::Input::new(i).map(|i| i.codec)).transpose()?;
     let mut dec = codec.unwrap_or_default().decoder();
     let show = |ev: Vec<Event>| -> Result<()> {

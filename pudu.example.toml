@@ -40,6 +40,12 @@ allowed_hosts = []
 # password_hash = "..."      # from: pudu hash-password
 # role = "admin"
 
+# HTTPS instead of HTTP. PEM files, read again when they change.
+# [tls]
+# cert = "/etc/pudu/server.pem"
+# key = "/etc/pudu/server.key"
+# client_ca = "/etc/pudu/ca.pem"     # refuse clients without a certificate from this authority
+
 # Deletes whole indices: when the newest document is older than max_age, and the oldest ones while
 # all that match are larger than max_size_mb.
 # [[retention]]

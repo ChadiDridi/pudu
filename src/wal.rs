@@ -16,10 +16,22 @@ pub enum Record {
         id: String,
         fresh: bool,
         source: String,
+        stamp: Option<Stamp>,
     },
     Delete {
         id: String,
+        stamp: Option<Stamp>,
     },
+    /// Every write of a cluster log entry is above this record.
+    Mark(u64),
+}
+
+/// The place of a write in the history of its index and of its document. Logs of version 0.1
+/// have none.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Stamp {
+    pub seq: u64,
+    pub version: u64,
 }
 
 pub struct Wal {
@@ -99,14 +111,21 @@ impl Wal {
         Ok(out)
     }
 
-    pub fn buffer(&mut self, op: u8, id: &str, source: &[u8]) {
-        let len = 3 + id.len() + source.len();
+    /// Notes that log entry `n` of the cluster is complete.
+    pub fn mark(&mut self, n: u64) {
+        self.buffer(OP_MARK, "", Stamp { seq: n, version: 0 }, b"");
+    }
+
+    pub fn buffer(&mut self, op: u8, id: &str, stamp: Stamp, source: &[u8]) {
+        let len = 3 + id.len() + 16 + source.len();
         let start = self.buf.len();
         self.buf.extend_from_slice(&(len as u32).to_le_bytes());
         self.buf.extend_from_slice(&[0; 4]);
         self.buf.push(op);
         self.buf.extend_from_slice(&(id.len() as u16).to_le_bytes());
         self.buf.extend_from_slice(id.as_bytes());
+        self.buf.extend_from_slice(&stamp.seq.to_le_bytes());
+        self.buf.extend_from_slice(&stamp.version.to_le_bytes());
         self.buf.extend_from_slice(source);
         let mut crc = Crc::new();
         crc.update(&self.buf[start + 8..]);
@@ -153,20 +172,30 @@ impl Wal {
     }
 }
 
-pub const OP_FRESH: u8 = 1;
-pub const OP_INDEX: u8 = 2;
-pub const OP_DELETE: u8 = 3;
+pub const OP_FRESH: u8 = 4;
+pub const OP_INDEX: u8 = 5;
+pub const OP_DELETE: u8 = 6;
+const OP_MARK: u8 = 7;
 
 fn decode(b: &[u8]) -> Option<Record> {
     let op = *b.first()?;
     let n = u16::from_le_bytes(b.get(1..3)?.try_into().ok()?) as usize;
     let id = std::str::from_utf8(b.get(3..3 + n)?).ok()?.to_string();
-    let source = std::str::from_utf8(&b[3 + n..]).ok()?.to_string();
-    match op {
-        OP_FRESH | OP_INDEX => Some(Record::Index { id, fresh: op == OP_FRESH, source }),
-        OP_DELETE => Some(Record::Delete { id }),
-        _ => None,
+    let mut rest = &b[3 + n..];
+    let mut stamp = None;
+    if op >= OP_FRESH {
+        let num = |r: &[u8]| Some(u64::from_le_bytes(r.try_into().ok()?));
+        stamp = Some(Stamp { seq: num(rest.get(..8)?)?, version: num(rest.get(8..16)?)? });
+        rest = &rest[16..];
     }
+    let source = std::str::from_utf8(rest).ok()?.to_string();
+    Some(match op {
+        1 | OP_FRESH => Record::Index { id, fresh: true, source, stamp },
+        2 | OP_INDEX => Record::Index { id, fresh: false, source, stamp },
+        3 | OP_DELETE => Record::Delete { id, stamp },
+        OP_MARK => Record::Mark(stamp?.seq),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -178,10 +207,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pudu-wal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut w = Wal::open(&dir, None).unwrap();
-        w.buffer(OP_INDEX, "a", b"{}");
-        w.buffer(OP_DELETE, "b", b"");
+        let st = Stamp { seq: 7, version: 2 };
+        w.buffer(OP_INDEX, "a", st, b"{}");
+        w.buffer(OP_DELETE, "b", st, b"");
         w.flush(true).unwrap();
-        w.buffer(OP_INDEX, "c", b"{\"x\":1}");
+        w.buffer(OP_INDEX, "c", st, b"{\"x\":1}");
         w.flush(true).unwrap();
         let p = path(&dir, w.generation);
         let len = w.len;
@@ -190,14 +220,24 @@ mod tests {
         let mut w = Wal::open(&dir, None).unwrap();
         let recs = w.replay().unwrap();
         assert_eq!(recs.len(), 2);
-        assert_eq!(recs[1], Record::Delete { id: "b".into() });
+        assert_eq!(recs[1], Record::Delete { id: "b".into(), stamp: Some(st) });
         // Appending after a repair must produce a readable log again.
-        w.buffer(OP_FRESH, "d", b"{}");
+        w.buffer(OP_FRESH, "d", st, b"{}");
         w.flush(false).unwrap();
         assert_eq!(w.replay().unwrap().len(), 3);
         w.rotate().unwrap();
         assert_eq!(w.replay().unwrap().len(), 0);
         assert!(!p.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_version_0_1() {
+        let old = [&[2u8, 1, 0, b'a'][..], b"{}"].concat();
+        assert_eq!(
+            decode(&old),
+            Some(Record::Index { id: "a".into(), fresh: false, source: "{}".into(), stamp: None })
+        );
+        assert_eq!(decode(&[3, 1, 0, b'a']), Some(Record::Delete { id: "a".into(), stamp: None }));
     }
 }

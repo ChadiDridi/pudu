@@ -14,7 +14,8 @@ the application it watches. A pudu is the smallest deer in the world.
   [Tantivy](https://github.com/quickwit-oss/tantivy). Filebeat and the official Python client work
   unmodified.
 - **Collect and parse**: runs Logstash `.conf` files inside the server, with grok, dates,
-  conditionals, and at-least-once delivery.
+  conditionals, and at-least-once delivery, and sends events on to Kafka, Redis and others.
+  [Details](docs/PIPELINES.md).
 - **Look**: a web UI with search, histograms, dashboards, a console and index management.
 
 > [!IMPORTANT]
@@ -83,15 +84,17 @@ distinct counts are estimates in both and may differ by a few percent.
 
 | Area | Supported |
 | --- | --- |
-| Documents | `_doc`, `_create`, `_update` (partial documents), `_bulk`, `_mget`, `_delete_by_query`, `_reindex` |
+| Documents | `_doc`, `_create`, `_update`, `_bulk`, `_mget`, `_delete_by_query`, `_update_by_query`, `_reindex`; versions and optimistic concurrency (`if_seq_no`) |
 | Search | `_search`, `_msearch`, `_count`, scroll, point in time, `search_after`, sorting, `_source` filters, highlighting |
 | Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max` |
 | Aggregations | `terms`, `date_histogram`, `histogram`, `range`, `date_range`, `filter`, `filters`, `missing`, `global`, `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`; pipeline: `derivative`, `cumulative_sum`, `avg_bucket`, `sum_bucket`, `min_bucket`, `max_bucket` |
-| Indices | dynamic and explicit mappings, index and component templates, aliases, `_field_caps`, `_analyze`, `_cat`, `_stats` |
-| Ingest pipelines | `append`, `convert`, `date`, `dissect`, `drop`, `grok`, `gsub`, `join`, `json`, `kv`, `lowercase`, `remove`, `rename`, `set`, `split`, `trim`, `uppercase`; `on_failure` and `_simulate` |
+| Indices | dynamic and explicit mappings, index and component templates, aliases with filters and write indices, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, `_cat`, `_stats` |
+| Ingest pipelines | `append`, `bytes`, `convert`, `csv`, `date`, `dissect`, `dot_expander`, `drop`, `fail`, `foreach`, `geoip`, `grok`, `gsub`, `join`, `json`, `kv`, `lowercase`, `pipeline`, `remove`, `rename`, `script`, `set`, `sort`, `split`, `trim`, `uppercase`, `urldecode`, `user_agent`; `if`, `on_failure` and `_simulate` |
+| Scripts | [a subset of Painless](docs/SCRIPTS.md) in updates and ingest pipelines, stored scripts |
 | Logstash inputs | `beats`, `file`, `http`, `syslog`, `tcp`, `udp`, `stdin`, `generator`; codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
-| Logstash filters | `cidr`, `clone`, `csv`, `date`, `dissect`, `drop`, `fingerprint`, `grok`, `json`, `kv`, `mutate`, `prune`, `split`, `syslog_pri`, `translate`, `truncate`, `urldecode` |
-| Logstash outputs | `elasticsearch` (this server), `file`, `stdout`, `null` |
+| Logstash filters | `cidr`, `clone`, `csv`, `date`, `dissect`, `drop`, `fingerprint`, `geoip`, `grok`, `json`, `kv`, `mutate`, `prune`, `ruby` ([a subset](docs/PIPELINES.md#ruby)), `split`, `syslog_pri`, `translate`, `truncate`, `urldecode`, `useragent` |
+| Logstash outputs | `elasticsearch` (this server or others), `email`, `file`, `http`, `kafka`, `null`, `redis`, `stdout`, `syslog`, `tcp`, `udp` |
+| Security | HTTPS, client certificates, TLS for inputs and outputs, users with roles |
 | Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management |
 
 Unknown options are errors, not silently ignored, so a query never quietly means something else.
@@ -99,14 +102,9 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 ### What is missing
 
 - **More than one node.** No replicas, no sharding. Back up the data directory.
-- **TLS.** Put a reverse proxy such as Caddy in front.
-- **Lifecycle policies** are accepted, because Filebeat insists, but not applied. Use
-  [retention rules](#configuration).
 - **Kibana itself** does not run on Pudu, and its saved dashboards cannot be imported.
-- Alerting, `nested` and geo types, scripts, `composite` and `top_hits` aggregations, vector
-  search, SQL, optimistic concurrency (`if_seq_no`), named time zones (offsets like `+02:00` work).
-- Logstash: `geoip`, `useragent` and `ruby` filters, outputs to other systems, conditions on
-  ingest processors.
+- Alerting, `nested` and geo types, scripts in searches, `composite` and `top_hits` aggregations,
+  vector search, SQL.
 
 ### Small differences
 
@@ -136,6 +134,10 @@ max_size_mb = 2000
 name = "filebeat"
 password_hash = "pbkdf2-sha256$..."   # from: pudu hash-password
 role = "write"                 # admin, write or read
+
+[tls]
+cert = "/etc/pudu/server.pem"
+key = "/etc/pudu/server.key"
 ```
 
 Without users, Pudu only listens on this machine. Every write is on disk before it is acknowledged;
@@ -148,7 +150,18 @@ output.elasticsearch:
   hosts: ["http://127.0.0.1:9200"]
 ```
 
-To have retention rules delete old logs, write to one index per day instead of a data stream:
+Filebeat then writes to a data stream and installs a lifecycle policy that starts a new index every
+30 days or 50 GB, but never deletes one. To delete old logs, add a `delete` phase:
+
+```sh
+curl -XPUT localhost:9200/_ilm/policy/filebeat -H 'Content-Type: application/json' -d '{"policy":
+  {"phases": {"hot": {"actions": {"rollover": {"max_age": "1d", "max_primary_shard_size": "2gb"}}},
+              "delete": {"min_age": "14d", "actions": {"delete": {}}}}}}'
+```
+
+Policies can roll over, delete, merge (`forcemerge`) and make indices read-only. Actions that move
+data between kinds of machines do nothing here. A user whose role is `write` cannot install
+templates and policies. Let an admin run `filebeat setup` once, or use one index per day:
 
 ```yaml
 output.elasticsearch:
@@ -157,8 +170,6 @@ output.elasticsearch:
 setup.ilm.enabled: false
 setup.template.enabled: false
 ```
-
-The second form also works with a user whose role is `write`.
 
 ## How it stays small
 

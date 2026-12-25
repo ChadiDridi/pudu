@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::{json, Map, Value};
+use tantivy::index::SegmentId;
 use tantivy::indexer::{IndexWriterOptions, LogMergePolicy};
 use tantivy::schema::{
     Document, Field, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema, TextFieldIndexing, Value as _,
@@ -21,10 +22,11 @@ use tantivy::{
     TantivyDocument, Term, TERMINATED,
 };
 
+use crate::columns::Col;
 use crate::config::{Config, Durability};
-use crate::mapping::{DynamicStrings, Flat, Mapping};
-use crate::wal::{Record, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
-use crate::{dates, error::EsError};
+use crate::mapping::{DynamicStrings, Flat, Mapping, Target, SEQ_NO, VERSION};
+use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
+use crate::{dates, entry, error::EsError};
 
 /// Tantivy fields, the same in every index. See `mapping` for what goes where.
 #[derive(Clone, Copy)]
@@ -67,6 +69,15 @@ fn schema() -> (Schema, Fields) {
     (b.build(), f)
 }
 
+/// What the current version of a document has to be for a write to happen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Check {
+    /// `if_seq_no`: nobody may have written since this was read.
+    pub seq: Option<u64>,
+    /// `version_type=external`: the version to give it, and whether the same one is fine.
+    pub external: Option<(u64, bool)>,
+}
+
 /// One write to an index.
 pub enum Op {
     /// `source` is stored as is. `create` fails if the id exists.
@@ -74,14 +85,31 @@ pub enum Op {
         id: Option<String>,
         source: String,
         create: bool,
+        check: Check,
     },
     Update {
         id: String,
         body: Value,
+        check: Check,
     },
     Delete {
         id: String,
+        check: Check,
     },
+}
+
+/// What became of a write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Done {
+    pub id: String,
+    pub outcome: Outcome,
+    pub stamp: Stamp,
+}
+
+/// A document read by id.
+pub struct Doc {
+    pub source: String,
+    pub stamp: Stamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,9 +191,12 @@ struct WriteState {
     wal: Wal,
     /// Set when the log holds writes the writer does not know about.
     replay: bool,
-    /// Explicit ids written since the last commit; `None` is a deletion.
-    pending: HashMap<String, Option<Arc<str>>>,
+    /// Explicit ids written since the last commit; without a source it is a deletion.
+    pending: HashMap<String, (Option<Arc<str>>, Stamp)>,
     pending_bytes: usize,
+    next_seq: u64,
+    /// The last entry of the cluster log that is in here.
+    applied: u64,
     dirty_since: Option<Instant>,
     last_use: Instant,
     meta_dirty: bool,
@@ -176,6 +207,8 @@ pub struct Idx {
     pub name: String,
     pub uuid: String,
     pub created: i64,
+    /// The entry of the cluster log that created it.
+    pub born: u64,
     dir: PathBuf,
     pub fields: Fields,
     index: Index,
@@ -185,7 +218,15 @@ pub struct Idx {
     write: Mutex<WriteState>,
     dirty: AtomicBool,
     last_commit: Mutex<Instant>,
+    /// `index.blocks.write`.
+    blocked: AtomicBool,
+    /// Sequence numbers and versions, by segment.
+    stamps: Mutex<HashMap<SegmentId, Arc<(Col, Col)>>>,
     cfg: Arc<Config>,
+}
+
+fn missing(id: &str) -> anyhow::Error {
+    EsError::new(404, "document_missing_exception", format!("[{id}]: document missing")).into()
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -193,6 +234,13 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// Increasing ids: neighbours share a long prefix, which the term dictionary compresses well.
 pub fn new_id() -> String {
     const CHARS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    if let Some(n) = entry::next_id() {
+        // Starts with a letter the ids of a single server do not reach before the year 2500.
+        return format!(
+            "o{}",
+            (0..13).rev().map(|i| CHARS[(n >> (i * 5)) as usize & 31] as char).collect::<String>()
+        );
+    }
     let _ = NEXT_ID.compare_exchange(0, (dates::now_ms() as u64) << 20, Ordering::Relaxed, Ordering::Relaxed);
     let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     (0..13).rev().map(|i| CHARS[(n >> (i * 5)) as usize & 31] as char).collect()
@@ -222,10 +270,10 @@ impl Idx {
         let (schema, fields) = schema();
         let tdir = dir.join("index");
         let meta_path = dir.join("meta.json");
-        let (mut index, mapping, settings, uuid, created);
+        let (mut index, mapping, settings, uuid, created, born);
         if let Some((m, s)) = create {
             // Built aside and renamed, so that a crash cannot leave half an index.
-            let tmp = dir.with_file_name(format!(".tmp-{name}"));
+            let tmp = dir.with_file_name(format!("{TMP}{name}"));
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(tmp.join("index"))?;
             let ts = IndexSettings {
@@ -237,14 +285,15 @@ impl Idx {
                 ..Default::default()
             };
             Index::builder().schema(schema).settings(ts).create_in_dir(tmp.join("index"))?;
-            (mapping, settings, uuid, created) = (m, s, new_id(), dates::now_ms());
-            write_atomic(&tmp.join("meta.json"), &meta_json(&mapping, &settings, &uuid, created))?;
+            (mapping, settings, uuid, created, born) = (m, s, new_id(), dates::now_ms(), entry::index());
+            write_atomic(&tmp.join("meta.json"), &meta_json(&mapping, &settings, &uuid, created, born))?;
             std::fs::rename(&tmp, &dir)?;
             index = Index::open_in_dir(&tdir)?;
         } else {
             let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path)?)
                 .with_context(|| format!("{}", meta_path.display()))?;
-            settings = meta["settings"].clone();
+            settings = flat_settings(&meta["settings"]);
+            born = meta["born"].as_u64().unwrap_or(0);
             uuid = meta["uuid"].as_str().unwrap_or_default().to_string();
             created = meta["created"].as_i64().unwrap_or(0);
             mapping = {
@@ -256,7 +305,11 @@ impl Idx {
         }
         index.tokenizers().register(TOKENIZER, analyzer());
         index.set_executor(exec);
-        let committed = index.load_metas()?.payload.and_then(|p| p.parse().ok());
+        // Log generation, next sequence number, last cluster entry. Version 0.1 had only the first.
+        let payload = index.load_metas()?.payload.unwrap_or_default();
+        let mut parts = payload.split(':').map(|p| p.parse::<u64>().ok());
+        let mut part = || parts.next().flatten();
+        let (committed, next_seq, applied) = (part(), part(), part().unwrap_or(0));
         let wal = Wal::open(&dir, committed)?;
         let reader = index
             .reader_builder()
@@ -264,7 +317,12 @@ impl Idx {
             .doc_store_cache_num_blocks(8)
             .try_into()?;
         let replay = wal.len > 0;
+        let next_seq = next_seq
+            .unwrap_or_else(|| reader.searcher().segment_readers().iter().map(|s| s.max_doc() as u64).sum());
         Ok(Idx {
+            blocked: AtomicBool::new(is_on(setting(&settings, "blocks.write"))),
+            stamps: Default::default(),
+            born,
             name: name.to_string(),
             uuid,
             created,
@@ -282,6 +340,8 @@ impl Idx {
                 replay,
                 pending: HashMap::new(),
                 pending_bytes: 0,
+                next_seq,
+                applied,
                 dirty_since: replay.then(Instant::now),
                 last_use: Instant::now(),
                 meta_dirty: false,
@@ -293,7 +353,7 @@ impl Idx {
     }
 
     fn save_meta(&self) -> Result<()> {
-        let b = meta_json(&self.mapping.read(), &self.settings.read(), &self.uuid, self.created);
+        let b = meta_json(&self.mapping.read(), &self.settings.read(), &self.uuid, self.created, self.born);
         write_atomic(&self.dir.join("meta.json"), &b)
     }
 
@@ -321,13 +381,25 @@ impl Idx {
         if w.replay {
             w.pending.clear();
             w.pending_bytes = 0;
-            for r in w.wal.replay()? {
+            let mut records = w.wal.replay()?;
+            // A batch without its mark was cut short, and never acknowledged.
+            if let Some(end) = records.iter().rposition(|r| matches!(r, Record::Mark(_))) {
+                records.truncate(end + 1);
+            }
+            for r in records {
                 match r {
-                    Record::Index { id, fresh, source } => {
-                        let doc = self.build(&id, &source, w)?;
-                        self.put(w, &id, fresh, &source, doc)?;
+                    Record::Index { id, fresh, source, stamp } => {
+                        let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
+                        w.next_seq = w.next_seq.max(stamp.seq + 1);
+                        let doc = self.build(&id, &source, stamp, w)?;
+                        self.put(w, &id, fresh, &source, stamp, doc)?;
                     }
-                    Record::Delete { id } => self.remove(w, &id)?,
+                    Record::Delete { id, stamp } => {
+                        let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
+                        w.next_seq = w.next_seq.max(stamp.seq + 1);
+                        self.remove(w, &id, stamp)?;
+                    }
+                    Record::Mark(n) => w.applied = w.applied.max(n),
                 }
             }
             w.replay = false;
@@ -337,7 +409,7 @@ impl Idx {
         Ok(())
     }
 
-    fn build(&self, id: &str, source: &str, w: &mut WriteState) -> Result<TantivyDocument> {
+    fn build(&self, id: &str, source: &str, stamp: Stamp, w: &mut WriteState) -> Result<TantivyDocument> {
         let parsed: Map<String, Value> = serde_json::from_str(source)
             .map_err(|e| EsError::bad("document_parsing_exception", format!("failed to parse: {e}")))?;
         let mut flat = Flat::default();
@@ -349,6 +421,10 @@ impl Idx {
             .flatten(&parsed, &mut flat)
             .map_err(|e| EsError::bad("document_parsing_exception", e.to_string()))?;
         w.meta_dirty |= changed;
+        flat.number.push((SEQ_NO.into(), OwnedValue::I64(stamp.seq as i64)));
+        if stamp.version != 1 {
+            flat.number.push((VERSION.into(), OwnedValue::I64(stamp.version as i64)));
+        }
         let f = &self.fields;
         let mut d = TantivyDocument::with_capacity(source.len() * 2);
         d.add_text(f.id, id);
@@ -370,32 +446,42 @@ impl Idx {
         id: &str,
         fresh: bool,
         source: &str,
+        stamp: Stamp,
         doc: TantivyDocument,
     ) -> Result<()> {
         let writer = w.writer.as_ref().unwrap();
         if !fresh {
             writer.delete_term(Term::from_field_text(self.fields.id, id));
             w.pending_bytes += source.len() + id.len() + 64;
-            w.pending.insert(id.to_string(), Some(source.into()));
+            w.pending.insert(id.to_string(), (Some(source.into()), stamp));
         }
         w.queue.wait();
         writer.add_document(Queued::new(doc, source.len(), &w.queue))?;
         Ok(())
     }
 
-    fn remove(&self, w: &mut WriteState, id: &str) -> Result<()> {
+    fn remove(&self, w: &mut WriteState, id: &str, stamp: Stamp) -> Result<()> {
         w.writer.as_ref().unwrap().delete_term(Term::from_field_text(self.fields.id, id));
         w.pending_bytes += id.len() + 64;
-        w.pending.insert(id.to_string(), None);
+        w.pending.insert(id.to_string(), (None, stamp));
         Ok(())
     }
 
     /// Applies writes in order. Each one succeeds or fails alone; the outer error means that
     /// nothing was acknowledged (disk full, index deleted).
-    pub fn apply(&self, ops: Vec<Op>) -> Result<Vec<Result<(String, Outcome)>>> {
+    pub fn apply(&self, ops: Vec<Op>) -> Result<Vec<Result<Done>>> {
+        if self.blocked.load(Ordering::Relaxed) {
+            let m = format!("index [{}] blocked by: [FORBIDDEN/8/index write (api)];", self.name);
+            return Err(EsError::new(403, "cluster_block_exception", m).into());
+        }
         let mut w = self.write.lock();
         let w = &mut *w;
         self.ensure_writer(w)?;
+        if entry::index() > 0 && entry::index() <= w.applied {
+            // Seen before a restart.
+            let done = |id| Done { id, outcome: Outcome::Noop, stamp: Stamp::default() };
+            return Ok(ops.iter().map(|_| Ok(done(String::new()))).collect());
+        }
         let r = self.apply_locked(w, ops);
         if r.is_err() {
             // The writer may hold documents the log does not, or be dead: rebuild from the log.
@@ -413,29 +499,40 @@ impl Idx {
         r
     }
 
-    fn apply_locked(&self, w: &mut WriteState, ops: Vec<Op>) -> Result<Vec<Result<(String, Outcome)>>> {
+    fn apply_locked(&self, w: &mut WriteState, ops: Vec<Op>) -> Result<Vec<Result<Done>>> {
         let mut out = Vec::with_capacity(ops.len());
         for op in ops {
-            let (id, source, create) = match op {
-                Op::Index { id, source, create } => (id, source, create),
-                Op::Update { id, body } => match self.merge_update(w, &id, body)? {
-                    Ok(Some(source)) => (Some(id), source, false),
-                    Ok(None) => {
-                        out.push(Ok((id, Outcome::Noop)));
-                        continue;
-                    }
-                    Err(e) => {
+            let (id, source, create, check) = match op {
+                Op::Index { id, source, create, check } => (id, source, create, check),
+                Op::Update { id, body, check } => {
+                    if let Err(e) = self.current(w, &id).and_then(|c| check.test(&id, c)) {
                         out.push(Err(e));
                         continue;
                     }
-                },
-                Op::Delete { id } => {
-                    let found = self.exists_locked(w, &id)?;
-                    if found {
-                        w.wal.buffer(OP_DELETE, &id, b"");
-                        self.remove(w, &id)?;
+                    match self.merge_update(w, &id, body)? {
+                        Ok(Change::Write(source)) => (Some(id), source, false, Check::default()),
+                        Ok(Change::Delete) => {
+                            let d = self.delete_one(w, id)?;
+                            out.push(Ok(d));
+                            continue;
+                        }
+                        Ok(Change::None) => {
+                            let stamp = self.current(w, &id)?.unwrap_or_default();
+                            out.push(Ok(Done { id, outcome: Outcome::Noop, stamp }));
+                            continue;
+                        }
+                        Err(e) => {
+                            out.push(Err(e));
+                            continue;
+                        }
                     }
-                    out.push(Ok((id, if found { Outcome::Deleted } else { Outcome::NotFound })));
+                }
+                Op::Delete { id, check } => {
+                    let r = self.current(w, &id).and_then(|c| check.test(&id, c));
+                    out.push(match r {
+                        Ok(()) => Ok(self.delete_one(w, id)?),
+                        Err(e) => Err(e),
+                    });
                     continue;
                 }
             };
@@ -447,23 +544,36 @@ impl Idx {
                 ));
                 continue;
             }
-            let existed = !fresh && self.exists_locked(w, &id)?;
-            if existed && create {
-                let msg = format!("[{id}]: version conflict, document already exists");
-                out.push(Err(EsError::new(409, "version_conflict_engine_exception", msg).into()));
+            let current = if fresh { None } else { self.current(w, &id)? };
+            if let (Some(c), true) = (current, create) {
+                let msg = format!(
+                    "[{id}]: version conflict, document already exists (current version [{}])",
+                    c.version
+                );
+                out.push(Err(conflict(msg)));
                 continue;
             }
-            let doc = match self.build(&id, &source, w) {
+            if let Err(e) = check.test(&id, current) {
+                out.push(Err(e));
+                continue;
+            }
+            let version = check.external.map_or(current.map_or(1, |c| c.version + 1), |e| e.0);
+            let stamp = Stamp { seq: w.next_seq, version };
+            let doc = match self.build(&id, &source, stamp, w) {
                 Ok(d) => d,
                 Err(e) => {
                     out.push(Err(e));
                     continue;
                 }
             };
-            w.wal.buffer(if fresh { OP_FRESH } else { OP_INDEX }, &id, source.as_bytes());
-            self.put(w, &id, fresh, &source, doc)?;
-            out.push(Ok((id, if existed { Outcome::Updated } else { Outcome::Created })));
+            w.next_seq += 1;
+            w.wal.buffer(if fresh { OP_FRESH } else { OP_INDEX }, &id, stamp, source.as_bytes());
+            self.put(w, &id, fresh, &source, stamp, doc)?;
+            let outcome = if current.is_some() { Outcome::Updated } else { Outcome::Created };
+            out.push(Ok(Done { id, outcome, stamp }));
         }
+        w.wal.mark(entry::index());
+        w.applied = w.applied.max(entry::index());
         w.wal.flush(self.cfg.storage.durability == Durability::Request)?;
         if w.wal.len > 0 {
             w.dirty_since.get_or_insert_with(Instant::now);
@@ -472,25 +582,85 @@ impl Idx {
         Ok(out)
     }
 
-    fn exists_locked(&self, w: &WriteState, id: &str) -> Result<bool> {
-        match w.pending.get(id) {
-            Some(p) => Ok(p.is_some()),
-            None => Ok(find_id(&self.reader.searcher(), self.fields.id, id)?.is_some()),
+    fn delete_one(&self, w: &mut WriteState, id: String) -> Result<Done> {
+        let current = self.current(w, &id)?;
+        let stamp = Stamp { seq: w.next_seq, version: current.map_or(1, |c| c.version + 1) };
+        let outcome = if current.is_some() { Outcome::Deleted } else { Outcome::NotFound };
+        if current.is_some() {
+            w.next_seq += 1;
+            w.wal.buffer(OP_DELETE, &id, stamp, b"");
+            self.remove(w, &id, stamp)?;
         }
+        Ok(Done { id, outcome, stamp })
+    }
+
+    /// The last write of a document, `None` if there is none or it was a deletion.
+    fn current(&self, w: &WriteState, id: &str) -> Result<Option<Stamp>> {
+        if let Some((source, stamp)) = w.pending.get(id) {
+            return Ok(source.as_ref().map(|_| *stamp));
+        }
+        let s = self.reader.searcher();
+        find_id(&s, self.fields.id, id)?.map(|a| self.stamp(&s, a)).transpose()
+    }
+
+    /// The sequence number and version of a stored document.
+    pub fn stamp(&self, s: &Searcher, a: DocAddress) -> Result<Stamp> {
+        let r = s.segment_reader(a.segment_ord);
+        let open = |f: &str| Col::open(r, &Target::Long(f.into()));
+        let cols = {
+            let mut m = self.stamps.lock();
+            match m.get(&r.segment_id()) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Arc::new((open(SEQ_NO)?, open(VERSION)?));
+                    m.insert(r.segment_id(), c.clone());
+                    c
+                }
+            }
+        };
+        let get = |c: &Col, or| {
+            let mut v = or;
+            c.each(&[a.doc_id], |_, raw| v = c.as_i64(raw) as u64);
+            v
+        };
+        Ok(Stamp { seq: get(&cols.0, 0), version: get(&cols.1, 1) })
     }
 
     /// The new source of a partially updated document, `None` if nothing changes.
-    fn merge_update(&self, w: &WriteState, id: &str, body: Value) -> Result<Result<Option<String>>> {
-        if body.get("script").is_some() {
-            return Ok(Err(EsError::bad("illegal_argument_exception", "scripts are not supported").into()));
-        }
+    fn merge_update(&self, w: &WriteState, id: &str, body: Value) -> Result<Result<Change>> {
         let old = match w.pending.get(id) {
-            Some(p) => p.as_deref().map(str::to_string),
+            Some(p) => p.0.as_deref().map(str::to_string),
             None => match find_id(&self.reader.searcher(), self.fields.id, id)? {
                 Some(a) => Some(stored(&self.reader.searcher(), &self.fields, a)?.1),
                 None => None,
             },
         };
+        if let Some(script) = body.get("script") {
+            let bad = |m: String| {
+                EsError::bad("illegal_argument_exception", format!("failed to execute script: {m}"))
+            };
+            let empty = json!({});
+            let (op, source) = match (&old, body.get("upsert")) {
+                (Some(s), _) => ("index", serde_json::from_str(s)?),
+                (None, u) if body.get("scripted_upsert") == Some(&Value::Bool(true)) => {
+                    ("create", u.unwrap_or(&empty).clone())
+                }
+                (None, Some(u)) => return Ok(Ok(Change::Write(u.to_string()))),
+                (None, None) => return Ok(Err(missing(id))),
+            };
+            let version = self.current(w, id)?.map(|s| s.version);
+            let meta = json!({"_index": self.name, "_id": id, "_version": version, "_now": dates::now_ms(), "op": op});
+            let meta = meta.as_object().cloned().unwrap_or_default();
+            return Ok(match crate::script::event::change(script, meta, &source) {
+                Err(m) => Err(bad(m).into()),
+                Ok(c) => Ok(match c.op.as_str() {
+                    "none" => Change::None,
+                    "delete" if old.is_none() => Change::None,
+                    "delete" => Change::Delete,
+                    _ => Change::Write(c.source.to_string()),
+                }),
+            });
+        }
         let doc = body.get("doc");
         let Some(old) = old else {
             let upsert = match body.get("upsert") {
@@ -499,11 +669,8 @@ impl Idx {
                 None => None,
             };
             return Ok(match upsert {
-                Some(u) => Ok(Some(u.to_string())),
-                None => {
-                    Err(EsError::new(404, "document_missing_exception", format!("[{id}]: document missing"))
-                        .into())
-                }
+                Some(u) => Ok(Change::Write(u.to_string())),
+                None => Err(missing(id)),
             });
         };
         let Some(doc) = doc else {
@@ -514,7 +681,8 @@ impl Idx {
         let old: Value = serde_json::from_str(&old)?;
         let mut new = old.clone();
         deep_merge(&mut new, doc);
-        Ok(Ok((new != old).then(|| new.to_string())))
+        let detect = body.get("detect_noop") != Some(&Value::Bool(false));
+        Ok(Ok(if new == old && detect { Change::None } else { Change::Write(new.to_string()) }))
     }
 
     fn commit_locked(&self, w: &mut WriteState, force: bool) -> Result<()> {
@@ -528,7 +696,7 @@ impl Idx {
         }
         let r = (|| -> Result<()> {
             let mut pc = w.writer.as_mut().unwrap().prepare_commit()?;
-            pc.set_payload(&w.wal.generation.to_string());
+            pc.set_payload(&format!("{}:{}:{}", w.wal.generation, w.next_seq, w.applied));
             pc.commit()?;
             Ok(())
         })();
@@ -539,6 +707,7 @@ impl Idx {
         }
         w.wal.rotate()?;
         self.reader.reload()?;
+        self.stamps.lock().clear();
         w.pending = HashMap::new();
         w.pending_bytes = 0;
         w.dirty_since = None;
@@ -575,22 +744,25 @@ impl Idx {
     }
 
     /// Reads a document by id, including writes that are not searchable yet.
-    pub fn get(&self, id: &str) -> Result<Option<String>> {
+    pub fn get(&self, id: &str) -> Result<Option<Doc>> {
+        let read = |s: &Searcher, a| -> Result<Doc> {
+            Ok(Doc { source: stored(s, &self.fields, a)?.1, stamp: self.stamp(s, a)? })
+        };
         if self.dirty.load(Ordering::Acquire) {
             let mut w = self.write.lock();
             self.ensure_writer(&mut w)?;
             if let Some(p) = w.pending.get(id) {
-                return Ok(p.as_deref().map(str::to_string));
+                return Ok(p.0.as_deref().map(|s| Doc { source: s.to_string(), stamp: p.1 }));
             }
             let s = self.reader.searcher();
             if let Some(a) = find_id(&s, self.fields.id, id)? {
-                return Ok(Some(stored(&s, &self.fields, a)?.1));
+                return Ok(Some(read(&s, a)?));
             }
             // It may have a generated id, which only the writer knows.
             self.commit_locked(&mut w, false)?;
         }
         let s = self.reader.searcher();
-        find_id(&s, self.fields.id, id)?.map(|a| Ok(stored(&s, &self.fields, a)?.1)).transpose()
+        find_id(&s, self.fields.id, id)?.map(|a| read(&s, a)).transpose()
     }
 
     pub fn delete_by_query(
@@ -604,6 +776,8 @@ impl Idx {
         let n = self.reader.searcher().search(&q, &tantivy::collector::Count)?;
         if n > 0 {
             w.writer.as_ref().unwrap().delete_query(q)?;
+            w.next_seq += n as u64;
+            w.applied = w.applied.max(entry::index());
             // Not in the log, so it has to be committed before it is acknowledged.
             self.commit_locked(&mut w, true)?;
         }
@@ -635,6 +809,36 @@ impl Idx {
         Ok(())
     }
 
+    /// Not part of what a wildcard means.
+    pub fn hidden(&self) -> bool {
+        match setting(&self.settings.read(), "hidden") {
+            Some(v) => is_on(Some(v)),
+            None => self.name.starts_with('.'),
+        }
+    }
+
+    /// Changes settings; `null` removes one.
+    pub fn put_settings(&self, new: &Value) -> Result<()> {
+        let _w = self.write.lock();
+        {
+            let mut s = self.settings.write();
+            let Some(o) = s.as_object_mut() else { return Ok(()) };
+            for (k, v) in flat_settings(new).as_object().into_iter().flatten() {
+                if v.is_null() {
+                    o.shift_remove(k);
+                } else {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+            self.blocked.store(is_on(setting(&s, "blocks.write")), Ordering::Relaxed);
+            let m = mapping_for(&self.cfg, &s);
+            let mut cur = self.mapping.write();
+            cur.max_fields = m.max_fields;
+            cur.reject_malformed = m.reject_malformed;
+        }
+        self.save_meta()
+    }
+
     pub fn put_mapping(&self, m: &Value) -> Result<()> {
         // Same order as in `apply`: the writer lock first.
         let _w = self.write.lock();
@@ -643,6 +847,11 @@ impl Idx {
             .merge_json(m)
             .map_err(|e| EsError::bad("illegal_argument_exception", e.to_string()))?;
         self.save_meta()
+    }
+
+    /// Size on disk.
+    pub fn bytes(&self) -> u64 {
+        dir_size(&self.dir)
     }
 
     /// Counts what a search would see now.
@@ -706,8 +915,8 @@ pub struct IdxStats {
     pub bytes: u64,
 }
 
-fn meta_json(m: &Mapping, settings: &Value, uuid: &str, created: i64) -> Vec<u8> {
-    json!({"uuid": uuid, "created": created, "settings": settings, "mappings": m.to_json()})
+fn meta_json(m: &Mapping, settings: &Value, uuid: &str, created: i64, born: u64) -> Vec<u8> {
+    json!({"uuid": uuid, "created": created, "born": born, "settings": settings, "mappings": m.to_json()})
         .to_string()
         .into_bytes()
 }
@@ -761,6 +970,86 @@ pub fn stored(s: &Searcher, f: &Fields, a: DocAddress) -> Result<(String, String
     Ok((id, String::from_utf8(src)?))
 }
 
+/// What a partial update comes down to.
+enum Change {
+    None,
+    Write(String),
+    Delete,
+}
+
+fn conflict(msg: String) -> anyhow::Error {
+    EsError::new(409, "version_conflict_engine_exception", msg).into()
+}
+
+impl Check {
+    /// From a function that looks up `if_seq_no` and the like in a request.
+    pub fn from(get: impl Fn(&str) -> Option<String>) -> Result<Check> {
+        let num = |k: &str| -> Result<Option<u64>> {
+            get(k)
+                .map(|v| {
+                    v.parse().map_err(|_| {
+                        EsError::bad("illegal_argument_exception", format!("[{k}] must be a number"))
+                    })
+                })
+                .transpose()
+                .map_err(Into::into)
+        };
+        let external = match (num("version")?, get("version_type").as_deref()) {
+            (None, _) => None,
+            (Some(v), Some("external" | "external_gt")) => Some((v, false)),
+            (Some(v), Some("external_gte")) => Some((v, true)),
+            _ => {
+                let m = "internal versioning can not be used for optimistic concurrency control. Please use `if_seq_no` and `if_primary_term` instead";
+                return Err(EsError::bad("action_request_validation_exception", m).into());
+            }
+        };
+        Ok(Check { seq: num("if_seq_no")?, external })
+    }
+
+    fn test(&self, id: &str, current: Option<Stamp>) -> Result<()> {
+        if let Some(want) = self.seq {
+            if current.map(|c| c.seq) != Some(want) {
+                let has = match current {
+                    Some(c) => format!("current document has seqNo [{}] and primary term [1]", c.seq),
+                    None => "but no document was found".into(),
+                };
+                let m = format!("[{id}]: version conflict, required seqNo [{want}], primary term [1]. {has}");
+                return Err(conflict(m));
+            }
+        }
+        if let (Some((new, same)), Some(c)) = (self.external, current) {
+            if new < c.version || (new == c.version && !same) {
+                let m = format!("[{id}]: version conflict, current version [{}] is higher or equal to the one provided [{new}]", c.version);
+                return Err(conflict(m));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn is_on(v: Option<&Value>) -> bool {
+    v.is_some_and(|v| *v == true || v == "true")
+}
+
+/// Settings as `{"lifecycle.name": "x"}`, from any of the forms clients send.
+pub fn flat_settings(v: &Value) -> Value {
+    fn walk(v: &Value, path: &str, out: &mut Map<String, Value>) {
+        match v {
+            Value::Object(o) if !path.starts_with("pudu.") => {
+                for (k, v) in o {
+                    walk(v, &if path.is_empty() { k.clone() } else { format!("{path}.{k}") }, out);
+                }
+            }
+            v => {
+                out.insert(path.strip_prefix("index.").unwrap_or(path).to_string(), v.clone());
+            }
+        }
+    }
+    let mut out = Map::new();
+    walk(v, "", &mut out);
+    Value::Object(out)
+}
+
 /// The setting `name` (such as `mapping.total_fields.limit`) in any of the forms clients send:
 /// nested or dotted, with or without the `index.` prefix.
 pub fn setting<'a>(s: &'a Value, name: &str) -> Option<&'a Value> {
@@ -802,9 +1091,27 @@ pub struct Engine {
     indices: RwLock<BTreeMap<String, Arc<Idx>>>,
     /// Serializes creating and deleting indices.
     admin: Mutex<()>,
+    /// Serializes giving a data stream or alias its next index. Taken before `admin`.
+    roll: Mutex<()>,
     state: RwLock<ClusterState>,
     exec: Executor,
+    /// For things that outlive a request and need to come back here.
+    me: std::sync::OnceLock<std::sync::Weak<Engine>>,
     _lock: std::fs::File,
+}
+
+impl Engine {
+    /// To be called once, when the engine has its final place.
+    pub fn register(self: &Arc<Self>) {
+        let _ = self.me.set(Arc::downgrade(self));
+    }
+
+    pub fn env(&self) -> crate::filters::Env {
+        crate::filters::Env {
+            geoip: self.cfg.data.join("geoip"),
+            engine: self.me.get().cloned().unwrap_or_default(),
+        }
+    }
 }
 
 pub fn glob(pat: &str, s: &str) -> bool {
@@ -827,13 +1134,74 @@ pub fn glob(pat: &str, s: &str) -> bool {
     rest.len() >= last.len() && rest.ends_with(last)
 }
 
+/// Directories of indices being created or deleted.
+const TMP: &str = ".tmp-";
+const DEL: &str = ".del-";
+
 fn check_name(name: &str) -> Result<()> {
     let bad = |c: char| c.is_uppercase() || c.is_control() || " \"*\\<|,>/?#:".contains(c);
-    if name.is_empty() || name.len() > 200 || name.starts_with(['-', '_', '+', '.']) || name.contains(bad) {
+    let reserved = matches!(name, "." | "..") || name.starts_with(TMP) || name.starts_with(DEL);
+    if name.is_empty()
+        || name.len() > 200
+        || name.starts_with(['-', '_', '+'])
+        || name.contains(bad)
+        || reserved
+    {
         let msg = format!("Invalid index name [{name}]");
         return Err(EsError::bad("invalid_index_name_exception", msg).into());
     }
     Ok(())
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+fn priority(t: &Value) -> i64 {
+    t["priority"].as_i64().or(t["order"].as_i64()).unwrap_or(0)
+}
+
+fn matches_template(t: &Value, name: &str) -> bool {
+    match &t["index_patterns"] {
+        Value::String(p) => glob(p, name),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).any(|p| glob(p, name)),
+        _ => false,
+    }
+}
+
+/// Index names with a date in them: `<logs-{now/d}>`, `<logs-{now/M{yyyy.MM}}>`.
+fn date_name(s: &str) -> Result<std::borrow::Cow<'_, str>> {
+    let Some(inner) = s.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return Ok(s.into());
+    };
+    let bad = || EsError::bad("invalid_index_name_exception", format!("bad date math in [{s}]"));
+    let mut out = String::new();
+    let mut rest = inner;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let mut depth = 0;
+        let end = rest[i..].find(|c| {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            depth == 0
+        });
+        let body = &rest[i + 1..i + end.ok_or_else(bad)?];
+        let (math, format) = match body.split_once('{') {
+            Some((m, f)) => (m, f.trim_end_matches('}').split('|').next().unwrap_or("")),
+            None => (body, "yyyy.MM.dd"),
+        };
+        let t = dates::parse_math(math, dates::now_ms(), false).ok_or_else(bad)?;
+        out.push_str(&dates::to_utc(t).format(&dates::joda_to_chrono(format)).to_string());
+        rest = &rest[i + end.unwrap_or(0) + 1..];
+    }
+    out.push_str(rest);
+    Ok(out.into())
+}
+
+/// One step of an `_aliases` request.
+pub enum AliasAction {
+    /// Alias, index, options.
+    Add(String, String, Value),
+    Remove(String, String),
 }
 
 impl Engine {
@@ -858,7 +1226,7 @@ impl Engine {
         for e in std::fs::read_dir(&root)? {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            if name.starts_with(TMP) || name.starts_with(DEL) {
                 std::fs::remove_dir_all(e.path())?; // left over from a crash
                 continue;
             }
@@ -880,8 +1248,10 @@ impl Engine {
             cluster_uuid,
             indices: RwLock::new(indices),
             admin: Mutex::new(()),
+            roll: Mutex::new(()),
             state: RwLock::new(state),
             exec,
+            me: Default::default(),
             _lock: lock,
         };
         e.save_state(&e.state.read())?;
@@ -902,6 +1272,7 @@ impl Engine {
 
     /// Stores a value, or removes it with `None`. Returns whether it existed.
     pub fn state_put(&self, section: &str, name: &str, v: Option<Value>) -> Result<bool> {
+        self.settle()?;
         let mut s = self.state.write();
         let sec = s.sections.entry(section.to_string()).or_default();
         let existed = match v {
@@ -920,31 +1291,74 @@ impl Engine {
         self.indices.read().get(name).cloned()
     }
 
-    /// Indices matching `a,b-*,-c`, aliases included. A missing plain name is an error unless
-    /// `ignore_missing`.
+    /// Every alias with its indices and their options.
+    pub fn aliases(&self) -> BTreeMap<String, Map<String, Value>> {
+        // Version 0.1 kept plain lists of names.
+        let old = |l: &Vec<Value>| {
+            l.iter().filter_map(Value::as_str).map(|n| (n.to_string(), json!({}))).collect::<Map<_, _>>()
+        };
+        let st = self.state.read();
+        let all = st.sections.get("aliases").into_iter().flatten();
+        all.map(|(a, v)| {
+            (a.clone(), v.as_object().cloned().or_else(|| v.as_array().map(old)).unwrap_or_default())
+        })
+        .collect()
+    }
+
+    /// Backing indices of a data stream, the one being written to last.
+    pub fn stream(&self, name: &str) -> Option<Vec<String>> {
+        let st = self.state.read();
+        Some(names(&st.sections.get("data_stream")?.get(name)?["indices"]))
+    }
+
+    /// The data stream an index belongs to.
+    pub fn stream_of(&self, index: &str) -> Option<String> {
+        let st = self.state.read();
+        let mut all = st.sections.get("data_stream")?.iter();
+        all.find(|(_, d)| names(&d["indices"]).iter().any(|i| i == index)).map(|(n, _)| n.clone())
+    }
+
+    /// Indices matching `a,b-*,-c`, aliases and data streams included. A missing plain name is
+    /// an error unless `ignore_missing`.
     pub fn resolve(&self, expr: &str, ignore_missing: bool) -> Result<Vec<Arc<Idx>>> {
+        self.resolve_with(expr, ignore_missing, false)
+    }
+
+    /// Wildcards leave out what is hidden, unless they start with a dot or `hidden` is set.
+    pub fn resolve_with(&self, expr: &str, ignore_missing: bool, hidden: bool) -> Result<Vec<Arc<Idx>>> {
         let map = self.indices.read();
+        let shown = |i: &Idx| hidden || !i.hidden();
         if expr.is_empty() || expr == "_all" || expr == "*" {
-            return Ok(map.values().cloned().collect());
+            // The indices behind a data stream are hidden, the stream is not.
+            let behind = self.shown_streams("*", hidden);
+            return Ok(map.values().filter(|i| shown(i) || behind.contains(&i.name)).cloned().collect());
         }
-        let aliases = self.state_list("aliases");
+        let aliases = self.aliases();
         let mut out: BTreeMap<String, Arc<Idx>> = BTreeMap::new();
         for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             if let Some(ex) = part.strip_prefix('-') {
-                out.retain(|n, _| !glob(ex, n));
+                let behind = self.shown_streams(ex, true);
+                out.retain(|n, _| !glob(ex, n) && !behind.contains(n));
                 continue;
             }
-            let mut hit = part.contains('*');
+            let part = &*date_name(part)?;
+            let wild = part.contains('*');
+            let mut hit = wild;
             for (n, i) in map.iter().filter(|(n, _)| glob(part, n)) {
-                out.insert(n.clone(), i.clone());
-                hit = true;
+                if !wild || part.starts_with('.') || shown(i) {
+                    out.insert(n.clone(), i.clone());
+                    hit = true;
+                }
             }
-            for (_, targets) in aliases.iter().filter(|(a, _)| glob(part, a)) {
-                for t in targets.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    if let Some(i) = map.get(t) {
-                        out.insert(t.to_string(), i.clone());
-                        hit = true;
-                    }
+            let named = aliases.iter().filter(|(a, _)| glob(part, a)).flat_map(|(_, t)| t);
+            let named = named
+                .filter(|(_, o)| !wild || hidden || part.starts_with('.') || o["is_hidden"] != true)
+                .map(|(n, _)| n.clone())
+                .chain(self.shown_streams(part, hidden || !wild || part.starts_with('.')));
+            for t in named {
+                if let Some(i) = map.get(&t) {
+                    out.insert(t, i.clone());
+                    hit = true;
                 }
             }
             if !hit && !ignore_missing {
@@ -954,43 +1368,190 @@ impl Engine {
         Ok(out.into_values().collect())
     }
 
+    /// Indices behind the data streams matching a pattern.
+    fn shown_streams(&self, pattern: &str, hidden: bool) -> Vec<String> {
+        let st = self.state.read();
+        let all = st.sections.get("data_stream").into_iter().flatten();
+        all.filter(|(n, d)| glob(pattern, n) && (hidden || (d["hidden"] != true && !n.starts_with('.'))))
+            .flat_map(|(_, d)| names(&d["indices"]))
+            .collect()
+    }
+
     /// The index to write to, created from the matching template if needed.
     pub fn write_target(&self, name: &str) -> Result<Arc<Idx>> {
-        if let Some(i) = self.index(name) {
+        let name = &*date_name(name)?;
+        if let Some(i) = self.existing_target(name)? {
             return Ok(i);
         }
-        if let Some(t) = self.state_get("aliases", name) {
-            let t: Vec<&str> = t.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            if let [one] = t[..] {
-                return self.index(one).ok_or_else(|| EsError::index_not_found(one).into());
-            }
-            let msg = format!("alias [{name}] points to {} indices, cannot write to it", t.len());
-            return Err(EsError::bad("illegal_argument_exception", msg).into());
-        }
-        match self.create(name, &json!({})) {
+        let made = if self.template_for(name).is_some_and(|t| t["data_stream"].is_object()) {
+            self.create_stream(name).map(|_| ())
+        } else {
+            self.create(name, &json!({})).map(|_| ())
+        };
+        match made {
+            // Somebody else was faster.
             Err(e)
                 if e.downcast_ref::<EsError>()
-                    .is_some_and(|e| e.kind == "resource_already_exists_exception") =>
+                    .is_none_or(|e| e.kind != "resource_already_exists_exception") =>
             {
-                self.index(name).ok_or_else(|| anyhow!(EsError::index_not_found(name)))
+                Err(e)
             }
-            r => r,
+            _ => self.existing_target(name)?.ok_or_else(|| anyhow!(EsError::index_not_found(name))),
         }
     }
 
-    pub fn create(&self, name: &str, body: &Value) -> Result<Arc<Idx>> {
+    /// Like `write_target`, without creating anything.
+    pub fn existing_target(&self, name: &str) -> Result<Option<Arc<Idx>>> {
+        if let Some(i) = self.index(name) {
+            return Ok(Some(i));
+        }
+        let one = if let Some(s) = self.stream(name) {
+            s.last().cloned()
+        } else if let Some(t) = self.aliases().remove(name) {
+            let writes = t.iter().find(|(_, o)| o["is_write_index"] == true);
+            match (writes, t.len()) {
+                (Some((i, _)), _) => Some(i.clone()),
+                (None, 1) => t.keys().next().cloned(),
+                (None, n) => {
+                    let msg = format!(
+                        "alias [{name}] points to {n} indices, cannot write to it: no write index is defined"
+                    );
+                    return Err(EsError::bad("illegal_argument_exception", msg).into());
+                }
+            }
+        } else {
+            return Ok(None);
+        };
+        let one = one.unwrap_or_default();
+        self.index(&one).map(Some).ok_or_else(|| EsError::index_not_found(&one).into())
+    }
+
+    /// The data stream or alias `name` gets a new index to write to.
+    pub fn create_stream(&self, name: &str) -> Result<Arc<Idx>> {
+        let _r = self.roll.lock();
         check_name(name)?;
-        let _g = self.admin.lock();
-        if self.index(name).is_some() || self.state_get("aliases", name).is_some() {
-            let msg = format!("index [{name}] already exists");
+        if self.index(name).is_some() || self.stream(name).is_some() || self.aliases().contains_key(name) {
+            let msg = format!("data_stream [{name}] already exists");
             return Err(EsError::bad("resource_already_exists_exception", msg).into());
         }
-        let templates = self.matching_templates(name);
+        let t = self.template_for(name).unwrap_or_default();
+        let def = json!({
+            "indices": [], "generation": 0, "hidden": t["data_stream"]["hidden"] == true,
+            "template": t["_name"], "lifecycle": t["template"]["lifecycle"], "meta": t["_meta"],
+        });
+        self.state_put("data_stream", name, Some(def))?;
+        let r = self.next_backing(name);
+        if r.is_err() {
+            self.state_put("data_stream", name, None)?;
+        }
+        r
+    }
+
+    /// Adds the next backing index to a data stream.
+    fn next_backing(&self, name: &str) -> Result<Arc<Idx>> {
+        let mut d = self.state_get("data_stream", name).unwrap_or_default();
+        let generation = d["generation"].as_u64().unwrap_or(0) + 1;
+        let day = dates::to_utc(dates::now_ms()).format("%Y.%m.%d");
+        let index = format!(".ds-{name}-{day}-{generation:06}");
+        let time = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}}}});
+        let i = self.create_from(&index, &time, name, true)?;
+        d["generation"] = json!(generation);
+        if let Some(l) = d["indices"].as_array_mut() {
+            l.push(json!(index));
+        }
+        self.state_put("data_stream", name, Some(d))?;
+        Ok(i)
+    }
+
+    /// The name the index after `old` gets: `logs-000001` is followed by `logs-000002`.
+    pub fn next_name(&self, old: &str) -> Result<String> {
+        match old.rsplit_once('-') {
+            Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                Ok(format!("{base}-{:06}", n.parse::<u64>().unwrap_or(0) + 1))
+            }
+            _ => {
+                let m = format!("index name [{old}] does not match pattern '^.*-\\d+$'");
+                Err(EsError::bad("illegal_argument_exception", m).into())
+            }
+        }
+    }
+
+    /// Makes an alias or data stream write to a new index. Returns the old and the new one.
+    pub fn rollover(&self, target: &str, new: Option<&str>, body: &Value) -> Result<(String, String)> {
+        let _r = self.roll.lock();
+        let old = self.existing_target(target)?.ok_or_else(|| EsError::index_not_found(target))?;
+        if self.stream(target).is_some() {
+            let new = self.next_backing(target)?;
+            self.mark_rolled(&old)?;
+            return Ok((old.name.clone(), new.name.clone()));
+        }
+        let mut aliases = self.aliases();
+        let Some(mut t) = aliases.remove(target) else {
+            let m = format!("rollover target [{target}] is not an alias or data stream");
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        };
+        let name = new.map_or_else(|| self.next_name(&old.name), |n| Ok(n.to_string()))?;
+        self.create(&name, body)?;
+        let keeps = t.get(&old.name).is_some_and(|o| o.get("is_write_index").is_some());
+        if keeps {
+            t[&old.name]["is_write_index"] = json!(false);
+            t.insert(name.clone(), json!({"is_write_index": true}));
+        } else {
+            t.remove(&old.name);
+            t.insert(name.clone(), json!({}));
+        }
+        self.state_put("aliases", target, Some(Value::Object(t)))?;
+        self.mark_rolled(&old)?;
+        Ok((old.name.clone(), name))
+    }
+
+    fn mark_rolled(&self, i: &Idx) -> Result<()> {
+        let mut ilm = setting(&i.settings.read(), "pudu.ilm").cloned().unwrap_or_else(|| json!({}));
+        ilm["rolled"] = json!(dates::now_ms());
+        i.put_settings(&json!({"pudu.ilm": ilm}))
+    }
+
+    /// Deletes a data stream with its indices.
+    pub fn delete_stream(&self, name: &str) -> Result<()> {
+        let _r = self.roll.lock();
+        let Some(l) = self.stream(name) else {
+            return Err(EsError::index_not_found(name).into());
+        };
+        self.state_put("data_stream", name, None)?;
+        l.iter().filter(|i| self.index(i).is_some()).try_for_each(|i| self.delete(i))
+    }
+
+    pub fn create(&self, name: &str, body: &Value) -> Result<Arc<Idx>> {
+        self.create_from(name, body, name, false)
+    }
+
+    /// Creates an index with the templates for `like`.
+    fn create_from(&self, name: &str, body: &Value, like: &str, hidden: bool) -> Result<Arc<Idx>> {
+        let name = &*date_name(name)?;
+        check_name(name)?;
+        let _g = self.admin.lock();
+        if let Some(i) = self.index(name) {
+            // Left from this very entry of the cluster log, cut short by a crash.
+            if entry::index() > 0 && i.born == entry::index() {
+                return Ok(i);
+            }
+            let msg = format!("index [{name}/{}] already exists", i.uuid);
+            return Err(EsError::bad("resource_already_exists_exception", msg).into());
+        }
+        if self.aliases().contains_key(name) || self.stream(name).is_some() {
+            let msg = format!("index [{name}] already exists as alias or data stream");
+            return Err(EsError::bad("resource_already_exists_exception", msg).into());
+        }
+        self.settle()?;
+        let templates = self.matching_templates(like);
         let mut settings = json!({});
         for t in templates.iter().chain([body]) {
             if let Some(s) = t.get("settings") {
-                deep_merge(&mut settings, s);
+                deep_merge(&mut settings, &flat_settings(s));
             }
+        }
+        if hidden {
+            settings["hidden"] = json!(true);
         }
         let mut mapping = mapping_for(&self.cfg, &settings);
         for t in &templates {
@@ -1005,24 +1566,27 @@ impl Engine {
         let idx =
             Arc::new(Idx::open(dir, name, Some((mapping, settings)), self.cfg.clone(), self.exec.clone())?);
         self.indices.write().insert(name.to_string(), idx.clone());
+        let mut actions = Vec::new();
         for t in templates.iter().chain([body]) {
-            for alias in t.get("aliases").and_then(Value::as_object).into_iter().flat_map(|a| a.keys()) {
-                self.alias(alias, name, true)?;
+            for (alias, o) in t.get("aliases").and_then(Value::as_object).into_iter().flatten() {
+                actions.push(AliasAction::Add(alias.clone(), name.to_string(), o.clone()));
             }
         }
+        self.alias_all(&actions)?;
         Ok(idx)
     }
 
+    /// The composable index template for a name, with its own name as `_name`.
+    pub fn template_for(&self, name: &str) -> Option<Value> {
+        let all = self.state_list("index_template").into_iter().filter(|(_, t)| matches_template(t, name));
+        let (n, mut t) = all.max_by_key(|(_, t)| priority(t))?;
+        t["_name"] = json!(n);
+        Some(t)
+    }
+
     /// `template` objects that apply to a new index, in the order they have to be merged.
-    fn matching_templates(&self, name: &str) -> Vec<Value> {
-        let pri = |t: &Value| t["priority"].as_i64().or(t["order"].as_i64()).unwrap_or(0);
-        let matches = |t: &Value| match &t["index_patterns"] {
-            Value::String(p) => glob(p, name),
-            Value::Array(a) => a.iter().filter_map(Value::as_str).any(|p| glob(p, name)),
-            _ => false,
-        };
-        let composable = self.state_list("index_template");
-        if let Some(t) = composable.into_values().filter(matches).max_by_key(pri) {
+    pub fn matching_templates(&self, name: &str) -> Vec<Value> {
+        if let Some(t) = self.template_for(name) {
             let mut out: Vec<Value> = t["composed_of"]
                 .as_array()
                 .into_iter()
@@ -1032,13 +1596,41 @@ impl Engine {
             out.push(t["template"].clone());
             return out;
         }
-        let mut legacy: Vec<Value> = self.state_list("template").into_values().filter(matches).collect();
-        legacy.sort_by_key(pri);
+        let mut legacy: Vec<Value> =
+            self.state_list("template").into_values().filter(|t| matches_template(t, name)).collect();
+        legacy.sort_by_key(priority);
         legacy
     }
 
     pub fn delete(&self, name: &str) -> Result<()> {
         let _g = self.admin.lock();
+        self.settle()?;
+        if self.index(name).is_none() {
+            return Err(EsError::index_not_found(name).into());
+        }
+        let stream = self.stream_of(name);
+        if let Some(s) = &stream {
+            if self.stream(s).is_some_and(|l| l.last().is_some_and(|l| l == name)) {
+                let m =
+                    format!("index [{name}] is the write index for data stream [{s}] and cannot be deleted");
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+        }
+        // The names go first: an index nobody refers to is better than a name for nothing.
+        let mut actions = Vec::new();
+        for (a, t) in self.aliases() {
+            if t.contains_key(name) {
+                actions.push(AliasAction::Remove(a, name.to_string()));
+            }
+        }
+        self.alias_all(&actions)?;
+        if let Some(s) = stream {
+            let mut d = self.state_get("data_stream", &s).unwrap_or_default();
+            if let Some(l) = d["indices"].as_array_mut() {
+                l.retain(|i| i != name);
+            }
+            self.state_put("data_stream", &s, Some(d))?;
+        }
         let Some(idx) = self.indices.write().remove(name) else {
             return Err(EsError::index_not_found(name).into());
         };
@@ -1048,35 +1640,77 @@ impl Engine {
             w.writer = None;
         }
         // Renamed first, so that a crash cannot leave half an index.
-        let tmp = idx.dir.with_file_name(format!(".del-{name}"));
+        let tmp = idx.dir.with_file_name(format!("{DEL}{name}"));
         std::fs::rename(&idx.dir, &tmp)?;
         std::fs::remove_dir_all(&tmp)?;
-        let aliases: Vec<String> = self.state_list("aliases").into_keys().collect();
-        for a in aliases {
-            self.alias(&a, name, false)?;
+        Ok(())
+    }
+
+    /// Changes aliases: all of them, or none if one is wrong.
+    pub fn alias_all(&self, actions: &[AliasAction]) -> Result<()> {
+        if actions.is_empty() {
+            return Ok(());
+        }
+        let mut all = self.aliases();
+        for a in actions {
+            match a {
+                AliasAction::Add(alias, index, o) => {
+                    check_name(alias)?;
+                    if self.index(alias).is_some() || self.stream(alias).is_some() {
+                        let msg = format!(
+                            "an index or data stream exists with the same name as the alias [{alias}]"
+                        );
+                        return Err(EsError::bad("invalid_alias_name_exception", msg).into());
+                    }
+                    let mut opts = Map::new();
+                    for (k, v) in o.as_object().into_iter().flatten() {
+                        match k.as_str() {
+                            "is_write_index" | "is_hidden" => {
+                                opts.insert(k.clone(), v.clone());
+                            }
+                            // One shard has no use for these.
+                            "routing" | "index_routing" | "search_routing" => {}
+                            k => {
+                                let msg = format!("alias [{alias}]: option [{k}] is not supported");
+                                return Err(EsError::bad("illegal_argument_exception", msg).into());
+                            }
+                        }
+                    }
+                    let t = all.entry(alias.clone()).or_default();
+                    if opts.get("is_write_index") == Some(&Value::Bool(true)) {
+                        if let Some((i, _)) =
+                            t.iter().find(|(i, o)| *i != index && o["is_write_index"] == true)
+                        {
+                            let msg = format!("alias [{alias}] has more than one write index [{i},{index}]");
+                            return Err(EsError::bad("illegal_state_exception", msg).into());
+                        }
+                    }
+                    t.insert(index.clone(), Value::Object(opts));
+                }
+                AliasAction::Remove(alias, index) => {
+                    if let Some(t) = all.get_mut(alias) {
+                        t.shift_remove(index);
+                    }
+                }
+            }
+        }
+        all.retain(|_, t| !t.is_empty());
+        let mut s = self.state.write();
+        s.sections.insert("aliases".into(), all.into_iter().map(|(a, t)| (a, Value::Object(t))).collect());
+        self.save_state(&s)
+    }
+
+    /// In a cluster, what the state refers to has to be on disk before the state is.
+    fn settle(&self) -> Result<()> {
+        if entry::index() > 0 {
+            self.sync()?;
         }
         Ok(())
     }
 
-    pub fn alias(&self, alias: &str, index: &str, add: bool) -> Result<()> {
-        if add {
-            check_name(alias)?;
-            if self.index(alias).is_some() {
-                let msg = format!("an index exists with the same name as the alias [{alias}]");
-                return Err(EsError::bad("invalid_alias_name_exception", msg).into());
-            }
-        }
-        let cur = self.state_get("aliases", alias);
-        let mut t: Vec<Value> = cur.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
-        t.retain(|i| i != index);
-        if add {
-            t.push(json!(index));
-        }
-        let new = (!t.is_empty()).then_some(Value::Array(t));
-        if new != cur {
-            self.state_put("aliases", alias, new)?;
-        }
-        Ok(())
+    /// Puts the logs of all indices on disk.
+    pub fn sync(&self) -> Result<()> {
+        self.all().iter().try_for_each(|i| i.write.lock().wal.sync())
     }
 
     /// Called every few seconds from a background thread.
@@ -1088,44 +1722,6 @@ impl Engine {
         for (_, idx) in open.into_iter().take(extra) {
             idx.close();
         }
-    }
-
-    /// Deletes indices that are past their retention rule. Returns their names.
-    pub fn apply_retention(&self) -> Result<Vec<String>> {
-        let mut gone = Vec::new();
-        for r in &self.cfg.retention {
-            let mut list = Vec::new();
-            for i in self.all().into_iter().filter(|i| glob(&r.pattern, &i.name)) {
-                list.push((crate::search::newest_timestamp(&i)?.unwrap_or(i.created), i));
-            }
-            list.sort_by_key(|(t, _)| *t);
-            if let Some(age) = r.max_age.as_deref().and_then(dates::parse_duration) {
-                let limit = dates::now_ms() - age;
-                // An index created recently may be about to receive old data: leave it alone.
-                let old = |(t, i): &(i64, Arc<Idx>)| {
-                    *t < limit && i.created < dates::now_ms() - age.min(86_400_000)
-                };
-                for (_, i) in list.iter().filter(|x| old(x)) {
-                    self.delete(&i.name)?;
-                    gone.push(i.name.clone());
-                }
-                list.retain(|x| !old(x));
-            }
-            if let Some(max) = r.max_size_mb {
-                let mut total: u64 = list.iter().map(|(_, i)| dir_size(&i.dir)).sum();
-                let n = list.len();
-                // The newest index is being written to and always stays.
-                for (_, i) in list.iter().take(n.saturating_sub(1)) {
-                    if total <= max << 20 {
-                        break;
-                    }
-                    total -= dir_size(&i.dir);
-                    self.delete(&i.name)?;
-                    gone.push(i.name.clone());
-                }
-            }
-        }
-        Ok(gone)
     }
 
     pub fn shutdown(&self) {

@@ -1,130 +1,15 @@
-//! End-to-end tests over HTTP against a real server on a random port.
+//! End-to-end tests over HTTP: searching, documents, pipelines, access.
+
+mod common;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::net::TcpStream;
+use std::time::Duration;
 
+use common::*;
 use pudu::config::{Config, Role, User};
-use pudu::server::{self, Server};
+use pudu::server;
 use serde_json::{json, Value};
-
-struct T {
-    addr: SocketAddr,
-    dir: PathBuf,
-    server: Option<Server>,
-    rt: tokio::runtime::Runtime,
-    auth: Option<String>,
-}
-
-fn dir() -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "pudu-test-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-fn config(d: &std::path::Path) -> Config {
-    Config { listen: "127.0.0.1:0".into(), data: d.join("data"), ..Default::default() }
-}
-
-impl T {
-    fn new() -> T {
-        let d = dir();
-        T::with(config(&d), d)
-    }
-
-    fn with(cfg: Config, dir: PathBuf) -> T {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let server = rt.block_on(server::start(cfg)).unwrap();
-        T { addr: server.addr, dir, server: Some(server), rt, auth: None }
-    }
-
-    fn stop(&mut self) {
-        if let Some(s) = self.server.take() {
-            self.rt.block_on(s.stop());
-        }
-    }
-
-    fn raw(&self, m: &str, path: &str, body: &str, extra: &str) -> (u16, String, String) {
-        let mut s = TcpStream::connect(self.addr).unwrap();
-        let auth = self.auth.as_ref().map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
-        let host =
-            if extra.starts_with("Host:") { String::new() } else { format!("Host: {}\r\n", self.addr) };
-        write!(
-            s,
-            "{m} {path} HTTP/1.1\r\n{host}Connection: close\r\n{auth}{extra}Content-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        let (h, b) = out.split_once("\r\n\r\n").unwrap();
-        (h[9..12].parse().unwrap(), h.to_string(), b.to_string())
-    }
-
-    fn req(&self, m: &str, path: &str, body: Value) -> (u16, Value) {
-        let b = match &body {
-            Value::Null => String::new(),
-            Value::String(s) => s.clone(),
-            v => v.to_string(),
-        };
-        let (st, _, b) = self.raw(m, path, &b, "Content-Type: application/json\r\n");
-        (st, serde_json::from_str(&b).unwrap_or(Value::String(b)))
-    }
-
-    fn ok(&self, m: &str, path: &str, body: Value) -> Value {
-        let (st, v) = self.req(m, path, body);
-        assert!(st < 300, "{m} {path}: {st} {v}");
-        v
-    }
-
-    fn bulk(&self, index: &str, docs: &[Value]) {
-        let b: String = docs.iter().map(|d| format!("{{\"index\":{{}}}}\n{d}\n")).collect();
-        let r = self.ok("POST", &format!("/{index}/_bulk?refresh=true"), json!(b));
-        assert_eq!(r["errors"], false, "{r}");
-    }
-
-    /// Ids or `n` values of the hits of a query, sorted.
-    fn find(&self, index: &str, q: Value) -> Vec<i64> {
-        let r = self.ok("POST", &format!("/{index}/_search"), json!({"query": q, "size": 1000}));
-        let mut v: Vec<i64> = r["hits"]["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|h| h["_source"]["n"].as_i64().unwrap())
-            .collect();
-        assert_eq!(r["hits"]["total"]["value"], v.len());
-        let c = self.ok("POST", &format!("/{index}/_count"), json!({ "query": q }));
-        assert_eq!(c["count"], v.len(), "count and search disagree on {q}");
-        v.sort();
-        v
-    }
-}
-
-impl Drop for T {
-    fn drop(&mut self) {
-        self.stop();
-        if !std::thread::panicking() {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
-fn wait(what: &str, f: impl Fn() -> bool) {
-    let t = Instant::now();
-    while !f() {
-        assert!(t.elapsed() < Duration::from_secs(20), "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
 
 fn logs() -> Vec<Value> {
     vec![
@@ -587,18 +472,16 @@ fn reindex_and_policies() {
     assert_eq!(t.ok("POST", "/_reindex", body)["updated"], 1200);
     let same = json!({"source": {"index": "old"}, "dest": {"index": "old"}});
     assert_eq!(t.req("POST", "/_reindex", same).0, 400);
-    let script = json!({"source": {"index": "old"}, "dest": {"index": "x"}, "script": {}});
-    assert_eq!(t.req("POST", "/_reindex", script).0, 400);
+    let bad = json!({"source": {"index": "old"}, "dest": {"index": "x"}, "script": {}});
+    assert_eq!(t.req("POST", "/_reindex", bad).0, 400);
     assert_eq!(t.req("GET", "/_ilm/policy/p", Value::Null).0, 404);
     t.ok("PUT", "/_ilm/policy/p", json!({"policy": {"phases": {}}}));
     assert!(t.ok("GET", "/_ilm/policy/p", Value::Null)["p"].is_object());
     assert_eq!(t.req("GET", "/_data_stream/ds", Value::Null).0, 404);
+    assert_eq!(t.req("PUT", "/_data_stream/ds", Value::Null).0, 400);
+    t.ok("PUT", "/_index_template/ds", json!({"index_patterns": ["ds*"], "data_stream": {}}));
     t.ok("PUT", "/_data_stream/ds", Value::Null);
     assert_eq!(t.ok("GET", "/_data_stream/ds", Value::Null)["data_streams"][0]["name"], "ds");
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 #[test]

@@ -12,25 +12,41 @@ categories = ["command-line-utilities", "text-processing"]
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+aho-corasick = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = { version = "0.10", default-features = false }
 fancy-regex = "0.22"
 flate2 = "1"
+maxminddb = { version = "0.34", default-features = false }
+memmap2 = "0.9"
 # Large pages and lazy page return make a small server look (and be) several times bigger.
 mimalloc = { version = "0.1.52", default-features = false, features = ["extended", "no_thp"] }
+indexmap = "2"
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 parking_lot = "0.12"
 regex = "1"
+regex-syntax = "0.8"
 rustc-hash = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "zstd-compression"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "fs", "signal", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = "0.9"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+webpki-roots = "1"
+zstd = { version = "0.14", default-features = false }
+
+# Backtraces with line numbers are enough, and full debug information takes gigabytes.
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.release]
 lto = "thin"

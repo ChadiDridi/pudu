@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +18,7 @@ use crate::conf::Plugin;
 use crate::dates;
 use crate::event::{Event, Path, Template};
 use crate::filters::{syslog_labels, Opts};
+use crate::net::{self, Conn};
 use crate::pipeline::Sink;
 
 /// Longer lines are cut into pieces of this size.
@@ -173,6 +174,41 @@ pub struct Input {
     kind: Kind,
     pub codec: Codec,
     extra: Extra,
+    tls: Option<Arc<rustls::ServerConfig>>,
+}
+
+/// The TLS options of an input that listens.
+fn tls(o: &mut Opts) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    let mut on = false;
+    for k in ["ssl", "ssl_enable", "ssl_enabled"] {
+        on = o.bool(k, on)?;
+    }
+    let cert = o.str("ssl_certificate").or_else(|| o.str("ssl_cert"));
+    let key = o.str("ssl_key");
+    let ca = o.strs("ssl_certificate_authorities");
+    let clients = match (o.str("ssl_client_authentication"), o.str("ssl_verify_mode")) {
+        (Some(m), _) => match m.as_str() {
+            "none" => false,
+            "required" => true,
+            _ => bail!("ssl_client_authentication => {m} is not supported, only none and required"),
+        },
+        (None, Some(m)) => match m.as_str() {
+            "none" => false,
+            "force_peer" => true,
+            _ => bail!("ssl_verify_mode => {m} is not supported, only none and force_peer"),
+        },
+        (None, None) => o.bool("ssl_verify", false)?,
+    };
+    if !on {
+        return Ok(None);
+    }
+    let (Some(cert), Some(key)) = (cert, key) else { bail!("TLS needs ssl_certificate and ssl_key") };
+    let ca = match (clients, ca.first()) {
+        (false, _) => None,
+        (true, Some(ca)) => Some(FsPath::new(ca)),
+        (true, None) => bail!("checking clients needs ssl_certificate_authorities"),
+    };
+    net::server_config(FsPath::new(&cert), FsPath::new(&key), ca).map(Some)
 }
 
 impl Input {
@@ -240,7 +276,9 @@ impl Input {
             }
             _ => bail!("not supported. Available: beats, file, generator, http, stdin, syslog, tcp, udp"),
         };
+        let listens = matches!(kind, Kind::Tcp(_) | Kind::Beats(_) | Kind::Http(_));
         let i = Input {
+            tls: if listens { tls(&mut o)? } else { None },
             kind,
             codec: Codec::new(o.take("codec"))?,
             extra: Extra {
@@ -259,7 +297,7 @@ impl Input {
 
     /// Binds sockets before returning, so that a busy port is an error at startup.
     pub fn start(self, sink: Sink, state: &FsPath) -> Result<()> {
-        let Input { kind, codec, extra } = self;
+        let Input { kind, codec, extra, tls } = self;
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name.to_string()).stack_size(512 << 10).spawn(f).map(|_| ())
         };
@@ -292,8 +330,8 @@ impl Input {
                 spawn(
                     "in-tcp",
                     Box::new(move || {
-                        serve(&l, &sink.clone(), move |s| {
-                            let peer = s.peer_addr().map_or(json!(null), |a| json!(a.ip().to_string()));
+                        serve(&l, &sink.clone(), tls, move |s| {
+                            let peer = s.tcp().peer_addr().map_or(json!(null), |a| json!(a.ip().to_string()));
                             lines(s, codec.clone(), &extra, &sink, &peer);
                         })
                     }),
@@ -304,7 +342,7 @@ impl Input {
                 spawn(
                     "in-beats",
                     Box::new(move || {
-                        serve(&l, &sink.clone(), move |s| {
+                        serve(&l, &sink.clone(), tls, move |s| {
                             if let Err(e) = crate::beats::serve(s, &sink, |v| extra.apply(v)) {
                                 eprintln!("warning: beats: {e:#}");
                             }
@@ -341,8 +379,8 @@ impl Input {
                 spawn(
                     "in-syslog-tcp",
                     Box::new(move || {
-                        serve(&l, &sink.clone(), move |s| {
-                            let peer = s.peer_addr().map_or(json!(null), |a| json!(a.ip().to_string()));
+                        serve(&l, &sink.clone(), tls, move |s| {
+                            let peer = s.tcp().peer_addr().map_or(json!(null), |a| json!(a.ip().to_string()));
                             let mut r = Lines::new(s);
                             while let Some(l) = r.next() {
                                 // Octet counting (RFC 6587) puts the length before the message.
@@ -365,7 +403,7 @@ impl Input {
                 spawn(
                     "in-http",
                     Box::new(move || {
-                        serve(&l, &sink.clone(), move |s| {
+                        serve(&l, &sink.clone(), tls, move |s| {
                             let _ = http(s, &codec, &extra, &sink);
                         })
                     }),
@@ -403,7 +441,12 @@ fn set_host(e: &mut Event, peer: &Value) {
 }
 
 /// Accepts connections, one thread each. Extra connections are closed right away.
-fn serve(l: &TcpListener, sink: &Sink, f: impl Fn(TcpStream) + Send + Sync + 'static) {
+fn serve(
+    l: &TcpListener,
+    sink: &Sink,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    f: impl Fn(Conn) + Send + Sync + 'static,
+) {
     let f = Arc::new(f);
     let open = Arc::new(AtomicUsize::new(0));
     for s in l.incoming() {
@@ -420,9 +463,12 @@ fn serve(l: &TcpListener, sink: &Sink, f: impl Fn(TcpStream) + Send + Sync + 'st
             continue;
         }
         let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
-        let (f, o) = (f.clone(), open.clone());
-        let r = std::thread::Builder::new().name("in-conn".into()).stack_size(256 << 10).spawn(move || {
-            f(s);
+        let (f, o, tls) = (f.clone(), open.clone(), tls.clone());
+        let stack = if tls.is_some() { 512 << 10 } else { 256 << 10 };
+        let r = std::thread::Builder::new().name("in-conn".into()).stack_size(stack).spawn(move || {
+            if let Ok(s) = Conn::accept(s, tls.as_ref()) {
+                f(s);
+            }
             o.fetch_sub(1, Ordering::Relaxed);
         });
         if r.is_err() {
@@ -785,7 +831,8 @@ pub fn syslog(s: &str, peer: &Value) -> Event {
         let g = |i| c.get(i).map(|m| m.as_str());
         pri = g(1);
         time = g(2).and_then(|t| {
-            dates::parse_iso(t).or_else(|| dates::parse_with(&t.replace("  ", " "), "%b %-d %H:%M:%S", 0))
+            dates::parse_iso(t)
+                .or_else(|| dates::parse_with(&t.replace("  ", " "), "%b %-d %H:%M:%S", dates::Zone::UTC))
         });
         for (k, i) in [("timestamp", 2), ("logsource", 3), ("program", 4), ("pid", 5), ("message", 6)] {
             set(k, g(i));
@@ -803,10 +850,15 @@ pub fn syslog(s: &str, peer: &Value) -> Event {
     e
 }
 
+fn answer(r: &mut BufReader<Conn>, b: &[u8]) -> std::io::Result<()> {
+    let w = r.get_mut();
+    w.write_all(b)?;
+    w.flush()
+}
+
 /// A minimal HTTP/1.1 server for webhooks: one request body in, "ok" out.
-fn http(s: TcpStream, codec: &Codec, extra: &Extra, sink: &Sink) -> std::io::Result<()> {
-    let peer = json!(s.peer_addr()?.ip().to_string());
-    let mut w = s.try_clone()?;
+fn http(s: Conn, codec: &Codec, extra: &Extra, sink: &Sink) -> std::io::Result<()> {
+    let peer = json!(s.tcp().peer_addr()?.ip().to_string());
     let mut r = BufReader::new(s);
     loop {
         let mut head = Vec::new();
@@ -816,24 +868,28 @@ fn http(s: TcpStream, codec: &Codec, extra: &Extra, sink: &Sink) -> std::io::Res
                 return Ok(());
             }
             if head.len() > 32_768 {
-                return w
-                    .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n");
+                return answer(
+                    &mut r,
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+                );
             }
         }
         let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
         let header = |n: &str| head.lines().find_map(|l| l.strip_prefix(n)?.strip_prefix(':')).map(str::trim);
         let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) else {
-            return w.write_all(
+            return answer(
+                &mut r,
                 b"HTTP/1.1 411 Length Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             );
         };
         if len > 100 << 20 {
-            return w.write_all(
+            return answer(
+                &mut r,
                 b"HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             );
         }
         if header("expect") == Some("100-continue") {
-            w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            answer(&mut r, b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
         let mut body = Vec::new();
         (&mut r).take(len as u64).read_to_end(&mut body)?;
@@ -864,10 +920,11 @@ fn http(s: TcpStream, codec: &Codec, extra: &Extra, sink: &Sink) -> std::io::Res
         );
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(()) => {
-                w.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")?
+                answer(&mut r, b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")?
             }
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                return w.write_all(
+                return answer(
+                    &mut r,
                     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                 )
             }

@@ -11,7 +11,7 @@ use crate::config::{Auth, Role};
 const ROUNDS: u32 = 100_000;
 
 /// PBKDF2-HMAC-SHA256 with one block of output.
-fn stretch(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
+pub fn stretch(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
     let mut key = [0u8; 64];
     if password.len() > 64 {
         key[..32].copy_from_slice(&Sha256::digest(password));

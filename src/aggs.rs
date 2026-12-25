@@ -14,7 +14,7 @@ use tantivy::query::{EnableScoring, Weight};
 use tantivy::{BitSet, DocId, Searcher, SegmentReader};
 
 use crate::columns::Col;
-use crate::dates;
+use crate::dates::{self, Zone};
 use crate::error::EsError;
 use crate::mapping::Target;
 use crate::query::Ctx;
@@ -39,6 +39,32 @@ pub struct Agg {
 enum Step {
     Fixed(i64),
     Calendar(char),
+}
+
+/// How a date histogram cuts time.
+#[derive(Clone, Copy, Debug)]
+struct Rounding {
+    step: Step,
+    offset: i64,
+    zone: Zone,
+}
+
+impl Rounding {
+    /// The `[start, end)` of the bucket holding the UTC time `v`.
+    fn bucket(&self, v: i64) -> (i64, i64) {
+        let t = v.saturating_sub(self.offset);
+        let local = self.zone.to_local(t);
+        let (s, e) = self.step.bucket(local);
+        // Subtracting keeps the two hours apart that look the same when clocks go back.
+        let start = t.saturating_sub(local.saturating_sub(s));
+        let start =
+            if self.zone.offset(start) == self.zone.offset(t) { start } else { self.zone.from_local(s) };
+        let mut end = self.zone.from_local(e);
+        if end <= t || matches!((self.step, self.zone), (Step::Fixed(n), Zone::Named(_)) if n <= 3_600_000) {
+            end = start.saturating_add(e.saturating_sub(s));
+        }
+        (start.saturating_add(self.offset), end.saturating_add(self.offset))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,9 +123,7 @@ enum Kind {
     },
     DateHistogram {
         field: String,
-        step: Step,
-        offset: i64,
-        tz: i64,
+        rounding: Rounding,
         min_doc_count: u64,
         bounds: Option<(Value, Value)>,
         format: Option<String>,
@@ -294,12 +318,10 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<Kind> {
                 return perr(format!("unable to parse the interval of [{name}]"));
             };
             let tz = match get("time_zone") {
-                None => 0,
-                Some(z) => match dates::parse_offset(z) {
+                None => Zone::UTC,
+                Some(z) => match Zone::parse(z) {
                     Some(o) => o,
-                    None => {
-                        return perr(format!("time_zone [{z}] is not supported, use an offset like +01:00"))
-                    }
+                    None => return perr(format!("unknown time_zone [{z}]")),
                 },
             };
             let offset = match get("offset") {
@@ -317,9 +339,7 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<Kind> {
             };
             Kind::DateHistogram {
                 field: field()?,
-                step,
-                offset,
-                tz,
+                rounding: Rounding { step, offset, zone: tz },
                 min_doc_count: min_doc_count(0),
                 bounds,
                 format: get("format").filter(|f| !f.contains("date_optional_time")).map(|f| {
@@ -560,7 +580,7 @@ pub fn merge(a: &mut Vec<Partial>, b: Vec<Partial>) {
 
 enum Work {
     Terms { col: Col, dense: Vec<u32>, missing: bool },
-    Date { col: Col, step: Step, shift: i64, cur: (i64, i64) },
+    Date { col: Col, rounding: Rounding, cur: (i64, i64) },
     Histogram { col: Col, interval: f64, offset: f64 },
     Range { col: Col, ranges: Vec<(Option<f64>, Option<f64>)> },
     Filters(Vec<BitSet>, bool),
@@ -614,9 +634,7 @@ impl Node {
                 };
                 Work::Terms { col, dense, missing: missing.is_some() }
             }
-            Kind::DateHistogram { step, offset, tz, .. } => {
-                Work::Date { col, step: *step, shift: *tz - *offset, cur: (0, 0) }
-            }
+            Kind::DateHistogram { rounding, .. } => Work::Date { col, rounding: *rounding, cur: (0, 0) },
             Kind::Histogram { interval, offset, .. } => {
                 Work::Histogram { col, interval: *interval, offset: *offset }
             }
@@ -730,14 +748,14 @@ impl Node {
                     col.each(docs, hit);
                 }
             }
-            Work::Date { col, step, shift, cur } => {
-                let (c, shift, multi) = (&*col, *shift, col.is_multi());
+            Work::Date { col, rounding, cur } => {
+                let (c, multi) = (&*col, col.is_multi());
                 c.each(docs, |i, v| {
-                    let v = c.as_i64(v).saturating_add(shift);
+                    let v = c.as_i64(v);
                     if v < cur.0 || v >= cur.1 {
-                        *cur = step.bucket(v);
+                        *cur = rounding.bucket(v);
                     }
-                    let key = cur.0.wrapping_sub(shift) as u64;
+                    let key = cur.0 as u64;
                     if !multi || first(i, key) {
                         hit(i, key);
                     }
@@ -1180,8 +1198,7 @@ fn render(a: &Agg, p: Partial, is_date: IsDate<'_>, now: i64, budget: &mut usize
             }
             json!({"doc_count_error_upper_bound": error, "sum_other_doc_count": other, "buckets": buckets})
         }
-        Kind::DateHistogram { step, offset, tz, min_doc_count, bounds, format, .. } => {
-            let shift = tz - offset;
+        Kind::DateHistogram { rounding, min_doc_count, bounds, format, .. } => {
             let mut keys: Vec<i64> =
                 map.iter().filter(|(_, b)| b.count >= *min_doc_count).map(|(k, _)| int(k)).collect();
             if *min_doc_count == 0 {
@@ -1189,7 +1206,8 @@ fn render(a: &Agg, p: Partial, is_date: IsDate<'_>, now: i64, budget: &mut usize
                 let mut hi = keys.iter().max().copied();
                 if let Some((a, b)) = bounds {
                     let start = |v: &Value| {
-                        dates::parse_math(&plain(v), now, false).map(|v| step.bucket(v + shift).0 - shift)
+                        dates::parse_math_in(&plain(v), now, false, rounding.zone)
+                            .map(|v| rounding.bucket(v).0)
                     };
                     lo = [lo, start(a)].into_iter().flatten().min();
                     hi = [hi, start(b)].into_iter().flatten().max();
@@ -1198,7 +1216,7 @@ fn render(a: &Agg, p: Partial, is_date: IsDate<'_>, now: i64, budget: &mut usize
                 if let (Some(mut t), Some(hi)) = (lo, hi) {
                     while t <= hi && keys.len() <= MAX_BUCKETS {
                         keys.push(t);
-                        t = step.bucket(t + shift).1 - shift;
+                        t = rounding.bucket(t).1;
                     }
                 }
             }
@@ -1207,14 +1225,8 @@ fn render(a: &Agg, p: Partial, is_date: IsDate<'_>, now: i64, budget: &mut usize
             for k in keys {
                 let s = match format.as_deref() {
                     Some("epoch_millis") => k.to_string(),
-                    Some(f) => dates::to_utc(k + tz).format(f).to_string(),
-                    None if *tz != 0 => {
-                        let m = tz.abs() / 60_000;
-                        let sign = if *tz < 0 { '-' } else { '+' };
-                        let local = dates::format_ms(k + tz);
-                        format!("{}{sign}{:02}:{:02}", local.trim_end_matches('Z'), m / 60, m % 60)
-                    }
-                    None => dates::format_ms(k),
+                    Some(f) => dates::to_utc(rounding.zone.to_local(k)).format(f).to_string(),
+                    None => rounding.zone.format_ms(k),
                 };
                 let b = map.remove(&Key::I(k)).unwrap_or_default();
                 buckets.push(bucket(json!({"key_as_string": s, "key": k}), b)?);

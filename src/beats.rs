@@ -1,7 +1,6 @@
 //! The Lumberjack v2 protocol spoken by Filebeat, Metricbeat and friends (`output.logstash`).
 
 use std::io::{BufReader, Read, Write};
-use std::net::TcpStream;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
@@ -10,6 +9,7 @@ use flate2::read::ZlibDecoder;
 use serde_json::{Map, Value};
 
 use crate::event::Event;
+use crate::net::Conn;
 use crate::pipeline::Sink;
 
 const MAX_FRAME: u32 = 64 << 20;
@@ -70,8 +70,7 @@ fn frames(r: &mut dyn Read, want: usize, out: &mut Vec<Event>, seq: &mut u32, de
     Ok(())
 }
 
-pub fn serve(s: TcpStream, sink: &Sink, prepare: impl Fn(Vec<Event>) -> Vec<Event>) -> Result<()> {
-    let mut w = s.try_clone()?;
+pub fn serve(s: Conn, sink: &Sink, prepare: impl Fn(Vec<Event>) -> Vec<Event>) -> Result<()> {
     let mut r = BufReader::new(s);
     loop {
         let mut head = [0u8; 2];
@@ -92,9 +91,12 @@ pub fn serve(s: TcpStream, sink: &Sink, prepare: impl Fn(Vec<Event>) -> Vec<Even
         if events.len() < want as usize {
             return Ok(());
         }
-        let ack = |w: &mut TcpStream, n: u32| w.write_all(&[&[v, b'A'], &n.to_be_bytes()[..]].concat());
+        let w = r.get_mut();
+        let ack = |w: &mut Conn, n: u32| {
+            w.write_all(&[&[v, b'A'], &n.to_be_bytes()[..]].concat()).and_then(|()| w.flush())
+        };
         if want == 0 {
-            ack(&mut w, 0)?;
+            ack(w, 0)?;
             continue;
         }
         let (tx, rx) = channel();
@@ -106,9 +108,9 @@ pub fn serve(s: TcpStream, sink: &Sink, prepare: impl Fn(Vec<Event>) -> Vec<Even
         }
         loop {
             match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(()) => break ack(&mut w, seq)?,
+                Ok(()) => break ack(w, seq)?,
                 // Tells the client that we are alive but slow.
-                Err(RecvTimeoutError::Timeout) => ack(&mut w, 0)?,
+                Err(RecvTimeoutError::Timeout) => ack(w, 0)?,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }
