@@ -7,7 +7,7 @@ Speaks the Elasticsearch API and the Logstash configuration language. No JVM.</p
 
 Elasticsearch, Logstash and Kibana are three servers that together want several gigabytes of
 memory before the first log line arrives. Pudu does the everyday part of their work in a single
-19 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
+21 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
 the application it watches. A pudu is the smallest deer in the world.
 
 - **Store and search**: the Elasticsearch REST API for indexing, search and aggregations, on top of
@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.1). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.2). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -72,6 +72,9 @@ containers limited to 4 CPUs and 4 GB, second run after a warm-up:
 | Searches per second, 8 clients     |                  91 |      398 |
 
 On 1 CPU, Pudu loads 27,000 documents per second in a container of 128 MB, using 63 MB.
+
+These numbers are from version 0.1. Side by side on the same data, 0.2 is about as fast and needs
+as much memory. In a [cluster](docs/CLUSTER.md), every node does all of the work.
 
 Single searches took between the same time (phrases) and a tenth (rare words) of what
 Elasticsearch needed. The numbers for each query, the method and its limits are in
@@ -209,6 +212,7 @@ bench/gen.py bulk 20000 > /tmp/docs.ndjson
 bench/diff.py http://127.0.0.1:9201 http://127.0.0.1:9202 /tmp/docs.ndjson
 bench/diff_types.py http://127.0.0.1:9201 http://127.0.0.1:9202
 bench/crash.py target/release/pudu   # kill -9 while writing: is anything lost?
+bench/cluster_crash.py target/release/pudu   # the same with a cluster: are all nodes equal?
 ```
 
 The UI in [ui/](ui) is plain JavaScript without a build step and is compiled into the binary.
@@ -221,8 +225,8 @@ Bug reports are most useful with the request, what Elasticsearch answers and wha
 [OpenObserve](https://github.com/openobserve/openobserve) are for much larger volumes on object
 storage, and [Vector](https://github.com/vectordotdev/vector) is a mature pipeline with its own
 language. [ZincSearch](https://github.com/zincsearch/zincsearch), a light search server with part of
-the Elasticsearch API, is no longer maintained. Pudu is for running existing Elasticsearch clients and Logstash files on one small
-machine.
+the Elasticsearch API, is no longer maintained. Pudu is for running existing Elasticsearch clients and Logstash files on small
+machines.
 
 ## License
 

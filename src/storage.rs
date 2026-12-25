@@ -230,6 +230,11 @@ pub struct Idx {
     cfg: Arc<Config>,
 }
 
+/// Two merges wanted the same segments, and the other one was faster. Nothing is lost.
+fn merged_already(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(tantivy::TantivyError::InvalidArgument(_)))
+}
+
 /// Same default as `index.mapping.nested_objects.limit`.
 const MAX_NESTED: usize = 10_000;
 
@@ -862,6 +867,18 @@ impl Idx {
 
     /// Merges into as few segments as memory allows, usually one. Writes go on meanwhile.
     pub fn force_merge(&self) -> Result<()> {
+        for left in (0..100).rev() {
+            match self.merge_all() {
+                // One that the server had begun by itself took some of the segments. It is done now,
+                // or about to write down which ones there are.
+                Err(e) if left > 0 && merged_already(&e) => std::thread::sleep(Duration::from_millis(50)),
+                r => return r,
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_all(&self) -> Result<()> {
         let mut segments = {
             let mut w = self.write.lock();
             self.ensure_writer(&mut w)?;
@@ -1026,8 +1043,9 @@ impl Idx {
             eprintln!("error: index {}: {e:#}", self.name);
         }
         if let Some(writer) = w.writer.take() {
-            if let Err(e) = writer.wait_merging_threads() {
-                eprintln!("error: index {}: merge: {e}", self.name);
+            match writer.wait_merging_threads().map_err(Into::into) {
+                Err(e) if !merged_already(&e) => eprintln!("error: index {}: merge: {e}", self.name),
+                _ => {}
             }
             let _ = self.reader.reload();
         }

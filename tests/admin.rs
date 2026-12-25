@@ -174,3 +174,20 @@ fn many_begin_a_data_stream_at_once() {
         );
     }
 }
+
+#[test]
+fn merging_while_merges_are_running() {
+    let t = T::new();
+    let mut n = 0;
+    for _ in 0..4 {
+        // Eight segments make the server merge by itself.
+        for _ in 0..8 {
+            let line = |i| format!("{{\"index\":{{}}}}\n{{\"n\":{i},\"text\":\"some words {i}\"}}\n");
+            t.ok("POST", "/m/_bulk?refresh=true", json!((n..n + 300).map(line).collect::<String>()));
+            n += 300;
+        }
+        t.ok("POST", "/m/_forcemerge?max_num_segments=1", Value::Null);
+        assert_eq!(t.ok("GET", "/m/_count", Value::Null)["count"], n);
+    }
+    assert_eq!(t.ok("GET", "/m/_stats", Value::Null)["indices"]["m"]["primaries"]["segments"]["count"], 1);
+}

@@ -60,6 +60,35 @@ and an NVMe disk.
 
 Loading three million documents into the 128 MB container (with 4 CPUs) stayed below 80 MB.
 
+## Version 0.2
+
+Version 0.2 adds clusters, alerts, scripts, nested and geo fields, vectors and what Kibana needs. To
+see what that costs those who do not use it, both versions ran at the same time on the same machine,
+bound to the same 4 CPUs. Each got the million documents, merged them into one segment, and then
+answered the same searches in turn: median of 50. The laptop was on battery, so only compare the
+columns with each other, not with the tables above.
+
+|                                    |    0.1 |    0.2 |
+| ---------------------------------- | -----: | -----: |
+| Documents per second               | 74,864 | 71,291 |
+| CPU time for loading               | 27.2 s | 27.8 s |
+| Newest 50, ms                      |    7.0 |    7.2 |
+| Newest 50 with a term, ms          |    1.5 |    1.6 |
+| Two words, best 10, ms             |    4.7 |    4.9 |
+| Phrase, ms                         |    9.6 |    9.6 |
+| One rare word, ms                  |    0.4 |    0.4 |
+| Wildcard, ms                       |    1.2 |    1.3 |
+| Histogram over time, ms            |    7.1 |    6.7 |
+| Histogram split by level, ms       |   15.6 |   13.0 |
+| Top 10 of 3,000 paths, ms          |    5.8 |    5.9 |
+| Average and 95th percentile by host, ms | 9.9 | 10.3 |
+| Unique visitors, ms                |    5.7 |    6.1 |
+| Searches per second, 8 clients     |    417 |    424 |
+| Memory 12 s after the searches     |  34 MB |  33 MB |
+| Size of the program                |  11 MB |  21 MB |
+
+The program itself has doubled in size.
+
 ## What this does not show
 
 - The data is synthetic, fits into memory, and one laptop is one sample. Differences of a few

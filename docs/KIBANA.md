@@ -55,6 +55,13 @@ elasticsearch.customHeaders:
   Authorization: "Basic a2liYW5hOnNlY3JldA=="   # printf 'kibana:secret' | base64
 ```
 
+With a [cluster](CLUSTER.md), give Kibana the addresses of all nodes, and it goes on when one of them
+fails:
+
+```yaml
+elasticsearch.hosts: ["http://10.0.0.1:9200", "http://10.0.0.2:9200", "http://10.0.0.3:9200"]
+```
+
 > [!WARNING]
 > Kibana sees a cluster without security, so it has **no login**. Everybody who can open Kibana can
 > do what that user can do: read, change and delete all data. Keep Kibana on localhost, or put a
