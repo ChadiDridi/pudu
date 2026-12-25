@@ -137,6 +137,55 @@ impl Quantiles {
         self.max = self.max.max(o.max);
     }
 
+    /// Every value seen with how often, in order.
+    fn list(&self) -> Vec<(f64, u64)> {
+        let value = |bin: i32| {
+            (2.0 * GAMMA.powi(bin) / (GAMMA + 1.0))
+                .clamp(-self.min.abs().max(self.max.abs()), self.min.abs().max(self.max.abs()))
+        };
+        let mut all: Vec<(f64, u64)> = self.bins[0].iter().map(|(&b, &n)| (value(b), n)).collect();
+        all.extend(self.bins[1].iter().map(|(&b, &n)| (-value(b), n)));
+        all.push((0.0, self.zero));
+        all.retain(|x| x.1 > 0);
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all
+    }
+
+    /// How many percent of the values are not larger.
+    pub fn rank(&self, v: f64) -> Option<f64> {
+        if self.count == 0 {
+            return None;
+        }
+        if v >= self.max {
+            return Some(100.0);
+        }
+        if v < self.min {
+            return Some(0.0);
+        }
+        // Values in the bin of `v` cannot be told apart from it.
+        let below: u64 =
+            self.list().iter().filter(|x| x.0 <= v + v.abs() * (GAMMA - 1.0) / 2.0).map(|x| x.1).sum();
+        Some(100.0 * below as f64 / self.count as f64)
+    }
+
+    /// The median of the distances from the median.
+    pub fn deviation(&self) -> Option<f64> {
+        let m = self.at(&[50.0])[0]?;
+        let mut d = Quantiles::default();
+        for (v, n) in self.list() {
+            let one = (v - m).abs();
+            d.add(one);
+            // The rest of the values in the same bin.
+            let more = n - 1;
+            d.count += more;
+            match one {
+                x if x < 1e-9 => d.zero += more,
+                x => *d.bins[0].entry((x.ln() / GAMMA.ln()).ceil() as i32).or_default() += more,
+            }
+        }
+        d.at(&[50.0])[0]
+    }
+
     /// Values at the given percents, `None` without data.
     pub fn at(&self, percents: &[f64]) -> Vec<Option<f64>> {
         if self.count == 0 {

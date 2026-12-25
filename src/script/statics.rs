@@ -20,6 +20,7 @@ const CLASSES: &[&str] = &[
     "Character",
     "Objects",
     "Collections",
+    "MovingFunctions",
     "Arrays",
     "List",
     "Map",
@@ -519,6 +520,12 @@ impl Run<'_> {
                 "max" | "min" | "abs" => return self.class_method("Math", name, args, None),
                 _ => return Err(unknown()),
             },
+            ("MovingFunctions", _) => {
+                let l = args.first().map(|l| self.items(l)).transpose()?.unwrap_or_default();
+                let l: Vec<f64> = l.iter().filter_map(V::num).collect();
+                let more: Vec<f64> = args.iter().skip(1).filter_map(V::num).collect();
+                V::Float(moving(name, &l, &more, matches!(args.last(), Some(V::Bool(true))))?)
+            }
             ("Boolean", "parseBoolean" | "valueOf") => V::Bool(text(0)?.eq_ignore_ascii_case("true")),
             ("Boolean", "TRUE" | "FALSE") => V::Bool(name == "TRUE"),
             ("String" | "Kernel", "valueOf" | "copyValueOf" | "()") => match args.first() {
@@ -800,4 +807,66 @@ impl Run<'_> {
 
 fn random() -> u64 {
     crate::entry::random()
+}
+
+/// What `moving_fn` can do with a window of numbers.
+fn moving(name: &str, l: &[f64], args: &[f64], multiply: bool) -> Res<f64> {
+    let arg = |i: usize| args.get(i).copied().ok_or_else(|| format!("{name} needs more arguments"));
+    let (n, sum) = (l.len() as f64, l.iter().sum::<f64>());
+    Ok(match name {
+        _ if l.is_empty() && name != "sum" => f64::NAN,
+        "max" => l.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        "min" => l.iter().copied().fold(f64::INFINITY, f64::min),
+        "sum" => sum,
+        "unweightedAvg" => sum / n,
+        "stdDev" => {
+            let avg = arg(0)?;
+            (l.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / n).sqrt()
+        }
+        "linearWeightedAvg" => {
+            let all: f64 = l.iter().zip(1..).map(|(v, i)| v * f64::from(i)).sum();
+            all / (1.0 + n * (n + 1.0) / 2.0)
+        }
+        "ewma" => {
+            let a = arg(0)?;
+            l[1..].iter().fold(l[0], |s, v| v * a + s * (1.0 - a))
+        }
+        "holt" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            let step = |(s, t): (f64, f64), v: &f64| {
+                let new = a * v + (1.0 - a) * (s + t);
+                (new, b * (new - s) + (1.0 - b) * t)
+            };
+            l[1..].iter().fold((l[0], 0.0), step).0
+        }
+        "holtWinters" => {
+            let (a, b, g, p) = (arg(0)?, arg(1)?, arg(2)?, arg(3)? as usize);
+            if p == 0 || l.len() < p * 2 {
+                return Err(format!("Holt-Winters aggregation requires at least (2 * period == 2 * {p} == {}) data-points to function.  Only [{}] were provided.", 2 * p, l.len()).into());
+            }
+            // Dividing by a season must not be dividing by zero.
+            let l: Vec<f64> = l.iter().map(|v| if multiply { v + 1e-10 } else { *v }).collect();
+            let period = p as f64;
+            let mut s = l[..p].iter().sum::<f64>() / period;
+            // The trend from season to season, which Elasticsearch works out and then leaves out.
+            let mut t = 0.0;
+            let mut season: Vec<f64> = l[..p].iter().map(|v| if s == 0.0 { 0.0 } else { v / s }).collect();
+            for i in p..l.len() {
+                let old = season[i - p];
+                let v = if multiply { l[i] / old } else { l[i] - old };
+                let new = a * v + (1.0 - a) * (s + t);
+                let trend = b * (new - s) + (1.0 - b) * t;
+                let own = if multiply { l[i] / (s + t) } else { l[i] - (s - t) };
+                season.push(g * own + (1.0 - g) * old);
+                (s, t) = (new, trend);
+            }
+            let next = season[l.len() - p];
+            if multiply {
+                (s + t) * next
+            } else {
+                s + t + next
+            }
+        }
+        _ => return Err(format!("MovingFunctions.{name} is not supported").into()),
+    })
 }

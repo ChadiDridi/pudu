@@ -8,21 +8,11 @@ Scores are not compared: both use BM25, but split the text into words differentl
 """
 import json
 import sys
-import urllib.error
-import urllib.request
+
+from compare import Compare, call, sort_key
 
 es, pudu, docs = sys.argv[1:4]
-
-
-def call(base, method, path, body=None):
-    data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
-    r = urllib.request.Request(base + path, data, {"Content-Type": "application/json"}, method=method)
-    try:
-        with urllib.request.urlopen(r, timeout=60) as f:
-            t = f.read()
-            return f.status, json.loads(t) if t else None
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"null")
+compare = Compare(es, pudu)
 
 
 def vary(n, d):
@@ -151,54 +141,15 @@ aggs = {
 }
 
 
-def close(a, b, tol, path=""):
-    """The first difference, or None."""
-    if isinstance(a, dict) and isinstance(b, dict):
-        for k in sorted(a.keys() | b.keys()):
-            if k not in a or k not in b:
-                return f"{path}.{k}: only in {'Pudu' if k in b else 'Elasticsearch'}"
-            if d := close(a[k], b[k], tol, f"{path}.{k}"):
-                return d
-        return None
-    if isinstance(a, list) and isinstance(b, list):
-        if len(a) != len(b):
-            return f"{path}: {len(a)} and {len(b)} entries"
-        return next((d for i, (x, y) in enumerate(zip(a, b)) if (d := close(x, y, tol, f"{path}[{i}]"))), None)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
-        return None if abs(a - b) <= tol * max(abs(a), abs(b), 1e-9) else f"{path}: {a} and {b}"
-    return None if a == b else f"{path}: {a!r} and {b!r}"
-
-
-def sort_key(v):
-    """Elasticsearch shows a missing number as the smallest or largest one, Pudu as null."""
-    return [None if x in ("Infinity", "-Infinity") or isinstance(x, int) and abs(x) > 1 << 62 else x for x in v]
-
-
-def compare(name, path, body, pick, tol=1e-9):
-    global bad
-    (sa, a), (sb, b) = call(es, "POST", path, body), call(pudu, "POST", path, body)
-    d = f"status {sa} and {sb}: {json.dumps(b if sb != 200 else a)[:300]}" if sa != sb else None
-    if not d and sa == 200:
-        d = close(pick(a), pick(b), tol)
-    if d:
-        bad += 1
-        print(f"DIFFERENT {name}: {d[:260]}")
-
-
-bad = n = 0
 for i, q in enumerate(queries):
     body = {"query": q, "sort": SORTS[i % len(SORTS)], "size": 25, "track_total_hits": True}
     compare(json.dumps(q), "/diff/_search", body, lambda r: [r["hits"]["total"], [[h["_id"], sort_key(h["sort"]), h["_source"]] for h in r["hits"]["hits"]]])
-    n += 1
 for name, a in aggs.items():
     for q in ({"match_all": {}}, {"match": {"message": "timeout"}}, {"match_none": {}}):
         body = {"size": 0, "query": q, "aggs": {"r": a}}
         compare(f"agg {name} on {json.dumps(q)}", "/diff/_search", body, lambda r: r["aggregations"], 0.05 if name[0] == "~" else 1e-9)
-        n += 1
 bad_requests = [{"query": {"nope": {}}}, {"query": {"range": {TS: {"gte": "yesterday"}}}}, {"aggs": {"r": {"nope": {}}}},
                 {"query": {"query_string": {"query": "a AND ("}}}, {"size": 20000}, {"nope": 1}, {"aggs": {"r": {"terms": {"field": "message"}}}}]
 for b in bad_requests:
     compare(f"bad request {json.dumps(b)}", "/diff/_search", b, lambda r: None)
-    n += 1
-print(f"{n} requests compared, {bad} different")
-sys.exit(bad > 0)
+sys.exit(compare.done())

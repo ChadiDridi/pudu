@@ -143,7 +143,50 @@ pub fn parse_date_in(s: &str, zone: Zone) -> Option<i64> {
 
 /// A date value as it appears in a document or query: ISO-8601 or epoch milliseconds.
 pub fn parse_date(s: &str) -> Option<i64> {
-    parse_iso(s).or_else(|| s.parse::<i64>().ok())
+    parse_iso(s).or_else(|| short(s)).or_else(|| s.parse::<i64>().ok())
+}
+
+/// `2024`, `2024-01` and `2024-01-02T10`.
+fn short(s: &str) -> Option<i64> {
+    let full = match s.len() {
+        4 => format!("{s}-01-01"),
+        7 => format!("{s}-01"),
+        13 => format!("{s}:00"),
+        _ => return None,
+    };
+    parse_iso(&full)
+}
+
+/// The unit that the text of a date ends with, if it could have said more.
+fn precision(s: &str) -> Option<char> {
+    let end = s.get(11..).and_then(|t| t.find(['Z', '+', '-'])).map_or(s.len(), |i| i + 11);
+    match end {
+        // Of a year or a month it is the first day, in Elasticsearch.
+        4 | 7 | 10 => Some('d'),
+        13 => Some('h'),
+        16 => Some('m'),
+        19 => Some('s'),
+        _ => None,
+    }
+}
+
+/// A date in one of the named formats, or a pattern of Java's.
+pub fn format_as(ms: i64, format: &str) -> serde_json::Value {
+    match format.split("||").next().unwrap_or(format) {
+        "epoch_millis" => ms.to_string().into(),
+        "epoch_second" => (ms / 1000).to_string().into(),
+        "strict_date_time"
+        | "date_time"
+        | "date_optional_time"
+        | "strict_date_optional_time"
+        | "strict_date_optional_time_nanos"
+        | "iso8601" => format_ms(ms).into(),
+        "date" | "strict_date" | "basic_date" | "year_month_day" => to_utc(ms)
+            .format(if format.starts_with("basic") { "%Y%m%d" } else { "%Y-%m-%d" })
+            .to_string()
+            .into(),
+        f => to_utc(ms).format(&joda_to_chrono(f)).to_string().into(),
+    }
 }
 
 /// Date math: `now-15m`, `now/d`, `2024-01-01||+1M/d`. With `round_up`, a rounding step
@@ -158,7 +201,8 @@ pub fn parse_math_in(s: &str, now: i64, round_up: bool, zone: Zone) -> Option<i6
     let base = |d: &str| {
         let ms = parse_date(d)?;
         let own = d.ends_with('Z') || d.get(10..).is_some_and(|t| t.contains(['+', '-']));
-        Some(if own || parse_iso(d).is_none() { ms } else { zone.from_local(ms) })
+        let iso = parse_iso(d).is_some() || short(d).is_some();
+        Some(if own || !iso { ms } else { zone.from_local(ms) })
     };
     let s = s.trim();
     let (mut t, ops) = if let Some(rest) = s.strip_prefix("now") {
@@ -168,10 +212,10 @@ pub fn parse_math_in(s: &str, now: i64, round_up: bool, zone: Zone) -> Option<i6
     } else {
         let ms = base(s)?;
         // A bare day used as an inclusive upper bound covers the whole day.
-        return Some(if round_up && s.len() == 10 && parse_iso(s).is_some() {
-            ms + 86_400_000 - 1
-        } else {
-            ms
+        let unit = precision(s).filter(|_| round_up && (parse_iso(s).is_some() || short(s).is_some()));
+        return Some(match unit {
+            Some(u) => add(to_utc(ms), 1, u)?.timestamp_millis() - 1,
+            None => ms,
         });
     };
     let b = ops.as_bytes();

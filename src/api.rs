@@ -17,6 +17,7 @@ use tantivy::{DocAddress, Searcher};
 
 use crate::auth::Users;
 use crate::config::Role;
+use crate::docs::Runtime;
 use crate::error::EsError;
 use crate::event::Event;
 use crate::filters::url_decode;
@@ -73,7 +74,19 @@ impl App {
         }
     }
 
-    /// Puts the text of a stored script where a request only has its id.
+    /// Puts the text of a stored script where a search only has its id.
+    fn inline_all(&self, v: &mut Value) -> Result<()> {
+        match v {
+            Value::Object(_) => {
+                self.inline(v)?;
+                v.as_object_mut().unwrap().values_mut().try_for_each(|v| self.inline_all(v))
+            }
+            Value::Array(a) => a.iter_mut().try_for_each(|v| self.inline_all(v)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The same for the script of a request.
     fn inline(&self, body: &mut Value) -> Result<()> {
         if let Some(s) = body.get_mut("script") {
             crate::script::event::inline(s, |id| self.engine.state_get("script", id))
@@ -335,8 +348,9 @@ impl<'a> Call<'a> {
     }
 
     /// The search body, with the URL parameters that can replace parts of it.
-    fn search_body(&self) -> Result<Value> {
+    fn search_body(&self, app: &App) -> Result<Value> {
         let mut b = self.json()?;
+        app.inline_all(&mut b)?;
         if b.is_null() {
             b = json!({});
         }
@@ -437,7 +451,7 @@ impl<'a> Call<'a> {
             ("GET" | "POST", ["_count"]) => self.count(app, "*"),
             ("GET" | "POST", [i, "_count"]) => self.count(app, i),
             ("POST", [i, "_delete_by_query"]) => {
-                let q = self.search_body()?;
+                let q = self.search_body(app)?;
                 let Some(q) = q.get("query") else {
                     return Err(
                         EsError::bad("action_request_validation_exception", "query is missing").into()
@@ -446,7 +460,7 @@ impl<'a> Call<'a> {
                 let t = Instant::now();
                 let mut n = 0;
                 for idx in self.indices(app, i)? {
-                    n += idx.delete_by_query(|i| search::query_for(i, q))?;
+                    n += idx.delete_by_query(q)?;
                 }
                 let r = json!({"took": t.elapsed().as_millis() as u64, "timed_out": false, "total": n, "deleted": n, "version_conflicts": 0, "noops": 0, "failures": []});
                 self.finish(app, "indices:data/write/delete/byquery", r)
@@ -759,7 +773,7 @@ impl<'a> Call<'a> {
     /// The documents of a query in the order they were written, which is the same on every
     /// node of a cluster.
     fn documents(idx: &Idx, s: &Searcher, query: &Value, max: usize) -> Result<Vec<DocAddress>> {
-        let found = s.search(&search::query_for(idx, query)?, &tantivy::collector::DocSetCollector)?;
+        let found = search::matches(idx, s, query)?;
         let mut l = found.into_iter().map(|a| Ok((idx.stamp(s, a)?.seq, a))).collect::<Result<Vec<_>>>()?;
         l.sort_unstable();
         l.truncate(max);
@@ -804,7 +818,7 @@ impl<'a> Call<'a> {
 
     /// Changes documents with a script, or writes them again as they are: for a new mapping.
     fn update_by_query(&self, app: &App, index: &str) -> Result<Reply> {
-        let mut b = self.search_body()?;
+        let mut b = self.search_body(app)?;
         let known = ["query", "script", "max_docs", "conflicts"];
         if let Some(k) = b.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
             return Err(EsError::parsing(format!("[_update_by_query] does not support [{k}]")).into());
@@ -1115,7 +1129,7 @@ impl<'a> Call<'a> {
     }
 
     fn search(&self, app: &App, index: &str) -> Result<Reply> {
-        let b = self.search_body()?;
+        let b = self.search_body(app)?;
         if self.param("scroll").is_some() {
             return self.scroll_start(app, index, b);
         }
@@ -1169,8 +1183,9 @@ impl<'a> Call<'a> {
                     }
                     _ => default.to_string(),
                 };
-                let body: Value = serde_json::from_str(c.get(1).unwrap_or(&"{}"))
+                let mut body: Value = serde_json::from_str(c.get(1).unwrap_or(&"{}"))
                     .map_err(|e| EsError::parsing(format!("bad search body: {e}")))?;
+                app.inline_all(&mut body)?;
                 self.run_search(app, &index, &body)
             };
             out.push(match run() {
@@ -1239,10 +1254,10 @@ impl<'a> Call<'a> {
     }
 
     fn count(&self, app: &App, index: &str) -> Result<Reply> {
-        let b = self.search_body()?;
+        let b = self.search_body(app)?;
         let q = b.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}));
         let snap = search::snapshot(self.indices(app, index)?)?;
-        let n = search::count(&snap, &q)?;
+        let n = search::count(&snap, &q, b.get("runtime_mappings"))?;
         ok(
             json!({"count": n, "_shards": {"total": snap.len(), "successful": snap.len(), "skipped": 0, "failed": 0}}),
         )
@@ -1457,22 +1472,83 @@ impl<'a> Call<'a> {
             (_, Value::String(s)) => vec![s.clone()],
             _ => vec!["*".into()],
         };
-        let l = self.indices(app, expr)?;
-        let mut out: BTreeMap<String, Value> = BTreeMap::new();
-        let mut add = |f: &str, t: &str| {
-            if pats.iter().any(|p| glob(p, f)) {
-                out.entry(f.to_string()).or_insert_with(|| json!({}))[t] = json!({"type": t, "metadata_field": false, "searchable": true, "aggregatable": t != "text"});
-            }
-        };
-        for i in &l {
-            for (f, t) in &i.mapping.read().fields {
-                add(f, t.es_name());
-                if let crate::mapping::FieldType::Text { keyword: Some(_) } = t {
-                    add(&format!("{f}.keyword"), "keyword");
+        let mut l = self.indices(app, expr)?;
+        if let Some(q) = b.get("index_filter") {
+            // Only what may have something to show.
+            let mut kept = Vec::new();
+            for i in l {
+                if search::count(&search::snapshot(vec![i.clone()])?, q, b.get("runtime_mappings"))? > 0 {
+                    kept.push(i);
                 }
             }
+            l = kept;
         }
-        ok(json!({"indices": l.iter().map(|i| &i.name).collect::<Vec<_>>(), "fields": out}))
+        let types: Vec<&str> = self.param("types").into_iter().flat_map(|t| t.split(',')).collect();
+        let filters: Vec<&str> = self.param("filters").into_iter().flat_map(|t| t.split(',')).collect();
+        let extra = Runtime::parse_all(b.get("runtime_mappings"))?;
+        // Whether it is a field of all documents, can be searched and sorted on, and the indexes that
+        // have it.
+        type Able<'a> = (bool, bool, bool, Vec<&'a str>);
+        // By name and type.
+        let mut out: BTreeMap<String, BTreeMap<String, Able>> = BTreeMap::new();
+        for i in &l {
+            let m = i.mapping.read();
+            let mut all: Vec<(String, String, bool, bool, bool)> = Vec::new();
+            for (f, ty, search, sort) in [
+                ("_id", "_id", true, false),
+                ("_index", "_index", true, true),
+                ("_seq_no", "_seq_no", true, true),
+                ("_source", "_source", false, false),
+                ("_version", "_version", false, true),
+            ] {
+                all.push((f.into(), ty.into(), true, search, sort));
+            }
+            all.extend(m.list().into_iter().map(|(f, t, search, sort)| (f, t, false, search, sort)));
+            for r in m.runtime.values().chain(&extra) {
+                all.retain(|f| f.0 != r.name);
+                all.push((r.name.clone(), r.ty.name().into(), false, true, true));
+            }
+            for (f, t, meta, search, sort) in all {
+                let skip = filters.contains(&"-metadata") && meta
+                    || filters.contains(&"+metadata") && !meta
+                    || filters.contains(&"-parent") && (t == "object" || t == "nested")
+                    || filters.contains(&"-nested")
+                        && m.nested_paths().iter().any(|p| f.starts_with(&format!("{p}.")))
+                    || !types.is_empty() && !types.contains(&t.as_str());
+                if skip || !pats.iter().any(|p| glob(p, &f)) {
+                    continue;
+                }
+                let e = out.entry(f).or_default().entry(t).or_insert((meta, true, true, vec![]));
+                e.1 &= search;
+                e.2 &= sort;
+                e.3.push(&i.name);
+            }
+        }
+        let missing = self.flag("include_unmapped");
+        let mut fields = Map::new();
+        for (f, types) in out {
+            let mut o = Map::new();
+            let mapped: usize = types.values().map(|t| t.3.len()).sum();
+            let several = types.len() > 1 || missing && mapped < l.len();
+            for (t, (meta, search, sort, on)) in &types {
+                let mut c =
+                    json!({"type": t, "metadata_field": meta, "searchable": search, "aggregatable": sort});
+                if several {
+                    c["indices"] = json!(on);
+                }
+                o.insert(t.clone(), c);
+            }
+            if missing && mapped < l.len() {
+                let has = |i: &str| types.values().any(|t| t.3.contains(&i));
+                let on: Vec<&String> = l.iter().map(|i| &i.name).filter(|i| !has(i)).collect();
+                o.insert(
+                    "unmapped".into(),
+                    json!({"type": "unmapped", "metadata_field": false, "searchable": false, "aggregatable": false, "indices": on}),
+                );
+            }
+            fields.insert(f, o.into());
+        }
+        ok(json!({"indices": l.iter().map(|i| &i.name).collect::<Vec<_>>(), "fields": fields}))
     }
 
     fn stats(&self, app: &App, expr: &str) -> Result<Reply> {
@@ -1561,7 +1637,7 @@ impl<'a> Call<'a> {
             ]],
             ["count", x @ ..] => {
                 let s = search::snapshot(self.indices(app, x.first().unwrap_or(&"*"))?)?;
-                vec![vec![("count", search::count(&s, &json!({"match_all": {}}))?.to_string())]]
+                vec![vec![("count", search::count(&s, &json!({"match_all": {}}), None)?.to_string())]]
             }
             ["aliases", ..] => e
                 .aliases()

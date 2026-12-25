@@ -107,6 +107,7 @@ equalsIgnoreCase
 error
 even?
 every
+ewma
 except
 fatal
 fdiv
@@ -176,6 +177,8 @@ has_key?
 has_value?
 hashCode
 hex
+holt
+holtWinters
 hour
 hourOfDay
 include?
@@ -215,6 +218,7 @@ lastIndexOf
 lat
 length
 limit
+linearWeightedAvg
 lines
 ljust
 localtime
@@ -335,6 +339,7 @@ squeeze
 start
 start_with?
 startsWith
+stdDev
 step
 store
 stream
@@ -392,6 +397,7 @@ uncancel
 unicode_normalize
 uniq
 unshift
+unweightedAvg
 upcase
 update
 upto

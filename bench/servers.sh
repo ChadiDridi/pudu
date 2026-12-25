@@ -2,7 +2,7 @@
 # Starts Elasticsearch and Pudu in containers with the same limits, for diff.py and run.py.
 #   bench/servers.sh up|down        needs: docker, a built target/release/pudu (or PUDU=path)
 set -eu
-ES_IMAGE=docker.elastic.co/elasticsearch/elasticsearch:9.2.3
+ES_IMAGE=${ES_IMAGE:-docker.elastic.co/elasticsearch/elasticsearch:9.2.3}
 PUDU=${PUDU:-$(pwd)/target/release/pudu}
 LIMITS="--cpus ${CPUS:-4} --memory ${MEMORY:-4g}"
 case "$1" in

@@ -19,5 +19,25 @@ A script can take 5 million steps and build 64 MB. It sees only what its place h
 | --- | --- |
 | `_update`, `_bulk` updates, `_update_by_query`, `_reindex` | `ctx._source`, `ctx.op`, `ctx._id`, `ctx._index`, `params` |
 | `script` processor, `if` of any processor | `ctx`, `params` |
+| `script` query, `script_fields` | `doc`, `params`, `_source` |
+| `script_score`, `function_score` | `doc`, `params`, `_score`, `saturation`, `sigmoid`, `randomScore`, the decay functions, `cosineSimilarity`, `dotProduct`, `l1norm`, `l2norm` |
+| `_script` sort | `doc`, `params`, `_score` |
+| `runtime_mappings`, `runtime` in a mapping | `doc`, `params`, `emit` |
+| Aggregations, instead of a `field` or for its values | `doc`, `params`, `_score`, `_value` |
+| `scripted_metric` | `state`, `states`, `doc`, `params` |
+| `bucket_script`, `bucket_selector`, `moving_fn` | `params`, `values`, `MovingFunctions` |
 
 Scripts stored with `PUT _scripts/{id}` can be used by their id everywhere.
+
+## In searches
+
+`doc['field'].value` reads columns, which is fast. `params._source` and `_source` fetch and parse
+the document, which is not. `doc['message']` does not work, because full text has no column: use its
+`.keyword` field if it has one.
+
+A runtime field is calculated for every document that is looked at. If it is used often, calculate
+it once instead, with the `script` processor or the `ruby` filter.
+
+When a script fails, the whole search fails with the message and the position in the script. The
+scores of vectors with 384 or more dimensions are approximate in scripts (see the README), because
+they are kept with 8 bits per number. With `"index_options": {"type": "flat"}` they are exact.

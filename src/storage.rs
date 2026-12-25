@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::{json, Map, Value};
+use tantivy::columnar::Column;
 use tantivy::index::SegmentId;
-use tantivy::indexer::{IndexWriterOptions, LogMergePolicy};
+use tantivy::indexer::{IndexWriterOptions, LogMergePolicy, UserOperation};
 use tantivy::schema::{
     Document, Field, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema, TextFieldIndexing, Value as _,
     STORED, STRING,
@@ -185,6 +186,9 @@ impl Document for Queued {
     }
 }
 
+/// The columns with the sequence number and the version.
+type Stamps = (Option<Column<i64>>, Option<Column<i64>>);
+
 struct WriteState {
     writer: Option<IndexWriter<Queued>>,
     queue: Arc<Queue>,
@@ -221,9 +225,12 @@ pub struct Idx {
     /// `index.blocks.write`.
     blocked: AtomicBool,
     /// Sequence numbers and versions, by segment.
-    stamps: Mutex<HashMap<SegmentId, Arc<(Col, Col)>>>,
+    stamps: Mutex<HashMap<SegmentId, Arc<Stamps>>>,
     cfg: Arc<Config>,
 }
+
+/// Same default as `index.mapping.nested_objects.limit`.
+const MAX_NESTED: usize = 10_000;
 
 fn missing(id: &str) -> anyhow::Error {
     EsError::new(404, "document_missing_exception", format!("[{id}]: document missing")).into()
@@ -297,7 +304,7 @@ impl Idx {
             uuid = meta["uuid"].as_str().unwrap_or_default().to_string();
             created = meta["created"].as_i64().unwrap_or(0);
             mapping = {
-                let mut m = mapping_for(&cfg, &settings);
+                let mut m = mapping_for(&cfg, name, &settings);
                 m.merge_json(&meta["mappings"])?;
                 m
             };
@@ -409,7 +416,14 @@ impl Idx {
         Ok(())
     }
 
-    fn build(&self, id: &str, source: &str, stamp: Stamp, w: &mut WriteState) -> Result<TantivyDocument> {
+    /// The document to index, after the objects of its `nested` fields.
+    fn build(
+        &self,
+        id: &str,
+        source: &str,
+        stamp: Stamp,
+        w: &mut WriteState,
+    ) -> Result<Vec<TantivyDocument>> {
         let parsed: Map<String, Value> = serde_json::from_str(source)
             .map_err(|e| EsError::bad("document_parsing_exception", format!("failed to parse: {e}")))?;
         let mut flat = Flat::default();
@@ -425,19 +439,31 @@ impl Idx {
         if stamp.version != 1 {
             flat.number.push((VERSION.into(), OwnedValue::I64(stamp.version as i64)));
         }
+        if flat.children.len() > MAX_NESTED {
+            let m =
+                format!("The number of nested documents has exceeded the allowed limit of [{MAX_NESTED}].");
+            return Err(EsError::bad("document_parsing_exception", m).into());
+        }
         let f = &self.fields;
-        let mut d = TantivyDocument::with_capacity(source.len() * 2);
-        d.add_text(f.id, id);
-        d.add_bytes(f.source, source.as_bytes());
-        for n in flat.names {
-            d.add_text(f.names, n);
-        }
-        for (field, vals) in [(f.text, flat.text), (f.keyword, flat.keyword), (f.number, flat.number)] {
-            if !vals.is_empty() {
-                d.add_field_value(field, &OwnedValue::Object(vals));
+        let make = |flat: Flat, size| {
+            let mut d = TantivyDocument::with_capacity(size);
+            // The objects have the id too, so that they are deleted together.
+            d.add_text(f.id, id);
+            for n in flat.names {
+                d.add_text(f.names, n);
             }
-        }
-        Ok(d)
+            for (field, vals) in [(f.text, flat.text), (f.keyword, flat.keyword), (f.number, flat.number)] {
+                if !vals.is_empty() {
+                    d.add_field_value(field, &OwnedValue::Object(vals));
+                }
+            }
+            d
+        };
+        let mut out: Vec<_> = std::mem::take(&mut flat.children).into_iter().map(|c| make(c, 256)).collect();
+        let mut d = make(flat, source.len() * 2);
+        d.add_bytes(f.source, source.as_bytes());
+        out.push(d);
+        Ok(out)
     }
 
     fn put(
@@ -447,7 +473,7 @@ impl Idx {
         fresh: bool,
         source: &str,
         stamp: Stamp,
-        doc: TantivyDocument,
+        mut docs: Vec<TantivyDocument>,
     ) -> Result<()> {
         let writer = w.writer.as_ref().unwrap();
         if !fresh {
@@ -456,7 +482,14 @@ impl Idx {
             w.pending.insert(id.to_string(), (Some(source.into()), stamp));
         }
         w.queue.wait();
-        writer.add_document(Queued::new(doc, source.len(), &w.queue))?;
+        let last = docs.pop().map(|d| Queued::new(d, source.len(), &w.queue));
+        if docs.is_empty() {
+            last.map(|d| writer.add_document(d)).transpose()?;
+        } else {
+            // One batch, so that they end up next to each other.
+            let parts = docs.into_iter().map(|d| Queued::new(d, 0, &w.queue)).chain(last);
+            writer.run(parts.map(UserOperation::Add).collect::<Vec<_>>())?;
+        }
         Ok(())
     }
 
@@ -606,7 +639,12 @@ impl Idx {
     /// The sequence number and version of a stored document.
     pub fn stamp(&self, s: &Searcher, a: DocAddress) -> Result<Stamp> {
         let r = s.segment_reader(a.segment_ord);
-        let open = |f: &str| Col::open(r, &Target::Long(f.into()));
+        let open = |f: &str| {
+            Ok::<_, tantivy::TantivyError>(match Col::open(r, &Target::Long(f.into()))? {
+                Col::I(c) => Some(c),
+                _ => None,
+            })
+        };
         let cols = {
             let mut m = self.stamps.lock();
             match m.get(&r.segment_id()) {
@@ -618,11 +656,8 @@ impl Idx {
                 }
             }
         };
-        let get = |c: &Col, or| {
-            let mut v = or;
-            c.each(&[a.doc_id], |_, raw| v = c.as_i64(raw) as u64);
-            v
-        };
+        let get =
+            |c: &Option<Column<i64>>, or| c.as_ref().and_then(|c| c.first(a.doc_id)).map_or(or, |v| v as u64);
         Ok(Stamp { seq: get(&cols.0, 0), version: get(&cols.1, 1) })
     }
 
@@ -765,17 +800,27 @@ impl Idx {
         find_id(&s, self.fields.id, id)?.map(|a| read(&s, a)).transpose()
     }
 
-    pub fn delete_by_query(
-        &self,
-        q: impl FnOnce(&Idx) -> Result<Box<dyn tantivy::query::Query>>,
-    ) -> Result<usize> {
+    pub fn delete_by_query(&self, q: &Value) -> Result<usize> {
         let mut w = self.write.lock();
         self.ensure_writer(&mut w)?;
         self.commit_locked(&mut w, false)?;
-        let q = q(self)?;
-        let n = self.reader.searcher().search(&q, &tantivy::collector::Count)?;
+        let s = self.reader.searcher();
+        let (q, failure) = crate::search::query_for(self, &s, q)?;
+        // Scripts and the objects of nested fields need more than what a deletion can do.
+        let by_id = self.mapping.read().has_nested() || !simple(&*q);
+        let found =
+            if by_id { s.search(&q, &tantivy::collector::DocSetCollector)? } else { Default::default() };
+        let n = if by_id { found.len() } else { s.search(&q, &tantivy::collector::Count)? };
+        failure.check()?;
         if n > 0 {
-            w.writer.as_ref().unwrap().delete_query(q)?;
+            let writer = w.writer.as_ref().unwrap();
+            for a in found {
+                let id = stored_id(&s, &self.fields, a)?;
+                writer.delete_term(Term::from_field_text(self.fields.id, &id));
+            }
+            if !by_id {
+                writer.delete_query(q)?;
+            }
             w.next_seq += n as u64;
             w.applied = w.applied.max(entry::index());
             // Not in the log, so it has to be committed before it is acknowledged.
@@ -831,7 +876,7 @@ impl Idx {
                 }
             }
             self.blocked.store(is_on(setting(&s, "blocks.write")), Ordering::Relaxed);
-            let m = mapping_for(&self.cfg, &s);
+            let m = mapping_for(&self.cfg, &self.name, &s);
             let mut cur = self.mapping.write();
             cur.max_fields = m.max_fields;
             cur.reject_malformed = m.reject_malformed;
@@ -951,15 +996,30 @@ fn find_id(s: &Searcher, field: Field, id: &str) -> Result<Option<DocAddress>> {
         let Some(mut p) = seg.inverted_index(field)?.read_postings(&term, IndexRecordOption::Basic)? else {
             continue;
         };
-        let mut d = p.doc();
+        // The objects of nested fields have the same id, and the document comes after them.
+        let (mut d, mut last) = (p.doc(), None);
         while d != TERMINATED {
             if !seg.is_deleted(d) {
-                return Ok(Some(DocAddress::new(ord as u32, d)));
+                last = Some(DocAddress::new(ord as u32, d));
             }
             d = p.advance();
         }
+        if last.is_some() {
+            return Ok(last);
+        }
     }
     Ok(None)
+}
+
+fn stored_id(s: &Searcher, f: &Fields, a: DocAddress) -> Result<String> {
+    let d: TantivyDocument = s.doc(a)?;
+    Ok(d.get_first(f.id).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default())
+}
+
+/// Whether a query only uses the inverted index and the columns, not a script.
+fn simple(q: &dyn tantivy::query::Query) -> bool {
+    let s = format!("{q:?}");
+    !["Scan(", "Rescore(", "Nested(", "Found("].iter().any(|k| s.contains(k))
 }
 
 /// The id and the source of a stored document.
@@ -1062,20 +1122,18 @@ pub fn setting<'a>(s: &'a Value, name: &str) -> Option<&'a Value> {
     walk(s, &format!("index.{name}")).or_else(|| walk(s, name))
 }
 
-fn mapping_for(cfg: &Config, settings: &Value) -> Mapping {
+fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Mapping {
     let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
-    Mapping {
-        strings: if cfg.storage.dynamic_strings == "keyword" {
-            DynamicStrings::Keyword
-        } else {
-            DynamicStrings::TextKeyword
-        },
-        reject_malformed: setting(settings, "mapping.ignore_malformed").is_some_and(|v| text(v) == "false"),
-        max_fields: setting(settings, "mapping.total_fields.limit")
-            .and_then(|v| text(v).parse().ok())
-            .unwrap_or(crate::mapping::DEFAULT_MAX_FIELDS),
-        ..Default::default()
+    let mut m = Mapping::default();
+    m.index = name.into();
+    if cfg.storage.dynamic_strings == "keyword" {
+        m.strings = DynamicStrings::Keyword;
     }
+    m.reject_malformed = setting(settings, "mapping.ignore_malformed").is_some_and(|v| text(v) == "false");
+    if let Some(n) = setting(settings, "mapping.total_fields.limit").and_then(|v| text(v).parse().ok()) {
+        m.max_fields = n;
+    }
+    m
 }
 
 /// Everything that is not an index: templates, aliases, ingest pipelines, saved UI objects.
@@ -1553,7 +1611,7 @@ impl Engine {
         if hidden {
             settings["hidden"] = json!(true);
         }
-        let mut mapping = mapping_for(&self.cfg, &settings);
+        let mut mapping = mapping_for(&self.cfg, name, &settings);
         for t in &templates {
             if let Some(m) = t.get("mappings") {
                 mapping.merge_lenient(m)?;

@@ -1,6 +1,9 @@
 //! Elasticsearch query DSL to Tantivy queries.
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashSet;
 use std::ops::Bound;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -12,22 +15,48 @@ use tantivy::query::{
     PhraseQuery, Query, RangeQuery, Scorer, TermQuery, TermSetQuery, Weight,
 };
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{BitSet, DocId, Score, SegmentReader, Term};
+use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader, Term};
 
+use crate::columns::Col;
 use crate::dates::{self, Zone};
+use crate::docs::{self, Calc, Decay, DocHost, Env, Failure, Program, Runtime, Type};
 use crate::error::EsError;
-use crate::mapping::{Mapping, Target};
+use crate::geo;
+use crate::mapping::{Mapping, Target, CHILD};
 use crate::qstring::{self, Ast, Leaf};
+use crate::scan::{Check, Found, Join, Judge, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
+use crate::search::Request;
 use crate::storage::{analyzer, glob, Fields};
+use crate::vector;
 
 type Q = Box<dyn Query>;
 
+#[derive(Clone)]
 pub struct Ctx<'a> {
     pub fields: Fields,
     pub mapping: &'a Mapping,
+    pub searcher: &'a Searcher,
     pub now: i64,
     /// For dates in a `query_string` that have none.
-    pub zone: Zone,
+    zone: Zone,
+    /// Runtime fields of the request. The mapping can have some as well.
+    runtime: &'a [Arc<Runtime>],
+    failure: Failure,
+    env: OnceCell<Arc<Env>>,
+    /// The `nested` field whose objects are looked at.
+    pub path: Option<String>,
+    /// Queries with `inner_hits`.
+    pub inner: Rc<RefCell<Vec<Inner>>>,
+}
+
+/// Asks for the objects of a `nested` field that matched.
+pub struct Inner {
+    pub name: String,
+    pub path: String,
+    pub request: Arc<Request>,
+    pub query: Q,
+    /// Those asked for inside of its query.
+    pub inner: Vec<Inner>,
 }
 
 fn perr<T>(msg: impl Into<String>) -> Result<T> {
@@ -110,6 +139,14 @@ fn str_term(f: Field, path: &str, v: &str) -> Term {
     t
 }
 
+/// The term for a word of a keyword field.
+pub fn keyword_term(f: Field, t: &Target, word: &str) -> Option<Term> {
+    match t {
+        Target::Keyword(p) | Target::Ip(p) => Some(str_term(f, p, word)),
+        _ => None,
+    }
+}
+
 /// The string in a term of a JSON field: `path \0 type value`.
 pub fn term_word(t: &Term) -> Option<&str> {
     let b = t.serialized_value_bytes();
@@ -176,9 +213,99 @@ fn min_should(v: &Value, n: usize) -> Result<usize> {
     }
 }
 
-impl Ctx<'_> {
+/// What can be asked about the objects that matched.
+const INNER_HITS: [&str; 12] = [
+    "from",
+    "size",
+    "sort",
+    "_source",
+    "highlight",
+    "fields",
+    "docvalue_fields",
+    "script_fields",
+    "version",
+    "seq_no_primary_term",
+    "stored_fields",
+    "explain",
+];
+
+/// What is common to `function_score` and `script_score`: turns a number into a score.
+fn as_score(v: f64) -> Option<Score> {
+    (v.is_finite() && v >= 0.0).then_some(v as Score)
+}
+
+/// How far a value of a column is from an origin.
+type Distance = Arc<dyn Fn(&Col, u64) -> f64 + Send + Sync>;
+type Function = Box<dyn FnMut(DocId, Score) -> f64>;
+type OpenFunction = Arc<dyn Fn(&SegmentReader) -> tantivy::Result<Function> + Send + Sync>;
+
+impl<'a> Ctx<'a> {
+    pub fn new(
+        fields: Fields,
+        mapping: &'a Mapping,
+        searcher: &'a Searcher,
+        runtime: &'a [Arc<Runtime>],
+        now: i64,
+        failure: Failure,
+    ) -> Ctx<'a> {
+        Ctx {
+            fields,
+            mapping,
+            searcher,
+            now,
+            zone: Zone::UTC,
+            runtime,
+            failure,
+            env: OnceCell::new(),
+            path: None,
+            inner: Rc::default(),
+        }
+    }
+
+    /// The same for the objects at a path.
+    pub fn inside(&self, path: Option<String>) -> Ctx<'a> {
+        Ctx { path, ..self.clone() }
+    }
+
+    /// What scripts need. Copies the mapping, so only if there are any.
+    pub fn env(&self) -> Arc<Env> {
+        let new = || {
+            let mut m = self.mapping.clone();
+            for r in self.runtime {
+                m.runtime.insert(r.name.clone(), r.clone());
+            }
+            Arc::new(Env {
+                mapping: Arc::new(m),
+                fields: self.fields,
+                now: self.now,
+                failure: self.failure.clone(),
+            })
+        };
+        self.env.get_or_init(new).clone()
+    }
+
+    pub fn resolve(&self, name: &str) -> Target {
+        let own = self.runtime.iter().find(|r| r.name == name);
+        match own.or_else(|| self.mapping.runtime.get(name)) {
+            Some(r) => Target::Runtime(Arc::new(docs::Bound::runtime(r, self.env()))),
+            None => self.mapping.resolve(name),
+        }
+    }
+
+    /// A whole query: whole documents, not the objects of `nested` fields.
     pub fn parse(&self, v: &Value) -> Result<Q> {
-        self.parse_at(v, 0)
+        let q = self.parse_at(v, 0)?;
+        Ok(if self.path.is_none() { self.whole(q) } else { q })
+    }
+
+    /// Leaves out the objects of `nested` fields.
+    pub fn whole(&self, q: Q) -> Q {
+        if !self.mapping.has_nested() {
+            return q;
+        }
+        let t = Term::from_field_text(self.fields.names, CHILD);
+        let child = Box::new(TermQuery::new(t, IndexRecordOption::Basic));
+        Box::new(BooleanQuery::new(vec![(Occur::Must, q), (Occur::MustNot, child)]))
     }
 
     fn parse_at(&self, v: &Value, depth: usize) -> Result<Q> {
@@ -443,7 +570,7 @@ impl Ctx<'_> {
                         None => return perr(format!("unknown time_zone [{z}]")),
                     },
                 };
-                let zoned = Ctx { zone, ..*self };
+                let zoned = Ctx { zone, ..self.clone() };
                 if name.starts_with("simple") {
                     return self.ast(&qstring::parse_simple(&q, and), fields.as_deref());
                 }
@@ -452,8 +579,642 @@ impl Ctx<'_> {
                     Err(e) => Err(EsError::bad("query_shard_exception", e.to_string()).into()),
                 }
             }
+            "nested" => self.nested(b, depth),
+            "script" => {
+                only(name, b.as_object(), &["script"])?;
+                let p = Program::new(&b["script"])?;
+                let env = self.env();
+                Ok(self.scan("script", move |r| {
+                    let h = DocHost::new(env.clone(), r, Some(&p));
+                    Ok(Box::new(move |d| match h.run(d)? {
+                        crate::script::V::Bool(true) => Some(1.0),
+                        _ => None,
+                    }))
+                }))
+            }
+            "script_score" => {
+                only(name, b.as_object(), &["query", "script", "min_score"])?;
+                let q = self.parse_at(b.get("query").unwrap_or(&json!({})), depth + 1)?;
+                let f = self.script_function(&b["script"])?;
+                let failure = self.failure.clone();
+                let judge = move |r: &SegmentReader| {
+                    let (mut f, failure) = (f(r)?, failure.clone());
+                    Ok(Box::new(move |d, s| {
+                        let v = f(d, s);
+                        if as_score(v).is_none() {
+                            failure.set(format!("script_score script returned an invalid score [{v}] for doc [{d}]. Must be a non-negative score!"));
+                        }
+                        as_score(v)
+                    }) as Judge)
+                };
+                Ok(self.rescore(q, b.get("min_score").and_then(Value::as_f64), Arc::new(judge)))
+            }
+            "function_score" => self.function_score(b, depth),
+            "boosting" => {
+                only(name, b.as_object(), &["positive", "negative", "negative_boost"])?;
+                let (Some(p), Some(n), Some(x)) =
+                    (b.get("positive"), b.get("negative"), b["negative_boost"].as_f64())
+                else {
+                    return perr("[boosting] query requires 'positive', 'negative' and 'negative_boost'");
+                };
+                let set = self.sets(&self.parse_at(n, depth + 1)?)?;
+                let judge = move |r: &SegmentReader| {
+                    let set = set(r)?;
+                    Ok(Box::new(move |d, s| Some(if set.contains(d) { s * x as f32 } else { s })) as Judge)
+                };
+                Ok(self.rescore(self.parse_at(p, depth + 1)?, None, Arc::new(judge)))
+            }
+            "distance_feature" => {
+                only(name, b.as_object(), &["field", "origin", "pivot"])?;
+                let f = text(&b["field"]);
+                let col = self.resolve(&f);
+                let bad =
+                    || perr(format!("[distance_feature] cannot use [origin] or [pivot] on field [{f}]"));
+                let (dist, pivot): (Distance, f64) = match &col {
+                    Target::Date(_) => {
+                        let Some(o) = dates::parse_math(&text(&b["origin"]), self.now, true) else {
+                            return bad();
+                        };
+                        let Some(p) = dates::parse_duration(&text(&b["pivot"])) else { return bad() };
+                        (Arc::new(move |c, v| (c.as_i64(v) - o).abs() as f64), p as f64)
+                    }
+                    Target::Geo(_) => {
+                        let (Some(o), Some(p)) = (geo::point(&b["origin"]), geo::length(&b["pivot"])) else {
+                            return bad();
+                        };
+                        (Arc::new(move |_, v| geo::distance(o, geo::unpack(v as i64))), p)
+                    }
+                    _ => return bad(),
+                };
+                Ok(self.scan("distance_feature", move |r| {
+                    let (c, dist) = (Col::open(r, &col)?, dist.clone());
+                    Ok(Box::new(move |d| {
+                        let mut best: Option<f64> = None;
+                        c.each(&[d], |_, v| best = Some(best.unwrap_or(f64::MAX).min(dist(&c, v))));
+                        best.map(|x| (pivot / (pivot + x)) as f32)
+                    }))
+                }))
+            }
+            "geo_distance" => {
+                const KNOWN: [&str; 5] =
+                    ["distance", "distance_type", "validation_method", "ignore_unmapped", "unit"];
+                let (f, v) = self.geo_field(name, b, &KNOWN)?;
+                let unit = b.get("unit").and_then(Value::as_str).and_then(geo::unit).unwrap_or(1.0);
+                let len =
+                    geo::length(&b["distance"]).map(|d| if b["distance"].is_number() { d * unit } else { d });
+                match (geo::point(v), len) {
+                    (Some(p), Some(d)) => {
+                        self.within(f, geo::Shape::Circle(p, d), is_true(b.get("ignore_unmapped")))
+                    }
+                    _ => perr("[geo_distance] requires a [distance] and a point"),
+                }
+            }
+            "geo_bounding_box" => {
+                let (f, v) = self.geo_field(name, b, &["type", "validation_method", "ignore_unmapped"])?;
+                self.within(f, geo::Shape::bounds(v)?, is_true(b.get("ignore_unmapped")))
+            }
+            "geo_polygon" => {
+                let (f, v) = self.geo_field(name, b, &["validation_method", "ignore_unmapped"])?;
+                self.within(f, geo::Shape::polygon(&v["points"])?, is_true(b.get("ignore_unmapped")))
+            }
+            "geo_shape" => {
+                let (f, v) = self.geo_field(name, b, &["ignore_unmapped"])?;
+                only(name, v.as_object(), &["shape", "relation"])?;
+                if v.get("indexed_shape").is_some() {
+                    return perr("[geo_shape] does not support [indexed_shape]");
+                }
+                let q = self.within(f, geo::Shape::parse(&v["shape"])?, is_true(b.get("ignore_unmapped")))?;
+                match v
+                    .get("relation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("intersects")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    // The same for a point.
+                    "intersects" | "within" => Ok(q),
+                    "disjoint" => Ok(Box::new(BooleanQuery::new(vec![
+                        (Occur::Must, self.exists(f)?),
+                        (Occur::MustNot, q),
+                    ]))),
+                    r => perr(format!("[geo_shape] relation [{r}] is not supported for points")),
+                }
+            }
+            "knn" => {
+                only(name, b.as_object(), &KNN)?;
+                let k = b.get("k").or_else(|| b.get("num_candidates")).and_then(Value::as_u64).unwrap_or(10);
+                let l = self.nearest(b, k as usize, depth)?;
+                Ok(Box::new(self.found(l)))
+            }
+            "wrapper" => {
+                use base64::Engine;
+                let b = base64::engine::general_purpose::STANDARD.decode(text(&b["query"]));
+                match b.ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                    Some(q) => self.parse_at(&q, depth + 1),
+                    None => perr("[wrapper] needs a query in base64"),
+                }
+            }
             other => perr(format!("unknown query [{other}]")),
         }
+    }
+
+    fn scan(
+        &self,
+        name: &'static str,
+        open: impl Fn(&SegmentReader) -> tantivy::Result<Check> + Send + Sync + 'static,
+    ) -> Q {
+        if !self.mapping.has_nested() {
+            return Box::new(Scan { name, open: Arc::new(open) });
+        }
+        let (names, path) = (self.fields.names, self.path.clone());
+        let open = move |r: &SegmentReader| {
+            let (level, mut check) = (Level::open(r, names, path.as_deref())?, open(r)?);
+            Ok(Box::new(move |d| if level.contains(d) { check(d) } else { None }) as Check)
+        };
+        Box::new(Scan { name, open: Arc::new(open) })
+    }
+
+    fn rescore(&self, inner: Q, min: Option<f64>, judge: OpenJudge) -> Q {
+        let Some(min) = min else {
+            return Box::new(Rescore { inner, judge, picks: Picks::All });
+        };
+        // The score of a document that is of another level is nobody's business.
+        let level = self.mapping.has_nested().then(|| (self.fields.names, self.path.clone()));
+        let judge = move |r: &SegmentReader| {
+            let mut j = judge(r)?;
+            let level = level.as_ref().map(|(n, p)| Level::open(r, *n, p.as_deref())).transpose()?;
+            Ok(Box::new(move |d, s| {
+                if level.as_ref().is_some_and(|l| !l.contains(d)) {
+                    return None;
+                }
+                j(d, s).filter(|s| f64::from(*s) >= min)
+            }) as Judge)
+        };
+        Box::new(Rescore { inner, judge: Arc::new(judge), picks: Picks::ByScore })
+    }
+
+    /// Which documents of a segment a query matches.
+    #[allow(clippy::type_complexity)]
+    fn sets(&self, q: &Q) -> Result<Arc<dyn Fn(&SegmentReader) -> tantivy::Result<BitSet> + Send + Sync>> {
+        let w = q.weight(EnableScoring::disabled_from_searcher(self.searcher))?;
+        Ok(Arc::new(move |r| crate::scan::bitset(&*w, r)))
+    }
+
+    /// The field and what is said about it, among options of the query.
+    fn geo_field<'v>(&self, name: &str, b: &'v Value, options: &[&str]) -> Result<(&'v str, &'v Value)> {
+        let l: Vec<_> = b
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| !options.contains(&k.as_str()) && *k != "boost" && *k != "_name")
+            .collect();
+        match l[..] {
+            [(f, v)] => Ok((f, v)),
+            _ => perr(format!("[{name}] query requires one field")),
+        }
+    }
+
+    fn within(&self, f: &str, shape: geo::Shape, unmapped: bool) -> Result<Q> {
+        let t = self.resolve(f);
+        match &t {
+            Target::Geo(_) => {}
+            Target::Runtime(b) if b.ty == Type::Geo => {}
+            Target::Unmapped if unmapped => return Ok(none()),
+            Target::Unmapped => {
+                return Err(
+                    EsError::bad("query_shard_exception", format!("failed to find geo field [{f}]")).into()
+                )
+            }
+            _ => return perr(format!("Field [{f}] is not of type [geo_point]")),
+        }
+        let shape = Arc::new(shape);
+        Ok(self.scan("geo", move |r| {
+            let (c, shape) = (Col::open(r, &t)?, shape.clone());
+            Ok(Box::new(move |d| {
+                let mut hit = false;
+                c.each(&[d], |_, v| hit = hit || shape.contains(geo::unpack(v as i64)));
+                hit.then_some(1.0)
+            }))
+        }))
+    }
+
+    /// Documents of which a computed value is accepted.
+    fn computed(
+        &self,
+        b: Arc<docs::Bound>,
+        accept: impl Fn(&Calc, u64) -> bool + Send + Sync + 'static,
+    ) -> Q {
+        let accept = Arc::new(accept);
+        self.scan("runtime", move |r| {
+            let (c, accept) = (Calc::open(&b, r)?, accept.clone());
+            Ok(Box::new(move |d| {
+                let mut hit = false;
+                c.each(d, &mut |v| hit = hit || accept(&c, v));
+                hit.then_some(1.0)
+            }))
+        })
+    }
+
+    fn nested(&self, b: &Value, depth: usize) -> Result<Q> {
+        only("nested", b.as_object(), &["path", "query", "score_mode", "ignore_unmapped", "inner_hits"])?;
+        let path = text(&b["path"]);
+        if !self.mapping.is_nested(&path) {
+            if is_true(b.get("ignore_unmapped")) {
+                return Ok(none());
+            }
+            let m = format!("[nested] failed to find nested object under path [{path}]");
+            return Err(EsError::bad("query_shard_exception", m).into());
+        }
+        let Some(q) = b.get("query") else { return perr("[nested] requires a 'query' field") };
+        let join = match b.get("score_mode").and_then(Value::as_str).unwrap_or("avg") {
+            "avg" => Join::Avg,
+            "sum" => Join::Sum,
+            "max" => Join::Max,
+            "min" => Join::Min,
+            "none" => Join::None,
+            m => return perr(format!("[nested] query does not support score_mode [{m}]")),
+        };
+        let mut objects = self.inside(Some(path.clone()));
+        // Those inside of it are shown with its own. Without these they are not, as in Elasticsearch.
+        objects.inner = Rc::default();
+        let query = objects.parse_at(q, depth + 1)?;
+        if let Some(o) = b.get("inner_hits") {
+            let mut o = o.as_object().cloned().unwrap_or_default();
+            o.remove("ignore_unmapped");
+            let name = o.remove("name").map_or_else(|| path.clone(), |n| text(&n));
+            o.entry("size").or_insert(json!(3));
+            if let Some(k) = o.keys().find(|k| !INNER_HITS.contains(&k.as_str())) {
+                return perr(format!("[inner_hits] does not support [{k}]"));
+            }
+            let request = Arc::new(Request::parse(&Value::Object(o))?);
+            let mut all = self.inner.borrow_mut();
+            if all.iter().any(|i| i.name == name) {
+                let m = format!("[inner_hits] already contains an entry for key [{name}]");
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+            let inner = objects.inner.take();
+            all.push(Inner { name, path: path.clone(), request, query: query.box_clone(), inner });
+        }
+        Ok(Box::new(Nested { names: self.fields.names, path, around: self.path.clone(), query, join }))
+    }
+
+    fn script_function(&self, script: &Value) -> Result<OpenFunction> {
+        let (p, env) = (Program::new(script)?, self.env());
+        Ok(Arc::new(move |r| {
+            let h = DocHost::new(env.clone(), r, Some(&p));
+            Ok(Box::new(move |d, s| {
+                h.score.set(s.into());
+                match h.run(d) {
+                    Some(v) => v.num().unwrap_or(f64::NAN),
+                    // The failure is reported, the score does not matter any more.
+                    None => 0.0,
+                }
+            }))
+        }))
+    }
+
+    fn function_score(&self, b: &Value, depth: usize) -> Result<Q> {
+        const FUNCTIONS: [&str; 7] =
+            ["weight", "random_score", "field_value_factor", "script_score", "gauss", "exp", "linear"];
+        const OPTIONS: [&str; 6] =
+            ["query", "functions", "score_mode", "boost_mode", "max_boost", "min_score"];
+        only("function_score", b.as_object(), &[&OPTIONS[..], &FUNCTIONS].concat())?;
+        let q = self.parse_at(b.get("query").unwrap_or(&json!({})), depth + 1)?;
+        let own = json!([b]);
+        let list = b.get("functions").unwrap_or(&own).as_array().cloned().unwrap_or_default();
+        let mut functions = Vec::new();
+        for f in &list {
+            let o = f.as_object().cloned().unwrap_or_default();
+            if f.get("filter").is_some() || !std::ptr::eq(b, f) && b.get("functions").is_some() {
+                only("function_score", Some(&o), &[&["filter"][..], &FUNCTIONS].concat())?;
+            }
+            let kind = o.iter().find(|(k, _)| FUNCTIONS[1..].contains(&k.as_str()));
+            let weight = o.get("weight").and_then(Value::as_f64);
+            let run: Option<OpenFunction> = match kind {
+                Some((k, v)) => Some(self.function(k, v)?),
+                None if weight.is_some() => None,
+                None if b.get("functions").is_none() => continue,
+                None => return perr("an entry in functions list is missing a function."),
+            };
+            let filter = match f.get("filter") {
+                Some(q) => Some(self.sets(&self.parse_at(q, depth + 1)?)?),
+                None => None,
+            };
+            functions.push((filter, run, weight));
+        }
+        let mode = |k: &str, d: &str| b.get(k).and_then(Value::as_str).unwrap_or(d).to_string();
+        let (score_mode, boost_mode) = (mode("score_mode", "multiply"), mode("boost_mode", "multiply"));
+        if !["multiply", "sum", "avg", "first", "max", "min"].contains(&score_mode.as_str())
+            || !["multiply", "replace", "sum", "avg", "max", "min"].contains(&boost_mode.as_str())
+        {
+            return perr(format!("illegal score_mode [{score_mode}] or boost_mode [{boost_mode}]"));
+        }
+        let max = b.get("max_boost").and_then(Value::as_f64).unwrap_or(f64::MAX);
+        let failure = self.failure.clone();
+        let judge = move |r: &SegmentReader| {
+            let mut open = Vec::new();
+            for (filter, run, weight) in &functions {
+                let set = filter.as_ref().map(|f| f(r)).transpose()?;
+                open.push((set, run.as_ref().map(|f| f(r)).transpose()?, *weight));
+            }
+            let (score_mode, boost_mode, failure) = (score_mode.clone(), boost_mode.clone(), failure.clone());
+            Ok(Box::new(move |d, s| {
+                let mut all: Option<f64> = None;
+                let mut weights = 0.0;
+                for (set, run, weight) in &mut open {
+                    if set.as_ref().is_some_and(|b| !b.contains(d)) {
+                        continue;
+                    }
+                    let w = weight.unwrap_or(1.0);
+                    let v = run.as_mut().map_or(1.0, |f| f(d, s)) * w;
+                    weights += w;
+                    all = Some(match (all, score_mode.as_str()) {
+                        (None, _) => v,
+                        (Some(a), "sum" | "avg") => a + v,
+                        (Some(a), "max") => a.max(v),
+                        (Some(a), "min") => a.min(v),
+                        (Some(a), "first") => a,
+                        (Some(a), _) => a * v,
+                    });
+                }
+                let f = match all {
+                    Some(a) if score_mode == "avg" && weights > 0.0 => a / weights,
+                    Some(a) => a,
+                    None => 1.0,
+                };
+                let (f, q) = (f.min(max), f64::from(s));
+                let v = match boost_mode.as_str() {
+                    "replace" => f,
+                    "sum" => q + f,
+                    "avg" => (q + f) / 2.0,
+                    "max" => q.max(f),
+                    "min" => q.min(f),
+                    _ => q * f,
+                };
+                if as_score(v).is_none() {
+                    failure.set(format!("function score query returned an invalid score: {v} for doc: {d}"));
+                }
+                as_score(v)
+            }) as Judge)
+        };
+        Ok(self.rescore(q, b.get("min_score").and_then(Value::as_f64), Arc::new(judge)))
+    }
+
+    fn function(&self, kind: &str, b: &Value) -> Result<OpenFunction> {
+        match kind {
+            "script_score" => return self.script_function(&b["script"]),
+            "random_score" => {
+                only(kind, b.as_object(), &["seed", "field"])?;
+                let seed = match b.get("seed") {
+                    Some(s) => crate::sketch::hash_bytes(text(s).as_bytes()),
+                    None => crate::entry::random(),
+                };
+                let t = b.get("field").and_then(Value::as_str).map(|f| self.resolve(f));
+                return Ok(Arc::new(move |r| {
+                    let c = Col::open(r, t.as_ref().unwrap_or(&Target::Unmapped))?;
+                    let base = crate::sketch::hash_bytes(r.segment_id().uuid_string().as_bytes());
+                    Ok(Box::new(move |d, _| {
+                        let mut n = base ^ u64::from(d);
+                        c.each(&[d], |_, v| {
+                            n = if c.is_text() {
+                                crate::sketch::hash_bytes(c.string(v).as_bytes())
+                            } else {
+                                v
+                            }
+                        });
+                        docs::random(seed, n)
+                    }))
+                }));
+            }
+            "field_value_factor" => {
+                only(kind, b.as_object(), &["field", "factor", "modifier", "missing"])?;
+                let f = text(&b["field"]);
+                let (t, missing) = (self.resolve(&f), b.get("missing").and_then(Value::as_f64));
+                let factor = b.get("factor").and_then(Value::as_f64).unwrap_or(1.0);
+                let modify: fn(f64) -> f64 = match b.get("modifier").and_then(Value::as_str).unwrap_or("none")
+                {
+                    "none" => |v| v,
+                    "log" => f64::log10,
+                    "log1p" => |v| (v + 1.0).log10(),
+                    "log2p" => |v| (v + 2.0).log10(),
+                    "ln" => f64::ln,
+                    "ln1p" => f64::ln_1p,
+                    "ln2p" => |v| (v + 1.0).ln_1p(),
+                    "square" => |v| v * v,
+                    "sqrt" => f64::sqrt,
+                    "reciprocal" => |v| 1.0 / v,
+                    m => return perr(format!("Illegal modifier: {m}")),
+                };
+                let failure = self.failure.clone();
+                return Ok(Arc::new(move |r| {
+                    let (c, f, failure) = (Col::open(r, &t)?, f.clone(), failure.clone());
+                    Ok(Box::new(move |d, _| {
+                        let mut v = None;
+                        c.each(&[d], |_, x| v = v.or(Some(c.as_f64(x))));
+                        match v.or(missing) {
+                            Some(v) => modify(v * factor),
+                            None => {
+                                failure.set(format!("Missing value for field [{f}]"));
+                                0.0
+                            }
+                        }
+                    }))
+                }));
+            }
+            _ => {}
+        }
+        let shape = match kind {
+            "linear" => Decay::Linear,
+            "exp" => Decay::Exp,
+            _ => Decay::Gauss,
+        };
+        let mode = b.get("multi_value_mode").and_then(Value::as_str).unwrap_or("min").to_string();
+        let (f, o) = self.geo_field(kind, b, &["multi_value_mode"])?;
+        only(kind, o.as_object(), &["origin", "scale", "offset", "decay"])?;
+        let t = self.resolve(f);
+        let decay = o.get("decay").and_then(Value::as_f64).unwrap_or(0.5);
+        if decay <= 0.0 || decay >= 1.0 {
+            return perr("decay must be in the range (0..1)");
+        }
+        let zero = json!(0);
+        let (scale, offset) = (&o["scale"], o.get("offset").unwrap_or(&zero));
+        let bad =
+            || EsError::parsing(format!("[{kind}] cannot use its [origin], [scale] or [offset] on [{f}]"));
+        let (dist, scale, offset): (Distance, _, _) = match &t {
+            Target::Date(_) => {
+                let from = match o.get("origin") {
+                    Some(v) => dates::parse_math(&text(v), self.now, false).ok_or_else(bad)?,
+                    None => self.now,
+                };
+                let span = |v: &Value| match v.as_f64() {
+                    Some(n) => Some(n),
+                    None => dates::parse_duration(&text(v)).map(|n| n as f64),
+                };
+                let dist = move |c: &Col, v: u64| (c.as_i64(v) - from).abs() as f64;
+                (Arc::new(dist), span(scale).ok_or_else(bad)?, span(offset).ok_or_else(bad)?)
+            }
+            Target::Geo(_) => {
+                let from = geo::point(&o["origin"]).ok_or_else(bad)?;
+                let dist = move |_: &Col, v: u64| geo::distance(from, geo::unpack(v as i64));
+                (Arc::new(dist), geo::length(scale).ok_or_else(bad)?, geo::length(offset).ok_or_else(bad)?)
+            }
+            Target::Long(_) | Target::Double(_) | Target::Runtime(_) => {
+                let n = |v: &Value| v.as_f64().or_else(|| v.as_str()?.parse().ok()).ok_or_else(bad);
+                let from = n(&o["origin"])?;
+                (Arc::new(move |c: &Col, v: u64| (c.as_f64(v) - from).abs()), n(scale)?, n(offset)?)
+            }
+            _ => return perr(format!("field [{f}] is of a type that [{kind}] does not support")),
+        };
+        if scale <= 0.0 {
+            return perr("scale must be > 0.0");
+        }
+        Ok(Arc::new(move |r| {
+            let (c, dist, mode) = (Col::open(r, &t)?, dist.clone(), mode.clone());
+            Ok(Box::new(move |d, _| {
+                let (mut n, mut all) = (0.0, None);
+                c.each_number(&[d], |_, v| {
+                    let x = dist(&c, v);
+                    n += 1.0;
+                    all = Some(match (all, mode.as_str()) {
+                        (None, _) => x,
+                        (Some(a), "max") => f64::max(a, x),
+                        (Some(a), "sum" | "avg") => a + x,
+                        (Some(a), _) => f64::min(a, x),
+                    });
+                });
+                match all {
+                    // A document without a value is as good as one at the origin.
+                    None => 1.0,
+                    Some(a) => shape.at(if mode == "avg" { a / n } else { a }, scale, offset, decay),
+                }
+            }))
+        }))
+    }
+
+    /// The documents whose vectors are closest to one: segment, document and score, best first.
+    pub fn nearest(&self, b: &Value, k: usize, depth: usize) -> Result<Vec<(u32, DocId, Score)>> {
+        let f = text(&b["field"]);
+        let Target::Vector(path, kind) = self.resolve(&f) else {
+            if matches!(self.resolve(&f), Target::Unmapped) {
+                return Ok(vec![]);
+            }
+            return perr(format!("[knn] queries are only supported on [dense_vector] fields, not on [{f}]"));
+        };
+        let q = vector::Query::new(
+            vector::parse(&b["query_vector"]).map_err(|e| EsError::parsing(e.to_string()))?,
+        );
+        if kind.dims != 0 && q.v.len() != kind.dims {
+            return perr(format!(
+                "the query vector has a different dimension [{}] than the index vectors [{}]",
+                q.v.len(),
+                kind.dims
+            ));
+        }
+        let k = k.clamp(1, 10_000);
+        let wide = b.get("num_candidates").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let filter = match b.get("filter") {
+            Some(Value::Array(a)) => Some(
+                self.sets(&every(a.iter().map(|q| self.parse_at(q, depth + 1)).collect::<Result<_>>()?))?,
+            ),
+            Some(q) => Some(self.sets(&self.parse_at(q, depth + 1)?)?),
+            None => None,
+        };
+        let limit = b.get("similarity").and_then(Value::as_f64).map(|s| kind.limit(s as f32));
+        // In objects of a nested field, the best of them stands for the document.
+        let own = self.mapping.nested_around(&path).pop();
+        let join = own.is_some() && self.path != own;
+        // Scores from 8-bit numbers are close, but not exact: look at a few more.
+        let keep = if kind.exact || join { k } else { wide.clamp(2 * k + 10, 10_000.max(2 * k)) };
+        let mut top: std::collections::BinaryHeap<
+            std::cmp::Reverse<(Ranked, u32, std::cmp::Reverse<DocId>)>,
+        > = Default::default();
+        for (n, r) in self.searcher.segment_readers().iter().enumerate() {
+            let Col::I(c) = Col::open(r, &Target::Vector(path.clone(), kind.clone()))? else { continue };
+            let mut vectors = vector::Reader::new(c, &kind);
+            let set = filter.as_ref().map(|f| f(r)).transpose()?;
+            let level =
+                if join { Some(Level::open(r, self.fields.names, self.path.as_deref())?) } else { None };
+            let mut last: Option<(DocId, Score)> = None;
+            let mut offer = |d: DocId, s: Score| {
+                if limit.is_some_and(|l| s < l) {
+                    return;
+                }
+                let e = std::cmp::Reverse((Ranked(s), u32::MAX - n as u32, std::cmp::Reverse(d)));
+                if top.len() < keep {
+                    top.push(e);
+                } else if top.peek().is_some_and(|w| e < *w) {
+                    top.pop();
+                    top.push(e);
+                }
+            };
+            for d in 0..r.max_doc() {
+                if r.is_deleted(d) {
+                    continue;
+                }
+                let at = match &level {
+                    Some(l) => match last {
+                        Some((p, _)) if p > d => p,
+                        _ => match l.around(d, r.max_doc()) {
+                            Some(p) => p,
+                            None => break,
+                        },
+                    },
+                    None => d,
+                };
+                if set.as_ref().is_some_and(|s| !s.contains(at)) {
+                    continue;
+                }
+                let Some((v, norm)) = vectors.get(d) else { continue };
+                let s = kind.score(&q, v, norm);
+                if level.is_none() {
+                    offer(d, s);
+                } else if let Some((p, best)) = &mut last {
+                    if *p == at {
+                        *best = best.max(s);
+                    } else {
+                        offer(*p, *best);
+                        last = Some((at, s));
+                    }
+                } else {
+                    last = Some((at, s));
+                }
+            }
+            if let Some((p, s)) = last {
+                offer(p, s);
+            }
+        }
+        let mut out: Vec<(u32, DocId, Score)> =
+            top.into_iter().map(|e| (u32::MAX - e.0 .1, e.0 .2 .0, e.0 .0 .0)).collect();
+        if !kind.exact && !join && self.path.is_none() {
+            for (seg, d, s) in &mut out {
+                let (_, src) =
+                    crate::storage::stored(self.searcher, &self.fields, tantivy::DocAddress::new(*seg, *d))?;
+                let mut v: Value = serde_json::from_str(&src)?;
+                let direct = v.get_mut(&path).map(Value::take);
+                let v = direct.unwrap_or_else(|| path.split('.').fold(v, |mut v, k| v[k].take()));
+                if let Ok(v) = vector::parse(&v) {
+                    *s = kind.score(&q, &v, vector::length(&v));
+                }
+            }
+            out.retain(|x| limit.is_none_or(|l| x.2 >= l));
+        }
+        out.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
+        out.truncate(k);
+        Ok(out)
+    }
+
+    /// A query for documents that are known already.
+    pub fn found(&self, mut l: Vec<(u32, DocId, Score)>) -> Found {
+        l.sort_unstable_by_key(|x| (x.0, x.1));
+        let mut out: Vec<(tantivy::index::SegmentId, Vec<(DocId, Score)>)> = Vec::new();
+        for (seg, d, s) in l {
+            let id = self.searcher.segment_reader(seg).segment_id();
+            match out.last_mut() {
+                Some((i, l)) if *i == id => l.push((d, s)),
+                _ => out.push((id, vec![(d, s)])),
+            }
+        }
+        Found(Arc::new(out))
     }
 
     fn bool(&self, b: &Value, depth: usize) -> Result<Q> {
@@ -462,8 +1223,26 @@ impl Ctx<'_> {
             b.as_object(),
             &["must", "filter", "should", "must_not", "minimum_should_match", "adjust_pure_negative"],
         )?;
-        let must = self.list(b.get("must"), depth)?;
-        let filter = self.list(b.get("filter"), depth)?;
+        let mut must = self.list(b.get("must"), depth)?;
+        let mut filter = self.list(b.get("filter"), depth)?;
+        // Looking at each document is slow, so do that only for those the rest matches.
+        let mut scans: Vec<(Open, bool)> = Vec::new();
+        for (l, scored) in [(&mut filter, false), (&mut must, true)] {
+            for q in std::mem::take(l) {
+                match q.downcast_ref::<Scan>() {
+                    Some(s) => scans.push((s.open.clone(), scored)),
+                    None => l.push(q),
+                }
+            }
+        }
+        if must.is_empty() && filter.is_empty() {
+            // Unless nothing else is required.
+            match scans.pop() {
+                Some((open, true)) => must.push(Box::new(Scan { name: "scan", open })),
+                Some((open, false)) => filter.push(Box::new(Scan { name: "scan", open })),
+                None => {}
+            }
+        }
         let should = self.list(b.get("should"), depth)?;
         let must_not = self.list(b.get("must_not"), depth)?;
         let required = !must.is_empty() || !filter.is_empty();
@@ -501,10 +1280,28 @@ impl Ctx<'_> {
         } else {
             c.extend(should.into_iter().map(|q| (Occur::Must, q)));
         }
-        if c.len() == 1 && c[0].0 == Occur::Must {
-            return Ok(c.pop().unwrap().1);
+        let q: Q = if c.len() == 1 && c[0].0 == Occur::Must {
+            c.pop().unwrap().1
+        } else {
+            Box::new(BooleanQuery::new(c))
+        };
+        if scans.is_empty() {
+            return Ok(q);
         }
-        Ok(Box::new(BooleanQuery::new(c)))
+        let judge = move |r: &SegmentReader| {
+            let mut l = Vec::new();
+            for (open, scored) in &scans {
+                l.push((open(r)?, *scored));
+            }
+            Ok(Box::new(move |d, mut s| {
+                for (check, scored) in &mut l {
+                    let x = check(d)?;
+                    s += if *scored { x } else { 0.0 };
+                }
+                Some(s)
+            }) as Judge)
+        };
+        Ok(Box::new(Rescore { inner: q, judge: Arc::new(judge), picks: Picks::ByDoc }))
     }
 
     /// Field names matching a pattern. Plain names are returned as they are.
@@ -521,22 +1318,15 @@ impl Ctx<'_> {
     /// Where words with no field name are searched.
     fn default_fields(&self) -> Vec<String> {
         let usable = |k: &&String| {
-            matches!(
-                self.mapping.resolve(k),
-                Target::Text(_) | Target::Keyword(_) | Target::Ip(_) | Target::Long(_)
-            )
+            matches!(self.resolve(k), Target::Text(_) | Target::Keyword(_) | Target::Ip(_) | Target::Long(_))
         };
         let all: Vec<String> = self.mapping.fields.keys().filter(usable).cloned().collect();
         if all.len() <= 200 {
             return all;
         }
         // Huge mappings come from templates that list every field of every module.
-        let main: Vec<String> = all
-            .iter()
-            .filter(|f| matches!(self.mapping.resolve(f), Target::Text(_)))
-            .take(200)
-            .cloned()
-            .collect();
+        let main: Vec<String> =
+            all.iter().filter(|f| matches!(self.resolve(f), Target::Text(_))).take(200).cloned().collect();
         if main.is_empty() {
             all.into_iter().take(200).collect()
         } else {
@@ -561,8 +1351,9 @@ impl Ctx<'_> {
         if f == "_id" {
             return Ok(Box::new(TermQuery::new(Term::from_field_text(fs.id, v), IndexRecordOption::Basic)));
         }
-        Ok(match self.mapping.resolve(f) {
+        Ok(match self.resolve(f) {
             Target::Keyword(p) => {
+                let v = if self.mapping.lowercase(&p) { &v.to_lowercase() } else { v };
                 Box::new(TermQuery::new(str_term(fs.keyword, &p, v), IndexRecordOption::Basic))
             }
             Target::Text(p) => {
@@ -603,19 +1394,59 @@ impl Ctx<'_> {
                 };
                 Box::new(TermQuery::new(str_term(fs.keyword, &p, &ip.to_string()), IndexRecordOption::Basic))
             }
+            Target::Runtime(b) => match b.ty {
+                Type::Text => {
+                    let v = v.to_string();
+                    self.computed(b, move |c, x| c.text(x) == v)
+                }
+                Type::Bool => {
+                    let v = u64::from(v == "true");
+                    self.computed(b, move |_, x| x == v)
+                }
+                Type::Geo => return perr(format!("[term] cannot be used on the geo field [{f}]")),
+                _ => {
+                    let b = Some((v.to_string(), true));
+                    return self.range(f, b.clone(), b, false, Zone::UTC);
+                }
+            },
+            Target::Geo(_) => {
+                return Err(EsError::bad(
+                    "query_shard_exception",
+                    format!("Geometry fields do not support exact searching, use dedicated geometry queries instead: [{f}]"),
+                )
+                .into())
+            }
+            Target::Vector(..) => {
+                return perr(format!("Field [{f}] of type [dense_vector] doesn't support term queries"))
+            }
+            Target::Index(name) => {
+                if name == v {
+                    all()
+                } else {
+                    none()
+                }
+            }
             Target::Unmapped => none(),
         })
     }
 
     fn terms(&self, f: &str, vals: &[Value]) -> Result<Q> {
-        let t = |v: &Value| match (f, self.mapping.resolve(f)) {
+        let t = |v: &Value| match (f, self.resolve(f)) {
             ("_id", _) => Some(Term::from_field_text(self.fields.id, &text(v))),
-            (_, Target::Keyword(p)) => Some(str_term(self.fields.keyword, &p, &text(v))),
+            (_, Target::Keyword(p)) if !self.mapping.lowercase(&p) => {
+                Some(str_term(self.fields.keyword, &p, &text(v)))
+            }
             (_, Target::Text(p)) => Some(str_term(self.fields.text, &p, &text(v))),
             _ => None,
         };
         if vals.iter().all(|v| t(v).is_some()) {
             return Ok(Box::new(TermSetQuery::new(vals.iter().filter_map(t))));
+        }
+        if let Target::Runtime(b) = self.resolve(f) {
+            if b.ty == Type::Text {
+                let set: HashSet<String> = vals.iter().map(text).collect();
+                return Ok(self.computed(b, move |c, x| set.contains(&c.text(x))));
+            }
         }
         Ok(any(vals.iter().map(|v| self.term(f, &text(v))).collect::<Result<_>>()?))
     }
@@ -639,8 +1470,9 @@ impl Ctx<'_> {
                 Some((v, false)) => Bound::Excluded(t(&v)?),
             })
         };
-        let (lo, hi) = match self.mapping.resolve(f) {
+        let (lo, hi) = match self.resolve(f) {
             Target::Unmapped => return Ok(none()),
+            Target::Index(_) => return perr("Field [_index] does not support [range] queries"),
             Target::Date(p) => {
                 let i = |ms| num_term(fs.number, &p, &Num::I(ms));
                 let lo = match lo {
@@ -688,10 +1520,34 @@ impl Ctx<'_> {
                     })
                 }));
             }
-            Target::Text(_) | Target::Bool(_) => {
-                return perr(format!(
-                    "[range] queries are not supported on field [{f}], which is text or boolean"
-                ))
+            Target::Runtime(b) if b.ty == Type::Text => {
+                return Ok(self.computed(b, move |c, x| {
+                    let v = c.text(x);
+                    lo.as_ref().is_none_or(|(b, incl)| v > *b || (*incl && v == *b))
+                        && hi.as_ref().is_none_or(|(b, incl)| v < *b || (*incl && v == *b))
+                }))
+            }
+            Target::Runtime(b) if matches!(b.ty, Type::Long | Type::Double | Type::Date) => {
+                let date = b.ty == Type::Date;
+                let n = |v: Option<(String, bool)>, upper: bool| match v {
+                    None => Ok(None),
+                    Some((s, incl)) if date => {
+                        Ok(Some((self.date(&s, upper == incl, secs, tz)? as f64, incl)))
+                    }
+                    Some((s, incl)) => match s.parse::<f64>() {
+                        Ok(x) => Ok(Some((x, incl))),
+                        Err(_) => perr(format!("For input string: \"{s}\"")),
+                    },
+                };
+                let (lo, hi, float) = (n(lo, false)?, n(hi, true)?, b.ty == Type::Double);
+                return Ok(self.computed(b, move |_, x| {
+                    let v = if float { f64::from_bits(x) } else { x as i64 as f64 };
+                    lo.is_none_or(|(b, incl)| v > b || (incl && v == b))
+                        && hi.is_none_or(|(b, incl)| v < b || (incl && v == b))
+                }));
+            }
+            Target::Text(_) | Target::Bool(_) | Target::Runtime(_) | Target::Geo(_) | Target::Vector(..) => {
+                return perr(format!("[range] queries are not supported on the type of field [{f}]"))
             }
         };
         Ok(Box::new(RangeQuery::new(lo, hi)))
@@ -701,7 +1557,7 @@ impl Ctx<'_> {
         if f == "_id" {
             return Ok(all());
         }
-        Ok(match self.mapping.resolve(f) {
+        Ok(match self.resolve(f) {
             Target::Text(p) => Box::new(TermQuery::new(
                 Term::from_field_text(self.fields.names, &p),
                 IndexRecordOption::Basic,
@@ -709,9 +1565,11 @@ impl Ctx<'_> {
             Target::Keyword(p) | Target::Bool(p) | Target::Ip(p) => {
                 Box::new(ExistsQuery::new(format!("k.{p}"), false))
             }
-            Target::Long(p) | Target::Double(p) | Target::Date(p) => {
+            Target::Long(p) | Target::Double(p) | Target::Date(p) | Target::Geo(p) | Target::Vector(p, _) => {
                 Box::new(ExistsQuery::new(format!("n.{p}"), false))
             }
+            Target::Runtime(b) => self.computed(b, |_, _| true),
+            Target::Index(_) => all(),
             Target::Unmapped => {
                 // An object exists when one of its fields does.
                 let pre = format!("{f}.");
@@ -740,7 +1598,7 @@ impl Ctx<'_> {
     }
 
     fn do_match(&self, f: &str, s: &str, m: Option<&Map<String, Value>>) -> Result<Q> {
-        let Target::Text(p) = self.mapping.resolve(f) else {
+        let Target::Text(p) = self.resolve(f) else {
             return self.term(f, s);
         };
         let opt = |k: &str| m.and_then(|m| m.get(k)).filter(|v| !v.is_null());
@@ -781,7 +1639,7 @@ impl Ctx<'_> {
     }
 
     fn phrase(&self, f: &str, s: &str, slop: u32) -> Result<Q> {
-        let Target::Text(p) = self.mapping.resolve(f) else {
+        let Target::Text(p) = self.resolve(f) else {
             return self.term(f, s);
         };
         let mut w = self.words(&p, s).concat();
@@ -797,7 +1655,7 @@ impl Ctx<'_> {
     }
 
     fn phrase_prefix(&self, f: &str, s: &str) -> Result<Q> {
-        let Target::Text(p) = self.mapping.resolve(f) else {
+        let Target::Text(p) = self.resolve(f) else {
             return self.matching(f, s, regex::Regex::new(&format!("^{}", regex::escape(s)))?);
         };
         let w = self.words(&p, s).concat();
@@ -810,8 +1668,7 @@ impl Ctx<'_> {
 
     fn wildcard(&self, f: &str, p: &str, ci: bool) -> Result<Q> {
         // Indexed words are lowercase, so on text fields the pattern has to be too.
-        let p =
-            if matches!(self.mapping.resolve(f), Target::Text(_)) { p.to_lowercase() } else { p.to_string() };
+        let p = if matches!(self.resolve(f), Target::Text(_)) { p.to_lowercase() } else { p.to_string() };
         let (re, prefix) = wildcard(&p, ci)?;
         self.matching(f, &prefix, re)
     }
@@ -826,7 +1683,7 @@ impl Ctx<'_> {
     }
 
     fn fuzzy(&self, f: &str, v: &str, d: u8) -> Result<Q> {
-        let t = match self.mapping.resolve(f) {
+        let t = match self.resolve(f) {
             Target::Text(p) => str_term(self.fields.text, &p, &v.to_lowercase()),
             Target::Keyword(p) => str_term(self.fields.keyword, &p, v),
             _ => return self.term(f, v),
@@ -836,10 +1693,14 @@ impl Ctx<'_> {
 
     /// Documents with a term that starts with `prefix` and matches `re`.
     fn matching(&self, f: &str, prefix: &str, re: regex::Regex) -> Result<Q> {
-        let (field, path) = match self.mapping.resolve(f) {
+        let (field, path) = match self.resolve(f) {
             Target::Text(p) => (self.fields.text, p),
             Target::Keyword(p) | Target::Ip(p) => (self.fields.keyword, p),
             Target::Unmapped => return Ok(none()),
+            Target::Index(name) => return Ok(if re.is_match(&name) { all() } else { none() }),
+            Target::Runtime(b) if b.ty == Type::Text => {
+                return Ok(self.computed(b, move |c, x| re.is_match(&c.text(x))))
+            }
             t => return perr(format!("Can only use wildcard, prefix and regexp queries on keyword and text fields, not on [{f}] which is {t:?}")),
         };
         Ok(self.multi(field, &path, prefix, move |s| re.is_match(s)))
@@ -902,6 +1763,28 @@ impl Ctx<'_> {
     }
 }
 
+/// Options of a `knn` search.
+pub const KNN: [&str; 7] =
+    ["field", "query_vector", "k", "num_candidates", "filter", "similarity", "inner_hits"];
+
+/// Scores in order.
+#[derive(Clone, Copy, PartialEq)]
+struct Ranked(Score);
+
+impl Eq for Ranked {}
+
+impl Ord for Ranked {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&o.0)
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
 /// `AUTO` depends on the length of the word, like in Elasticsearch.
 fn distance(v: Option<&Value>, word: &str) -> u8 {
     match v.unwrap_or(&json!("AUTO")) {
@@ -915,11 +1798,16 @@ fn distance(v: Option<&Value>, word: &str) -> u8 {
     }
 }
 
-fn ip_num(ip: std::net::IpAddr) -> u128 {
+pub fn ip_num(ip: std::net::IpAddr) -> u128 {
     match ip {
         std::net::IpAddr::V4(a) => a.to_ipv6_mapped().to_bits(),
         std::net::IpAddr::V6(a) => a.to_bits(),
     }
+}
+
+pub fn ip_text(n: u128) -> String {
+    let ip = std::net::Ipv6Addr::from_bits(n);
+    ip.to_ipv4_mapped().map_or_else(|| ip.to_string(), |a| a.to_string())
 }
 
 pub fn in_net(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u8) -> bool {

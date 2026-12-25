@@ -7,7 +7,7 @@ Speaks the Elasticsearch API and the Logstash configuration language. No JVM.</p
 
 Elasticsearch, Logstash and Kibana are three servers that together want several gigabytes of
 memory before the first log line arrives. Pudu does the everyday part of their work in a single
-11 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
+19 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
 the application it watches. A pudu is the smallest deer in the world.
 
 - **Store and search**: the Elasticsearch REST API for indexing, search and aggregations, on top of
@@ -76,8 +76,9 @@ Single searches took between the same time (phrases) and a tenth (rare words) of
 Elasticsearch needed. The numbers for each query, the method and its limits are in
 [bench/RESULTS.md](bench/RESULTS.md); run it yourself with the scripts next to it.
 
-**Are the answers the same?** [bench/diff.py](bench/diff.py) sends 200 searches and aggregations to
-both and compares totals, documents, order and every bucket. All 200 agree. Percentiles and large
+**Are the answers the same?** [bench/diff.py](bench/diff.py) and
+[bench/diff_types.py](bench/diff_types.py) send 578 searches and aggregations to both and compare
+totals, documents, order and every bucket. All 578 agree with Elasticsearch 8.17. Percentiles and large
 distinct counts are estimates in both and may differ by a few percent.
 
 ## What works
@@ -85,12 +86,15 @@ distinct counts are estimates in both and may differ by a few percent.
 | Area | Supported |
 | --- | --- |
 | Documents | `_doc`, `_create`, `_update`, `_bulk`, `_mget`, `_delete_by_query`, `_update_by_query`, `_reindex`; versions and optimistic concurrency (`if_seq_no`) |
-| Search | `_search`, `_msearch`, `_count`, scroll, point in time, `search_after`, sorting, `_source` filters, highlighting |
-| Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max` |
-| Aggregations | `terms`, `date_histogram`, `histogram`, `range`, `date_range`, `filter`, `filters`, `missing`, `global`, `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`; pipeline: `derivative`, `cumulative_sum`, `avg_bucket`, `sum_bucket`, `min_bucket`, `max_bucket` |
+| Search | `_search`, `_msearch`, `_count`, scroll, point in time, `search_after`, sorting, `fields`, `_source` filters, highlighting, `collapse`, `post_filter`, `knn`, runtime fields |
+| Field types | text, `keyword`, numbers, dates, booleans, `ip`, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias` |
+| Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
+| Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler` |
+| Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
+| Pipeline aggregations | `derivative`, `cumulative_sum`, `serial_diff`, `moving_fn`, `normalize`, `bucket_script`, `bucket_selector`, `bucket_sort`, and `avg_`, `sum_`, `min_`, `max_`, `stats_`, `extended_stats_` and `percentiles_bucket` |
 | Indices | dynamic and explicit mappings, index and component templates, aliases with filters and write indices, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, `_cat`, `_stats` |
 | Ingest pipelines | `append`, `bytes`, `convert`, `csv`, `date`, `dissect`, `dot_expander`, `drop`, `fail`, `foreach`, `geoip`, `grok`, `gsub`, `join`, `json`, `kv`, `lowercase`, `pipeline`, `remove`, `rename`, `script`, `set`, `sort`, `split`, `trim`, `uppercase`, `urldecode`, `user_agent`; `if`, `on_failure` and `_simulate` |
-| Scripts | [a subset of Painless](docs/SCRIPTS.md) in updates and ingest pipelines, stored scripts |
+| Scripts | [a subset of Painless](docs/SCRIPTS.md) in searches, aggregations, updates and ingest pipelines; stored scripts |
 | Logstash inputs | `beats`, `file`, `http`, `syslog`, `tcp`, `udp`, `stdin`, `generator`; codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
 | Logstash filters | `cidr`, `clone`, `csv`, `date`, `dissect`, `drop`, `fingerprint`, `geoip`, `grok`, `json`, `kv`, `mutate`, `prune`, `ruby` ([a subset](docs/PIPELINES.md#ruby)), `split`, `syslog_pri`, `translate`, `truncate`, `urldecode`, `useragent` |
 | Logstash outputs | `elasticsearch` (this server or others), `email`, `file`, `http`, `kafka`, `null`, `redis`, `stdout`, `syslog`, `tcp`, `udp` |
@@ -103,8 +107,12 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 
 - **More than one node.** No replicas, no sharding. Back up the data directory.
 - **Kibana itself** does not run on Pudu, and its saved dashboards cannot be imported.
-- Alerting, `nested` and geo types, scripts in searches, `composite` and `top_hits` aggregations,
-  vector search, SQL.
+- Alerting, SQL and ES|QL.
+- Field types: shapes (`geo_shape`; the query works on points), `join`, ranges, `completion` and
+  other suggesters, `percolator`.
+- Aggregations: `matrix_stats`, `string_stats`, `boxplot`, `t_test`, `rate`,
+  `variable_width_histogram`, `significant_text`, `categorize_text`, `diversified_sampler`,
+  `geohex_grid`, `geo_line`, `ip_prefix`.
 
 ### Small differences
 
@@ -112,6 +120,10 @@ Unknown options are errors, not silently ignored, so a query never quietly means
   query searches for its parts as a phrase.
 - Fields that hold long text by convention (`message`, `stack_trace`, ...) get no `.keyword`
   subfield, which saves a lot of space. Map them explicitly if you need one.
+- Vectors are compared one by one, there is no HNSW index. That is exact and needs no memory, but its
+  time grows with the number of documents: 50,000 vectors of 384 dimensions take about 25 ms.
+  From 384 dimensions on, they are kept with 8 bits per number, and the best candidates are compared
+  again with the exact ones.
 - Decimals are kept in 64 bits, totals are always exact, and a value that does not fit the type of
   its field is stored but not indexed instead of rejecting the document.
 
@@ -189,6 +201,7 @@ cargo clippy --all-targets
 bench/servers.sh up              # Elasticsearch and Pudu side by side (Docker)
 bench/gen.py bulk 20000 > /tmp/docs.ndjson
 bench/diff.py http://127.0.0.1:9201 http://127.0.0.1:9202 /tmp/docs.ndjson
+bench/diff_types.py http://127.0.0.1:9201 http://127.0.0.1:9202
 bench/crash.py target/release/pudu   # kill -9 while writing: is anything lost?
 ```
 

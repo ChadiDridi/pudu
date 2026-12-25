@@ -1,0 +1,1300 @@
+//! Running aggregations on the segments of an index, and merging what comes out.
+
+use std::cell::RefCell;
+use std::collections::BinaryHeap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::Result;
+use indexmap::IndexSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::{json, Value};
+use tantivy::query::{EnableScoring, Weight};
+use tantivy::schema::Field;
+use tantivy::{BitSet, DocAddress, DocId, Score, SegmentReader};
+
+use super::{auto_limit, Agg, Cut, Filter, Grid, Input, Kind, Part, Pick, Rounding, AUTO};
+use crate::columns::Col;
+use crate::dates::Zone;
+use crate::docs::{self, Bound, DocHost, Env, Type};
+use crate::error::EsError;
+use crate::geo;
+use crate::mapping::Target;
+use crate::query::{ip_num, Ctx};
+use crate::scan::{bitset, Level};
+use crate::script::V;
+use crate::search::{self, Hit, RankKey, SortColumn, SortPlan};
+use crate::sketch::{hash_bytes, mix, Distinct, Quantiles};
+
+/// A segment only reports its largest terms beyond this many.
+const MAX_SEGMENT_TERMS: usize = 50_000;
+/// Distinct (parent, key) pairs one segment may hold, to bound memory.
+const MAX_SEGMENT_BUCKETS: usize = 2_000_000;
+
+/// An aggregation resolved against one index.
+pub struct Plan {
+    agg: Agg,
+    target: Target,
+    weights: Vec<Arc<dyn Weight>>,
+    /// The values that a bucket has several of, or that a metric needs besides its own.
+    parts: Vec<Target>,
+    sort: Vec<SortPlan>,
+    /// The `nested` field around this aggregation, and the one that it goes to.
+    level: (Option<String>, Option<String>),
+    names: Field,
+    env: Option<Arc<Env>>,
+    subs: Vec<Plan>,
+}
+
+impl Plan {
+    pub fn needs_scores(&self) -> bool {
+        self.agg.needs_scores()
+    }
+}
+
+fn target(ctx: &Ctx<'_>, field: &str, input: &Input) -> Target {
+    let of = (!field.is_empty()).then(|| ctx.resolve(field));
+    match &input.script {
+        Some((p, ty)) => {
+            // What is made of numbers is a number, unless told otherwise.
+            let ty = match &of {
+                Some(Target::Long(_) | Target::Double(_)) if *ty == Type::Text => Type::Double,
+                Some(Target::Date(_)) if *ty == Type::Text => Type::Date,
+                _ => *ty,
+            };
+            Target::Runtime(Arc::new(Bound::script(p.clone(), ty, of, ctx.env())))
+        }
+        None => of.unwrap_or(Target::Unmapped),
+    }
+}
+
+/// Whether the values are dates.
+fn is_date(t: &Target) -> bool {
+    match t {
+        Target::Date(_) => true,
+        Target::Runtime(b) => b.ty == Type::Date,
+        _ => false,
+    }
+}
+
+fn check(kind: &Kind, t: &Target) -> Result<()> {
+    let bad = |m: String| Err(EsError::bad("illegal_argument_exception", m).into());
+    let geo = matches!(
+        kind,
+        Kind::Cells { .. } | Kind::Bounds { .. } | Kind::Centroid { .. } | Kind::Range { from: Some(_), .. }
+    );
+    match t {
+        Target::Text(p) if !matches!(kind, Kind::Missing { .. }) => bad(format!("Fielddata is disabled on [{p}]. Text fields cannot be aggregated or sorted on, use a keyword field such as [{p}.keyword]")),
+        Target::Unmapped => Ok(()),
+        Target::Geo(p) if !geo && !matches!(kind, Kind::Missing { .. } | Kind::Metric { op: super::Metric::Count, .. }) => {
+            bad(format!("Field [{p}] of type [geo_point] is not supported for this aggregation"))
+        }
+        Target::Vector(p, _) if !matches!(kind, Kind::Missing { .. }) => {
+            bad(format!("Field [{p}] of type [dense_vector] is not supported for aggregations"))
+        }
+        Target::Runtime(b) if geo && b.ty != Type::Geo => bad(format!("[{}] does not give points", b.name)),
+        Target::Geo(_) | Target::Runtime(_) => Ok(()),
+        t if geo => bad(format!("this aggregation needs a geo_point, not {t:?}")),
+        Target::Keyword(p) | Target::Ip(p)
+            if matches!(
+                kind,
+                Kind::DateHistogram { .. }
+                    | Kind::AutoDate { .. }
+                    | Kind::Histogram { .. }
+                    | Kind::Range { .. }
+                    | Kind::Percentiles { .. }
+                    | Kind::Ranks { .. }
+                    | Kind::Deviation { .. }
+            ) || matches!(kind, Kind::Metric { op, .. } if *op != super::Metric::Count) =>
+        {
+            bad(format!("Field [{p}] of type [keyword] is not supported for this aggregation"))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<Plan>> {
+    let mut out = Vec::new();
+    for a in aggs {
+        let target = a.kind.field().map_or(Target::Unmapped, |f| target(ctx, f, &a.input));
+        check(&a.kind, &target)?;
+        if let (Some(f), true) = (a.kind.field(), is_date(&target)) {
+            info.dates.insert(f.to_string());
+        }
+        let queries: Vec<&Value> = match &a.kind {
+            Kind::Filter { query } => vec![query],
+            Kind::Filters { queries, .. } => queries.iter().map(|(_, q)| q).collect(),
+            Kind::Matrix { queries, .. } => queries.iter().map(|(_, q)| q).collect(),
+            _ => vec![],
+        };
+        let mut weights: Vec<Arc<dyn Weight>> = Vec::new();
+        for q in queries {
+            weights.push(ctx.parse(q)?.weight(EnableScoring::disabled_from_searcher(ctx.searcher))?.into());
+        }
+        if let (Kind::Missing { field }, Target::Text(_)) = (&a.kind, &target) {
+            // Text has no column; its field name is indexed instead.
+            let q = ctx.parse(&json!({"exists": {"field": field}}))?;
+            weights.push(q.weight(EnableScoring::disabled_from_searcher(ctx.searcher))?.into());
+        }
+        let mut level = (ctx.path.clone(), None);
+        let mut inside = ctx.clone();
+        match &a.kind {
+            Kind::Nested { path } => {
+                level.1 = Some(path.clone());
+                inside = ctx.inside(Some(path.clone()));
+            }
+            Kind::Reverse { path } => {
+                if ctx.path.is_none() {
+                    let m = format!(
+                        "Reverse nested aggregation [{}] can only be used inside a [nested] aggregation",
+                        a.name
+                    );
+                    return Err(EsError::bad("illegal_argument_exception", m).into());
+                }
+                level.1.clone_from(path);
+                inside = ctx.inside(path.clone());
+            }
+            _ => {}
+        }
+        let list: Vec<&Part> = match &a.kind {
+            Kind::Tuples { parts, .. } => parts.iter().collect(),
+            Kind::Weighted { value, weight } => vec![&**value, &**weight],
+            _ => vec![],
+        };
+        let mut parts = Vec::new();
+        for p in list {
+            let t = self::target(ctx, &p.field, &p.input);
+            if !matches!((p.cut, &t), (Cut::Tile(_), Target::Geo(_) | Target::Unmapped)) {
+                check(&a.kind, &t)?;
+            }
+            if is_date(&t) {
+                info.dates.insert(p.field.clone());
+            }
+            parts.push(t);
+        }
+        if let Kind::TopMetrics { fields, request } = &a.kind {
+            for f in fields {
+                let t = ctx.resolve(f);
+                check(&a.kind, &t)?;
+                if is_date(&t) {
+                    info.dates.insert(f.clone());
+                }
+                parts.push(t);
+            }
+            for f in request.sort_fields() {
+                if is_date(&ctx.resolve(f)) {
+                    info.dates.insert(f.to_string());
+                }
+            }
+        }
+        let sort = match &a.kind {
+            Kind::TopHits(r) => r.plan_sort(ctx)?,
+            Kind::TopMetrics { request, .. } => request.plan_sort(ctx)?,
+            _ => vec![],
+        };
+        out.push(Plan {
+            agg: a.clone(),
+            target,
+            weights,
+            parts,
+            sort,
+            level,
+            names: ctx.fields.names,
+            env: matches!(a.kind, Kind::Scripted(_)).then(|| ctx.env()),
+            subs: plan(&a.subs, &inside, info)?,
+        });
+    }
+    Ok(out)
+}
+
+/// A bucket key that means the same in every segment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Key {
+    /// No value.
+    Null,
+    /// Integers, dates (ms), histogram steps, positions in a list of ranges or filters.
+    I(i64),
+    Bool(bool),
+    /// Bits of a float.
+    F(u64),
+    S(String),
+    Many(Vec<Key>),
+}
+
+impl Key {
+    pub fn text(&self) -> String {
+        match self {
+            Key::Null => "null".into(),
+            Key::I(i) => i.to_string(),
+            Key::Bool(b) => b.to_string(),
+            Key::F(f) => f64::from_bits(*f).to_string(),
+            Key::S(s) => s.clone(),
+            Key::Many(l) => l.iter().map(Key::text).collect::<Vec<_>>().join("|"),
+        }
+    }
+
+    pub fn cmp(&self, o: &Key) -> std::cmp::Ordering {
+        match (self, o) {
+            (Key::F(a), Key::F(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
+            // The same field can hold integers in one index and decimals in another.
+            (Key::I(a), Key::F(b)) => (*a as f64).total_cmp(&f64::from_bits(*b)),
+            (Key::F(a), Key::I(b)) => f64::from_bits(*a).total_cmp(&(*b as f64)),
+            (Key::Many(a), Key::Many(b)) => a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| a.cmp(b))
+                .find(|c| c.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal),
+            _ => Ord::cmp(self, o),
+        }
+    }
+}
+
+/// The order of the buckets of a `composite` aggregation.
+pub fn compare(parts: &[Part], a: &[Key], b: &[Key]) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    for (p, (a, b)) in parts.iter().zip(a.iter().zip(b)) {
+        let c = match (a, b) {
+            (Key::Null, Key::Null) => Equal,
+            (Key::Null, _) => {
+                if p.missing_first {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            (_, Key::Null) => {
+                if p.missing_first {
+                    Greater
+                } else {
+                    Less
+                }
+            }
+            _ if p.desc => a.cmp(b).reverse(),
+            _ => a.cmp(b),
+        };
+        if c.is_ne() {
+            return c;
+        }
+    }
+    Equal
+}
+
+/// The `after` of a `composite` aggregation as keys.
+pub fn after_key(parts: &[Part], after: &serde_json::Map<String, Value>) -> Vec<Key> {
+    let key = |p: &Part| match &after[&p.name] {
+        Value::Null => Key::Null,
+        Value::Bool(b) => Key::Bool(*b),
+        Value::Number(n) => match (n.as_i64(), p.cut) {
+            (Some(i), Cut::Value | Cut::Date(_)) => Key::I(i),
+            _ => Key::F(n.as_f64().unwrap_or(0.0).to_bits()),
+        },
+        Value::String(s) => match p.cut {
+            // Formatted by us, or by somebody else.
+            Cut::Date(_) => crate::dates::parse_date(s).map_or_else(|| Key::S(s.clone()), Key::I),
+            _ => Key::S(s.clone()),
+        },
+        v => Key::S(v.to_string()),
+    };
+    parts.iter().map(key).collect()
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Bucket {
+    pub count: u64,
+    pub subs: Vec<Partial>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Partial {
+    /// Buckets, and how many documents a pruned term may have had.
+    Buckets(FxHashMap<Key, Bucket>, u64),
+    /// Those of an `auto_date_histogram`, and the smallest unit that can be right.
+    Auto(FxHashMap<Key, Bucket>, usize),
+    Stats(Stats),
+    Distinct(Distinct),
+    Quantiles(Quantiles),
+    /// The sum of the products, and that of the weights.
+    Weighted(f64, f64),
+    Corners(Corners),
+    /// How many points, and the sums of their coordinates.
+    Center(u64, f64, f64),
+    Hits(Vec<Hit>),
+    States(Vec<Value>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Stats {
+    pub count: u64,
+    pub sum: f64,
+    pub squares: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Stats { count: 0, sum: 0.0, squares: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY }
+    }
+}
+
+/// The outermost points, those in the west and in the east each for themselves: the smallest box
+/// around them may be the one across the date line.
+#[derive(Clone, Copy, Debug)]
+pub struct Corners {
+    pub top: f64,
+    pub bottom: f64,
+    pub west: (f64, f64),
+    pub east: (f64, f64),
+}
+
+impl Default for Corners {
+    fn default() -> Self {
+        let none = (f64::INFINITY, f64::NEG_INFINITY);
+        Corners { top: f64::NEG_INFINITY, bottom: f64::INFINITY, west: none, east: none }
+    }
+}
+
+impl Partial {
+    pub(super) fn empty(k: &Kind) -> Partial {
+        match k {
+            Kind::Metric { .. } => Partial::Stats(Stats::default()),
+            Kind::Cardinality { .. } => Partial::Distinct(Distinct::default()),
+            Kind::Percentiles { .. } | Kind::Ranks { .. } | Kind::Deviation { .. } => {
+                Partial::Quantiles(Quantiles::default())
+            }
+            Kind::Weighted { .. } => Partial::Weighted(0.0, 0.0),
+            Kind::Bounds { .. } => Partial::Corners(Corners::default()),
+            Kind::Centroid { .. } => Partial::Center(0, 0.0, 0.0),
+            Kind::TopHits(_) | Kind::TopMetrics { .. } => Partial::Hits(vec![]),
+            Kind::Scripted(_) => Partial::States(vec![]),
+            Kind::AutoDate { least, .. } => Partial::Auto(FxHashMap::default(), *least),
+            _ => Partial::Buckets(FxHashMap::default(), 0),
+        }
+    }
+
+    fn merge(&mut self, o: Partial) {
+        match (self, o) {
+            (Partial::Buckets(a, ea), Partial::Buckets(b, eb)) => {
+                *ea += eb;
+                join(a, b);
+            }
+            (Partial::Auto(a, ua), Partial::Auto(b, ub)) => {
+                *ua = (*ua).max(ub);
+                join(a, b);
+            }
+            (Partial::Stats(a), Partial::Stats(b)) => {
+                a.count += b.count;
+                a.sum += b.sum;
+                a.squares += b.squares;
+                a.min = a.min.min(b.min);
+                a.max = a.max.max(b.max);
+            }
+            (Partial::Distinct(a), Partial::Distinct(b)) => a.merge(b),
+            (Partial::Quantiles(a), Partial::Quantiles(b)) => a.merge(b),
+            (Partial::Weighted(a, x), Partial::Weighted(b, y)) => (*a, *x) = (*a + b, *x + y),
+            (Partial::Corners(a), Partial::Corners(b)) => {
+                a.top = a.top.max(b.top);
+                a.bottom = a.bottom.min(b.bottom);
+                a.west = (a.west.0.min(b.west.0), a.west.1.max(b.west.1));
+                a.east = (a.east.0.min(b.east.0), a.east.1.max(b.east.1));
+            }
+            (Partial::Center(n, a, b), Partial::Center(m, c, d)) => (*n, *a, *b) = (*n + m, *a + c, *b + d),
+            (Partial::Hits(a), Partial::Hits(b)) => a.extend(b),
+            (Partial::States(a), Partial::States(b)) => a.extend(b),
+            _ => unreachable!("partial results of different aggregations"),
+        }
+    }
+}
+
+fn join(a: &mut FxHashMap<Key, Bucket>, b: FxHashMap<Key, Bucket>) {
+    for (k, v) in b {
+        match a.entry(k) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(v);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let t = e.get_mut();
+                t.count += v.count;
+                merge(&mut t.subs, v.subs);
+            }
+        }
+    }
+}
+
+pub fn merge(a: &mut Vec<Partial>, b: Vec<Partial>) {
+    if a.is_empty() {
+        *a = b;
+    } else {
+        a.iter_mut().zip(b).for_each(|(x, y)| x.merge(y));
+    }
+}
+
+type Tuple = Vec<Option<u64>>;
+
+#[allow(clippy::large_enum_variant)] // One per aggregation and segment.
+enum Work {
+    Terms {
+        col: Col,
+        dense: Vec<u32>,
+        missing: bool,
+    },
+    Tuples {
+        cols: Vec<Col>,
+        parts: Vec<Part>,
+        seen: IndexSet<Tuple>,
+        dates: Vec<(i64, i64)>,
+    },
+    Date {
+        col: Col,
+        rounding: Rounding,
+        cur: (i64, i64),
+    },
+    /// With the unit of each parent, and the buckets it has got in that.
+    AutoDate {
+        col: Col,
+        zone: Zone,
+        target: usize,
+        units: Vec<(usize, FxHashSet<u64>)>,
+        least: usize,
+    },
+    Histogram {
+        col: Col,
+        interval: f64,
+        offset: f64,
+    },
+    Range {
+        col: Col,
+        ranges: Vec<(Option<f64>, Option<f64>)>,
+        from: Option<(geo::Point, f64)>,
+    },
+    IpRange {
+        col: Col,
+        ips: Vec<u128>,
+        ranges: Vec<(Option<u128>, Option<u128>)>,
+    },
+    Cells {
+        col: Col,
+        grid: Grid,
+        precision: u32,
+        bounds: Option<geo::Shape>,
+        /// Whether a cell seen before touches the bounds.
+        inside: FxHashMap<u64, bool>,
+    },
+    Filters(Vec<BitSet>, bool),
+    Matrix(Vec<BitSet>),
+    All,
+    /// The objects to go to, and the level the documents are of.
+    Nested(Level, Level),
+    /// The level to go back to, and the last document of it in each bucket.
+    Reverse(Level, FxHashMap<u32, DocId>),
+    Missing(Col, Option<BitSet>),
+    Stats(Col, Vec<Stats>),
+    Distinct {
+        col: Col,
+        hashes: Vec<u64>,
+        missing: Option<u64>,
+        out: Vec<Distinct>,
+    },
+    Quantiles(Col, Vec<Quantiles>),
+    Weighted(Col, Col, Vec<(f64, f64)>),
+    Corners(Col, Vec<Corners>),
+    Center(Col, Vec<(u64, f64, f64)>),
+    Top {
+        sort: Vec<SortColumn>,
+        size: usize,
+        best: Vec<BinaryHeap<(RankKey, DocId)>>,
+        metrics: Vec<(Col, Target)>,
+    },
+    Scripted {
+        init: Option<DocHost>,
+        map: DocHost,
+        combine: DocHost,
+        states: Vec<Option<V>>,
+    },
+}
+
+/// The documents being collected and their scores.
+type Scores = Rc<RefCell<(Vec<DocId>, Vec<Score>)>>;
+
+/// An aggregation running on one segment.
+pub struct Run {
+    plan: Arc<Vec<Plan>>,
+    nodes: Vec<Node>,
+    /// Where the segment is: the index and the number in it.
+    at: (usize, u32),
+    scores: Scores,
+    scored: bool,
+}
+
+#[derive(Default)]
+struct Slots {
+    ids: FxHashMap<(u32, u64), u32>,
+    /// `(parent bucket, raw key)` of each bucket.
+    keys: Vec<(u32, u64)>,
+    counts: Vec<u64>,
+    last: Option<((u32, u64), u32)>,
+}
+
+impl Slots {
+    /// The number of a bucket.
+    fn id(&mut self, parent: u32, key: u64) -> Option<u32> {
+        let k = (parent, key);
+        match self.last {
+            Some((lk, id)) if lk == k => Some(id),
+            _ => {
+                if self.keys.len() >= MAX_SEGMENT_BUCKETS && !self.ids.contains_key(&k) {
+                    return None; // reported as an error by `finish`
+                }
+                let id = *self.ids.entry(k).or_insert_with(|| {
+                    self.keys.push(k);
+                    self.counts.push(0);
+                    self.keys.len() as u32 - 1
+                });
+                self.last = Some((k, id));
+                Some(id)
+            }
+        }
+    }
+}
+
+struct Node {
+    work: Work,
+    slots: Slots,
+    subs: Vec<Node>,
+    docs: Vec<DocId>,
+    buckets: Vec<u32>,
+    scores: Scores,
+}
+
+/// Raw key of the bucket for documents without a value.
+const MISSING: u64 = u64::MAX;
+const UNSET: u32 = u32::MAX;
+
+/// The column with another value for documents that have none.
+fn open(r: &SegmentReader, t: &Target, missing: Option<&Value>) -> tantivy::Result<Col> {
+    let col = Col::open(r, t)?;
+    let Some(m) = missing else { return Ok(col) };
+    col.or(m, t).ok_or_else(|| {
+        tantivy::TantivyError::InvalidArgument(format!("[missing] cannot be {m} for a field of this type"))
+    })
+}
+
+impl Node {
+    fn open(
+        p: &Plan,
+        r: &SegmentReader,
+        root: bool,
+        at: (usize, u32),
+        scores: &Scores,
+    ) -> tantivy::Result<Node> {
+        let missing = p.agg.input.missing.as_ref();
+        let special =
+            matches!(p.agg.kind, Kind::Terms { .. } | Kind::Cardinality { .. } | Kind::Missing { .. });
+        let col = open(r, &p.target, missing.filter(|_| !special))?;
+        let work = match &p.agg.kind {
+            Kind::Terms { .. } => {
+                let dense = match &col {
+                    Col::S(_, s) if root && s.num_terms() <= 1 << 20 => vec![UNSET; s.num_terms()],
+                    _ => vec![],
+                };
+                Work::Terms { col, dense, missing: missing.is_some() }
+            }
+            Kind::Tuples { parts, .. } => {
+                let mut cols = Vec::new();
+                for (t, part) in p.parts.iter().zip(parts) {
+                    cols.push(open(r, t, part.input.missing.as_ref())?);
+                }
+                Work::Tuples {
+                    cols,
+                    parts: parts.clone(),
+                    seen: IndexSet::new(),
+                    dates: vec![(0, 0); parts.len()],
+                }
+            }
+            Kind::DateHistogram { rounding, .. } => Work::Date { col, rounding: *rounding, cur: (0, 0) },
+            Kind::AutoDate { target, least, zone, .. } => {
+                Work::AutoDate { col, zone: *zone, target: *target, units: vec![], least: *least }
+            }
+            Kind::Histogram { interval, offset, .. } => {
+                Work::Histogram { col, interval: *interval, offset: *offset }
+            }
+            Kind::Range { ranges, from, .. } => {
+                Work::Range { col, ranges: ranges.iter().map(|r| (r.1, r.2)).collect(), from: *from }
+            }
+            Kind::IpRange { ranges, .. } => {
+                let mut ips = Vec::new();
+                if let Col::S(_, s) = &col {
+                    let mut st = s.dictionary().stream()?;
+                    while st.advance() {
+                        let ip = std::str::from_utf8(st.key()).ok().and_then(|s| s.parse().ok());
+                        ips.push(ip.map_or(u128::MAX, ip_num));
+                    }
+                }
+                Work::IpRange { col, ips, ranges: ranges.iter().map(|r| (r.1, r.2)).collect() }
+            }
+            Kind::Cells { grid, precision, bounds, .. } => {
+                let (bounds, inside) = (bounds.clone(), FxHashMap::default());
+                Work::Cells { col, grid: *grid, precision: *precision, bounds, inside }
+            }
+            Kind::Filter { .. } | Kind::Filters { .. } => Work::Filters(
+                p.weights.iter().map(|w| bitset(&**w, r)).collect::<tantivy::Result<_>>()?,
+                matches!(p.agg.kind, Kind::Filters { other: Some(_), .. }),
+            ),
+            Kind::Matrix { .. } => {
+                Work::Matrix(p.weights.iter().map(|w| bitset(&**w, r)).collect::<tantivy::Result<_>>()?)
+            }
+            Kind::Global | Kind::All => Work::All,
+            Kind::Nested { .. } => Work::Nested(
+                Level::open(r, p.names, p.level.1.as_deref())?,
+                Level::open(r, p.names, p.level.0.as_deref())?,
+            ),
+            Kind::Reverse { .. } => {
+                Work::Reverse(Level::open(r, p.names, p.level.1.as_deref())?, FxHashMap::default())
+            }
+            Kind::Missing { .. } => {
+                Work::Missing(col, p.weights.first().map(|w| bitset(&**w, r)).transpose()?)
+            }
+            Kind::Metric { .. } => Work::Stats(col, vec![]),
+            Kind::Cardinality { .. } => {
+                let mut hashes = Vec::new();
+                if let Col::S(_, s) = &col {
+                    hashes.reserve_exact(s.num_terms());
+                    let mut st = s.dictionary().stream()?;
+                    while st.advance() {
+                        hashes.push(hash_bytes(st.key()));
+                    }
+                }
+                let missing = missing.map(|m| match m.as_f64() {
+                    Some(n) if !col.is_text() => mix(n.to_bits()),
+                    _ => hash_bytes(super::plain(m).as_bytes()),
+                });
+                Work::Distinct { col, hashes, missing, out: vec![] }
+            }
+            Kind::Percentiles { .. } | Kind::Ranks { .. } | Kind::Deviation { .. } => {
+                Work::Quantiles(col, vec![])
+            }
+            Kind::Weighted { value, weight } => Work::Weighted(
+                open(r, &p.parts[0], value.input.missing.as_ref())?,
+                open(r, &p.parts[1], weight.input.missing.as_ref())?,
+                vec![],
+            ),
+            Kind::Bounds { .. } => Work::Corners(col, vec![]),
+            Kind::Centroid { .. } => Work::Center(col, vec![]),
+            Kind::TopHits(req) => Work::Top {
+                sort: search::open_sort(&p.sort, at, r)?,
+                size: req.from + req.size,
+                best: vec![],
+                metrics: vec![],
+            },
+            Kind::TopMetrics { request, .. } => {
+                let mut metrics = Vec::new();
+                for t in &p.parts {
+                    metrics.push((Col::open(r, t)?, t.clone()));
+                }
+                Work::Top {
+                    sort: search::open_sort(&p.sort, at, r)?,
+                    size: request.size,
+                    best: vec![],
+                    metrics,
+                }
+            }
+            Kind::Scripted(s) => {
+                let host = |p2| DocHost::new(p.env.clone().unwrap(), r, Some(p2));
+                Work::Scripted {
+                    init: s.init.as_ref().map(host),
+                    map: host(&s.map),
+                    combine: host(&s.combine),
+                    states: vec![],
+                }
+            }
+        };
+        Ok(Node {
+            work,
+            slots: Slots::default(),
+            subs: p
+                .subs
+                .iter()
+                .map(|s| Node::open(s, r, false, at, scores))
+                .collect::<tantivy::Result<_>>()?,
+            docs: vec![],
+            buckets: vec![],
+            scores: scores.clone(),
+        })
+    }
+
+    fn collect(&mut self, docs: &[DocId], parents: &[u32]) {
+        let Node { work, slots, subs, docs: out_docs, buckets: out, scores } = self;
+        let nest = !subs.is_empty();
+        out_docs.clear();
+        out.clear();
+        fn grow<T: Default>(v: &mut Vec<T>, i: u32) -> &mut T {
+            if v.len() <= i as usize {
+                v.resize_with(i as usize + 1, T::default);
+            }
+            &mut v[i as usize]
+        }
+        let mut hit = |i: usize, key: u64| {
+            let Some(id) = slots.id(parents[i], key) else { return };
+            slots.counts[id as usize] += 1;
+            if nest {
+                out_docs.push(docs[i]);
+                out.push(id);
+            }
+        };
+        // Different values of one document can fall into the same bucket: count it once.
+        let mut in_doc = (usize::MAX, Vec::new());
+        let mut first = |i: usize, key: u64| {
+            if in_doc.0 != i {
+                in_doc = (i, vec![]);
+            }
+            let new = !in_doc.1.contains(&key);
+            if new {
+                in_doc.1.push(key);
+            }
+            new
+        };
+        match work {
+            Work::Terms { col, dense, missing } => {
+                if *missing {
+                    let mut seen = vec![false; docs.len()];
+                    col.each(docs, |i, v| {
+                        seen[i] = true;
+                        hit(i, v);
+                    });
+                    seen.iter().enumerate().filter(|(_, s)| !**s).for_each(|(i, _)| hit(i, MISSING));
+                } else if !dense.is_empty() {
+                    let Slots { keys, counts, .. } = slots;
+                    col.each(docs, |i, v| {
+                        let slot = &mut dense[v as usize];
+                        if *slot == UNSET {
+                            *slot = keys.len() as u32;
+                            keys.push((0, v));
+                            counts.push(0);
+                        }
+                        counts[*slot as usize] += 1;
+                        if nest {
+                            out_docs.push(docs[i]);
+                            out.push(*slot);
+                        }
+                    });
+                } else {
+                    col.each(docs, hit);
+                }
+            }
+            Work::Tuples { cols, parts, seen, dates } => {
+                for (i, d) in docs.iter().enumerate() {
+                    let mut all: Vec<Tuple> = vec![vec![]];
+                    for (n, (c, p)) in cols.iter().zip(&*parts).enumerate() {
+                        let mut vals: Vec<Option<u64>> = Vec::new();
+                        c.each(&[*d], |_, raw| {
+                            let v = match p.cut {
+                                Cut::Value => raw,
+                                Cut::Date(r) => {
+                                    let (v, cur) = (c.as_i64(raw), &mut dates[n]);
+                                    if v < cur.0 || v >= cur.1 {
+                                        *cur = r.bucket(v);
+                                    }
+                                    cur.0 as u64
+                                }
+                                Cut::Interval(step, offset) => {
+                                    (((c.as_f64(raw) - offset) / step).floor() * step + offset).to_bits()
+                                }
+                                Cut::Tile(z) => {
+                                    let (x, y) = geo::tile(geo::unpack(raw as i64), z);
+                                    u64::from(x) << 32 | u64::from(y)
+                                }
+                            };
+                            if !vals.contains(&Some(v)) {
+                                vals.push(Some(v));
+                            }
+                        });
+                        if vals.is_empty() && p.missing_bucket {
+                            vals.push(None);
+                        }
+                        all = all
+                            .iter()
+                            .flat_map(|t| vals.iter().map(move |v| t.iter().copied().chain([*v]).collect()))
+                            .take(100_000)
+                            .collect();
+                    }
+                    for t in all {
+                        if seen.len() >= MAX_SEGMENT_BUCKETS && !seen.contains(&t) {
+                            continue;
+                        }
+                        hit(i, seen.insert_full(t).0 as u64);
+                    }
+                }
+            }
+            Work::Date { col, rounding, cur } => {
+                let (c, multi) = (&*col, col.is_multi());
+                c.each(docs, |i, v| {
+                    let v = c.as_i64(v);
+                    if v < cur.0 || v >= cur.1 {
+                        *cur = rounding.bucket(v);
+                    }
+                    let key = cur.0 as u64;
+                    if !multi || first(i, key) {
+                        hit(i, key);
+                    }
+                });
+            }
+            Work::AutoDate { col, zone, target, units, least } => {
+                col.each(docs, |i, v| {
+                    let p = parents[i] as usize;
+                    if units.len() <= p {
+                        units.resize_with(p + 1, || (*least, FxHashSet::default()));
+                    }
+                    let u = &mut units[p];
+                    if u.1.len() > auto_limit(u.0, *target) && u.0 + 1 < AUTO.len() {
+                        *u = (u.0 + 1, FxHashSet::default());
+                    }
+                    let key =
+                        Rounding { step: AUTO[u.0].0, offset: 0, zone: *zone }.bucket(col.as_i64(v)).0 as u64;
+                    u.1.insert(key);
+                    if first(i, key) {
+                        hit(i, key);
+                    }
+                });
+            }
+            Work::Histogram { col, interval, offset } => {
+                let (c, multi) = (&*col, col.is_multi());
+                c.each(docs, |i, v| {
+                    let key = ((c.as_f64(v) - *offset) / *interval).floor() as i64 as u64;
+                    if !multi || first(i, key) {
+                        hit(i, key);
+                    }
+                });
+            }
+            Work::Range { col, ranges, from } => {
+                let (c, multi) = (&*col, col.is_multi());
+                c.each(docs, |i, v| {
+                    let v = match from {
+                        Some((p, unit)) => geo::distance(*p, geo::unpack(v as i64)) / *unit,
+                        None => c.as_f64(v),
+                    };
+                    for (n, (lo, hi)) in ranges.iter().enumerate() {
+                        let inside = lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v < h);
+                        if inside && (!multi || first(i, n as u64)) {
+                            hit(i, n as u64);
+                        }
+                    }
+                });
+            }
+            Work::IpRange { col, ips, ranges } => {
+                col.each(docs, |i, v| {
+                    let v = ips.get(v as usize).copied().unwrap_or(u128::MAX);
+                    for (n, (lo, hi)) in ranges.iter().enumerate() {
+                        if lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v < h) && first(i, n as u64) {
+                            hit(i, n as u64);
+                        }
+                    }
+                });
+            }
+            Work::Cells { col, grid, precision, bounds, inside } => col.each(docs, |i, raw| {
+                let key = match grid {
+                    Grid::Hash => geo::hash_cell(raw as i64, *precision),
+                    Grid::Tile => {
+                        let (x, y) = geo::tile(geo::unpack(raw as i64), *precision);
+                        u64::from(x) << 32 | u64::from(y)
+                    }
+                };
+                let inside = bounds.as_ref().is_none_or(|b| {
+                    *inside.entry(key).or_insert_with(|| {
+                        let cell = match grid {
+                            Grid::Hash => geo::from_hash(&geo::hash_text(key, *precision)),
+                            Grid::Tile => Some(geo::tile_box((key >> 32) as u32, key as u32, *precision)),
+                        };
+                        cell.is_none_or(|c| b.overlaps(c))
+                    })
+                });
+                if inside && first(i, key) {
+                    hit(i, key);
+                }
+            }),
+            Work::Filters(sets, other) => {
+                for (n, s) in sets.iter().enumerate() {
+                    (0..docs.len()).filter(|&i| s.contains(docs[i])).for_each(|i| hit(i, n as u64));
+                }
+                if *other {
+                    let rest = |i: &usize| !sets.iter().any(|s| s.contains(docs[*i]));
+                    (0..docs.len()).filter(rest).for_each(|i| hit(i, sets.len() as u64));
+                }
+            }
+            Work::Matrix(sets) => {
+                for (i, d) in docs.iter().enumerate() {
+                    let own: Vec<usize> = (0..sets.len()).filter(|n| sets[*n].contains(*d)).collect();
+                    for (n, x) in own.iter().enumerate() {
+                        own[n..].iter().for_each(|y| hit(i, (x * sets.len() + y) as u64));
+                    }
+                }
+            }
+            Work::All => (0..docs.len()).for_each(|i| hit(i, 0)),
+            Work::Nested(objects, around) => {
+                for (d, p) in docs.iter().zip(parents) {
+                    let Some(id) = slots.id(*p, 0) else { continue };
+                    for o in (around.start(*d)..*d).filter(|o| objects.contains(*o)) {
+                        slots.counts[id as usize] += 1;
+                        if nest {
+                            out_docs.push(o);
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            Work::Reverse(level, last) => {
+                for (d, p) in docs.iter().zip(parents) {
+                    let (Some(id), Some(o)) = (slots.id(*p, 0), level.around(*d, DocId::MAX)) else {
+                        continue;
+                    };
+                    if last.insert(id, o) != Some(o) {
+                        slots.counts[id as usize] += 1;
+                        if nest {
+                            out_docs.push(o);
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            Work::Missing(_, Some(present)) => {
+                (0..docs.len()).filter(|&i| !present.contains(docs[i])).for_each(|i| hit(i, 0));
+            }
+            Work::Missing(col, None) => {
+                let mut seen = vec![false; docs.len()];
+                col.each(docs, |i, _| seen[i] = true);
+                (0..docs.len()).filter(|&i| !seen[i]).for_each(|i| hit(i, 0));
+            }
+            Work::Stats(col, st) => {
+                let c = &*col;
+                c.each_number(docs, |i, v| {
+                    let v = c.as_f64(v);
+                    let s = grow(st, parents[i]);
+                    s.count += 1;
+                    s.sum += v;
+                    s.squares += v * v;
+                    s.min = s.min.min(v);
+                    s.max = s.max.max(v);
+                });
+            }
+            Work::Distinct { col, hashes, missing, out } => {
+                let c = &*col;
+                let mut seen = vec![false; if missing.is_some() { docs.len() } else { 0 }];
+                c.each(docs, |i, v| {
+                    if let Some(s) = seen.get_mut(i) {
+                        *s = true;
+                    }
+                    let h = match c {
+                        Col::S(..) => hashes[v as usize],
+                        c if c.is_text() => hash_bytes(c.string(v).as_bytes()),
+                        // The same number must hash alike whatever the column type.
+                        _ => mix(c.as_f64(v).to_bits()),
+                    };
+                    grow(out, parents[i]).add(h);
+                });
+                if let Some(h) = missing {
+                    seen.iter()
+                        .enumerate()
+                        .filter(|(_, s)| !**s)
+                        .for_each(|(i, _)| grow(out, parents[i]).add(*h));
+                }
+            }
+            Work::Quantiles(col, st) => {
+                let c = &*col;
+                c.each_number(docs, |i, v| grow(st, parents[i]).add(c.as_f64(v)));
+            }
+            Work::Weighted(values, weights, st) => {
+                let mut w = vec![None; docs.len()];
+                weights.each_number(docs, |i, v| w[i] = w[i].or(Some(weights.as_f64(v))));
+                values.each_number(docs, |i, v| {
+                    if let Some(w) = w[i] {
+                        let s = grow(st, parents[i]);
+                        *s = (s.0 + values.as_f64(v) * w, s.1 + w);
+                    }
+                });
+            }
+            Work::Corners(col, st) => col.each_number(docs, |i, v| {
+                let ((lat, lon), c) = (geo::unpack(v as i64), grow(st, parents[i]));
+                c.top = c.top.max(lat);
+                c.bottom = c.bottom.min(lat);
+                let side = if lon < 0.0 { &mut c.west } else { &mut c.east };
+                *side = (side.0.min(lon), side.1.max(lon));
+            }),
+            Work::Center(col, st) => col.each_number(docs, |i, v| {
+                let ((lat, lon), c) = (geo::unpack(v as i64), grow(st, parents[i]));
+                *c = (c.0 + 1, c.1 + lat, c.2 + lon);
+            }),
+            Work::Top { sort, size, best, .. } => {
+                let s = scores.borrow();
+                let score =
+                    |d: &DocId| s.0.binary_search(d).ok().and_then(|i| s.1.get(i).copied()).unwrap_or(0.0);
+                let mut keys = Vec::new();
+                for (docs, parents) in docs.chunks(64).zip(parents.chunks(64)) {
+                    let scores: Vec<Score> = docs.iter().map(score).collect();
+                    search::rank(sort, docs, &scores, &mut keys);
+                    for ((k, d), p) in keys.iter().zip(docs).zip(parents) {
+                        let heap = grow(best, *p);
+                        heap.push((*k, *d));
+                        if heap.len() > *size {
+                            heap.pop();
+                        }
+                    }
+                }
+            }
+            Work::Scripted { init, map, states, .. } => {
+                let s = scores.borrow();
+                for (d, p) in docs.iter().zip(parents) {
+                    let state = grow(states, *p).get_or_insert_with(|| {
+                        let new = V::map(Default::default());
+                        if let Some(h) = init {
+                            h.state.replace(new.clone());
+                            h.run(*d);
+                        }
+                        new
+                    });
+                    map.state.replace(state.clone());
+                    let score = s.0.binary_search(d).ok().and_then(|i| s.1.get(i).copied());
+                    map.score.set(score.unwrap_or(0.0).into());
+                    map.run(*d);
+                }
+            }
+        }
+        if nest && !out.is_empty() {
+            for s in subs {
+                s.collect(out_docs, out);
+            }
+        }
+    }
+
+    /// One result per parent bucket.
+    fn finish(self, p: &Plan, parents: usize, at: (usize, u32)) -> tantivy::Result<Vec<Partial>> {
+        fn wrap<T: Default>(mut v: Vec<T>, n: usize, f: impl Fn(T) -> Partial) -> Vec<Partial> {
+            v.resize_with(n, T::default);
+            v.into_iter().map(f).collect()
+        }
+        let mut work = match self.work {
+            Work::Stats(_, v) => return Ok(wrap(v, parents, Partial::Stats)),
+            Work::Distinct { out, .. } => return Ok(wrap(out, parents, Partial::Distinct)),
+            Work::Quantiles(_, v) => return Ok(wrap(v, parents, Partial::Quantiles)),
+            Work::Weighted(_, _, v) => return Ok(wrap(v, parents, |(a, b)| Partial::Weighted(a, b))),
+            Work::Corners(_, v) => return Ok(wrap(v, parents, Partial::Corners)),
+            Work::Center(_, v) => return Ok(wrap(v, parents, |(n, a, b)| Partial::Center(n, a, b))),
+            Work::Top { sort, best, metrics, .. } => {
+                let hit = |(k, d): (RankKey, DocId)| {
+                    let (sort, score) = search::sort_values(&sort, k);
+                    let extra = metrics.iter().map(|(c, t)| {
+                        let l = docs::values(c, t, d);
+                        let nums: Vec<f64> = l.iter().filter_map(V::num).collect();
+                        match l.first() {
+                            Some(V::Time(ms, _)) => json!(ms),
+                            Some(V::Int(_) | V::Float(_)) if l.len() > 1 => {
+                                json!(nums.iter().sum::<f64>() / nums.len() as f64)
+                            }
+                            v => v.map_or(Value::Null, V::json),
+                        }
+                    });
+                    Hit {
+                        index: at.0,
+                        addr: DocAddress::new(at.1, d),
+                        score,
+                        sort,
+                        group: None,
+                        extra: extra.collect(),
+                    }
+                };
+                let list = |h: BinaryHeap<_>| h.into_sorted_vec().into_iter().map(hit).collect();
+                return Ok(wrap(best, parents, |h| Partial::Hits(list(h))));
+            }
+            Work::Scripted { combine, states, .. } => {
+                return Ok(wrap(states, parents, |s| {
+                    let Some(s) = s else { return Partial::States(vec![]) };
+                    combine.state.replace(s);
+                    Partial::States(combine.run(0).iter().map(V::json).collect())
+                }));
+            }
+            w => w,
+        };
+        let Slots { keys, counts, .. } = self.slots;
+        let n = keys.len();
+        if n >= MAX_SEGMENT_BUCKETS {
+            return Err(tantivy::TantivyError::InvalidArgument(format!(
+                "aggregation [{}] makes too many buckets, narrow the query",
+                p.agg.name
+            )));
+        }
+        let mut subs: Vec<std::vec::IntoIter<Partial>> = Vec::new();
+        for (s, sp) in self.subs.into_iter().zip(&p.subs) {
+            subs.push(s.finish(sp, n, at)?.into_iter());
+        }
+        let mut out: Vec<(FxHashMap<Key, Bucket>, u64)> = vec![Default::default(); parents];
+        // Rare terms are dropped when there are too many to name.
+        let mut floor = 0;
+        if let Kind::Terms { order, pick, .. } = &p.agg.kind {
+            if n > MAX_SEGMENT_TERMS
+                && order[0].0 == "_count"
+                && !order[0].1
+                && !matches!(pick, Pick::Rare(_))
+            {
+                let mut c = counts.clone();
+                floor = *c.select_nth_unstable_by(MAX_SEGMENT_TERMS, |a, b| b.cmp(a)).1;
+                out.iter_mut().for_each(|o| o.1 = floor);
+            }
+        }
+        let mut names = match &work {
+            Work::Terms { col, .. } if col.is_text() => {
+                let kept = keys.iter().zip(&counts).filter(|((_, o), c)| **c >= floor && *o != MISSING);
+                col.strings(&kept.map(|((_, o), _)| *o).collect::<Vec<_>>())?
+            }
+            _ => vec![],
+        }
+        .into_iter();
+        let mut tuples = match &mut work {
+            Work::Tuples { cols, seen, parts, .. } => {
+                tuple_keys(cols, &p.parts, parts, std::mem::take(seen))?
+            }
+            _ => vec![],
+        };
+        for (&(parent, raw), &count) in keys.iter().zip(&counts) {
+            let subs: Vec<Partial> = subs.iter_mut().map(|s| s.next().unwrap()).collect();
+            if count < floor {
+                continue;
+            }
+            let key = match &work {
+                Work::Terms { col, .. } => match &p.agg.kind {
+                    Kind::Terms { include, exclude, .. } => {
+                        let k = match &p.agg.input.missing {
+                            Some(m) if raw == MISSING => missing_key(&super::plain(m), &p.target),
+                            _ if col.is_text() => Key::S(names.next().unwrap_or_default()),
+                            _ => key_of(col, &p.target, raw),
+                        };
+                        let fits = |f: &Option<Filter>, or| f.as_ref().map_or(or, |f| f.matches(&k.text()));
+                        if !fits(include, true) || fits(exclude, false) {
+                            continue;
+                        }
+                        k
+                    }
+                    _ => unreachable!(),
+                },
+                Work::AutoDate { zone, units, .. } => {
+                    // Those from before the unit became larger.
+                    let unit = units.get(parent as usize).map_or(0, |u| u.0);
+                    let r = Rounding { step: AUTO[unit].0, offset: 0, zone: *zone };
+                    Key::I(r.bucket(raw as i64).0)
+                }
+                // A tuple belongs to one place in the list, but to several parents.
+                Work::Tuples { .. } => Key::Many(tuples[raw as usize].clone()),
+                _ => Key::I(raw as i64),
+            };
+            let b = out[parent as usize].0.entry(key).or_default();
+            b.count += count;
+            merge(&mut b.subs, subs);
+        }
+        tuples.clear();
+        if let Kind::Tuples { composite: true, parts, after, size, .. } = &p.agg.kind {
+            let after = after.as_ref().map(|a| after_key(parts, a));
+            for (all, _) in &mut out {
+                // Only the first ones can be among the first ones of all segments.
+                let list = |k: &Key| if let Key::Many(l) = k { l.clone() } else { vec![] };
+                let mut keys: Vec<Vec<Key>> = all.keys().map(list).collect();
+                if let Some(a) = &after {
+                    keys.retain(|k| compare(parts, k, a).is_gt());
+                }
+                keys.sort_by(|a, b| compare(parts, a, b));
+                keys.truncate(*size);
+                let mut kept = FxHashMap::default();
+                for k in keys {
+                    let k = Key::Many(k);
+                    if let Some(b) = all.remove(&k) {
+                        kept.insert(k, b);
+                    }
+                }
+                *all = kept;
+            }
+        }
+        if let Work::AutoDate { units, least, .. } = &work {
+            let unit = |i: usize| units.get(i).map_or(*least, |u| u.0);
+            return Ok(out.into_iter().enumerate().map(|(i, (b, _))| Partial::Auto(b, unit(i))).collect());
+        }
+        Ok(out.into_iter().map(|(b, e)| Partial::Buckets(b, e)).collect())
+    }
+}
+
+/// The keys for raw values of several columns, looking up each text once.
+fn tuple_keys(
+    cols: &[Col],
+    targets: &[Target],
+    parts: &[Part],
+    seen: IndexSet<Tuple>,
+) -> tantivy::Result<Vec<Vec<Key>>> {
+    let mut out: Vec<Vec<Key>> = seen.iter().map(|_| Vec::with_capacity(parts.len())).collect();
+    for (n, ((c, t), p)) in cols.iter().zip(targets).zip(parts).enumerate() {
+        let text = c.is_text() && matches!(p.cut, Cut::Value);
+        let mut names = vec![].into_iter();
+        if text {
+            names = c.strings(&seen.iter().filter_map(|t| t[n]).collect::<Vec<_>>())?.into_iter();
+        }
+        for (o, tuple) in out.iter_mut().zip(&seen) {
+            o.push(match (tuple[n], p.cut) {
+                (None, _) => Key::Null,
+                (Some(_), Cut::Value) if text => Key::S(names.next().unwrap_or_default()),
+                (Some(v), Cut::Value) => key_of(c, t, v),
+                (Some(v), Cut::Date(_)) => Key::I(v as i64),
+                (Some(v), Cut::Interval(..)) => Key::F(v),
+                (Some(v), Cut::Tile(z)) => Key::S(format!("{z}/{}/{}", v >> 32, v as u32)),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The key for a raw value that is not a text.
+fn key_of(col: &Col, t: &Target, raw: u64) -> Key {
+    match (col, t) {
+        (c, _) if c.is_bool() => Key::Bool(raw == 1),
+        (c, Target::Double(_)) => Key::F(c.as_f64(raw).to_bits()),
+        (c, Target::Runtime(_)) if c.is_float() => Key::F(raw),
+        (Col::U(_), _) if raw > i64::MAX as u64 => Key::F((raw as f64).to_bits()),
+        (c, _) => Key::I(c.as_i64(raw)),
+    }
+}
+
+fn missing_key(m: &str, t: &Target) -> Key {
+    match t {
+        Target::Long(_) | Target::Date(_) => m.parse().map_or(Key::S(m.into()), Key::I),
+        Target::Double(_) => m.parse::<f64>().map_or(Key::S(m.into()), |f| Key::F(f.to_bits())),
+        Target::Bool(_) if m == "true" || m == "false" => Key::Bool(m == "true"),
+        _ => Key::S(m.into()),
+    }
+}
+
+impl Run {
+    pub fn open(plan: Arc<Vec<Plan>>, r: &SegmentReader, at: (usize, u32)) -> tantivy::Result<Run> {
+        let scores = Scores::default();
+        let nodes =
+            plan.iter().map(|p| Node::open(p, r, true, at, &scores)).collect::<tantivy::Result<_>>()?;
+        let scored = plan.iter().any(Plan::needs_scores);
+        Ok(Run { plan, nodes, at, scores, scored })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn collect(&mut self, docs: &[DocId], scores: &[Score]) {
+        const ZEROS: [u32; 64] = [0; 64];
+        for (n, c) in docs.chunks(64).enumerate() {
+            if self.scored {
+                let own = scores.get(n * 64..).unwrap_or_default();
+                *self.scores.borrow_mut() = (c.to_vec(), own[..own.len().min(c.len())].to_vec());
+            }
+            self.nodes.iter_mut().for_each(|n| n.collect(c, &ZEROS[..c.len()]));
+        }
+    }
+
+    pub fn finish(self) -> tantivy::Result<Vec<Partial>> {
+        let mut out = Vec::new();
+        for (n, p) in self.nodes.into_iter().zip(self.plan.iter()) {
+            out.push(n.finish(p, 1, self.at)?.pop().unwrap());
+        }
+        Ok(out)
+    }
+}
