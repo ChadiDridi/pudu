@@ -1,0 +1,48 @@
+# Copy to pudu.toml and keep what you want to change. These are the defaults.
+
+listen = "127.0.0.1:9200"
+data = "data"
+# Logstash-syntax files to run inside the server.
+pipelines = []
+
+[storage]
+# "request": a write is on disk before it is acknowledged.
+# "async": synced every 5 seconds. Faster on slow disks, a power cut can lose the last writes.
+durability = "request"
+# Indexing buffer of each index being written to, at least 15. 0 chooses 20 to 32 by the memory of
+# the machine or container.
+writer_memory_mb = 0
+# How many indices may keep a buffer at once.
+max_open_writers = 4
+# Threads shared by all searches. 0 means one per CPU, at most 4.
+search_threads = 0
+# A search sees every write older than this.
+refresh_interval_ms = 1000
+# Without any search, writes are committed after this long.
+idle_commit_secs = 30
+zstd_level = 3
+# "text_keyword" indexes new strings as text and, as x.keyword, for exact matches and counting.
+# "keyword" does only the latter and needs less space.
+dynamic_strings = "text_keyword"
+# Largest accepted request.
+max_body_mb = 100
+
+[auth]
+# Needed to listen on other than local addresses without users. Anyone who can connect can then
+# read and delete everything.
+allow_anonymous = false
+# Without users: names this server may be called by, besides addresses and names without a dot.
+allowed_hosts = []
+
+# Roles: "admin" may do everything, "write" only add documents, "read" only search.
+# [[auth.users]]
+# name = "admin"
+# password_hash = "..."      # from: pudu hash-password
+# role = "admin"
+
+# Deletes whole indices: when the newest document is older than max_age, and the oldest ones while
+# all that match are larger than max_size_mb.
+# [[retention]]
+# pattern = "logs-*"
+# max_age = "30d"
+# max_size_mb = 2000

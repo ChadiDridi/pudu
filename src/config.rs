@@ -1,0 +1,208 @@
+//! `pudu.toml`. Every setting has a default, so running without a file works.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen: String,
+    pub data: PathBuf,
+    /// Logstash-syntax files to run inside the server.
+    pub pipelines: Vec<PathBuf>,
+    pub storage: Storage,
+    pub auth: Auth,
+    pub retention: Vec<Retention>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            listen: "127.0.0.1:9200".into(),
+            data: "data".into(),
+            pipelines: vec![],
+            storage: Storage::default(),
+            auth: Auth::default(),
+            retention: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Storage {
+    /// Indexing buffer of each index being written to, at least 15. More makes ingestion
+    /// cheaper. 0 means a share of the memory of the machine or container, 20 to 32.
+    pub writer_memory_mb: usize,
+    /// How many indices may keep a writer open at once. Others reopen on demand.
+    pub max_open_writers: usize,
+    /// Threads shared by all searches. 0 means one per CPU, at most 4.
+    pub search_threads: usize,
+    /// "request": a write is on disk before it is acknowledged.
+    /// "async": synced every 5 seconds, a power cut can lose the last ones.
+    pub durability: Durability,
+    /// A search sees every write older than this.
+    pub refresh_interval_ms: u64,
+    /// Without any search, writes are committed to the index after this long.
+    pub idle_commit_secs: u64,
+    pub zstd_level: i32,
+    /// "text_keyword" (like Elasticsearch) or "keyword" (smaller).
+    pub dynamic_strings: String,
+    /// Largest accepted HTTP request body.
+    pub max_body_mb: usize,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Storage {
+            writer_memory_mb: 0,
+            max_open_writers: 4,
+            search_threads: 0,
+            durability: Durability::Request,
+            refresh_interval_ms: 1000,
+            idle_commit_secs: 30,
+            zstd_level: 3,
+            dynamic_strings: "text_keyword".into(),
+            max_body_mb: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Durability {
+    Request,
+    Async,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Auth {
+    pub users: Vec<User>,
+    /// Allows listening on a public address with no users configured.
+    pub allow_anonymous: bool,
+    /// Without users, names under which this server may be called, besides addresses,
+    /// `localhost` and names without a dot. Keeps web pages from reaching it through a
+    /// domain of their own that points here.
+    pub allowed_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct User {
+    pub name: String,
+    /// Output of `pudu hash-password`.
+    pub password_hash: String,
+    #[serde(default)]
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    /// Index documents only: for shippers.
+    Write,
+    #[default]
+    Read,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retention {
+    /// Index name pattern, such as `logs-*`.
+    pub pattern: String,
+    /// Deletes an index when its newest document is older than this, such as `30d`.
+    pub max_age: Option<String>,
+    /// Deletes the oldest matching indices while together they are larger than this.
+    pub max_size_mb: Option<u64>,
+}
+
+/// What the machine has or the container may use, in bytes.
+pub fn available_memory() -> u64 {
+    static M: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let number = |p: &Path| read(p).trim().parse::<u64>().ok();
+        let total = read(Path::new("/proc/meminfo"))
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())
+            .map_or(1 << 30, |kb| kb << 10);
+        let v1 = number(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+        // A limit can be set on any level above this process.
+        let own = read(Path::new("/proc/self/cgroup"));
+        let own = own.lines().find_map(|l| l.strip_prefix("0::/")).unwrap_or("").to_string();
+        let root = Path::new("/sys/fs/cgroup");
+        let v2 = root
+            .join(own)
+            .ancestors()
+            .take_while(|p| p.starts_with(root))
+            .filter_map(|p| number(&p.join("memory.max")))
+            .min();
+        [Some(total), v1, v2].into_iter().flatten().min().unwrap_or(total)
+    })
+}
+
+impl Storage {
+    /// The most documents to merge into one segment. Merging takes about 30 bytes of memory
+    /// for each, and may use a quarter of what there is.
+    pub fn merge_docs(&self) -> usize {
+        (available_memory() / 4 / 30).clamp(500_000, 50_000_000) as usize
+    }
+
+    pub fn writer_memory(&self) -> usize {
+        match self.writer_memory_mb {
+            // Below 20 MB ever smaller segments are written and merged, at three times the cost.
+            0 => (available_memory() as usize / 16).clamp(20 << 20, 32 << 20),
+            mb => mb << 20,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config> {
+        let s = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let cfg: Config = toml::from_str(&s).with_context(|| format!("in {}", path.display()))?;
+        cfg.check()?;
+        Ok(cfg)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        anyhow::ensure!(
+            !(1..15).contains(&self.storage.writer_memory_mb),
+            "storage.writer_memory_mb must be at least 15, or 0 to choose automatically"
+        );
+        anyhow::ensure!(
+            matches!(self.storage.dynamic_strings.as_str(), "text_keyword" | "keyword"),
+            "storage.dynamic_strings must be \"text_keyword\" or \"keyword\""
+        );
+        for r in &self.retention {
+            if let Some(a) = &r.max_age {
+                anyhow::ensure!(
+                    crate::dates::parse_duration(a).is_some(),
+                    "retention.max_age: bad duration {a:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_file_shows_the_defaults() {
+        let example: Config = toml::from_str(include_str!("../pudu.example.toml")).unwrap();
+        assert_eq!(format!("{example:?}"), format!("{:?}", Config::default()));
+    }
+
+    #[test]
+    fn finds_memory() {
+        assert!(available_memory() > 16 << 20);
+        assert!((20 << 20..=32 << 20).contains(&Storage::default().writer_memory()));
+    }
+}
