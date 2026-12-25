@@ -16,7 +16,8 @@ the application it watches. A pudu is the smallest deer in the world.
 - **Collect and parse**: runs Logstash `.conf` files inside the server, with grok, dates,
   conditionals, and at-least-once delivery, and sends events on to Kafka, Redis and others.
   [Details](docs/PIPELINES.md).
-- **Look**: a web UI with search, histograms, dashboards, a console and index management.
+- **Look**: a web UI with search, histograms, dashboards, a console and index management. Dashboards
+  can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
 > Pudu is young (version 0.1) and runs on one node. It covers the parts of the Elastic stack that
@@ -77,8 +78,8 @@ Elasticsearch needed. The numbers for each query, the method and its limits are 
 [bench/RESULTS.md](bench/RESULTS.md); run it yourself with the scripts next to it.
 
 **Are the answers the same?** [bench/diff.py](bench/diff.py) and
-[bench/diff_types.py](bench/diff_types.py) send 578 searches and aggregations to both and compare
-totals, documents, order and every bucket. All 578 agree with Elasticsearch 8.17. Percentiles and large
+[bench/diff_types.py](bench/diff_types.py) send 620 searches and aggregations to both and compare
+totals, documents, order and every bucket. All 620 agree with Elasticsearch 8.17. Percentiles and large
 distinct counts are estimates in both and may differ by a few percent.
 
 ## What works
@@ -86,8 +87,8 @@ distinct counts are estimates in both and may differ by a few percent.
 | Area | Supported |
 | --- | --- |
 | Documents | `_doc`, `_create`, `_update`, `_bulk`, `_mget`, `_delete_by_query`, `_update_by_query`, `_reindex`; versions and optimistic concurrency (`if_seq_no`) |
-| Search | `_search`, `_msearch`, `_count`, scroll, point in time, `search_after`, sorting, `fields`, `_source` filters, highlighting, `collapse`, `post_filter`, `knn`, runtime fields |
-| Field types | text, `keyword`, numbers, dates, booleans, `ip`, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias` |
+| Search | `_search`, `_msearch`, `_count`, scroll, point in time, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, `collapse`, `post_filter`, `knn`, runtime fields |
+| Field types | text, `keyword`, numbers, dates, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias` |
 | Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler` |
 | Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
@@ -100,15 +101,15 @@ distinct counts are estimates in both and may differ by a few percent.
 | Logstash outputs | `elasticsearch` (this server or others), `email`, `file`, `http`, `kafka`, `null`, `redis`, `stdout`, `syslog`, `tcp`, `udp` |
 | Security | HTTPS, client certificates, TLS for inputs and outputs, users with roles |
 | Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management |
+| Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
 
 Unknown options are errors, not silently ignored, so a query never quietly means something else.
 
 ### What is missing
 
 - **More than one node.** No replicas, no sharding. Back up the data directory.
-- **Kibana itself** does not run on Pudu, and its saved dashboards cannot be imported.
 - Alerting, SQL and ES|QL.
-- Field types: shapes (`geo_shape`; the query works on points), `join`, ranges, `completion` and
+- Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
   other suggesters, `percolator`.
 - Aggregations: `matrix_stats`, `string_stats`, `boxplot`, `t_test`, `rate`,
   `variable_width_histogram`, `significant_text`, `categorize_text`, `diversified_sampler`,

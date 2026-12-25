@@ -1,0 +1,486 @@
+//! What Kibana and other tools of the Elastic stack ask a server besides documents and searches.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde_json::{json, Map, Value};
+
+use super::{memory, ok, raw, settings_of, with, App, Call, Reply, ES_VERSION};
+use crate::dates::now_ms;
+use crate::error::EsError;
+use crate::lifecycle;
+use crate::storage::{self, deep_merge, flat_settings, glob, mapping_for};
+
+/// Finished searches that wait to be picked up take at most this much memory.
+const KEPT_BYTES: usize = 32 << 20;
+
+/// The answer to an `_async_search`.
+pub struct Kept {
+    pub expires: Instant,
+    start: i64,
+    end: i64,
+    /// The response as JSON.
+    body: Arc<str>,
+}
+
+/// The parts of the Elastic stack, whether they belong to a basic licence, and whether they are
+/// switched on. Kibana hides what is not.
+const FEATURES: [(&str, bool, bool); 27] = [
+    ("aggregate_metric", true, false),
+    ("analytics", true, true),
+    ("archive", false, true),
+    ("ccr", false, true),
+    ("data_streams", true, true),
+    ("data_tiers", true, false),
+    ("enrich", true, false),
+    ("enterprise_search", false, true),
+    ("eql", true, false),
+    ("esql", true, false),
+    ("frozen_indices", true, false),
+    ("graph", false, true),
+    ("ilm", true, true),
+    ("logsdb", true, false),
+    ("logstash", false, true),
+    ("ml", false, false),
+    ("monitoring", true, false),
+    ("rollup", true, false),
+    ("searchable_snapshots", false, true),
+    ("security", true, false),
+    ("slm", true, false),
+    ("spatial", true, true),
+    ("sql", true, false),
+    ("transform", true, false),
+    ("universal_profiling", false, true),
+    ("voting_only", true, false),
+    ("watcher", false, true),
+];
+
+fn features() -> Map<String, Value> {
+    FEATURES.iter().map(|(n, a, e)| (n.to_string(), json!({"available": a, "enabled": e}))).collect()
+}
+
+/// The parts of a JSON value that a `filter_path` such as `hits.hits._id,**.name` keeps.
+fn keep(v: &Value, paths: &[&[&str]]) -> Option<Value> {
+    match v {
+        Value::Array(a) => {
+            let l: Vec<Value> = a.iter().filter_map(|v| keep(v, paths)).collect();
+            (!l.is_empty()).then_some(Value::Array(l))
+        }
+        Value::Object(o) => {
+            let mut out = Map::new();
+            for (k, v) in o {
+                match below(k, paths) {
+                    None => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                    Some(next) if next.is_empty() => {}
+                    Some(next) => {
+                        if let Some(v) = keep(v, &next) {
+                            out.insert(k.clone(), v);
+                        }
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+/// What is left of the paths below a key. `None` when one of them ends here.
+fn below<'a>(key: &str, paths: &[&'a [&'a str]]) -> Option<Vec<&'a [&'a str]>> {
+    let mut next = Vec::new();
+    for p in paths {
+        match p {
+            ["**"] => return None,
+            ["**", rest @ ..] => {
+                next.push(*p);
+                if glob(rest[0], key) {
+                    match &rest[1..] {
+                        [] => return None,
+                        r => next.push(r),
+                    }
+                }
+            }
+            [first, rest @ ..] if glob(first, key) => match rest {
+                [] => return None,
+                r => next.push(r),
+            },
+            _ => {}
+        }
+    }
+    Some(next)
+}
+
+fn drop_paths(v: &mut Value, paths: &[&[&str]]) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|v| drop_paths(v, paths)),
+        Value::Object(o) => o.retain(|k, v| match below(k, paths) {
+            None => false,
+            Some(next) => {
+                if !next.is_empty() {
+                    drop_paths(v, &next);
+                }
+                true
+            }
+        }),
+        _ => {}
+    }
+}
+
+pub fn filter_path(v: Value, spec: &str) -> Value {
+    let split = |out: bool| -> Vec<Vec<&str>> {
+        let l = spec.split(',').map(str::trim).filter(|p| !p.is_empty() && p.starts_with('-') == out);
+        l.map(|p| p.trim_start_matches('-').split('.').collect()).collect()
+    };
+    let (keeps, drops) = (split(false), split(true));
+    let mut v = if keeps.is_empty() {
+        v
+    } else {
+        keep(&v, &keeps.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap_or_else(|| json!({}))
+    };
+    drop_paths(&mut v, &drops.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    v
+}
+
+impl Call<'_> {
+    /// Requests that are only here for the sake of other programs. `None` if it is not one.
+    pub(super) fn compat(&self, app: &App, m: &str, p: &[&str]) -> Option<Result<Reply>> {
+        let e = &app.engine;
+        Some(match (m, p) {
+            ("GET", ["_cluster", "health", rest @ ..]) => self.health(app, rest.first().copied()),
+            ("GET", ["_cluster", "settings"]) => {
+                let mut v = json!({"persistent": {}, "transient": {}});
+                if self.flag("include_defaults") {
+                    let mb = e.cfg.storage.max_body_mb;
+                    v["defaults"] = if self.flag("flat_settings") {
+                        json!({
+                            "action.auto_create_index": "true", "http.max_content_length": format!("{mb}mb"),
+                            "search.allow_expensive_queries": "true", "script.allowed_types": [],
+                            "script.disable_max_compilations_rate": "false"
+                        })
+                    } else {
+                        json!({
+                            "action": {"auto_create_index": "true"}, "http": {"max_content_length": format!("{mb}mb")},
+                            "search": {"allow_expensive_queries": "true"}, "script": {"allowed_types": []}
+                        })
+                    };
+                }
+                ok(v)
+            }
+            ("PUT", ["_cluster", "settings"]) => Err(EsError::bad(
+                "illegal_argument_exception",
+                "cluster settings cannot be changed, see pudu.toml",
+            )
+            .into()),
+            ("GET", ["_nodes", ..]) => self.nodes(app),
+            ("GET", ["_license"]) => ok(json!({"license": {
+                "status": "active", "uid": e.cluster_uuid, "type": "basic", "issue_date": "2024-01-01T00:00:00.000Z",
+                "issue_date_in_millis": 1_704_067_200_000i64, "max_nodes": 1000, "max_resource_units": null,
+                "issued_to": "pudu", "issuer": "pudu", "start_date_in_millis": -1
+            }})),
+            ("GET", ["_xpack"]) => ok(json!({
+                "build": {"hash": "pudu", "date": "2024-01-01T00:00:00.000Z"},
+                "license": {"uid": e.cluster_uuid, "type": "basic", "mode": "basic", "status": "active"},
+                "features": features()
+            })),
+            ("GET", ["_xpack", "usage"]) => ok(features().into()),
+            ("GET", ["_ilm", "policy", rest @ ..]) => self.policies(app, rest.first().unwrap_or(&"*")),
+            // Kibana sends its own measurements, which Elasticsearch ignores too unless told not to.
+            ("POST", ["_monitoring", "bulk"]) => ok(json!({"took": 0, "ignored": true, "errors": false})),
+            ("GET", [_, "_ccr", "info"]) => ok(json!({"follower_indices": []})),
+            (
+                "GET",
+                ["_rollup", "data", _] | [_, "_rollup", "data"] | ["_remote", "info"] | ["_enrich", ..],
+            ) => ok(json!({})),
+            ("GET", ["_ml", "anomaly_detectors", ..]) => ok(json!({"count": 0, "jobs": []})),
+            ("GET", ["_resolve", "index", x]) => self.resolve_index(app, x),
+            ("GET", ["_resolve", "cluster", rest @ ..]) => {
+                let some = match rest.first() {
+                    Some(x) => match e.resolve_with(x, true, false) {
+                        Ok(l) => !l.is_empty(),
+                        Err(e) => return Some(Err(e)),
+                    },
+                    None => false,
+                };
+                ok(json!({"(local)": {
+                    "connected": true, "skip_unavailable": false, "matching_indices": some,
+                    "version": {
+                        "number": ES_VERSION, "build_flavor": "default", "minimum_wire_compatibility_version": "7.17.0",
+                        "minimum_index_compatibility_version": "7.0.0"
+                    }
+                }}))
+            }
+            ("POST", ["_index_template", "_simulate", rest @ ..]) => {
+                self.simulate_template(app, rest.first())
+            }
+            ("POST", ["_index_template", "_simulate_index", name]) => {
+                self.compose(app, e.matching_templates(name))
+            }
+            ("POST" | "GET", ["_async_search"]) => self.async_start(app, "*"),
+            ("POST" | "GET", [i, "_async_search"]) => self.async_start(app, i),
+            ("GET", ["_async_search", "status", id]) => self.async_get(app, id, true),
+            ("GET", ["_async_search", id]) => self.async_get(app, id, false),
+            ("DELETE", ["_async_search", id]) => match app.kept.lock().remove(*id) {
+                Some(_) => super::acknowledged(),
+                None => Err(gone(id)),
+            },
+            _ => return None,
+        })
+    }
+
+    /// Applies the parameters that change the form of any answer.
+    pub(super) fn shaped(&self, r: Reply) -> Result<Reply> {
+        let Some(spec) = self.param("filter_path").filter(|_| r.ctype == "application/json") else {
+            return Ok(r);
+        };
+        let v = filter_path(serde_json::from_slice(&r.body)?, spec);
+        Ok(Reply { body: v.to_string().into_bytes(), ..r })
+    }
+
+    fn health(&self, app: &App, expr: Option<&str>) -> Result<Reply> {
+        let n = match expr {
+            Some(x) => self.indices(app, x)?.len(),
+            None => app.engine.all().len(),
+        };
+        ok(json!({
+            "cluster_name": "pudu", "status": "green", "timed_out": false, "number_of_nodes": 1,
+            "number_of_data_nodes": 1, "active_primary_shards": n, "active_shards": n, "relocating_shards": 0,
+            "initializing_shards": 0, "unassigned_shards": 0, "unassigned_primary_shards": 0,
+            "delayed_unassigned_shards": 0, "number_of_pending_tasks": 0, "number_of_in_flight_fetch": 0,
+            "task_max_waiting_in_queue_millis": 0, "active_shards_percent_as_number": 100.0
+        }))
+    }
+
+    fn nodes(&self, app: &App) -> Result<Reply> {
+        let e = &app.engine;
+        let addr = e.cfg.listen.as_str();
+        let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+        ok(json!({
+            "_nodes": {"total": 1, "successful": 1, "failed": 0}, "cluster_name": "pudu",
+            "nodes": {e.cluster_uuid.as_str(): {
+                "name": "pudu", "ip": host, "host": host, "version": ES_VERSION, "build_flavor": "default",
+                "roles": ["data", "ingest", "master"], "http": {"publish_address": addr},
+                "process": {"mem": {"resident_in_bytes": memory().0}}
+            }}
+        }))
+    }
+
+    fn policies(&self, app: &App, pat: &str) -> Result<Reply> {
+        let e = &app.engine;
+        let mut out = Map::new();
+        for (n, p) in e.state_list("ilm_policy").into_iter().filter(|(n, _)| glob(pat, n)) {
+            let all = e.all();
+            let used = all.iter().filter(|i| lifecycle::policy_of(i).as_deref() == Some(&n));
+            let used: Vec<&String> = used.map(|i| &i.name).collect();
+            let names = |t: &Value| {
+                let s = flat_settings(t["template"].get("settings").unwrap_or(&Value::Null));
+                storage::setting(&s, "lifecycle.name").is_some_and(|x| x == n.as_str())
+            };
+            let templates = e.state_list("index_template").into_iter().filter(|(_, t)| names(t));
+            let mut streams: Vec<String> = used.iter().filter_map(|i| e.stream_of(i)).collect();
+            streams.dedup();
+            let used = json!({
+                "indices": used, "data_streams": streams,
+                "composable_templates": templates.map(|(n, _)| n).collect::<Vec<_>>()
+            });
+            let v = p.get("version").cloned().unwrap_or(json!(1));
+            let at = p.get("modified_date").cloned().unwrap_or(json!("2024-01-01T00:00:00.000Z"));
+            out.insert(
+                n,
+                json!({"version": v, "modified_date": at, "policy": p["policy"], "in_use_by": used}),
+            );
+        }
+        if out.is_empty() && !pat.contains('*') {
+            let m = format!("Lifecycle policy not found: {pat}");
+            return Err(EsError::new(404, "resource_not_found_exception", m).into());
+        }
+        ok(out.into())
+    }
+
+    fn resolve_index(&self, app: &App, expr: &str) -> Result<Reply> {
+        let e = &app.engine;
+        let hidden = self.wants_hidden();
+        let fits = |n: &str, hide: bool| {
+            expr.split(',').fold(false, |hit, p| match p.strip_prefix('-') {
+                Some(p) => hit && !glob(p, n),
+                None => hit || (glob(p, n) && (hidden || !hide || !p.contains('*') || p.starts_with('.'))),
+            })
+        };
+        let mut of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let aliases = e.aliases();
+        for (a, t) in &aliases {
+            t.keys().for_each(|i| of.entry(i.clone()).or_default().push(a.clone()));
+        }
+        let mut indices = Vec::new();
+        for i in e.all().into_iter().filter(|i| fits(&i.name, i.hidden())) {
+            let mut v = json!({"name": i.name, "attributes": if i.hidden() { vec!["hidden", "open"] } else { vec!["open"] }});
+            if let Some(a) = of.get(&i.name) {
+                v["aliases"] = json!(a);
+            }
+            if let Some(s) = e.stream_of(&i.name) {
+                v["data_stream"] = json!(s);
+            }
+            indices.push(v);
+        }
+        let named = aliases.iter().filter(|(a, t)| fits(a, t.values().any(|o| o["is_hidden"] == true)));
+        let named: Vec<Value> =
+            named.map(|(a, t)| json!({"name": a, "indices": t.keys().collect::<Vec<_>>()})).collect();
+        let streams = e.state_list("data_stream").into_iter().filter(|(n, d)| fits(n, d["hidden"] == true));
+        let streams: Vec<Value> = streams
+            .map(|(n, _)| {
+                let l = e.stream(&n).unwrap_or_default();
+                json!({"name": n, "backing_indices": l, "timestamp_field": "@timestamp"})
+            })
+            .collect();
+        ok(json!({"indices": indices, "aliases": named, "data_streams": streams}))
+    }
+
+    fn simulate_template(&self, app: &App, name: Option<&&str>) -> Result<Reply> {
+        let b = self.json()?;
+        let t = match name {
+            _ if b.is_object() => b,
+            Some(n) => app.engine.state_get("index_template", n).ok_or_else(|| {
+                EsError::bad(
+                    "illegal_argument_exception",
+                    format!("unable to simulate template [{n}] that does not exist"),
+                )
+            })?,
+            None => return Err(EsError::parsing("request body is required").into()),
+        };
+        self.compose(app, app.engine.composed(&t))
+    }
+
+    /// What a new index would get from a list of templates.
+    fn compose(&self, app: &App, templates: Vec<Value>) -> Result<Reply> {
+        let (mut settings, mut aliases) = (json!({}), json!({}));
+        for t in &templates {
+            if let Some(s) = t.get("settings") {
+                deep_merge(&mut settings, &flat_settings(s));
+            }
+            if let Some(a) = t.get("aliases") {
+                deep_merge(&mut aliases, a);
+            }
+        }
+        let mut mapping = mapping_for(&app.engine.cfg, "", &settings);
+        for m in templates.iter().filter_map(|t| t.get("mappings")) {
+            mapping.merge_lenient(m)?;
+        }
+        ok(json!({
+            "template": {"settings": super::shown_settings(&settings, None, false), "mappings": mapping.to_json(), "aliases": aliases},
+            "overlapping": []
+        }))
+    }
+
+    /// Searches are fast enough to be waited for, so there is only ever a finished answer. It is
+    /// kept if the client asks for that.
+    fn async_start(&self, app: &App, index: &str) -> Result<Reply> {
+        let start = now_ms();
+        let b = self.search_body(app)?;
+        let body = self.run_search(app, index, &b)?;
+        let ttl = match self.param("keep_alive") {
+            Some(_) => self.ttl("keep_alive")?,
+            None => Duration::from_secs(5 * 86400),
+        };
+        let k = Kept { expires: Instant::now() + ttl, start, end: now_ms(), body: body.into() };
+        if !self.flag("keep_on_completion") {
+            return raw(200, k.to_json(None, false));
+        }
+        let id = storage::new_id();
+        let answer = k.to_json(Some(&id), false);
+        let mut all = app.kept.lock();
+        all.insert(id, k);
+        while all.len() > 1 && all.values().map(|k| k.body.len()).sum::<usize>() > KEPT_BYTES {
+            // The one that would go first anyway.
+            let Some(first) = all.iter().min_by_key(|(_, k)| k.expires).map(|(i, _)| i.clone()) else {
+                break;
+            };
+            all.remove(&first);
+        }
+        raw(200, answer)
+    }
+
+    fn async_get(&self, app: &App, id: &str, status: bool) -> Result<Reply> {
+        let ttl = self.param("keep_alive").map(|_| self.ttl("keep_alive")).transpose()?;
+        let mut all = app.kept.lock();
+        let k = all.get_mut(id).ok_or_else(|| gone(id))?;
+        if let Some(t) = ttl {
+            k.expires = k.expires.max(Instant::now() + t);
+        }
+        raw(200, k.to_json(Some(id), status))
+    }
+
+    pub(super) fn wants_hidden(&self) -> bool {
+        self.param("expand_wildcards").is_some_and(|w| w.contains("hidden") || w.contains("all"))
+    }
+
+    /// `GET /index`: everything about indexes.
+    pub(super) fn about(&self, app: &App, expr: &str) -> Result<Reply> {
+        let list = self.indices(app, expr)?;
+        if list.is_empty() && !expr.contains('*') && !self.flag("ignore_unavailable") {
+            return Err(EsError::index_not_found(expr).into());
+        }
+        let wants = |f: &str| self.param("features").is_none_or(|l| l.split(',').any(|x| x == f));
+        let mut o = Map::new();
+        for x in list {
+            let mut v = json!({});
+            if wants("aliases") {
+                v["aliases"] = super::aliases_of(app, &x.name);
+            }
+            if wants("mappings") {
+                v["mappings"] = x.mapping.read().to_json();
+            }
+            if wants("settings") {
+                v["settings"] = settings_of(&x, self.flag("flat_settings"));
+            }
+            if let Some(s) = app.engine.stream_of(&x.name) {
+                v["data_stream"] = json!(s);
+            }
+            o.insert(x.name.clone(), v);
+        }
+        with(200, Value::Object(o))
+    }
+}
+
+fn gone(id: &str) -> anyhow::Error {
+    EsError::new(404, "resource_not_found_exception", id).into()
+}
+
+impl Kept {
+    fn to_json(&self, id: Option<&str>, status: bool) -> String {
+        let id = id.map_or(String::new(), |i| format!("\"id\":{},", json!(i)));
+        let left = self.expires.saturating_duration_since(Instant::now()).as_millis() as i64;
+        let head = format!(
+            "{id}\"is_partial\":false,\"is_running\":false,\"start_time_in_millis\":{},\"expiration_time_in_millis\":{},\"completion_time_in_millis\":{}",
+            self.start,
+            now_ms() + left,
+            self.end
+        );
+        if status {
+            let shards = "{\"total\":1,\"successful\":1,\"skipped\":0,\"failed\":0}";
+            return format!("{{{head},\"_shards\":{shards},\"completion_status\":200}}");
+        }
+        format!("{{{head},\"response\":{}}}", self.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths() {
+        let v = json!({"took": 1, "hits": {"total": 2, "hits": [{"_id": "a", "_source": {"x": {"name": 1}}}, {"_id": "b"}]}, "e": {}});
+        let f = |s: &str| filter_path(v.clone(), s);
+        assert_eq!(f("took,hits.total"), json!({"took": 1, "hits": {"total": 2}}));
+        assert_eq!(f("hits.hits._id"), json!({"hits": {"hits": [{"_id": "a"}, {"_id": "b"}]}}));
+        assert_eq!(f("**.name"), json!({"hits": {"hits": [{"_source": {"x": {"name": 1}}}]}}));
+        assert_eq!(f("h*.t*"), json!({"hits": {"total": 2}}));
+        assert_eq!(f("nope"), json!({}));
+        assert_eq!(f("-hits,-e"), json!({"took": 1}));
+        assert_eq!(f("hits,-hits.hits"), json!({"hits": {"total": 2}}));
+        assert_eq!(f("hits.**"), json!({"hits": v["hits"]}));
+    }
+}

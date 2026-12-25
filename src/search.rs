@@ -22,7 +22,7 @@ use crate::dates;
 use crate::docs::{self, Bound, DocHost, Failure, Program, Runtime, Type};
 use crate::error::EsError;
 use crate::geo;
-use crate::mapping::{FieldType, Mapping, Target};
+use crate::mapping::{FieldType, Mapping, Span, Target};
 use crate::query::{term_word, Ctx, Inner, KNN};
 use crate::scan::{self, Level};
 use crate::storage::{analyzer, glob, stored, Idx};
@@ -168,6 +168,8 @@ impl SortVal {
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub index: usize,
+    /// The place of its segment in the order they were written.
+    pub rank: u32,
     pub addr: DocAddress,
     pub score: Option<f32>,
     pub sort: Vec<SortVal>,
@@ -616,6 +618,7 @@ type Sets = Arc<dyn Fn(&SegmentReader) -> tantivy::Result<BitSet> + Send + Sync>
 
 struct Main {
     index: usize,
+    ranks: Vec<u32>,
     sort: Vec<SortPlan>,
     top: usize,
     after: Option<Vec<SortVal>>,
@@ -640,8 +643,7 @@ pub struct SortPlan {
 type Groups = FxHashMap<Option<u64>, (RankKey, DocId)>;
 
 struct SegMain {
-    index: usize,
-    segment: u32,
+    at: At,
     count: u64,
     top: usize,
     sort: Vec<SortColumn>,
@@ -689,15 +691,19 @@ fn compare(sort: &[Sort], a: &Hit, b: &Hit) -> Ordering {
             return c;
         }
     }
-    (a.index, a.addr).cmp(&(b.index, b.addr))
+    (a.index, a.rank, a.addr.doc_id).cmp(&(b.index, b.rank, b.addr.doc_id))
+}
+
+/// Where a segment is: the index, its number in there, and its place in the order of writing.
+#[derive(Clone, Copy)]
+pub struct At {
+    pub index: usize,
+    pub segment: u32,
+    pub rank: u32,
 }
 
 /// The columns that hits are sorted by.
-pub fn open_sort(
-    plans: &[SortPlan],
-    at: (usize, u32),
-    r: &SegmentReader,
-) -> tantivy::Result<Vec<SortColumn>> {
+pub fn open_sort(plans: &[SortPlan], at: At, r: &SegmentReader) -> tantivy::Result<Vec<SortColumn>> {
     let mut sort = Vec::new();
     for p in plans {
         let s = &p.sort;
@@ -722,7 +728,7 @@ pub fn open_sort(
             missing: if s.missing_first { 0 } else { LAST },
             given: false,
             mode: s.mode,
-            base: doc_base(at.0, at.1),
+            base: doc_base(at.index, at.rank),
             nested,
         };
         if let Some(v) = &s.missing {
@@ -807,8 +813,8 @@ pub fn sort_values(sort: &[SortColumn], k: RankKey) -> (Vec<SortVal>, Option<f32
     (vals, score)
 }
 
-fn doc_base(index: usize, segment: u32) -> i64 {
-    ((index as i64) << 48) | (i64::from(segment) << 32)
+fn doc_base(index: usize, rank: u32) -> i64 {
+    ((index as i64) << 48) | (i64::from(rank) << 32)
 }
 
 impl Collector for Main {
@@ -816,7 +822,9 @@ impl Collector for Main {
     type Child = SegMain;
 
     fn for_segment(&self, segment: SegmentOrdinal, r: &SegmentReader) -> tantivy::Result<SegMain> {
-        let sort = open_sort(&self.sort, (self.index, segment), r)?;
+        let rank = self.ranks.get(segment as usize).copied().unwrap_or(segment);
+        let at = At { index: self.index, segment, rank };
+        let sort = open_sort(&self.sort, at, r)?;
         let after = match &self.after {
             Some(a) => {
                 let mut k = [0; MAX_SORT];
@@ -828,14 +836,13 @@ impl Collector for Main {
             None => None,
         };
         Ok(SegMain {
-            index: self.index,
-            segment,
+            at,
             count: 0,
             top: self.top,
             sort,
             after,
             heap: BinaryHeap::new(),
-            aggs: Run::open(self.aggs.clone(), r, (self.index, segment))?,
+            aggs: Run::open(self.aggs.clone(), r, at)?,
             min_score: self.min_score,
             post: self.post.as_ref().map(|f| f(r)).transpose()?,
             groups: match &self.collapse {
@@ -978,8 +985,9 @@ impl SegmentCollector for SegMain {
             .map(|(k, d)| {
                 let (sort, score) = sort_values(&self.sort, k);
                 Hit {
-                    index: self.index,
-                    addr: DocAddress::new(self.segment, d),
+                    index: self.at.index,
+                    rank: self.at.rank,
+                    addr: DocAddress::new(self.at.segment, d),
                     score,
                     sort,
                     group: groups.remove(&d),
@@ -995,10 +1003,21 @@ pub struct Response {
     took: u128,
     pub total: u64,
     shards: usize,
+    /// How to show the total.
+    pub show: Total,
     max_score: Option<f32>,
     /// Rendered hits: `_source` is copied as stored, without parsing it.
     pub hits: Vec<String>,
     pub aggs: Option<Value>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Total {
+    #[default]
+    Object,
+    /// The way it was before Elasticsearch 7.
+    Number,
+    Hidden,
 }
 
 impl Response {
@@ -1006,9 +1025,14 @@ impl Response {
     pub fn to_json(&self, extra: &str) -> String {
         let n = self.shards;
         let max = self.max_score.map_or("null".into(), |s| json!(s).to_string());
+        let total = match self.show {
+            Total::Object => format!("\"total\":{{\"value\":{},\"relation\":\"eq\"}},", self.total),
+            Total::Number => format!("\"total\":{},", self.total),
+            Total::Hidden => String::new(),
+        };
         let mut s = format!(
-            "{{{extra}\"took\":{},\"timed_out\":false,\"_shards\":{{\"total\":{n},\"successful\":{n},\"skipped\":0,\"failed\":0}},\"hits\":{{\"total\":{{\"value\":{},\"relation\":\"eq\"}},\"max_score\":{max},\"hits\":[{}]}}",
-            self.took, self.total, self.hits.join(",")
+            "{{{extra}\"took\":{},\"timed_out\":false,\"_shards\":{{\"total\":{n},\"successful\":{n},\"skipped\":0,\"failed\":0}},\"hits\":{{{total}\"max_score\":{max},\"hits\":[{}]}}",
+            self.took, self.hits.join(",")
         );
         if let Some(a) = &self.aggs {
             let _ = write!(s, ",\"aggregations\":{a}");
@@ -1114,7 +1138,7 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
             let m = format!("Fielddata is disabled on [{p}]. Text fields cannot be sorted on, use a keyword field such as [{p}.keyword]");
             return Err(EsError::bad("illegal_argument_exception", m).into());
         }
-        (SortBy::Field(f), Target::Geo(_) | Target::Vector(..)) => {
+        (SortBy::Field(f), Target::Geo(_) | Target::Vector(..) | Target::Range(..)) => {
             let m = format!("can't sort on field [{f}] of this type, see _geo_distance for points");
             return Err(EsError::bad("illegal_argument_exception", m).into());
         }
@@ -1230,6 +1254,7 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
                 let plans = aggs::plan(&req.globals, &ctx, &mut info)?;
                 let all = Main {
                     index: n,
+                    ranks: vec![],
                     sort: vec![],
                     top: 0,
                     after: None,
@@ -1242,6 +1267,7 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
             }
             let main = Main {
                 index: n,
+                ranks: idx.ranks(s)?,
                 sort,
                 top: if req.size == 0 { 0 } else { top },
                 after,
@@ -1250,7 +1276,7 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
                 post,
                 collapse: match &req.collapse {
                     Some(f) => match ctx.resolve(f) {
-                        t @ (Target::Text(_) | Target::Geo(_) | Target::Vector(..)) => {
+                        t @ (Target::Text(_) | Target::Geo(_) | Target::Vector(..) | Target::Range(..)) => {
                             return perr(format!("cannot collapse on field [{f}] of type {t:?}"))
                         }
                         t => Some(t),
@@ -1292,6 +1318,7 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
     failure.check()?;
     let aggs = aggs.map(Value::Object);
     Ok(Response {
+        show: Total::default(),
         took: t0.elapsed().as_millis(),
         total: out.count,
         shards: snap.len(),
@@ -1514,7 +1541,13 @@ impl<'a> Shown<'a> {
         let m = &self.mapping;
         let whole = matches!(
             m.fields.get(path),
-            Some(FieldType::GeoPoint | FieldType::Vector(_) | FieldType::Flattened | FieldType::Disabled)
+            Some(
+                FieldType::GeoPoint
+                    | FieldType::Vector(_)
+                    | FieldType::Flattened
+                    | FieldType::Range(_)
+                    | FieldType::Disabled
+            )
         );
         match v {
             Value::Null => {}
@@ -1575,6 +1608,19 @@ impl<'a> Shown<'a> {
                                     )
                                 },
                             )
+                        }
+                        Some(FieldType::Range(Span::Date)) if v.is_object() => {
+                            let f = w.format.as_deref().unwrap_or("strict_date_optional_time");
+                            let end = |v: &Value| match v {
+                                Value::Number(n) => n.as_i64(),
+                                v => v.as_str().and_then(dates::parse_date),
+                            };
+                            let ends = v.as_object().into_iter().flatten();
+                            ends.map(|(k, v)| {
+                                (k.clone(), end(v).map_or(v.clone(), |ms| dates::format_as(ms, f)))
+                            })
+                            .collect::<Map<_, _>>()
+                            .into()
                         }
                         Some(FieldType::Vector(_)) if v.is_array() => {
                             out.extend(v.as_array().into_iter().flatten().map(|x| (name.clone(), x.clone())));
@@ -1712,7 +1758,8 @@ impl<'a> Shown<'a> {
                 }
                 d = s.advance();
             }
-            let sort = open_sort(&i.sort, (h.index, h.addr.segment_ord), r)?;
+            let sort =
+                open_sort(&i.sort, At { index: h.index, segment: h.addr.segment_ord, rank: h.rank }, r)?;
             let (mut found, mut keys) = (vec![], vec![]);
             for (docs, scores) in docs.chunks(64).zip(scores.chunks(64)) {
                 rank(&sort, docs, scores, &mut keys);
@@ -1725,7 +1772,7 @@ impl<'a> Shown<'a> {
             for (k, d) in found.iter().skip(i.request.from).take(i.request.size) {
                 let (sort, score) = sort_values(&sort, *k);
                 let addr = DocAddress::new(h.addr.segment_ord, *d);
-                let h = Hit { index: h.index, addr, score, sort, group: None, extra: vec![] };
+                let h = Hit { index: h.index, rank: h.rank, addr, score, sort, group: None, extra: vec![] };
                 let mut v = i.shown.object_hit(&i.request, &h, &i.path, whole)?;
                 if i.request.explicit_sort {
                     v["sort"] = i.request.shown_sort(&h);
@@ -1773,6 +1820,7 @@ pub fn all_matches(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<(
         };
         let c = Main {
             index: n,
+            ranks: idx.ranks(s)?,
             sort,
             top: limit + 1,
             after: None,
@@ -1806,6 +1854,7 @@ pub fn fetch(snap: &Snapshot, addrs: &[(usize, DocAddress)], total: u64) -> Resu
         ));
     }
     Ok(Response {
+        show: Total::default(),
         took: t0.elapsed().as_millis(),
         total,
         shards: snap.len(),

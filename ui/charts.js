@@ -51,9 +51,9 @@ function shortTime(ms, span) {
 
 const tip = document.getElementById('tip');
 
-function showTip(x, y, title, rows) {
+function showTip(x, y, title, rows, format = num) {
   tip.replaceChildren(h('div', { class: 'muted' }, title), ...rows.map((r) =>
-    h('div', { class: 'r' }, r.slot && h('i', { class: `key line c${r.slot}` }), h('b', {}, num(r.value)), h('span', { class: 'muted' }, r.name))));
+    h('div', { class: 'r' }, r.slot && h('i', { class: `key line c${r.slot}` }), h('b', {}, format(r.value)), h('span', { class: 'muted' }, r.name))));
   tip.hidden = false;
   const b = tip.getBoundingClientRect();
   tip.style.left = `${Math.min(x + 14, innerWidth - b.width - 8)}px`;
@@ -64,14 +64,14 @@ export function hideTip() {
   tip.hidden = true;
 }
 
-function ticks(max, whole, n = 4) {
-  if (!(max > 0)) return [0, 1];
-  const raw = max / n;
+function ticks(min, max, whole, n = 4) {
+  if (!(max > min)) return [0, 1];
+  const raw = (max - min) / n;
   const mag = 10 ** Math.floor(Math.log10(raw));
   let step = [1, 2, 2.5, 5, 10].find((m) => m * mag >= raw) * mag;
   if (whole) step = Math.max(1, Math.ceil(step));
   const out = [];
-  for (let v = 0; v < max + step * 0.999; v += step) out.push(Number(v.toPrecision(12)));
+  for (let i = Math.floor(min / step); i * step < max + step * 0.999; i++) out.push(Number((i * step).toPrecision(12)));
   return out;
 }
 
@@ -82,25 +82,26 @@ export function legend(series, line) {
 }
 
 /** Values over time. `series`: [{name, slot, points: [{t, v}]}], all with the same times. */
-export function timeChart(series, { type = 'bar', height = 160, step, onRange, label }) {
+export function timeChart(series, { type = 'bar', height = 160, step, onRange, label, format }) {
   const box = h('div', {});
   const draw = () => {
     const W = Math.max(280, box.clientWidth || 600), H = height, L = 44, B = 20, T = 8, R = 8;
     const times = series[0]?.points.map((p) => p.t) || [];
     if (!times.length) return box.replaceChildren(h('div', { class: 'empty' }, 'No data in this time range'));
     const stacked = type === 'bar';
-    const tops = times.map((_, i) => stacked
-      ? series.reduce((a, x) => a + (x.points[i].v || 0), 0) : Math.max(...series.map((x) => x.points[i].v ?? 0)));
-    const ys = ticks(Math.max(...tops), tops.every(Number.isInteger));
-    const yMax = ys[ys.length - 1];
-    const y = (v) => T + (H - T - B) * (1 - v / yMax);
+    const add = (i, sign) => series.reduce((a, x) => a + Math.max(0, (x.points[i].v || 0) * sign), 0) * sign;
+    const tops = times.map((_, i) => (stacked ? add(i, 1) : Math.max(...series.map((x) => x.points[i].v ?? 0))));
+    const lows = times.map((_, i) => (stacked ? add(i, -1) : Math.min(...series.map((x) => x.points[i].v ?? 0))));
+    const ys = ticks(Math.min(0, ...lows), Math.max(0, ...tops), !format && [...tops, ...lows].every(Number.isInteger));
+    const [yMin, yMax] = [ys[0], ys[ys.length - 1]];
+    const y = (v) => T + (H - T - B) * (1 - (v - yMin) / (yMax - yMin));
     const slot = (W - L - R) / times.length;
     const x = (i) => L + slot * (i + 0.5);
     const span = times[times.length - 1] - times[0] + (step || 0);
     const svg = s('svg', { class: 'chart', viewBox: `0 0 ${W} ${H}`, height: H, role: 'img', 'aria-label': label || 'Values over time' });
     for (const v of ys) {
-      svg.append(s('line', { class: v ? 'gridline' : 'axis', x1: L, x2: W - R, y1: y(v), y2: y(v) }),
-        s('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end' }, compact(v)));
+      svg.append(s('line', { class: v === 0 ? 'axis' : 'gridline', x1: L, x2: W - R, y1: y(v), y2: y(v) }),
+        s('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end' }, (format || compact)(v)));
     }
     const every = Math.max(1, Math.ceil(times.length / Math.max(2, Math.floor((W - L) / 110))));
     times.forEach((t, i) => {
@@ -111,17 +112,18 @@ export function timeChart(series, { type = 'bar', height = 160, step, onRange, l
       const w = Math.max(1, Math.min(24, slot - Math.min(2, slot * 0.25)));
       times.forEach((_, i) => {
         const g = s('g', {});
-        const parts = series.filter((q) => q.points[i].v > 0);
-        let base = 0;
-        parts.forEach((q, n) => {
-          const y1 = y(base), y0 = y(base + q.points[i].v), last = n === parts.length - 1;
-          base += q.points[i].v;
-          const hgt = Math.max(0.5, y1 - y0 - (last || y1 - y0 < 4 ? 0 : 2) * 1);
-          const top = y1 - hgt - (n ? 0 : 0);
-          const r = last ? Math.min(4, w / 2, hgt) : 0;
-          const xl = x(i) - w / 2;
-          g.append(s('path', { class: `fill c${q.slot}`, d: `M${xl},${y1}V${top + r}q0,${-r} ${r},${-r}H${xl + w - r}q${r},0 ${r},${r}V${y1}Z` }));
-        });
+        for (const up of [1, -1]) {
+          const parts = series.filter((q) => q.points[i].v * up > 0);
+          let base = 0;
+          parts.forEach((q, n) => {
+            const y1 = y(base), long = Math.abs(y1 - y(base + q.points[i].v)), last = n === parts.length - 1;
+            base += q.points[i].v;
+            const hgt = Math.max(0.5, long - (last || long < 4 ? 0 : 2));
+            const r = last ? Math.min(4, w / 2, hgt) : 0;
+            const xl = x(i) - w / 2;
+            g.append(s('path', { class: `fill c${q.slot}`, d: `M${xl},${y1}V${y1 - (hgt - r) * up}q0,${-r * up} ${r},${-r * up}H${xl + w - r}q${r},0 ${r},${r * up}V${y1}Z` }));
+          });
+        }
         groups.push(g);
         svg.append(g);
       });
@@ -160,7 +162,7 @@ export function timeChart(series, { type = 'bar', height = 160, step, onRange, l
         cross.setAttribute('visibility', 'visible');
       }
       const rows = series.map((q) => ({ name: q.name, slot: series.length > 1 && q.slot, value: q.points[i].v }));
-      showTip(cx, cy, time(times[i]), rows.filter((r) => series.length < 5 || r.value).reverse());
+      showTip(cx, cy, time(times[i]), rows.filter((r) => series.length < 5 || r.value).reverse(), format);
     };
     const leave = () => {
       groups[cur]?.classList.remove('on');
@@ -208,7 +210,7 @@ export function timeChart(series, { type = 'bar', height = 160, step, onRange, l
 }
 
 /** One bar per category, largest first. */
-export function barList(rows, { onPick, label } = {}) {
+export function barList(rows, { onPick, label, format } = {}) {
   if (!rows.length) return h('div', { class: 'empty' }, 'No data in this time range');
   const box = h('div', {});
   const draw = () => {
@@ -221,11 +223,11 @@ export function barList(rows, { onPick, label } = {}) {
       const g = s('g', {},
         s('text', { x: L - 8, y: y + 13, 'text-anchor': 'end' }, r.name.length > room ? r.name.slice(0, room - 1) + '…' : r.name),
         s('path', { class: 'fill c1', d: `M${L},${y}H${L + w - k}q${k},0 ${k},${k}V${y + 18 - k}q0,${k} ${-k},${k}H${L}Z` }),
-        s('text', { class: 'val', x: L + w + 6, y: y + 13 }, compact(r.value)));
-      const on = (x0, y0) => { g.classList.add('on'); showTip(x0, y0, '', [{ name: r.name, value: r.value }]); };
+        s('text', { class: 'val', x: L + w + 6, y: y + 13 }, (format || compact)(r.value)));
+      const on = (x0, y0) => { g.classList.add('on'); showTip(x0, y0, '', [{ name: r.name, value: r.value }], format); };
       const off = () => { g.classList.remove('on'); hideTip(); };
       g.append(s('rect', {
-        class: 'hit', x: 0, y: i * RH, width: W, height: RH, tabindex: 0, 'aria-label': `${r.name}: ${num(r.value)}`,
+        class: 'hit', x: 0, y: i * RH, width: W, height: RH, tabindex: 0, 'aria-label': `${r.name}: ${(format || num)(r.value)}`,
         onpointermove: (e) => on(e.clientX, e.clientY), onpointerleave: off, onblur: off,
         onfocus: () => { const b = g.getBoundingClientRect(); on(b.left + L, b.top + 10); },
         onclick: onPick && (() => { off(); onPick(r.name); }),
@@ -238,8 +240,9 @@ export function barList(rows, { onPick, label } = {}) {
   return box;
 }
 
-export function dataTable(heads, rows) {
+/** The first columns are names, the others numbers. */
+export function dataTable(heads, rows, names = 1) {
   return h('div', { class: 'scroll' }, h('table', {},
-    h('thead', {}, h('tr', {}, heads.map((t, i) => h('th', { class: i ? 'num' : '' }, t)))),
-    h('tbody', {}, rows.map((r) => h('tr', {}, r.map((c, i) => h('td', { class: i ? 'num' : '' }, typeof c === 'number' || c === null ? num(c) : c)))))));
+    h('thead', {}, h('tr', {}, heads.map((t, i) => h('th', { class: i < names ? '' : 'num' }, t)))),
+    h('tbody', {}, rows.map((r) => h('tr', {}, r.map((c, i) => h('td', { class: i < names ? '' : 'num' }, typeof c === 'number' || c === null ? num(c) : c)))))));
 }

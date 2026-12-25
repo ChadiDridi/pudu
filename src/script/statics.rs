@@ -313,7 +313,7 @@ pub(super) fn time_method(ms: i64, z: Zone, name: &str, args: &[V], ruby: bool) 
         _ => Err("expected a number".to_string()),
     };
     match (name, args) {
-        ("toEpochMilli" | "getMillis" | "millis" | "toMillis", []) => i(ms),
+        ("toEpochMilli" | "getMillis" | "millis" | "toMillis" | "getTime", []) => i(ms),
         ("to_i" | "toEpochSecond" | "getEpochSecond", []) => i(ms.div_euclid(1000)),
         ("to_f" | "to_r", []) => Ok(Some(V::Float(ms as f64 / 1000.0))),
         ("getYear" | "year", []) => i(t.year().into()),
@@ -729,6 +729,11 @@ impl Run<'_> {
                 None => V::Time(dates::now_ms(), Zone::UTC),
                 Some(t @ V::Time(..)) => t.clone(),
                 Some(_) => time(&text(0)?, Zone::UTC)?,
+            },
+            ("Date", "new") => match args.first() {
+                None => V::Time(dates::now_ms(), Zone::UTC),
+                Some(V::Int(ms)) => V::Time(*ms, Zone::UTC),
+                _ => return Err(unknown()),
             },
             ("Time" | "Date" | "DateTime", "parse" | "iso8601") => {
                 let s = text(0)?;

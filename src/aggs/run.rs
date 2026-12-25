@@ -23,7 +23,7 @@ use crate::mapping::Target;
 use crate::query::{ip_num, Ctx};
 use crate::scan::{bitset, Level};
 use crate::script::V;
-use crate::search::{self, Hit, RankKey, SortColumn, SortPlan};
+use crate::search::{self, At, Hit, RankKey, SortColumn, SortPlan};
 use crate::sketch::{hash_bytes, mix, Distinct, Quantiles};
 
 /// A segment only reports its largest terms beyond this many.
@@ -91,6 +91,9 @@ fn check(kind: &Kind, t: &Target) -> Result<()> {
         }
         Target::Vector(p, _) if !matches!(kind, Kind::Missing { .. }) => {
             bad(format!("Field [{p}] of type [dense_vector] is not supported for aggregations"))
+        }
+        Target::Range(p, _) if !matches!(kind, Kind::Missing { .. }) => {
+            bad(format!("Field [{p}] is a range, which is not supported for aggregations"))
         }
         Target::Runtime(b) if geo && b.ty != Type::Geo => bad(format!("[{}] does not give points", b.name)),
         Target::Geo(_) | Target::Runtime(_) => Ok(()),
@@ -521,8 +524,7 @@ type Scores = Rc<RefCell<(Vec<DocId>, Vec<Score>)>>;
 pub struct Run {
     plan: Arc<Vec<Plan>>,
     nodes: Vec<Node>,
-    /// Where the segment is: the index and the number in it.
-    at: (usize, u32),
+    at: At,
     scores: Scores,
     scored: bool,
 }
@@ -581,13 +583,7 @@ fn open(r: &SegmentReader, t: &Target, missing: Option<&Value>) -> tantivy::Resu
 }
 
 impl Node {
-    fn open(
-        p: &Plan,
-        r: &SegmentReader,
-        root: bool,
-        at: (usize, u32),
-        scores: &Scores,
-    ) -> tantivy::Result<Node> {
+    fn open(p: &Plan, r: &SegmentReader, root: bool, at: At, scores: &Scores) -> tantivy::Result<Node> {
         let missing = p.agg.input.missing.as_ref();
         let special =
             matches!(p.agg.kind, Kind::Terms { .. } | Kind::Cardinality { .. } | Kind::Missing { .. });
@@ -1066,7 +1062,7 @@ impl Node {
     }
 
     /// One result per parent bucket.
-    fn finish(self, p: &Plan, parents: usize, at: (usize, u32)) -> tantivy::Result<Vec<Partial>> {
+    fn finish(self, p: &Plan, parents: usize, at: At) -> tantivy::Result<Vec<Partial>> {
         fn wrap<T: Default>(mut v: Vec<T>, n: usize, f: impl Fn(T) -> Partial) -> Vec<Partial> {
             v.resize_with(n, T::default);
             v.into_iter().map(f).collect()
@@ -1093,8 +1089,9 @@ impl Node {
                         }
                     });
                     Hit {
-                        index: at.0,
-                        addr: DocAddress::new(at.1, d),
+                        index: at.index,
+                        rank: at.rank,
+                        addr: DocAddress::new(at.segment, d),
                         score,
                         sort,
                         group: None,
@@ -1267,7 +1264,7 @@ fn missing_key(m: &str, t: &Target) -> Key {
 }
 
 impl Run {
-    pub fn open(plan: Arc<Vec<Plan>>, r: &SegmentReader, at: (usize, u32)) -> tantivy::Result<Run> {
+    pub fn open(plan: Arc<Vec<Plan>>, r: &SegmentReader, at: At) -> tantivy::Result<Run> {
         let scores = Scores::default();
         let nodes =
             plan.iter().map(|p| Node::open(p, r, true, at, &scores)).collect::<tantivy::Result<_>>()?;

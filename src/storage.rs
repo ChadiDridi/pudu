@@ -636,29 +636,42 @@ impl Idx {
         find_id(&s, self.fields.id, id)?.map(|a| self.stamp(&s, a)).transpose()
     }
 
-    /// The sequence number and version of a stored document.
-    pub fn stamp(&self, s: &Searcher, a: DocAddress) -> Result<Stamp> {
-        let r = s.segment_reader(a.segment_ord);
+    fn stamp_columns(&self, r: &tantivy::SegmentReader) -> tantivy::Result<Arc<Stamps>> {
         let open = |f: &str| {
             Ok::<_, tantivy::TantivyError>(match Col::open(r, &Target::Long(f.into()))? {
                 Col::I(c) => Some(c),
                 _ => None,
             })
         };
-        let cols = {
-            let mut m = self.stamps.lock();
-            match m.get(&r.segment_id()) {
-                Some(c) => c.clone(),
-                None => {
-                    let c = Arc::new((open(SEQ_NO)?, open(VERSION)?));
-                    m.insert(r.segment_id(), c.clone());
-                    c
-                }
-            }
-        };
+        let mut m = self.stamps.lock();
+        if let Some(c) = m.get(&r.segment_id()) {
+            return Ok(c.clone());
+        }
+        let c = Arc::new((open(SEQ_NO)?, open(VERSION)?));
+        m.insert(r.segment_id(), c.clone());
+        Ok(c)
+    }
+
+    /// The sequence number and version of a stored document.
+    pub fn stamp(&self, s: &Searcher, a: DocAddress) -> Result<Stamp> {
+        let cols = self.stamp_columns(s.segment_reader(a.segment_ord))?;
         let get =
             |c: &Option<Column<i64>>, or| c.as_ref().and_then(|c| c.first(a.doc_id)).map_or(or, |v| v as u64);
         Ok(Stamp { seq: get(&cols.0, 0), version: get(&cols.1, 1) })
+    }
+
+    /// The place of every segment when they are put in the order they were written, so that
+    /// documents that are sorted alike come in that order. Tantivy puts the largest first.
+    pub fn ranks(&self, s: &Searcher) -> tantivy::Result<Vec<u32>> {
+        let mut first = Vec::new();
+        for (n, r) in s.segment_readers().iter().enumerate() {
+            let c = self.stamp_columns(r)?;
+            first.push((c.0.as_ref().map_or(0, |c| c.min_value()), n));
+        }
+        first.sort_unstable();
+        let mut ranks = vec![0; first.len()];
+        first.iter().enumerate().for_each(|(rank, (_, n))| ranks[*n] = rank as u32);
+        Ok(ranks)
     }
 
     /// The new source of a partially updated document, `None` if nothing changes.
@@ -979,7 +992,7 @@ pub fn dir_size(p: &Path) -> u64 {
         .sum()
 }
 
-fn deep_merge(a: &mut Value, b: &Value) {
+pub fn deep_merge(a: &mut Value, b: &Value) {
     match (a, b) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
@@ -1122,7 +1135,7 @@ pub fn setting<'a>(s: &'a Value, name: &str) -> Option<&'a Value> {
     walk(s, &format!("index.{name}")).or_else(|| walk(s, name))
 }
 
-fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Mapping {
+pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Mapping {
     let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
     let mut m = Mapping::default();
     m.index = name.into();
@@ -1642,17 +1655,20 @@ impl Engine {
         Some(t)
     }
 
+    /// The `template` objects a composable template consists of, in the order they have to be merged.
+    pub fn composed(&self, t: &Value) -> Vec<Value> {
+        let parts = t["composed_of"].as_array().into_iter().flatten();
+        let mut out: Vec<Value> = parts
+            .filter_map(|c| Some(self.state_get("component_template", c.as_str()?)?["template"].clone()))
+            .collect();
+        out.push(t["template"].clone());
+        out
+    }
+
     /// `template` objects that apply to a new index, in the order they have to be merged.
     pub fn matching_templates(&self, name: &str) -> Vec<Value> {
         if let Some(t) = self.template_for(name) {
-            let mut out: Vec<Value> = t["composed_of"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| Some(self.state_get("component_template", c.as_str()?)?["template"].clone()))
-                .collect();
-            out.push(t["template"].clone());
-            return out;
+            return self.composed(&t);
         }
         let mut legacy: Vec<Value> =
             self.state_list("template").into_values().filter(|t| matches_template(t, name)).collect();

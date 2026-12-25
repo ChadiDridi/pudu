@@ -526,18 +526,23 @@ impl<'a> State<'a> {
                 parents(&a.pipes, &mut buckets)?;
                 shape(buckets, *keyed)
             }
-            Kind::Range { ranges, date, keyed, .. } => {
+            Kind::Range { field, ranges, date, keyed, .. } => {
+                let date = *date || self.info.dates.contains(field);
+                let show = |v: f64| dates::format_as(v as i64, format.unwrap_or("strict_date_optional_time"));
+                let name = |v: &Option<f64>| match v {
+                    None => "*".to_string(),
+                    Some(v) if date => plain(&show(*v)),
+                    Some(v) => format!("{v:?}"),
+                };
                 let mut buckets = Vec::new();
                 for (i, (key, lo, hi)) in ranges.iter().enumerate() {
+                    let key = key.clone().unwrap_or_else(|| format!("{}-{}", name(lo), name(hi)));
                     let mut head = json!({"key": key});
                     for (n, v) in [("from", lo), ("to", hi)] {
                         if let Some(v) = v {
                             head[n] = json!(v);
-                            if *date {
-                                head[format!("{n}_as_string")] = dates::format_as(
-                                    *v as i64,
-                                    format.unwrap_or("strict_date_optional_time"),
-                                );
+                            if date {
+                                head[format!("{n}_as_string")] = show(*v);
                             }
                         }
                     }

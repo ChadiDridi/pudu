@@ -245,7 +245,8 @@ enum Kind {
     },
     Range {
         field: String,
-        ranges: Vec<(String, Option<f64>, Option<f64>)>,
+        /// With a name if it was given one.
+        ranges: Vec<(Option<String>, Option<f64>, Option<f64>)>,
         date: bool,
         keyed: bool,
         /// Ranges of the distance from a point, in a unit of so many metres.
@@ -764,28 +765,33 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 let Some(v) = v.filter(|v| !v.is_null()) else {
                     return Ok(None);
                 };
-                let n =
-                    if date { dates::parse_math(&plain(v), now, false).map(|x| x as f64) } else { number(v) };
+                let math = || dates::parse_math(&plain(v), now, false).map(|x| x as f64);
+                // A plain `range` can be about dates as well.
+                let n = if date { math() } else { number(v).or_else(|| (ty == "range").then(math)?) };
                 match n {
                     Some(n) => Ok(Some(n)),
                     None => perr(format!("[{name}]: bad range bound {v}")),
                 }
             };
-            let format = b.get("format").and_then(Value::as_str).filter(|_| date);
-            let show = |v: Option<f64>| match v {
-                None => "*".to_string(),
-                Some(v) if date => plain(&dates::format_as(v as i64, format.unwrap_or("iso8601"))),
-                Some(v) => format!("{v:?}"),
-            };
             let mut ranges = Vec::new();
             for r in b.get("ranges").and_then(Value::as_array).into_iter().flatten() {
                 let (mut from, to) = (val(r.get("from"))?, val(r.get("to"))?);
-                let key = r.get("key").map(plain).unwrap_or_else(|| format!("{}-{}", show(from), show(to)));
+                if ty == "geo_distance" && r.get("key").is_none() {
+                    // Named after what was asked for, which is not the same as from 0.
+                    let show = |v: Option<f64>| v.map_or("*".to_string(), |v| format!("{v:?}"));
+                    ranges.push((Some(format!("{}-{}", show(from), show(to))), from.or(Some(0.0)), to));
+                    continue;
+                }
                 if ty == "geo_distance" {
                     from = from.or(Some(0.0));
                 }
-                ranges.push((key, from, to));
+                ranges.push((r.get("key").map(plain), from, to));
             }
+            ranges.sort_by(|a, b| {
+                let n = |v: Option<f64>, d| v.unwrap_or(d);
+                let by = n(a.1, f64::NEG_INFINITY).total_cmp(&n(b.1, f64::NEG_INFINITY));
+                by.then(n(a.2, f64::INFINITY).total_cmp(&n(b.2, f64::INFINITY)))
+            });
             if ranges.is_empty() {
                 return perr(format!("No [ranges] specified for the [{name}] aggregation"));
             }

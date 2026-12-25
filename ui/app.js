@@ -1,4 +1,6 @@
-import { barList, compact, dataTable, h, hideTip, num, time, timeChart } from './charts.js';
+import { dataTable, h, hideTip, num, time, timeChart } from './charts.js';
+import { api, big, bytes, enc, flat, idx, ms, plain, rangeOf, show, stepFor, timeFilter } from './lib.js';
+import { METRICS, TYPES, VALUED, metricName, panel } from './panels.js';
 
 const main = document.getElementById('main');
 const toastBox = document.getElementById('toast');
@@ -10,23 +12,6 @@ function toast(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { toastBox.hidden = true; }, 6000);
 }
-
-async function api(method, path, body) {
-  const r = await fetch(path, {
-    method,
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
-  });
-  const text = await r.text();
-  let v = text;
-  try { v = JSON.parse(text); } catch { /* plain text answers */ }
-  if (!r.ok) throw new Error(v?.error?.reason || `${r.status} ${text.slice(0, 200)}`);
-  return v;
-}
-
-const enc = encodeURIComponent;
-const big = (v) => (Math.abs(v) < 1e6 ? num(v) : compact(v));
-const idx = (i) => enc(i).replaceAll('%2C', ',').replaceAll('%2A', '*');
 
 function guard(f) {
   return async (...a) => {
@@ -40,30 +25,6 @@ const RANGES = [
   ['now-15m', 'Last 15 minutes'], ['now-1h', 'Last hour'], ['now-4h', 'Last 4 hours'], ['now-24h', 'Last 24 hours'],
   ['now-7d', 'Last 7 days'], ['now-30d', 'Last 30 days'], ['now-1y', 'Last year'], ['', 'All time'],
 ];
-
-function rangeOf(p) {
-  if (p.from === undefined) return { from: 'now-24h', to: 'now' };
-  return { from: p.from, to: p.to || 'now' };
-}
-
-function ms(x) {
-  const m = /^now(?:-(\d+)([smhdwMy]))?$/.exec(x);
-  if (!m) return Number(x);
-  const unit = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5, M: 2592e6, y: 31536e6 }[m[2]] || 0;
-  return Date.now() - Number(m[1] || 0) * unit;
-}
-
-function timeFilter(r) {
-  if (!r.from) return [];
-  const v = (x) => (/^\d+$/.test(x) ? Number(x) : x);
-  return [{ range: { '@timestamp': { gte: v(r.from), lte: v(r.to) } } }];
-}
-
-const STEPS = [1e3, 5e3, 1e4, 3e4, 6e4, 3e5, 6e5, 18e5, 36e5, 108e5, 432e5, 864e5, 6048e5, 2592e6];
-
-function stepFor(from, to, buckets = 60) {
-  return STEPS.find((x) => (to - from) / x <= buckets) || 31536e6;
-}
 
 function rangePicker(p, go) {
   const r = rangeOf(p);
@@ -90,7 +51,7 @@ function refresher(p, go) {
 // ---- Index patterns and fields ---------------------------------------------
 
 async function indexNames() {
-  const l = await api('GET', '/_cat/indices?format=json&bytes=b');
+  const l = await api('GET', '/_cat/indices/*?format=json&bytes=b');
   return l.map((i) => i.index);
 }
 
@@ -169,16 +130,6 @@ function every(p, f) {
 }
 
 // ---- Discover --------------------------------------------------------------
-
-function flat(o, pre = '', out = []) {
-  for (const [k, v] of Object.entries(o)) {
-    if (v && typeof v === 'object' && !Array.isArray(v)) flat(v, `${pre}${k}.`, out);
-    else out.push([pre + k, v]);
-  }
-  return out;
-}
-
-const show = (v) => (typeof v === 'string' ? v : Array.isArray(v) && v.every((x) => typeof x !== 'object') ? v.join(', ') : JSON.stringify(v));
 
 const OPEN = '\u0001', CLOSE = '\u0002';
 
@@ -404,77 +355,15 @@ function gettingStarted() {
 
 // ---- Dashboards ------------------------------------------------------------
 
-const METRICS = { count: 'Count', avg: 'Average', sum: 'Sum', min: 'Minimum', max: 'Maximum', cardinality: 'Unique values', p50: 'Median', p95: '95th percentile', p99: '99th percentile' };
-const TYPES = { bar: 'Bars over time', line: 'Line over time', top: 'Top values', metric: 'Single number', table: 'Table of top values' };
-
-function metricAgg(d) {
-  if (d.metric === 'count') return null;
-  if (d.metric[0] === 'p') return { percentiles: { field: d.field, percents: [Number(d.metric.slice(1))] } };
-  return { [d.metric]: { field: d.field } };
-}
-
-function metricValue(d, b) {
-  if (d.metric === 'count') return b.doc_count;
-  return b.m.values ? Object.values(b.m.values)[0] : b.m.value;
-}
-
-/** `x.keyword` is only a technical name of `x`. */
-const plain = (f) => f.replace(/\.keyword$/, '');
-
-function metricName(d) {
-  return d.metric === 'count' ? 'Count' : `${METRICS[d.metric]} of ${plain(d.field)}`;
-}
-
-function panel(d, p, slots, tools) {
-  const box = h('div', {});
-  let asTable = false;
-  let last;
-  const sw = h('button', { class: 'link small', hidden: d.type === 'metric' || d.type === 'table', onclick: () => { asTable = !asTable; sw.textContent = asTable ? 'Chart' : 'Table'; last?.(); } }, 'Table');
-  const el = h('section', { class: `card w${d.width || 3}` }, h('div', { class: 'head' }, h('h2', { title: d.title }, d.title), sw, tools), box);
-  const load = async () => {
-    box.classList.add('stale');
-    try {
-      const range = rangeOf(p);
-      const filter = [...timeFilter(range)];
-      for (const q of [d.query, p.q]) if (q) filter.push({ query_string: { query: q, default_operator: 'AND' } });
-      const m = metricAgg(d);
-      const sub = m ? { m } : {};
-      const search = (aggs) => api('POST', `/${idx(d.index)}/_search?ignore_unavailable=true`, { size: 0, query: { bool: { filter } }, aggs });
-      const order = m ? { order: { [d.metric[0] === 'p' ? `m.${d.metric.slice(1)}` : 'm']: d.metric === 'min' ? 'asc' : 'desc' } } : {};
-      if (d.type === 'metric') {
-        const r = await search({ all: { filter: { match_all: {} }, aggs: sub } });
-        last = () => box.replaceChildren(h('div', { class: 'hero' }, big(metricValue(d, r.aggregations.all))), h('div', { class: 'muted' }, metricName(d)));
-      } else if (d.type === 'top' || d.type === 'table') {
-        const r = await search({ s: { terms: { field: d.split, size: d.type === 'top' ? 10 : 50, ...order }, aggs: sub } });
-        const rows = r.aggregations.s.buckets.map((b) => ({ name: b.key_as_string ?? String(b.key), value: metricValue(d, b), count: b.doc_count }));
-        last = () => box.replaceChildren(d.type === 'table' || asTable
-          ? dataTable(m ? [plain(d.split), metricName(d), 'Count'] : [plain(d.split), 'Count'], rows.map((x) => (m ? [x.name, x.value, x.count] : [x.name, x.value])))
-          : barList(rows, { label: d.title }));
-      } else {
-        let [from, to] = [ms(range.from || '0'), ms(range.to)];
-        if (!range.from) {
-          const r = await search({ a: { min: { field: '@timestamp' } }, b: { max: { field: '@timestamp' } } });
-          [from, to] = [r.aggregations.a.value ?? to - 1, r.aggregations.b.value ?? to];
-        }
-        const step = stepFor(from, to);
-        const aggs = { t: { date_histogram: { field: '@timestamp', fixed_interval: `${step}ms`, extended_bounds: { min: Math.round(from), max: Math.round(to) } }, aggs: { ...sub, ...(d.split ? { s: { terms: { field: d.split, size: 50 }, aggs: sub } } : {}) } } };
-        if (d.split) aggs.names = { terms: { field: d.split, size: 7 } };
-        const r = await search(aggs);
-        const additive = d.metric === 'count' || d.metric === 'sum';
-        const series = seriesOf(r.aggregations, 't', d.split, (b) => metricValue(d, b), slots, additive);
-        if (!d.split && series[0]) series[0].name = metricName(d);
-        last = () => box.replaceChildren(asTable
-          ? dataTable(['Time', ...series.map((x) => x.name)], series[0].points.map((x, i) => [time(x.t), ...series.map((y) => y.points[i].v ?? null)]))
-          : timeChart(series, { type: d.type, step, height: 200, label: d.title, onRange: (a, b) => { location.hash = link(parse().path.map(enc).join('/'), { ...p, from: String(a), to: String(b) }); } }));
-      }
-      last();
-    } catch (e) {
-      box.replaceChildren(h('div', { class: 'empty' }, e.message));
-    } finally {
-      box.classList.remove('stale');
-    }
-  };
-  return { el, load };
+/** What became of an import. */
+function report({ dashboards: l, notes }) {
+  const lines = notes.map((n) => [n.panel || 'Dashboard', `${n.skipped ? 'Left out: ' : ''}${n.text}`]);
+  const dlg = h('dialog', { onclose: () => { dlg.remove(); route(); } }, h('form', { method: 'dialog', class: 'stack' }, h('h1', {}, 'Imported'),
+    h('ul', {}, l.map((d) => h('li', {}, h('a', { href: `#/dashboards/${enc(d.id)}` }, d.title), ` with ${d.panels} panels`))),
+    lines.length > 0 && h('div', {}, h('h2', {}, 'What is different'), h('div', { class: 'scroll tall' }, h('table', {}, h('tbody', {}, lines.map(([a, b]) => h('tr', {}, h('td', {}, a), h('td', {}, b))))))),
+    h('div', { class: 'right' }, h('button', { class: 'primary' }, 'Close'))));
+  document.body.append(dlg);
+  dlg.showModal();
 }
 
 async function dashboards(p, id, alive) {
@@ -488,27 +377,35 @@ async function dashboards(p, id, alive) {
       await put(key, { title, panels: [] });
       location.hash = `#/dashboards/${enc(key)}`;
     });
+    const file = h('input', { type: 'file', accept: '.ndjson,.json', hidden: true, onchange: guard(async () => {
+      const f = file.files[0];
+      file.value = '';
+      if (f) report(await api('POST', '/_pudu/import/kibana', await f.text(), 'application/x-ndjson'));
+    }) });
     const rows = Object.entries(all).sort((a, b) => a[1].title.localeCompare(b[1].title));
-    return h('div', {}, h('div', { class: 'bar' }, h('h1', { class: 'grow' }, 'Dashboards'), h('button', { class: 'primary', onclick: create }, 'New dashboard')),
+    return h('div', {}, h('div', { class: 'bar' }, h('h1', { class: 'grow' }, 'Dashboards'), file, h('button', { title: 'A file from Stack Management → Saved Objects → Export', onclick: () => file.click() }, 'Import from Kibana'), h('button', { class: 'primary', onclick: create }, 'New dashboard')),
       h('div', { class: 'card' }, rows.length ? h('table', {}, h('tbody', {}, rows.map(([k, d]) => h('tr', {}, h('td', {}, h('a', { href: `#/dashboards/${enc(k)}` }, d.title)), h('td', { class: 'muted' }, `${d.panels.length} panels`),
         h('td', { class: 'num' }, h('button', { class: 'link danger', onclick: guard(async () => { if (confirm(`Delete the dashboard "${d.title}"?`)) { await api('DELETE', `/_pudu/saved/dashboard/${enc(k)}`); route(); } }) }, 'Delete'))))))
         : h('div', { class: 'empty' }, 'No dashboards yet.')));
   }
   const d = all[id];
   if (!d) throw new Error('This dashboard does not exist.');
+  if (p.from === undefined && d.range) p = { ...p, ...d.range };
+  // The query it was saved with is where the search starts.
+  p = { ...p, q: p.q ?? d.query ?? '' };
   const names = await indexNames();
   if (!alive()) return null;
   const go = (x) => { location.hash = link(`dashboards/${enc(id)}`, { ...p, ...x }); };
   const save = async () => { await put(id, d); route(); };
   const colours = new Map();
   const list = d.panels.map((x, i) => {
-    const key = `${x.index}/${x.split}`;
+    const key = `${x.index}/${x.groups ? JSON.stringify(x.groups[1]) : x.split}`;
     if (!colours.has(key)) colours.set(key, new Map());
-    return panel(x, p, colours.get(key), [
+    return panel(x, p, d, colours.get(key), [
       i > 0 && h('button', { class: 'link small', 'aria-label': 'Move forward', onclick: guard(async () => { d.panels.splice(i - 1, 0, ...d.panels.splice(i, 1)); await save(); }) }, '←'),
       h('button', { class: 'link small', onclick: () => editPanel(x, names, async (n) => { d.panels[i] = n; await save(); }) }, 'Edit'),
       h('button', { class: 'link small danger', onclick: guard(async () => { if (confirm(`Remove "${x.title}"?`)) { d.panels.splice(i, 1); await save(); } }) }, 'Remove'),
-    ]);
+    ], (a, b) => go({ from: String(a), to: String(b) }));
   });
   const load = () => Promise.all(list.map((x) => x.load()));
   const q = h('input', { type: 'search', class: 'grow', value: p.q || '', placeholder: 'Filter the whole dashboard', 'aria-label': 'Filter', spellcheck: 'false' });
@@ -516,48 +413,62 @@ async function dashboards(p, id, alive) {
   every(p, load);
   return h('div', {},
     h('div', { class: 'bar' }, h('h1', { class: 'grow' }, d.title), h('button', { onclick: () => editPanel({ type: 'bar', index: patterns(names)[0], metric: 'count', width: 3 }, names, async (n) => { d.panels.push(n); await save(); }) }, 'Add panel')),
-    h('form', { class: 'bar', onsubmit: (e) => { e.preventDefault(); go({ q: q.value || undefined }); } }, rangePicker(p, go), refresher(p, go), q),
+    h('form', { class: 'bar', onsubmit: (e) => { e.preventDefault(); go({ q: q.value || (d.query ? '' : undefined) }); } }, rangePicker(p, go), refresher(p, go), q),
+    d.filter && h('p', { class: 'muted small' }, 'Always filtered by ', h('code', {}, d.filter.map((x) => JSON.stringify(x)).join(' AND '))),
     list.length ? h('div', { class: 'grid' }, list.map((x) => x.el)) : h('div', { class: 'card empty' }, 'Add a first panel.'));
 }
+
+/** Values and groups of an imported panel stay as they are until another is chosen. */
+const KEPT = '(imported)';
 
 function editPanel(d, names, done) {
   const opt = (o) => Object.entries(o).map(([v, t]) => h('option', { value: v }, t));
   const f = {
-    title: h('input', { value: d.title || '', placeholder: 'Automatic' }), type: h('select', {}, opt(TYPES)), index: h('input', { list: 'edit-patterns', value: d.index }),
-    query: h('input', { value: d.query || '', placeholder: 'level:error', spellcheck: 'false' }), metric: h('select', {}, opt(METRICS)), field: h('select', {}), split: h('select', {}),
-    width: h('select', {}, opt({ 2: 'One third', 3: 'Half', 6: 'Full' })),
+    title: h('input', { value: d.title || '', placeholder: 'Automatic' }), type: h('select', {}, opt(TYPES)), index: h('input', { list: 'edit-patterns', value: d.index || '*' }),
+    text: h('textarea', { rows: 8, value: d.text || '' }), columns: h('input', { value: (d.columns || []).join(', '), placeholder: 'level, message', spellcheck: 'false' }),
+    query: h('input', { value: d.query || '', placeholder: 'level:error', spellcheck: 'false' }), metric: h('select', {}, d.values && h('option', { value: KEPT }, d.values.map((v) => v.name).join(', ').slice(0, 60)), opt(METRICS)), field: h('select', {}), split: h('select', {}),
+    width: h('select', {}, opt({ 1: 'One sixth', 1.5: 'A quarter', 2: 'One third', 3: 'Half', 4: 'Two thirds', 4.5: 'Three quarters', 6: 'Full' })),
   };
   f.type.value = d.type;
-  f.metric.value = d.metric;
+  f.metric.value = d.values ? KEPT : d.metric || 'count';
   f.width.value = d.width || 3;
+  if (!f.width.value) f.width.value = 3;
   const rows = {};
   const row = (k, t) => { rows[k] = [h('label', { for: `p-${k}` }, t), f[k]]; f[k].id = `p-${k}`; return rows[k]; };
-  const sync = () => {
-    rows.field.forEach((e) => { e.hidden = f.metric.value === 'count'; });
-    rows.split.forEach((e) => { e.hidden = f.type.value === 'metric'; });
-  };
+  const uses = (k, type) => ({
+    text: type === 'text', columns: type === 'docs', index: type !== 'text', query: type !== 'text',
+    metric: type in VALUED, field: type in VALUED && !['count', KEPT].includes(f.metric.value), split: type in VALUED && type !== 'metric',
+  }[k] ?? true);
+  const sync = () => Object.keys(rows).forEach((k) => rows[k].forEach((e) => { e.hidden = !uses(k, f.type.value); }));
   const loadFields = guard(async () => {
     const l = (await fieldsOf(f.index.value || '*')).filter((x) => x.agg);
     const nums = ['long', 'double', 'date'];
     f.field.replaceChildren(...l.map((x) => h('option', { value: x.agg }, x.name)));
-    f.split.replaceChildren(h('option', { value: '' }, 'Nothing'), ...l.filter((x) => x.type !== 'date').map((x) => h('option', { value: x.agg }, x.name)));
+    f.split.replaceChildren(...[d.groups && h('option', { value: KEPT }, d.groups.map((g) => g.name).join(', ').slice(0, 60)), h('option', { value: '' }, 'Nothing'), ...l.filter((x) => x.type !== 'date').map((x) => h('option', { value: x.agg }, x.name))].filter(Boolean));
     f.field.value = d.field || l.find((x) => nums.includes(x.type) && x.type !== 'date')?.agg || '';
-    f.split.value = d.split || '';
+    f.split.value = d.groups ? KEPT : d.split || '';
   });
   f.metric.onchange = sync;
   f.type.onchange = sync;
   f.index.onchange = loadFields;
   const dlg = h('dialog', { onclose: () => dlg.remove() }, h('form', { method: 'dialog', onsubmit: guard(async (e) => {
     if (e.submitter?.value === 'cancel') return;
-    const n = Object.fromEntries(Object.entries(f).map(([k, x]) => [k, x.value.trim()]));
+    const n = { ...d };
+    for (const k of Object.keys(rows)) {
+      if (uses(k, f.type.value)) n[k] = f[k].value.trim();
+      else delete n[k];
+    }
     n.width = Number(n.width);
-    if (n.metric === 'count') delete n.field;
-    if (n.type === 'metric') delete n.split;
-    if (['top', 'table'].includes(n.type) && !n.split) { e.preventDefault(); toast('Choose a field to split by'); return; }
-    n.title ||= `${metricName(n)}${n.split ? ` by ${plain(n.split)}` : ''}`;
+    if (n.columns !== undefined) n.columns = n.columns.split(',').map((x) => x.trim()).filter(Boolean);
+    if (n.metric === KEPT) delete n.metric;
+    else delete n.values;
+    if (n.split === KEPT) delete n.split;
+    else delete n.groups;
+    if (['top', 'table'].includes(n.type) && !n.split && !n.groups) { e.preventDefault(); toast('Choose a field to split by'); return; }
+    n.title ||= n.type === 'text' ? 'Note' : n.type === 'docs' ? 'Documents' : `${n.values ? n.values[0].name : metricName(n)}${n.split ? ` by ${plain(n.split)}` : ''}`;
     await done(n);
   }) }, h('h1', {}, 'Panel'),
-  h('div', { class: 'form' }, row('type', 'Show'), row('index', 'Indices'), h('datalist', { id: 'edit-patterns' }, patterns(names).map((x) => h('option', { value: x }))), row('query', 'Only where'), row('metric', 'Value'), row('field', 'Of field'), row('split', 'Split by'), row('width', 'Width'), row('title', 'Title')),
+  h('div', { class: 'form' }, row('type', 'Show'), row('text', 'Text'), row('index', 'Indices'), h('datalist', { id: 'edit-patterns' }, patterns(names).map((x) => h('option', { value: x }))), row('query', 'Only where'), row('columns', 'Columns'), row('metric', 'Value'), row('field', 'Of field'), row('split', 'Split by'), row('width', 'Width'), row('title', 'Title')),
   h('div', { class: 'right' }, h('button', { value: 'cancel', formnovalidate: true }, 'Cancel'), h('button', { class: 'primary', value: 'ok' }, 'Save'))));
   document.body.append(dlg);
   sync();
@@ -611,10 +522,8 @@ function consolePage() {
 
 // ---- Manage ----------------------------------------------------------------
 
-const bytes = (b) => { let v = b; for (const u of ['B', 'KB', 'MB', 'GB']) { if (v < 1024) return `${v < 10 && u !== 'B' ? v.toFixed(1) : Math.round(v)} ${u}`; v /= 1024; } return `${v.toFixed(1)} TB`; };
-
 async function manage() {
-  const [st, list] = await Promise.all([api('GET', '/_pudu/status'), api('GET', '/_cat/indices?format=json&bytes=b')]);
+  const [st, list] = await Promise.all([api('GET', '/_pudu/status'), api('GET', '/_cat/indices/*?format=json&bytes=b')]);
   const tile = (l, v) => h('div', { class: 'card tile' }, h('div', { class: 'muted' }, l), h('div', { class: 'v' }, v));
   const up = st.uptime_seconds;
   const act = (n, t, f, cls = '') => h('button', { class: `link ${cls}`, 'aria-label': `${t} ${n}`, onclick: guard(f) }, t);

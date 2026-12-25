@@ -102,8 +102,19 @@ svg g.on .fill { filter: brightness(1.15); }
 .hero { font-size: 48px; font-weight: 600; line-height: 1.15; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 .tile .v { font-size: 24px; font-weight: 600; }
-.grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
-.w2 { grid-column: span 2; } .w3 { grid-column: span 3; } .w6 { grid-column: span 6; }
+.grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px; }
+.s1, .s2 { grid-column: span 2; } .s3 { grid-column: span 3; } .s4 { grid-column: span 4; } .s5 { grid-column: span 5; } .s6 { grid-column: span 6; }
+.s7 { grid-column: span 7; } .s8 { grid-column: span 8; } .s9 { grid-column: span 9; } .s10, .s11 { grid-column: span 10; } .s12 { grid-column: span 12; }
+.grid > .card { position: relative; min-width: 0; }
+@media (hover: hover) {
+  .tools { position: absolute; top: 12px; right: 12px; padding-left: 8px; background: var(--surface); border-radius: 6px; opacity: 0; }
+  .card:hover > .head .tools, .tools:focus-within { opacity: 1; }
+}
+.s1 .hero, .s2 .hero, .s3 .hero, .s4 .hero { font-size: 32px; }
+.tall { max-height: 420px; overflow: auto; }
+.part { display: inline-block; margin: 0 28px 8px 0; } .part .v { font-size: 24px; font-weight: 600; }
+.text { overflow-wrap: anywhere; } .text > :first-child { margin-top: 0; } .text > :last-child { margin-bottom: 0; }
+h3 { font-size: 14px; margin: 12px 0 4px; }
 .console { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .console textarea { width: 100%; height: 62vh; resize: vertical; background: var(--surface); }
 .console pre { height: 62vh; overflow: auto; }
@@ -116,6 +127,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .4); }
 @media (max-width: 900px) {
   .discover, .console { grid-template-columns: minmax(0, 1fr); }
   .fields { position: static; max-height: 260px; }
-  .w2, .w3 { grid-column: span 6; }
+  .grid > .card { grid-column: span 12; }
+  .grid > .s1, .grid > .s2, .grid > .s3 { grid-column: span 6; }
   header { gap: 12px; } nav a { padding: 6px 8px; }
 }

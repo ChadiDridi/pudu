@@ -23,6 +23,7 @@ MAPPING = {
     "properties": {
         "name": {"type": "text", "fields": {"keyword": {"type": "keyword"}, "raw": {"type": "keyword"}}},
         "kind": {"type": "keyword"}, "price": {"type": "double"}, "qty": {"type": "integer"}, "when": {"type": "date"},
+        "span": {"type": "integer_range"}, "valid": {"type": "date_range", "format": "strict_date_optional_time||yyyy-MM"}, "fee": {"type": "double_range"}, "net": {"type": "ip_range"},
         "open": {"type": "boolean"}, "ip": {"type": "ip"}, "at": {"type": "geo_point"}, "code": {"type": "keyword", "copy_to": "all"},
         "all": {"type": "text"}, "sort": {"type": "alias", "path": "kind"}, "labels": {"type": "flattened"},
         "near": {"type": "dense_vector", "dims": 6, "index": True, "similarity": "cosine", "index_options": {"type": "hnsw", "m": 16, "ef_construction": 100}},
@@ -62,6 +63,13 @@ def document(n):
                     "reviews": [{"stars": rnd.randrange(1, 6), "by": rnd.choice(SELLERS), "text": " ".join(rnd.sample(WORDS, 3))}
                                 for _ in range(rnd.randrange(4))]} for _ in range(rnd.randrange(5))],
     }
+    lo = rnd.randrange(50)
+    d["span"] = {"gte": lo, "lt": lo + 1 + rnd.randrange(20)}
+    d["valid"] = {"gte": f"2023-{n % 12 + 1:02}-05", "lte": f"2024-{n % 12 + 1:02}"}
+    d["fee"] = {"gt": lo / 4}
+    d["net"] = [f"10.{n % 4}.0.0/16", {"gte": f"192.168.{n % 9}.7", "lte": "192.168.20.1"}][n % 2]
+    if n % 21 == 0:
+        d["span"] = [{"gte": 1, "lte": 3}, {"gte": 60}]
     if n % 8 == 1:
         del d["price"]
     if n % 11 == 2:
@@ -131,6 +139,10 @@ queries = [
     {"term": {"_index": "types"}}, {"term": {"_index": "other"}}, {"wildcard": {"_index": "ty*"}}, {"boosting": {"positive": {"term": {"kind": "bar"}}, "negative": {"term": {"open": False}}, "negative_boost": 0.5}},
     {"terms": {"kind": ["pub", "club"]}}, {"range": {"qty": {"gte": 3, "lte": 5}}}, {"wrapper": {"query": "eyJ0ZXJtIjp7ImtpbmQiOiJwdWIifX0="}}, IN({"term": {"offers.reviews.stars": 5}}), IN({"term": {"kind": "bar"}}),
     {"exists": {"field": "offers"}}, {"exists": {"field": "offers.price"}}, {"exists": {"field": "near"}},
+    *({"range": {f: {**v, "relation": r}}} for r in ("intersects", "within", "contains") for f, v in (
+        ("span", {"gte": 10, "lt": 25}), ("span", {"gt": 61}), ("span", {"lte": 3}), ("valid", {"gte": "2023-06", "lte": "2024-06"}), ("valid", {"lt": "2023-05-05"}),
+        ("fee", {"gte": 3.25, "lte": 4}), ("net", {"gte": "10.1.0.0", "lte": "10.2.255.255"}), ("net", {"gte": "192.168.3.0"}))),
+    {"term": {"span": 12}}, {"terms": {"span": [2, 70]}}, {"term": {"valid": "2023-07-04"}}, {"term": {"fee": 7.5}}, {"term": {"net": "10.2.3.4"}}, {"exists": {"field": "span"}},
     {"range": {"when": {"gte": "2023-12", "lte": "2024-01"}}}, {"range": {"when": {"gt": "2023", "lte": "2024-01-05T07"}}}, {"range": {"when": {"gt": "2023-12-01T05:30", "lt": "2024-01-05T07:15:30"}}},
 ]
 
@@ -166,7 +178,9 @@ for q in queries:
     compare(json.dumps(q), "/types/_search", {"query": q, "sort": [{"when": "asc"}], "size": N, "_source": False}, page)
 for q in scored:
     ranks = lambda r: [r["hits"]["total"], r["hits"]["max_score"], {h["_id"]: h["_score"] for h in r["hits"]["hits"]}]
-    compare("score " + json.dumps(q), "/types/_search", {"query": q, "sort": ["_score", {"when": "asc"}], "track_scores": True, "size": N, "_source": False}, ranks, 2e-6)
+    # Elasticsearch is off by up to 0.0002 for some cosines, compared with the exact value.
+    close = 1e-3 if "cosineSimilarity" in json.dumps(q) else 2e-6
+    compare("score " + json.dumps(q), "/types/_search", {"query": q, "sort": ["_score", {"when": "asc"}], "track_scores": True, "size": N, "_source": False}, ranks, close)
 
 INNER = {"inner_hits": {"sort": [{"offers.price": "asc"}], "_source": ["offers.price"]}}
 searches = {
@@ -230,6 +244,8 @@ aggs = {
     "weighted_avg": {"weighted_avg": {"value": {"field": "price"}, "weight": {"field": "qty"}}}, "weighted_avg missing": {"weighted_avg": {"value": {"field": "price", "missing": 2}, "weight": {"field": "qty", "missing": 1}}},
     "~percentile_ranks": {"percentile_ranks": {"field": "price", "values": [5, 20, 60]}}, "~median_absolute_deviation": {"median_absolute_deviation": {"field": "price"}}, "~percentiles list": {"percentiles": {"field": "price", "percents": [25, 75], "keyed": False}},
     "rare_terms": {"rare_terms": {"field": "code", "max_doc_count": 37}}, "significant_terms": {"filter": {"term": {"kind": "bar"}}, "aggs": {"s": {"significant_terms": {"field": "code", "min_doc_count": 5, "size": 50}}}}, "ip_range": {"ip_range": {"field": "ip", "ranges": [{"to": "10.1.0.0"}, {"from": "10.1.0.0", "to": "10.2.0.0"}, {"mask": "10.2.0.0/16"}, {"mask": "2001:db8::/32", "key": "six"}]}},
+    "range of dates": {"range": {"field": "when", "ranges": [{"to": "2023-12-01"}, {"from": "2023-12-01", "to": "2024-01-01T12:00", "key": "mid"}, {"from": "2024-01"}], "format": "yyyy-MM-dd||yyyy-MM||strict_date_optional_time"}, "aggs": M},
+    "range of numbers": {"range": {"field": "price", "ranges": [{"from": 50}, {"to": 10}, {"from": 5, "to": 60}], "keyed": True}},
     "derivative": DAYS(**M, d=P("derivative")), "derivative twice": DAYS(q=M["q"], d=P("derivative"), e=P("derivative", "d", unit="1d")), "cumulative_sum": DAYS(**M, c=P("cumulative_sum")), "serial_diff": DAYS(**M, c=P("serial_diff", lag=3)),
     "moving_fn": DAYS(**M, a=P("moving_fn", window=3, script="MovingFunctions.unweightedAvg(values)"), b=P("moving_fn", window=4, shift=1, script="MovingFunctions.max(values)"), c=P("moving_fn", window=3, script="MovingFunctions.linearWeightedAvg(values)"), d=P("moving_fn", window=5, script="MovingFunctions.stdDev(values, MovingFunctions.unweightedAvg(values))"), e=P("moving_fn", window=5, script="MovingFunctions.ewma(values, 0.3)"), f=P("moving_fn", window=9, script="MovingFunctions.holt(values, 0.3, 0.2)"), g=P("moving_fn", window=9, script="if (values.length > 5) { MovingFunctions.holtWinters(values, 0.3, 0.2, 0.4, 3, true) } else { 7 }")),
     "bucket_script": DAYS(**M, r={"bucket_script": {"buckets_path": {"a": "p", "b": "q", "n": "_count"}, "script": "params.a / params.b + params.n"}}), "bucket_selector": DAYS(**M, r={"bucket_selector": {"buckets_path": {"b": "q"}, "script": "params.b > 1130"}}), "bucket_sort": {"terms": {"field": "code", "size": 40}, "aggs": {**M, "s": {"bucket_sort": {"sort": [{"q": {"order": "desc"}}], "from": 2, "size": 4}}}},
@@ -267,7 +283,14 @@ errors = [
 for b in errors:
     compare(f"bad request {json.dumps(b)}", "/types/_search", b, lambda r: None)
 
-caps = lambda r: {k: {t: {x: y for x, y in v.items() if x in ("type", "searchable", "aggregatable", "metadata_field")} for t, v in c.items()} for k, c in r["fields"].items() if k[0] != "_"}
+# Elasticsearch has histograms of ranges, Pudu does not.
+caps = lambda r: {k: {t: {x: y for x, y in v.items() if x in ("type", "searchable", "aggregatable", "metadata_field")} for t, v in c.items()} for k, c in r["fields"].items() if k[0] != "_" and k not in ("span", "valid", "fee", "net")}
 compare("field_caps", "/types/_field_caps?fields=*", None, caps, method="GET")
+for path, b in {
+    "/types/_search?filter_path=hits.total,hits.hits._id,-hits.hits._index": {"size": 3, "sort": ["when"]}, "/types/_search?filter_path=**.doc_count": {"size": 0, "aggs": {"k": {"terms": {"field": "kind"}}}},
+    "/types/_search?rest_total_hits_as_int=true": {"size": 2, "sort": ["when"], "_source": False}, "/types/_search?track_total_hits=false": {"size": 1, "sort": ["when"], "_source": False},
+    "/types/_search?filter_path=-hits.hits._source,-took": {"size": 2, "sort": ["when"]}, "/types/_mapping?filter_path=*.mappings.properties.o*": None,
+}.items():
+    compare(path, path, b, lambda r: {k: v for k, v in r.items() if k != "took"}, method="POST" if b else "GET")
 compare("mapping", "/types/_mapping", None, lambda r: r["types"]["mappings"], method="GET")
 sys.exit(compare.done())

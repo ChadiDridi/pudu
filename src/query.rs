@@ -22,7 +22,7 @@ use crate::dates::{self, Zone};
 use crate::docs::{self, Calc, Decay, DocHost, Env, Failure, Program, Runtime, Type};
 use crate::error::EsError;
 use crate::geo;
-use crate::mapping::{Mapping, Target, CHILD};
+use crate::mapping::{Mapping, Span, Target, CHILD};
 use crate::qstring::{self, Ast, Leaf};
 use crate::scan::{Check, Found, Join, Judge, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
 use crate::search::Request;
@@ -234,6 +234,38 @@ fn as_score(v: f64) -> Option<Score> {
     (v.is_finite() && v >= 0.0).then_some(v as Score)
 }
 
+/// Whether the range `a..=b` relates to `lo..=hi` in the way asked for.
+type Fits<T> = fn(T, T, T, T) -> bool;
+
+/// A bound and whether it belongs to the range.
+type End = Option<(String, bool)>;
+
+fn relation<T: PartialOrd>(how: &str) -> Result<Fits<T>> {
+    Ok(match how {
+        "INTERSECTS" => |a, b, lo, hi| a <= hi && b >= lo,
+        "WITHIN" => |a, b, lo, hi| a >= lo && b <= hi,
+        "CONTAINS" => |a, b, lo, hi| a <= lo && b >= hi,
+        r => return perr(format!("[range] query does not support relation [{r}]")),
+    })
+}
+
+/// Checks the ranges of a document, whose ends are in two columns.
+fn pairs<T: Copy + 'static>(
+    from: Col,
+    to: Col,
+    get: impl Fn(&Col, u64) -> T + 'static,
+    fits: impl Fn(T, T) -> bool + 'static,
+) -> Check {
+    let (mut l, mut h) = (Vec::new(), Vec::new());
+    Box::new(move |d| {
+        l.clear();
+        h.clear();
+        from.each_number(&[d], |_, v| l.push(v));
+        to.each_number(&[d], |_, v| h.push(v));
+        l.iter().zip(&h).any(|(a, b)| fits(get(&from, *a), get(&to, *b))).then_some(1.0)
+    })
+}
+
 /// How far a value of a column is from an origin.
 type Distance = Arc<dyn Fn(&Col, u64) -> f64 + Send + Sync>;
 type Function = Box<dyn FnMut(DocId, Score) -> f64>;
@@ -404,13 +436,12 @@ impl<'a> Ctx<'a> {
                         None => return perr(format!("unknown time_zone [{z}]")),
                     },
                 };
-                self.range(
-                    f,
-                    get("gte", "gt").or(get("from", "")),
-                    get("lte", "lt").or(get("to", "")),
-                    secs,
-                    tz,
-                )
+                let (lo, hi) = (get("gte", "gt").or(get("from", "")), get("lte", "lt").or(get("to", "")));
+                if let Target::Range(p, s) = self.resolve(f) {
+                    let how = m.get("relation").map_or("INTERSECTS".into(), text).to_uppercase();
+                    return self.ranges(&p, s, (lo, hi), &how, secs, tz);
+                }
+                self.range(f, lo, hi, secs, tz)
             }
             "exists" => match b.get("field").and_then(Value::as_str) {
                 Some(f) => self.exists(f),
@@ -1416,6 +1447,10 @@ impl<'a> Ctx<'a> {
                 )
                 .into())
             }
+            Target::Range(p, s) => {
+                let b = Some((v.to_string(), true));
+                return self.ranges(&p, s, (b.clone(), b), "INTERSECTS", false, Zone::UTC);
+            }
             Target::Vector(..) => {
                 return perr(format!("Field [{f}] of type [dense_vector] doesn't support term queries"))
             }
@@ -1451,19 +1486,12 @@ impl<'a> Ctx<'a> {
         Ok(any(vals.iter().map(|v| self.term(f, &text(v))).collect::<Result<_>>()?))
     }
 
-    fn range(
-        &self,
-        f: &str,
-        lo: Option<(String, bool)>,
-        hi: Option<(String, bool)>,
-        secs: bool,
-        tz: Zone,
-    ) -> Result<Q> {
+    fn range(&self, f: &str, lo: End, hi: End, secs: bool, tz: Zone) -> Result<Q> {
         if lo.is_none() && hi.is_none() {
             return self.exists(f);
         }
         let fs = &self.fields;
-        let bound = |b: Option<(String, bool)>, t: &dyn Fn(&str) -> Result<Term>| -> Result<Bound<Term>> {
+        let bound = |b: End, t: &dyn Fn(&str) -> Result<Term>| -> Result<Bound<Term>> {
             Ok(match b {
                 None => Bound::Unbounded,
                 Some((v, true)) => Bound::Included(t(&v)?),
@@ -1504,7 +1532,7 @@ impl<'a> Ctx<'a> {
                 (bound(lo, &t)?, bound(hi, &t)?)
             }
             Target::Ip(p) => {
-                let ip = |b: Option<(String, bool)>| match b {
+                let ip = |b: End| match b {
                     None => Ok(None),
                     Some((v, incl)) => match v.parse::<std::net::IpAddr>() {
                         Ok(ip) => Ok(Some((ip_num(ip), incl))),
@@ -1529,7 +1557,7 @@ impl<'a> Ctx<'a> {
             }
             Target::Runtime(b) if matches!(b.ty, Type::Long | Type::Double | Type::Date) => {
                 let date = b.ty == Type::Date;
-                let n = |v: Option<(String, bool)>, upper: bool| match v {
+                let n = |v: End, upper: bool| match v {
                     None => Ok(None),
                     Some((s, incl)) if date => {
                         Ok(Some((self.date(&s, upper == incl, secs, tz)? as f64, incl)))
@@ -1546,11 +1574,76 @@ impl<'a> Ctx<'a> {
                         && hi.is_none_or(|(b, incl)| v < b || (incl && v == b))
                 }));
             }
+            Target::Range(p, s) => return self.ranges(&p, s, (lo, hi), "INTERSECTS", secs, tz),
             Target::Text(_) | Target::Bool(_) | Target::Runtime(_) | Target::Geo(_) | Target::Vector(..) => {
                 return perr(format!("[range] queries are not supported on the type of field [{f}]"))
             }
         };
         Ok(Box::new(RangeQuery::new(lo, hi)))
+    }
+
+    /// Fields that hold ranges. Of several in a document, one has to fit.
+    fn ranges(
+        &self,
+        p: &str,
+        span: Span,
+        (lo, hi): (End, End),
+        how: &str,
+        secs: bool,
+        tz: Zone,
+    ) -> Result<Q> {
+        if span == Span::Ip {
+            let end = |b: End, upper: bool| -> Result<u128> {
+                let Some((s, incl)) = b else { return Ok(if upper { u128::MAX } else { 0 }) };
+                let Ok(ip) = s.parse().map(ip_num) else {
+                    return perr(format!("'{s}' is not an IP string literal."));
+                };
+                Ok(match (incl, upper) {
+                    (true, _) => ip,
+                    (_, true) => ip.saturating_sub(1),
+                    (_, false) => ip.saturating_add(1),
+                })
+            };
+            let (lo, hi) = (end(lo, false)?, end(hi, true)?);
+            let fits = relation(how)?;
+            let ends = ["gte", "lte"].map(|k| Target::Keyword(format!("{p}.{k}")));
+            return Ok(self.scan("ranges", move |r| {
+                let (from, to) = (Col::open(r, &ends[0])?, Col::open(r, &ends[1])?);
+                let ip = |c: &Col, v| c.string(v).parse().map_or(0, ip_num);
+                Ok(pairs(from, to, ip, move |a, b| fits(a, b, lo, hi)))
+            }));
+        }
+        // A step to the next value where the bound itself does not belong to the range.
+        let end = |b: End, upper: bool| -> Result<f64> {
+            let step = if upper { -1 } else { 1 };
+            Ok(match (b, span) {
+                // The same as where an open range of a document ends.
+                (None, Span::Double) => f64::MAX * -f64::from(step),
+                (None, _) => (if upper { i64::MAX } else { i64::MIN }) as f64,
+                (Some((s, incl)), Span::Date) => {
+                    let ms = self.date(&s, upper == incl, secs, tz)?;
+                    (if incl { ms } else { ms + i64::from(step) }) as f64
+                }
+                (Some((s, incl)), _) => {
+                    let Ok(x) = s.parse::<f64>() else {
+                        return perr(format!("For input string: \"{s}\""));
+                    };
+                    match (incl, span, upper) {
+                        (true, ..) => x,
+                        (_, Span::Double, true) => x.next_down(),
+                        (_, Span::Double, false) => x.next_up(),
+                        _ => x + f64::from(step),
+                    }
+                }
+            })
+        };
+        let (lo, hi) = (end(lo, false)?, end(hi, true)?);
+        let fits = relation(how)?;
+        let ends = ["gte", "lte"].map(|k| Target::Double(format!("{p}.{k}")));
+        Ok(self.scan("ranges", move |r| {
+            let (from, to) = (Col::open(r, &ends[0])?, Col::open(r, &ends[1])?);
+            Ok(pairs(from, to, |c: &Col, v| c.as_f64(v), move |a, b| fits(a, b, lo, hi)))
+        }))
     }
 
     fn exists(&self, f: &str) -> Result<Q> {
@@ -1567,6 +1660,10 @@ impl<'a> Ctx<'a> {
             }
             Target::Long(p) | Target::Double(p) | Target::Date(p) | Target::Geo(p) | Target::Vector(p, _) => {
                 Box::new(ExistsQuery::new(format!("n.{p}"), false))
+            }
+            Target::Range(p, s) => {
+                let at = if s == Span::Ip { "k" } else { "n" };
+                Box::new(ExistsQuery::new(format!("{at}.{p}.gte"), false))
             }
             Target::Runtime(b) => self.computed(b, |_, _| true),
             Target::Index(_) => all(),

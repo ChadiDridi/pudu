@@ -20,6 +20,7 @@ pub mod grok;
 pub mod ingest;
 pub mod inputs;
 pub mod kafka;
+pub mod kibana;
 pub mod lifecycle;
 pub mod mapping;
 pub mod net;

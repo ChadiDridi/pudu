@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use tantivy::schema::OwnedValue;
 
 use crate::docs::Runtime;
+use crate::query::{ip_num, ip_text};
 use crate::storage::glob;
 use crate::{dates, geo, vector};
 
@@ -53,10 +54,83 @@ pub enum FieldType {
     Ip,
     GeoPoint,
     Vector(vector::Kind),
+    /// From one value to another. Both ends are kept, and both belong to it.
+    Range(Span),
     /// An object whose values are all keywords, without a mapping for each of them.
     Flattened,
     /// Kept in `_source` only.
     Disabled,
+}
+
+/// What a range is made of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Span {
+    Date,
+    Long,
+    Double,
+    Ip,
+}
+
+impl Span {
+    /// The ends of a range. `None` if it is not one.
+    fn ends(self, v: &Value) -> Option<(OwnedValue, OwnedValue)> {
+        if let (Span::Ip, Value::String(s)) = (self, v) {
+            let (net, bits) = s.split_once('/')?;
+            let ip: std::net::IpAddr = net.parse().ok()?;
+            let free = (if ip.is_ipv4() { 32u32 } else { 128 }).checked_sub(bits.parse().ok()?)?;
+            let rest = 1u128.checked_shl(free).map_or(u128::MAX, |n| n - 1);
+            let lo = ip_num(ip) & !rest;
+            return Some((OwnedValue::Str(ip_text(lo)), OwnedValue::Str(ip_text(lo | rest))));
+        }
+        let o = v.as_object()?;
+        if o.keys().any(|k| !matches!(k.as_str(), "gte" | "gt" | "lte" | "lt")) {
+            return None;
+        }
+        let get = |k: &str| o.get(k).filter(|v| !v.is_null());
+        let whole = |v: &Value, up| match (self, v) {
+            (Span::Date, Value::String(s)) => dates::parse_math(s, dates::now_ms(), up),
+            (_, v) => v.as_i64().or_else(|| v.as_str()?.parse().ok()),
+        };
+        let real = |v: &Value| v.as_f64().or_else(|| v.as_str()?.parse().ok());
+        if self == Span::Ip {
+            let ip = |k: &str| get(k).map(|v| v.as_str()?.parse().ok()).map(|ip| ip.map(ip_num));
+            let lo = match (ip("gte"), ip("gt")) {
+                (Some(v), _) => v?,
+                (_, Some(v)) => v?.checked_add(1)?,
+                _ => 0,
+            };
+            let hi = match (ip("lte"), ip("lt")) {
+                (Some(v), _) => v?,
+                (_, Some(v)) => v?.checked_sub(1)?,
+                _ => u128::MAX,
+            };
+            return (lo <= hi).then(|| (OwnedValue::Str(ip_text(lo)), OwnedValue::Str(ip_text(hi))));
+        }
+        if self == Span::Double {
+            let lo = match (get("gte"), get("gt")) {
+                (Some(v), _) => real(v)?,
+                (_, Some(v)) => real(v)?.next_up(),
+                _ => f64::MIN,
+            };
+            let hi = match (get("lte"), get("lt")) {
+                (Some(v), _) => real(v)?,
+                (_, Some(v)) => real(v)?.next_down(),
+                _ => f64::MAX,
+            };
+            return (lo <= hi).then_some((OwnedValue::F64(lo), OwnedValue::F64(hi)));
+        }
+        let lo = match (get("gte"), get("gt")) {
+            (Some(v), _) => whole(v, false)?,
+            (_, Some(v)) => whole(v, true)?.saturating_add(1),
+            _ => i64::MIN,
+        };
+        let hi = match (get("lte"), get("lt")) {
+            (Some(v), _) => whole(v, true)?,
+            (_, Some(v)) => whole(v, false)?.saturating_sub(1),
+            _ => i64::MAX,
+        };
+        (lo <= hi).then_some((OwnedValue::I64(lo), OwnedValue::I64(hi)))
+    }
 }
 
 impl FieldType {
@@ -72,6 +146,10 @@ impl FieldType {
             FieldType::GeoPoint => "geo_point",
             FieldType::Vector(_) => "dense_vector",
             FieldType::Flattened => "flattened",
+            FieldType::Range(Span::Date) => "date_range",
+            FieldType::Range(Span::Long) => "long_range",
+            FieldType::Range(Span::Double) => "double_range",
+            FieldType::Range(Span::Ip) => "ip_range",
             FieldType::Disabled => "object",
         }
     }
@@ -100,6 +178,10 @@ impl FieldType {
             "geo_point" => FieldType::GeoPoint,
             "dense_vector" => FieldType::Vector(vector::Kind::from_json(v)?),
             "flattened" => FieldType::Flattened,
+            "date_range" => FieldType::Range(Span::Date),
+            "long_range" | "integer_range" => FieldType::Range(Span::Long),
+            "double_range" | "float_range" => FieldType::Range(Span::Double),
+            "ip_range" => FieldType::Range(Span::Ip),
             "object" if v.get("enabled") == Some(&Value::Bool(false)) => FieldType::Disabled,
             other => bail!("No handler for type [{other}]"),
         })
@@ -225,6 +307,8 @@ pub enum Target {
     Ip(String),
     Geo(String),
     Vector(String, vector::Kind),
+    /// The ends are in columns of their own, `gte` and `lte`.
+    Range(String, Span),
     /// A script computes the values.
     Runtime(Arc<crate::docs::Bound>),
     /// The name of the index, the same for all documents.
@@ -279,6 +363,7 @@ impl Mapping {
             Some(FieldType::Ip) => Target::Ip(p),
             Some(FieldType::GeoPoint) => Target::Geo(p),
             Some(FieldType::Vector(k)) => Target::Vector(p, k.clone()),
+            Some(FieldType::Range(s)) => Target::Range(p, *s),
             Some(FieldType::Disabled) | None => Target::Unmapped,
         }
     }
@@ -335,8 +420,12 @@ impl Mapping {
         let mut out = Vec::new();
         let mut add = |f: &str, own: &str| {
             let t = self.fields.get(own);
-            let sorts =
-                !matches!(t, Some(FieldType::Text { .. } | FieldType::Vector(_) | FieldType::Disabled));
+            let sorts = !matches!(
+                t,
+                Some(
+                    FieldType::Text { .. } | FieldType::Vector(_) | FieldType::Range(_) | FieldType::Disabled
+                )
+            );
             out.push((
                 f.to_string(),
                 self.type_name(own).to_string(),
@@ -439,7 +528,10 @@ impl Mapping {
                 || matches!(ty, None | Some("object")) && def.get("enabled") != Some(&json!(false));
             if object {
                 if self.fields.contains_key(&path) {
-                    bail!("can't merge a non object mapping [{path}] with an object mapping");
+                    if !lenient {
+                        bail!("can't merge a non object mapping [{path}] with an object mapping");
+                    }
+                    self.forget(&path);
                 }
                 let was = self.objects.get(&path).cloned().unwrap_or_default();
                 if was.nested != nested && self.is_object(&path) && (nested || ty.is_some()) {
@@ -474,7 +566,10 @@ impl Mapping {
                 && self.fields.keys().any(|k| k.starts_with(&format!("{path}.")))
                 && !self.also.contains_key(&path)
             {
-                bail!("can't merge a non object mapping [{path}] with an object mapping");
+                if !lenient {
+                    bail!("can't merge a non object mapping [{path}] with an object mapping");
+                }
+                self.forget(&path);
             }
             match FieldType::from_json(def) {
                 Ok(t) => self.define(path, t, def, lenient)?,
@@ -483,6 +578,18 @@ impl Mapping {
             }
         }
         Ok(())
+    }
+
+    /// Of two templates that see a field differently, the later one is right.
+    fn forget(&mut self, path: &str) {
+        let pre = format!("{path}.");
+        let gone = |p: &String| p == path || p.starts_with(&pre);
+        self.fields.retain(|p, _| !gone(p));
+        self.defs.retain(|p, _| !gone(p));
+        self.objects.retain(|p, _| !gone(p));
+        self.aliases.retain(|p, _| !gone(p));
+        self.also.retain(|p, _| !gone(p));
+        self.subs.retain(|p, _| !gone(p));
     }
 
     fn define(&mut self, path: String, ty: FieldType, def: &Map<String, Value>, lenient: bool) -> Result<()> {
@@ -817,6 +924,20 @@ impl Mapping {
                 self.flattened(path, path, v, out, 0);
                 Ok(true)
             }
+            Some(FieldType::Range(s)) if v.is_object() => {
+                match s.ends(v) {
+                    Some((lo, hi)) => {
+                        let to = if *s == Span::Ip { &mut out.keyword } else { &mut out.number };
+                        push(to, &format!("{path}.gte"), lo);
+                        push(to, &format!("{path}.lte"), hi);
+                    }
+                    None if self.reject_malformed => {
+                        bail!("failed to parse field [{path}] of type [{}]", self.type_name(path))
+                    }
+                    None => {}
+                }
+                Ok(true)
+            }
             None => {
                 // Long lists of decimals are embeddings, as Elasticsearch sees it.
                 let Value::Array(a) = v else { return Ok(false) };
@@ -960,6 +1081,14 @@ impl Mapping {
                 None => false,
             },
             FieldType::Vector(_) => bail!("field [{path}] of type [dense_vector] needs a list of numbers"),
+            FieldType::Range(s) => match s.ends(v) {
+                Some((lo, hi)) => {
+                    push(&mut out.keyword, &format!("{path}.gte"), lo);
+                    push(&mut out.keyword, &format!("{path}.lte"), hi);
+                    true
+                }
+                None => false,
+            },
             FieldType::Ip => match v.as_str().and_then(|s| s.parse::<std::net::IpAddr>().ok()) {
                 Some(ip) => {
                     push(&mut out.keyword, path, OwnedValue::Str(ip.to_string()));

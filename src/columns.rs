@@ -69,7 +69,7 @@ impl Col {
             Target::Index(name) => {
                 return Ok(Col::Sorted(vec![0; r.max_doc() as usize], vec![name.clone()], None))
             }
-            Target::Text(_) | Target::Unmapped => return Ok(Col::Empty),
+            Target::Text(_) | Target::Range(..) | Target::Unmapped => return Ok(Col::Empty),
         };
         let want_bool = matches!(t, Target::Bool(_));
         for h in r.fast_fields().dynamic_column_handles(&name)? {
