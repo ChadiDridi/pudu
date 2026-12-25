@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 
-use super::raft::{Ballot, Entry, Msg, Reply};
+use super::raft::{Ballot, Entry, Members, Msg, Reply};
 use crate::error::EsError;
 use crate::storage::{Check, Done, Op, Outcome};
 use crate::wal::Stamp;
@@ -385,10 +385,10 @@ impl Msg {
                 [*term, last.0, last.1].into_iter().for_each(|n| o.num(n));
                 o.u8(u8::from(*pre) | u8::from(*first) << 1);
             }
-            Msg::Append { term, prev, commit, sure, entries } => {
+            Msg::Append { term, prev, commit, sure, witness, entries } => {
                 o.u8(2);
                 [*term, prev.0, prev.1, *commit].into_iter().for_each(|n| o.num(n));
-                o.u8((*sure).into());
+                o.u8(u8::from(*sure) | u8::from(*witness) << 1);
                 o.num(entries.len() as u64);
                 for e in entries {
                     [e.index, e.term, e.time as u64].into_iter().for_each(|n| o.num(n));
@@ -396,10 +396,16 @@ impl Msg {
                     o.bytes(&e.data);
                 }
             }
-            Msg::Snapshot { term, last, name } => {
+            Msg::Snapshot { term, last, name, members } => {
                 o.u8(3);
                 [*term, last.0, last.1].into_iter().for_each(|n| o.num(n));
                 o.str(name);
+                o.num(members.0);
+                o.bytes(&members.1.entry());
+            }
+            Msg::Go { term } => {
+                o.u8(4);
+                o.num(*term);
             }
         }
         o.0
@@ -413,17 +419,24 @@ impl Msg {
                 let f = i.u8()?;
                 Msg::Vote { term, pre: f & 1 > 0, last, first: f & 2 > 0 }
             }
-            2 => Msg::Append {
-                term: i.num()?,
-                prev: (i.num()?, i.num()?),
-                commit: i.num()?,
-                sure: i.u8()? > 0,
-                entries: i.list(|i| {
+            2 => {
+                let (term, prev, commit, f) = (i.num()?, (i.num()?, i.num()?), i.num()?, i.u8()?);
+                let entries = i.list(|i| {
                     let (index, term, time) = (i.num()?, i.num()?, i.num()? as i64);
                     Ok(Entry { index, term, time, data: i.bytes()?.to_vec() })
-                })?,
-            },
-            3 => Msg::Snapshot { term: i.num()?, last: (i.num()?, i.num()?), name: i.str()? },
+                })?;
+                Msg::Append { term, prev, commit, sure: f & 1 > 0, witness: f & 2 > 0, entries }
+            }
+            3 => {
+                let (term, last, name) = (i.num()?, (i.num()?, i.num()?), i.str()?);
+                // Version 0.2 did not say who takes part, because it was always everybody.
+                let members = match i.0.is_empty() {
+                    true => (0, Members::default()),
+                    false => (i.num()?, Members::parse(i.bytes()?).context("not a list of nodes")?),
+                };
+                Msg::Snapshot { term, last, name, members }
+            }
+            4 => Msg::Go { term: i.num()? },
             f => bail!("unknown message {f}"),
         })
     }
@@ -441,10 +454,10 @@ impl Reply {
                 o.u8((*pre).into());
                 o.u8(BALLOTS.iter().position(|b| b == ballot).unwrap() as u8);
             }
-            Reply::Append { term, ok, index } => {
+            Reply::Append { term, ok, index, witness, joined } => {
                 o.u8(2);
                 o.num(*term);
-                o.u8((*ok).into());
+                o.u8(u8::from(*ok) | u8::from(*witness) << 1 | u8::from(*joined) << 2);
                 o.num(*index);
             }
             Reply::Busy { term } => {
@@ -462,7 +475,11 @@ impl Reply {
                 let (term, pre) = (i.num()?, i.u8()? > 0);
                 Reply::Vote { term, pre, ballot: *BALLOTS.get(i.u8()? as usize).context("unknown ballot")? }
             }
-            2 => Reply::Append { term: i.num()?, ok: i.u8()? > 0, index: i.num()? },
+            2 => {
+                let (term, f) = (i.num()?, i.u8()?);
+                let (witness, joined) = (f & 2 > 0, f & 4 > 0);
+                Reply::Append { term, ok: f & 1 > 0, index: i.num()?, witness, joined }
+            }
             3 => Reply::Busy { term: i.num()? },
             f => bail!("unknown reply {f}"),
         })
@@ -523,16 +540,19 @@ mod tests {
         assert_eq!(l[1].as_ref().unwrap_err().status, 409);
 
         let entries = vec![Entry { index: 9, term: 2, time: -5, data: vec![1, 2, 3] }];
+        let members =
+            (4, Members { data: vec!["a".into(), "b".into()], witness: vec!["c".into()], version: 7 });
         for m in [
             Msg::Vote { term: 1, pre: true, last: (3, 4), first: false },
-            Msg::Append { term: 300, prev: (8, 2), commit: 7, sure: true, entries },
-            Msg::Snapshot { term: 5, last: (6, 7), name: "s".into() },
+            Msg::Append { term: 300, prev: (8, 2), commit: 7, sure: true, witness: true, entries },
+            Msg::Snapshot { term: 5, last: (6, 7), name: "s".into(), members },
+            Msg::Go { term: 9 },
         ] {
             assert_eq!(Msg::decode(&m.encode()).unwrap(), m);
         }
         for r in [
             Reply::Vote { term: 1, pre: false, ballot: Ballot::Abstain },
-            Reply::Append { term: 2, ok: true, index: 1 << 33 },
+            Reply::Append { term: 2, ok: true, index: 1 << 33, witness: true, joined: true },
             Reply::Busy { term: 3 },
         ] {
             assert_eq!(Reply::decode(&r.encode()).unwrap(), r);

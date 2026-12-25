@@ -11,6 +11,7 @@
 //! with a leader, or if all nodes are empty, which is how a cluster begins.
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 /// A node, by its place in the list of all nodes.
 pub type Id = usize;
@@ -31,6 +32,66 @@ pub struct Vote {
     pub vote: Option<Id>,
     /// Nothing this node ever promised was lost.
     pub joined: bool,
+    /// This node took part before, left, and begins anew. Unlike one that lost its disk, it knows
+    /// that others went on without it.
+    pub left: bool,
+}
+
+impl Vote {
+    /// What stays of a node that leaves.
+    pub fn leave(self) -> Vote {
+        Vote { joined: false, left: true, ..self }
+    }
+}
+
+/// Who takes part in decisions, by name, as it is written down.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Members {
+    /// Nodes that have the data.
+    pub data: Vec<String>,
+    /// Nodes that vote and keep the log, but not the data.
+    #[serde(default)]
+    pub witness: Vec<String>,
+    /// Counts the decisions on who should take part. All steps towards one have its number.
+    #[serde(default)]
+    pub version: u64,
+}
+
+/// The first byte of an entry that changes who takes part. What clients write begins with 0 or 1.
+pub const MEMBERS: u8 = 2;
+
+impl Members {
+    pub fn has(&self, name: &str) -> bool {
+        self.data.iter().chain(&self.witness).any(|n| n == name)
+    }
+
+    /// Whether the same nodes do the same, because of the same decision.
+    pub fn is(&self, other: &Members) -> bool {
+        let sorted = |m: &Members| {
+            let (mut d, mut w) = (m.data.clone(), m.witness.clone());
+            d.sort();
+            w.sort();
+            (d, w, m.version)
+        };
+        sorted(self) == sorted(other)
+    }
+
+    pub fn entry(&self) -> Vec<u8> {
+        let mut b = vec![MEMBERS];
+        serde_json::to_writer(&mut b, self).expect("names can be written");
+        b
+    }
+
+    pub fn parse(b: &[u8]) -> Option<Members> {
+        serde_json::from_slice(b.strip_prefix(&[MEMBERS])?).ok()
+    }
+}
+
+/// The same by number, for quick use.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Voters {
+    all: Vec<Id>,
+    witness: Vec<Id>,
 }
 
 /// Where entries are kept. `append`, `truncate` and `reset` need not be on disk before `sync`.
@@ -52,6 +113,14 @@ pub trait Log {
     /// On disk when this returns.
     fn set_vote(&mut self, v: Vote) -> Result<()>;
     fn sync(&mut self) -> Result<()>;
+    /// Who took part as of an entry that may not be in the log any more.
+    fn members(&self) -> Option<(u64, Members)>;
+    /// On disk when this returns.
+    fn set_members(&mut self, index: u64, m: &Members) -> Result<()>;
+    /// All entries in the log that change it.
+    fn changes(&self) -> Vec<(u64, Members)>;
+    /// Entries up to this one are not needed any more.
+    fn compact(&mut self, index: u64) -> Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +140,8 @@ pub enum Msg {
         commit: u64,
         /// `commit` covers everything that was ever committed.
         sure: bool,
+        /// The receiver should be a witness.
+        witness: bool,
         entries: Vec<Entry>,
     },
     /// What the receiver needs is not in the log any more.
@@ -78,8 +149,13 @@ pub enum Msg {
         term: u64,
         /// The last entry it contains.
         last: (u64, u64),
+        /// Empty for a witness, which only has to know where the log goes on.
         name: String,
+        /// Who took part then, and since which entry.
+        members: (u64, Members),
     },
+    /// The sender does not want to lead any more, and the receiver has everything.
+    Go { term: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,6 +180,9 @@ pub enum Reply {
         ok: bool,
         /// With `ok` the last entry known to be the same, without it where to try next.
         index: u64,
+        /// What the node that answers is, and whether its vote counts.
+        witness: bool,
+        joined: bool,
     },
     /// The state is being copied.
     Busy {
@@ -131,6 +210,8 @@ struct Peer {
     sent: u64,
     /// The commit index it was told.
     told: u64,
+    /// Its vote counts, see `Vote::joined`.
+    joined: bool,
     /// Asked in this election.
     asked: bool,
     ballot: Option<Ballot>,
@@ -142,6 +223,7 @@ pub struct Copy {
     pub from: Id,
     pub last: (u64, u64),
     pub name: String,
+    pub members: (u64, Members),
 }
 
 pub struct Raft<L> {
@@ -157,13 +239,33 @@ pub struct Raft<L> {
     /// This node has data from before there was a cluster, which the others have to copy. The log
     /// then begins after this index. 0 if there is none.
     pub data: u64,
+    /// This node only votes and keeps the log.
+    pub witness: bool,
+    /// Nodes that get everything although they do not take part yet, and whether they will be
+    /// witnesses.
+    learners: Vec<(Id, bool)>,
     /// This election founds the cluster.
     founding: bool,
+    /// There are only enough votes if nobody else was taken in since this node was last here. Then
+    /// `confirm` is needed.
+    pub doubt: bool,
+    confirmed: bool,
+    /// All nodes there are. Others that are named in the log are added at the end.
+    names: Vec<String>,
     peers: Vec<Peer>,
+    /// Who takes part, and since which entry. The last one counts, whether it is decided or not.
+    /// The first one is from before the log begins.
+    history: Vec<(u64, Members)>,
+    voters: Voters,
+    /// Who takes part is in the configuration of the nodes, and not in the log.
+    fixed: bool,
     /// The first entry of this leader.
     start: u64,
     /// Entries up to here are on our own disk.
     synced: u64,
+    /// Until then this node believes that there is a leader.
+    quiet: u64,
+    /// Then it tries to become one.
     deadline: u64,
     /// How long to wait for a leader. The real time is up to twice as long, by chance.
     timeout: u64,
@@ -174,8 +276,25 @@ pub struct Raft<L> {
 const BATCH: usize = 4 << 20;
 
 impl<L: Log> Raft<L> {
-    pub fn new(me: Id, nodes: usize, log: L, timeout: u64, seed: u64, now: u64) -> Raft<L> {
+    /// `first` are those who take part as long as the log says nothing else. With `None` it is
+    /// always all nodes.
+    pub fn new(
+        me: Id,
+        names: &[String],
+        first: Option<Members>,
+        log: L,
+        timeout: u64,
+        seed: u64,
+        now: u64,
+    ) -> Raft<L> {
         let (base, last) = (log.base().0, log.last().0);
+        let fixed = first.is_none();
+        let mut history = vec![(0, Members { data: names.to_vec(), ..Default::default() })];
+        if let Some(first) = first {
+            history = vec![log.members().unwrap_or((0, first))];
+            let from = history[0].0;
+            history.extend(log.changes().into_iter().filter(|c| c.0 > from));
+        }
         let mut r = Raft {
             me,
             log,
@@ -185,16 +304,112 @@ impl<L: Log> Raft<L> {
             copy: None,
             offer: None,
             data: 0,
+            witness: false,
+            learners: vec![],
             founding: false,
-            peers: vec![Peer::default(); nodes],
+            doubt: false,
+            confirmed: false,
+            names: names.to_vec(),
+            peers: vec![Peer::default(); names.len()],
+            history,
+            voters: Voters::default(),
+            fixed,
             start: 0,
             synced: last,
+            quiet: 0,
             deadline: 0,
             timeout,
             rng: seed | 1,
         };
+        r.count_voters();
         r.wait(now);
         r
+    }
+
+    /// Who takes part, and since which entry.
+    pub fn members(&self) -> &(u64, Members) {
+        self.history.last().expect("there is always one")
+    }
+
+    /// Whether that is decided.
+    pub fn is_settled(&self) -> bool {
+        self.members().0 <= self.commit
+    }
+
+    fn id(&mut self, name: &str) -> Id {
+        self.names.iter().position(|n| n == name).unwrap_or_else(|| {
+            self.names.push(name.to_string());
+            let next = self.log.last().0 + 1;
+            self.peers.push(Peer { next, ..Peer::default() });
+            self.names.len() - 1
+        })
+    }
+
+    fn count_voters(&mut self) {
+        let m = self.members().1.clone();
+        let witness: Vec<Id> = m.witness.iter().map(|n| self.id(n)).collect();
+        let mut all: Vec<Id> = m.data.iter().map(|n| self.id(n)).collect();
+        all.extend(&witness);
+        self.voters = Voters { all, witness };
+    }
+
+    fn votes(&self, id: Id) -> bool {
+        self.voters.all.contains(&id)
+    }
+
+    /// Whether a node has no data, now or as soon as it takes part.
+    fn is_witness(&self, id: Id) -> bool {
+        self.voters.witness.contains(&id) || self.learners.contains(&(id, true)) && !self.votes(id)
+    }
+
+    /// Those that took part when an entry was added.
+    fn members_at(&self, index: u64) -> (u64, Members) {
+        let n = self.history.partition_point(|h| h.0 <= index);
+        self.history[n.saturating_sub(1)].clone()
+    }
+
+    /// Adds entries to the log. Changes of the members count at once.
+    fn add(&mut self, l: Vec<Entry>) -> Result<()> {
+        let new: Vec<_> = l.iter().filter_map(|e| Some((e.index, Members::parse(&e.data)?))).collect();
+        self.log.append(l)?;
+        if !self.fixed && !new.is_empty() {
+            self.history.extend(new);
+            self.count_voters();
+        }
+        Ok(())
+    }
+
+    fn take_back(&mut self, from: u64) -> Result<()> {
+        self.log.truncate(from)?;
+        if self.members().0 >= from {
+            // The first one was decided, even if the entry itself is not here yet.
+            let first = self.history.remove(0);
+            self.history.retain(|h| h.0 < from);
+            self.history.insert(0, first);
+            self.count_voters();
+        }
+        Ok(())
+    }
+
+    /// Goes on after an entry whose content came another way, or is not needed.
+    fn jump(&mut self, last: (u64, u64), members: &(u64, Members)) -> Result<()> {
+        if !self.fixed {
+            self.log.set_members(members.0, &members.1)?;
+            self.history = vec![members.clone()];
+            self.count_voters();
+        }
+        self.log.reset(last.0, last.1)
+    }
+
+    /// Entries up to this one are not needed any more.
+    pub fn compact(&mut self, index: u64) -> Result<()> {
+        let n = self.history.partition_point(|h| h.0 <= index);
+        if n > 1 && !self.fixed {
+            let (at, m) = &self.history[n - 1];
+            self.log.set_members(*at, m)?;
+            self.history.drain(..n - 1);
+        }
+        self.log.compact(index)
     }
 
     pub fn term(&self) -> u64 {
@@ -218,14 +433,22 @@ impl<L: Log> Raft<L> {
     }
 
     fn majority(&self) -> usize {
-        self.peers.len() / 2 + 1
+        self.voters.all.len() / 2 + 1
+    }
+
+    /// Leads only until another one can: because it has no data to answer with, or no longer
+    /// takes part.
+    fn is_leaving(&self) -> bool {
+        self.is_leader() && (self.witness || !self.votes(self.me) && self.is_settled() && self.is_sure())
     }
 
     fn wait(&mut self, now: u64) {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
-        self.deadline = now + self.timeout + self.rng % self.timeout;
+        self.quiet = now + self.timeout + self.rng % self.timeout;
+        // Those with data go first.
+        self.deadline = self.quiet + if self.witness { self.timeout } else { 0 };
     }
 
     fn follow(&mut self, term: u64, leader: Option<Id>, now: u64) -> Result<()> {
@@ -239,14 +462,15 @@ impl<L: Log> Raft<L> {
         self.role = Role::Follower;
         self.leader = leader;
         self.offer = None;
+        self.learners.clear();
         Ok(())
     }
 
     /// To be called often: starts elections, and ends the rule of a leader nobody listens to.
     pub fn tick(&mut self, now: u64) -> Result<()> {
         if self.is_leader() {
-            let alive = |(i, p): (Id, &Peer)| i == self.me || now < p.heard + self.timeout;
-            if self.peers.iter().enumerate().filter(|x| alive(*x)).count() < self.majority() {
+            let alive = |i: &&Id| **i == self.me || now < self.peers[**i].heard + self.timeout;
+            if self.voters.all.iter().filter(alive).count() < self.majority() {
                 return self.follow(self.term(), None, now);
             }
             return Ok(());
@@ -256,6 +480,12 @@ impl<L: Log> Raft<L> {
         }
         self.wait(now);
         self.leader = None;
+        let v = self.log.vote();
+        // One that left is still needed until all know that it did.
+        if !self.votes(self.me) && self.is_settled() || v.left && !v.joined {
+            return Ok(());
+        }
+        (self.doubt, self.confirmed) = (false, false);
         self.role = Role::Asking;
         self.ask();
         self.count(now)
@@ -277,13 +507,15 @@ impl<L: Log> Raft<L> {
     /// Goes on when there are enough votes.
     fn count(&mut self, now: u64) -> Result<()> {
         let v = self.log.vote();
-        let votes = |b: Ballot| self.peers.iter().filter(|p| p.ballot == Some(b)).count();
+        let votes = |b: Ballot| self.voters.all.iter().filter(|i| self.peers[**i].ballot == Some(b)).count();
         let (yes, found, abstain) = (votes(Ballot::Yes), votes(Ballot::Found), votes(Ballot::Abstain));
-        let all = self.peers.len();
+        let all = self.voters.all.len();
         // Every node that remembers something agrees, and those that do not are too few to have
         // been the only ones with an entry that counts.
         let survivors = yes + found + abstain == all && found + abstain < self.majority();
-        let enough = v.joined && (yes >= self.majority() || survivors);
+        let clear = yes >= self.majority();
+        self.doubt = v.joined && survivors && !clear && !self.fixed && !self.confirmed;
+        let enough = v.joined && (clear || survivors && !self.doubt);
         match self.role {
             Role::Asking => {
                 if self.is_blank() && yes + found == all {
@@ -299,7 +531,12 @@ impl<L: Log> Raft<L> {
                 } else {
                     return Ok(());
                 }
-                self.log.set_vote(Vote { term: v.term + 1, vote: Some(self.me), joined: true })?;
+                self.log.set_vote(Vote {
+                    term: v.term + 1,
+                    vote: Some(self.me),
+                    joined: true,
+                    left: false,
+                })?;
                 self.role = Role::Candidate;
                 self.ask();
                 self.count(now)
@@ -313,20 +550,109 @@ impl<L: Log> Raft<L> {
                 }
                 // Something of its own, to find out what is committed.
                 self.start = last + 1;
-                self.log.append(vec![Entry { index: self.start, term: v.term, time: 0, data: vec![] }])
+                // The log begins with who takes part, so that nobody has to know it from elsewhere.
+                let data = if self.is_blank() && !self.fixed { self.members().1.entry() } else { vec![] };
+                self.add(vec![Entry { index: self.start, term: v.term, time: 0, data }])
             }
             _ => Ok(()),
         }
     }
 
+    /// Says who should take part now, as known after `doubt` was there. If that is not what this
+    /// node remembers, others may have decided something without it.
+    pub fn confirm(&mut self, newest: &Members, now: u64) -> Result<()> {
+        if self.doubt && self.members().1.is(newest) {
+            self.confirmed = true;
+            self.count(now)?;
+        }
+        Ok(())
+    }
+
     /// Adds an entry, if this is the leader. Returns its index and term.
     pub fn propose(&mut self, time: i64, data: Vec<u8>) -> Result<Option<(u64, u64)>> {
-        if !self.is_leader() {
+        if !self.is_leader() || self.is_leaving() {
             return Ok(None);
         }
         let (index, term) = (self.log.last().0 + 1, self.term());
-        self.log.append(vec![Entry { index, term, time, data }])?;
+        self.add(vec![Entry { index, term, time, data }])?;
         Ok(Some((index, term)))
+    }
+
+    /// Changes who takes part. That is only safe for one node at a time, and only after the last
+    /// change is decided. Returns whether it began.
+    pub fn change(&mut self, time: i64, to: &Members) -> Result<bool> {
+        if self.fixed || !self.is_sure() || self.is_leaving() || !self.is_settled() || to.data.is_empty() {
+            return Ok(false);
+        }
+        let old = &self.members().1;
+        let role = |m: &Members, n: &String| (m.data.contains(n), m.witness.contains(n));
+        let names = || old.data.iter().chain(&old.witness);
+        let more = to.data.iter().chain(&to.witness).filter(|n| !names().any(|o| o == *n));
+        let changed = names().filter(|n| role(old, n) != role(to, n)).chain(more).count();
+        let swapped = names().any(|n| to.has(n) && role(old, n) != role(to, n));
+        if changed != 1 || swapped {
+            return Ok(false);
+        }
+        self.propose(time, to.entry()).map(|p| p.is_some())
+    }
+
+    /// Goes a step towards other members, if this is the leader. To be called often.
+    pub fn aim(&mut self, to: &Members, time: i64, now: u64) -> Result<()> {
+        if self.fixed || !self.is_leader() {
+            return Ok(());
+        }
+        let old = Members { version: to.version, ..self.members().1.clone() };
+        let before = std::mem::take(&mut self.learners);
+        for (l, witness) in [(&to.data, false), (&to.witness, true)] {
+            for n in l.iter().filter(|n| !old.has(n)) {
+                let l = (self.id(n), witness);
+                if !before.contains(&l) {
+                    // It may have been here before, and have begun anew since.
+                    self.peers[l.0] = Peer { next: self.log.last().0 + 1, ..Peer::default() };
+                }
+                self.learners.push(l);
+            }
+        }
+        if !self.is_settled() || !self.is_sure() {
+            return Ok(());
+        }
+        let there = |r: &Self, i: Id| {
+            let p = &r.peers[i];
+            i == r.me || p.joined && p.matched + 64 >= r.commit && now < p.heard + r.timeout
+        };
+        if !self.learners.is_empty() {
+            let ready = self.learners.iter().find(|l| there(self, l.0)).copied();
+            if let Some((id, witness)) = ready {
+                let mut next = old;
+                let l = if witness { &mut next.witness } else { &mut next.data };
+                l.push(self.names[id].clone());
+                self.change(time, &next)?;
+            }
+            return Ok(());
+        }
+        // All the new ones are in, so the others can go. This node goes last.
+        let me = self.names[self.me].clone();
+        let mut gone: Vec<&String> = old.data.iter().filter(|n| !to.data.contains(n)).collect();
+        gone.extend(old.witness.iter().filter(|n| !to.witness.contains(n)));
+        gone.sort_by_key(|n| **n == me);
+        let Some(gone) = gone.first().map(|n| n.to_string()) else {
+            if self.members().1.version != to.version {
+                self.propose(time, old.entry())?;
+            }
+            return Ok(());
+        };
+        let mut next = old;
+        next.data.retain(|n| *n != gone);
+        next.witness.retain(|n| *n != gone);
+        let mut stay: Vec<Id> = Vec::new();
+        for n in next.data.iter().chain(&next.witness) {
+            stay.push(self.id(n));
+        }
+        let whole = stay[..next.data.len()].iter().any(|i| there(self, *i) && self.has(*i) >= self.commit);
+        if whole && stay.iter().filter(|i| there(self, **i)).count() > stay.len() / 2 {
+            self.change(time, &next)?;
+        }
+        Ok(())
     }
 
     /// Another node should lead, because this one cannot write.
@@ -338,8 +664,13 @@ impl<L: Log> Raft<L> {
     pub fn is_missed(&self, now: u64) -> bool {
         let base = self.log.base().0;
         let there = |p: &Peer| now < p.heard + 30 * self.timeout;
-        let short = |(i, p): (Id, &Peer)| i != self.me && p.next <= base && there(p);
+        let short = |(i, p): (Id, &Peer)| self.wants_data(i) && p.next <= base && there(p);
         self.is_leader() && self.peers.iter().enumerate().any(short)
+    }
+
+    /// Whether a node gets entries from this leader, to carry them out.
+    fn wants_data(&self, i: Id) -> bool {
+        i != self.me && !self.is_witness(i) && (self.votes(i) || self.learners.iter().any(|l| l.0 == i))
     }
 
     /// Everything added so far is on disk.
@@ -353,8 +684,7 @@ impl<L: Log> Raft<L> {
     }
 
     fn advance(&mut self) {
-        let mut l: Vec<u64> = self.peers.iter().map(|p| p.matched).collect();
-        l[self.me] = self.synced;
+        let mut l: Vec<u64> = self.voters.all.iter().map(|i| self.has(*i)).collect();
         l.sort_unstable_by(|a, b| b.cmp(a));
         let n = l[self.majority() - 1];
         // Entries of earlier leaders only count together with one of our own.
@@ -363,12 +693,27 @@ impl<L: Log> Raft<L> {
         }
     }
 
+    fn has(&self, i: Id) -> u64 {
+        if i == self.me {
+            self.synced
+        } else {
+            self.peers[i].matched
+        }
+    }
+
+    /// Up to where all nodes with data have the log, as far as this leader knows.
+    fn everywhere(&self) -> u64 {
+        let data = self.voters.all.iter().filter(|i| !self.voters.witness.contains(i));
+        data.map(|i| self.has(*i)).min().unwrap_or(0)
+    }
+
     /// The next message for a node, `None` if there is nothing to say.
     pub fn message(&mut self, to: Id, now: u64) -> Result<Option<Msg>> {
         let v = self.log.vote();
         let last = self.log.last();
         match self.role {
             Role::Follower => return Ok(None),
+            _ if !self.votes(to) && !self.learners.iter().any(|l| l.0 == to) => return Ok(None),
             Role::Asking | Role::Candidate => {
                 if std::mem::replace(&mut self.peers[to].asked, true) {
                     return Ok(None);
@@ -382,13 +727,25 @@ impl<L: Log> Raft<L> {
         }
         let due = now >= self.peers[to].sent + self.timeout / 8;
         let p = &self.peers[to];
+        if self.is_leaving() && self.votes(to) && !self.is_witness(to) && p.joined && p.matched == last.0 {
+            self.follow(v.term, None, now)?;
+            return Ok(Some(Msg::Go { term: v.term }));
+        }
         if p.next <= self.log.base().0 {
-            let Some((last, name)) = self.offer.clone().filter(|_| due) else {
+            let offer = if self.is_witness(to) {
+                // It should have what some node with data may still need.
+                let end = self.everywhere().min(self.commit).max(self.log.base().0);
+                Some(((end, self.log.term(end).unwrap_or(0)), String::new()))
+            } else {
+                self.offer.clone()
+            };
+            let Some((last, name)) = offer.filter(|_| due) else {
                 // Until the state can be copied, it should at least know that there is a leader.
                 return Ok(due.then(|| self.append(to, last, vec![], now)));
             };
             self.peers[to].sent = now;
-            return Ok(Some(Msg::Snapshot { term: v.term, last, name }));
+            let members = self.members_at(last.0);
+            return Ok(Some(Msg::Snapshot { term: v.term, last, name, members }));
         }
         let entries = if p.next <= last.0 { self.log.read(p.next, BATCH)? } else { vec![] };
         if entries.is_empty() && !due && p.told >= self.commit {
@@ -401,9 +758,14 @@ impl<L: Log> Raft<L> {
 
     fn append(&mut self, to: Id, prev: (u64, u64), entries: Vec<Entry>, now: u64) -> Msg {
         let (commit, sure, term) = (self.commit, self.is_sure(), self.term());
+        let witness = self.is_witness(to);
         let p = &mut self.peers[to];
         (p.sent, p.told) = (now, commit);
-        Msg::Append { term, prev, commit, sure, entries }
+        Msg::Append { term, prev, commit, sure, witness, entries }
+    }
+
+    fn appended(&self, term: u64, ok: bool, index: u64) -> Reply {
+        Reply::Append { term, ok, index, witness: self.witness, joined: self.log.vote().joined }
     }
 
     /// Takes a message. The answer must not leave before `sync`.
@@ -414,24 +776,45 @@ impl<L: Log> Raft<L> {
                 let term = if ballot != Ballot::No { term } else { self.term() };
                 Ok(Reply::Vote { term, pre, ballot })
             }
-            Msg::Append { term, prev, commit, sure, entries } => {
+            Msg::Append { term, prev, commit, sure, witness, entries } => {
                 if term < self.term() {
-                    return Ok(Reply::Append { term: self.term(), ok: false, index: 0 });
+                    return Ok(self.appended(self.term(), false, 0));
                 }
                 self.follow(term, Some(from), now)?;
+                if witness != self.witness {
+                    // One of the two does not know yet what this node is.
+                    return Ok(Reply::Busy { term });
+                }
                 let (ok, index) = self.store(prev, commit, sure, entries)?;
-                Ok(Reply::Append { term, ok, index })
+                Ok(self.appended(term, ok, index))
             }
-            Msg::Snapshot { term, last, name } => {
+            Msg::Snapshot { term, last, name, members } => {
                 if term < self.term() {
                     return Ok(Reply::Busy { term: self.term() });
                 }
                 self.follow(term, Some(from), now)?;
-                if self.commit >= last.0 {
-                    return Ok(Reply::Append { term, ok: true, index: self.commit });
+                if name.is_empty() != self.witness {
+                    return Ok(Reply::Busy { term });
                 }
-                self.copy = Some(Copy { from, last, name });
+                if self.commit >= last.0 {
+                    return Ok(self.appended(term, true, self.commit));
+                }
+                if name.is_empty() {
+                    if self.log.term(last.0) != Some(last.1) {
+                        self.jump(last, &members)?;
+                    }
+                    self.commit = last.0;
+                    return Ok(self.appended(term, true, last.0));
+                }
+                self.copy = Some(Copy { from, last, name, members });
                 Ok(Reply::Busy { term })
+            }
+            Msg::Go { term } => {
+                if term == self.term() && !self.is_leader() && !self.witness {
+                    self.leader = None;
+                    (self.quiet, self.deadline) = (now, now);
+                }
+                Ok(Reply::Busy { term: self.term() })
             }
         }
     }
@@ -447,14 +830,18 @@ impl<L: Log> Raft<L> {
     ) -> Result<Ballot> {
         let v = self.log.vote();
         // Whoever hears a leader does not need another one.
-        let content = self.leader.is_some() && (self.is_leader() || now < self.deadline);
+        let content = self.leader.is_some() && (self.is_leader() || now < self.quiet);
         if content || term < v.term || (pre && term == v.term) {
             return Ok(Ballot::No);
         }
         let mine = self.log.last();
         let complete = (last.1, last.0) >= (mine.1, mine.0);
+        if !complete && self.witness && self.votes(self.me) {
+            // Only this node can bring the other one up to date.
+            self.deadline = self.deadline.min(now + self.timeout / 4);
+        }
         if !v.joined {
-            if first && self.data > 0 {
+            if first && self.data > 0 || v.left {
                 return Ok(Ballot::No);
             }
             if !first || !self.is_blank() {
@@ -474,7 +861,7 @@ impl<L: Log> Raft<L> {
         if !complete || self.log.vote().vote.is_some_and(|x| x != from) {
             return Ok(Ballot::No);
         }
-        self.log.set_vote(Vote { term, vote: Some(from), joined: true })?;
+        self.log.set_vote(Vote { term, vote: Some(from), joined: true, left: false })?;
         self.wait(now);
         Ok(Ballot::Yes)
     }
@@ -515,17 +902,17 @@ impl<L: Log> Raft<L> {
         if let Some(e) = entries.first() {
             if e.index <= self.log.last().0 {
                 anyhow::ensure!(e.index > self.commit, "a committed entry would be replaced");
-                self.log.truncate(e.index)?;
+                self.take_back(e.index)?;
                 self.synced = self.synced.min(e.index - 1);
             }
-            self.log.append(entries)?;
+            self.add(entries)?;
         }
         self.commit = self.commit.max(commit.min(end));
         let v = self.log.vote();
         if !v.joined && sure && end >= commit {
             // Must not be true before the entries are safe.
             self.log.sync()?;
-            self.log.set_vote(Vote { joined: true, ..v })?;
+            self.log.set_vote(Vote { joined: true, left: false, ..v })?;
         }
         Ok((true, end))
     }
@@ -552,15 +939,27 @@ impl<L: Log> Raft<L> {
                     self.count(now)?;
                 }
             }
-            Reply::Append { ok, index, .. } if self.is_leader() && term == self.term() => {
+            Reply::Append { ok, index, witness, joined, .. } if self.is_leader() && term == self.term() => {
+                if witness != self.is_witness(from) {
+                    // From before it became something else.
+                    return Ok(());
+                }
+                let (begin, end) = (self.log.base().0 + 1, self.log.last().0 + 1);
                 let p = &mut self.peers[from];
-                (p.heard, p.answered) = (now, true);
+                (p.heard, p.answered, p.joined) = (now, true, joined);
                 if ok {
                     p.matched = p.matched.max(index);
                     p.next = p.matched + 1;
                     self.advance();
                 } else {
-                    p.next = index.min(p.next.saturating_sub(1)).max(1);
+                    p.next = if self.witness && p.next < begin && index >= begin {
+                        // It has no state to offer, so all it can do is to try again.
+                        index.min(end)
+                    } else {
+                        // Before all of the state is copied: maybe the log is just enough.
+                        let next = if p.next > begin { index.max(begin) } else { index };
+                        next.min(p.next.saturating_sub(1)).max(1)
+                    };
                     // It may have had more before it lost its disk.
                     p.matched = p.matched.min(p.next - 1);
                 }
@@ -575,11 +974,11 @@ impl<L: Log> Raft<L> {
     }
 
     /// The copied state is in place.
-    pub fn copied(&mut self, last: (u64, u64)) -> Result<()> {
+    pub fn copied(&mut self, last: (u64, u64), members: &(u64, Members)) -> Result<()> {
         self.copy = None;
         if last.0 > self.commit {
             if self.log.term(last.0) != Some(last.1) {
-                self.log.reset(last.0, last.1)?;
+                self.jump(last, members)?;
             }
             self.commit = last.0;
             self.sync()?;
@@ -600,6 +999,7 @@ mod tests {
         list: Vec<Entry>,
         vote: Vote,
         disk: ((u64, u64), Vec<Entry>),
+        members: Option<(u64, Members)>,
     }
 
     impl Log for Mem {
@@ -647,6 +1047,26 @@ mod tests {
             self.disk = (self.base, self.list.clone());
             Ok(())
         }
+        fn members(&self) -> Option<(u64, Members)> {
+            self.members.clone()
+        }
+        fn set_members(&mut self, index: u64, m: &Members) -> Result<()> {
+            self.members = Some((index, m.clone()));
+            Ok(())
+        }
+        fn changes(&self) -> Vec<(u64, Members)> {
+            self.list.iter().filter_map(|e| Some((e.index, Members::parse(&e.data)?))).collect()
+        }
+        fn compact(&mut self, to: u64) -> Result<()> {
+            if to > self.base.0 {
+                let term = self.term(to).unwrap();
+                self.list.drain(..(to - self.base.0) as usize);
+                self.base = (to, term);
+                self.disk.0 = self.base;
+                self.disk.1.retain(|e| e.index > to);
+            }
+            Ok(())
+        }
     }
 
     impl Mem {
@@ -662,16 +1082,6 @@ mod tests {
                 }
             }
             (self.base, self.list) = self.disk.clone();
-        }
-
-        fn compact(&mut self, to: u64) {
-            if to > self.base.0 {
-                let term = self.term(to).unwrap();
-                self.list.drain(..(to - self.base.0) as usize);
-                self.base = (to, term);
-                self.disk.0 = self.base;
-                self.disk.1.retain(|e| e.index > to);
-            }
         }
     }
 
@@ -710,10 +1120,18 @@ mod tests {
         /// The node with the worst disk.
         slow: Id,
         tag: u64,
+        names: Vec<String>,
+        /// Who took part first and who shall, if that can change.
+        first: Option<Members>,
+        target: Members,
     }
 
     impl World {
         fn new(n: usize, seed: u64) -> World {
+            World::with(n, seed, None)
+        }
+
+        fn with(n: usize, seed: u64, first: Option<Members>) -> World {
             let mut w = World {
                 rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
                 now: 0,
@@ -729,9 +1147,14 @@ mod tests {
                 loss: 0,
                 slow: seed as usize % n,
                 tag: 0,
+                names: (0..n).map(|i| i.to_string()).collect(),
+                target: first.clone().unwrap_or_default(),
+                first,
             };
             for i in 0..n {
-                let raft = Raft::new(i, n, Mem::default(), 300, w.chance(u64::MAX), 0);
+                let (names, seed) = (w.names.clone(), w.chance(u64::MAX));
+                let mut raft = Raft::new(i, &names, w.first.clone(), Mem::default(), 300, seed, 0);
+                raft.witness = w.target.witness.contains(&names[i]);
                 w.nodes.push(Node { raft, state: vec![], safe: vec![], up: true, since: None });
             }
             w
@@ -756,6 +1179,83 @@ mod tests {
             }
         }
 
+        fn leader(&self) -> Option<&Raft<Mem>> {
+            let l = self.nodes.iter().filter(|n| n.up && n.raft.is_sure()).map(|n| &n.raft);
+            l.max_by_key(|r| r.term())
+        }
+
+        /// Who should be in the group, at random.
+        fn retarget(&mut self) {
+            let n = self.nodes.len();
+            let mut l = self.names.clone();
+            for i in 0..n {
+                let j = i + self.chance((n - i) as u64) as usize;
+                l.swap(i, j);
+            }
+            let data = 1 + self.chance(3) as usize;
+            let witness = l.split_off(data.min(n)).into_iter().take(self.chance(2) as usize).collect();
+            let version = self.target.version + 1;
+            self.target = Members { data: l, witness, version };
+        }
+
+        /// Nodes that left, or that get another role, begin anew.
+        fn retire(&mut self) {
+            let Some((_, m)) = self.leader().filter(|r| r.is_settled()).map(|r| r.members().clone()) else {
+                return;
+            };
+            for i in 0..self.nodes.len() {
+                let (r, name) = (&self.nodes[i].raft, &self.names[i]);
+                let witness = self.target.witness.contains(name);
+                let used = r.log.last().0 > 0 || r.log.vote.joined;
+                if !m.has(name) && (witness != r.witness || used && !self.target.has(name)) {
+                    let vote = r.log.vote.leave();
+                    self.nodes[i].raft.witness = witness;
+                    self.wipe(i, vote);
+                }
+            }
+        }
+
+        fn wipe(&mut self, i: Id, vote: Vote) {
+            self.crash(i);
+            self.nodes[i].raft.log = Mem { vote, ..Mem::default() };
+            self.nodes[i].safe.clear();
+            self.mail.retain(|m| m.1 != i && m.2 != i);
+            self.open.retain(|k, _| k.0 != i && k.1 != i);
+            self.start(i);
+        }
+
+        /// Whether only two nodes take part at some point on the way. None of them may lose its disk
+        /// then.
+        fn is_narrow(&self, m: &Members) -> bool {
+            let t = &self.target;
+            let other = |a: &[String], b: &[String]| a.iter().filter(|n| b.contains(n)).count();
+            let swapped = other(&m.data, &t.witness) + other(&m.witness, &t.data);
+            let count = |m: &Members| m.data.len() + m.witness.len();
+            count(m).min(count(t) - swapped) < 3
+        }
+
+        /// Whether nothing is lost without the disk of this node, if all goes as it should.
+        fn is_spare(&self, i: Id) -> bool {
+            let whole = |x: Id| {
+                let r = &self.nodes[x].raft;
+                r.log.vote.joined && r.log.last().1 > 0
+            };
+            if self.first.is_none() {
+                return (0..self.nodes.len()).filter(|o| *o != i).all(whole);
+            }
+            let Some(l) = self.leader().filter(|l| l.is_settled()) else { return false };
+            let m = &l.members().1;
+            if self.is_narrow(m) && !m.is(&self.target) {
+                return false;
+            }
+            let id = |n: &String| self.names.iter().position(|x| x == n).unwrap();
+            let base = m.witness.iter().map(|w| self.nodes[id(w)].raft.log.base.0).max().unwrap_or(0);
+            let others = || m.data.iter().map(id).filter(|o| *o != i);
+            others().count() > 0
+                && others().all(|o| whole(o) && self.nodes[o].raft.commit >= base)
+                && m.witness.iter().map(id).all(|o| o == i || whole(o))
+        }
+
         /// What the thread around `Raft` does after something happened.
         fn work(&mut self, i: Id) {
             let n = self.nodes.len();
@@ -763,6 +1263,10 @@ mod tests {
                 return;
             }
             let x = &mut self.nodes[i];
+            if self.first.is_some() {
+                x.raft.aim(&self.target, 1, self.now).unwrap();
+                x.raft.confirm(&self.target, self.now).unwrap();
+            }
             if x.raft.is_leader() {
                 let old = self.terms.insert(x.raft.term(), i);
                 assert!(old.is_none_or(|o| o == i), "two leaders in term {}", x.raft.term());
@@ -773,7 +1277,7 @@ mod tests {
                     x.since = None;
                     x.state = self.states[&c.name].clone();
                     x.safe = x.state.clone();
-                    x.raft.copied(c.last).unwrap();
+                    x.raft.copied(c.last, &c.members).unwrap();
                 }
             }
             for to in (0..n).filter(|t| *t != i) {
@@ -872,27 +1376,46 @@ mod tests {
         }
 
         fn start(&mut self, i: Id) {
-            let (seed, now, n) = (self.chance(u64::MAX), self.now, self.nodes.len());
+            let (seed, now) = (self.chance(u64::MAX), self.now);
+            // Once there is something, a node without a memory waits until it is told.
+            let first =
+                self.first.clone().map(|f| if self.truth.is_empty() { f } else { Members::default() });
             let x = &mut self.nodes[i];
-            let data = x.raft.data;
-            x.raft = Raft::new(i, n, x.raft.log.clone(), 300, seed, now);
-            x.raft.data = data;
+            let (data, witness) = (x.raft.data, x.raft.witness);
+            x.raft = Raft::new(i, &self.names, first, x.raft.log.clone(), 300, seed, now);
+            (x.raft.data, x.raft.witness) = (data, witness);
             x.state = x.safe.clone();
             x.up = true;
         }
 
         /// Keeps the state and drops entries that are in it.
         fn compact(&mut self, i: Id) {
+            let x = &self.nodes[i];
+            let Some(mut at) = x.state.last().map(|s| s.0) else { return };
+            if x.raft.witness {
+                // The real one keeps a lot, so that it can bring others up to date.
+                let data = &x.raft.members().1.data;
+                let there = self.nodes.iter().filter(|n| data.contains(&self.names[n.raft.me]));
+                at = there.map(|n| n.raft.commit).min().unwrap_or(0).min(at);
+            }
             let x = &mut self.nodes[i];
-            let Some(at) = x.state.last().map(|s| s.0) else { return };
             x.safe = x.state.clone();
-            x.raft.log.compact(at);
-            if x.raft.is_leader() {
+            x.raft.compact(at).unwrap();
+            if x.raft.is_leader() && !x.raft.witness {
                 let last = x.raft.log.base();
                 let name = format!("{i}-{at}");
                 x.raft.offer = Some((last, name.clone()));
                 self.states.insert(name, x.state.clone());
             }
+        }
+
+        fn show(&self) -> Vec<String> {
+            let show = |n: &Node| {
+                let (l, m) = (&n.raft.log, n.raft.members());
+                let role = (n.raft.role, n.raft.leader);
+                format!("{role:?} {:?} {:?} {:?} commit {} {m:?}", l.vote, l.base, l.last(), n.raft.commit)
+            };
+            self.nodes.iter().map(show).collect()
         }
 
         fn settle(&mut self) {
@@ -904,26 +1427,38 @@ mod tests {
                 }
             }
             let mut last = 0;
-            for round in 0..4000 {
+            let all: Vec<String> = self.names.clone();
+            for round in 0..6000 {
                 if round % 50 == 0 {
                     if let Some(l) = self.nodes.iter().position(|n| n.raft.is_leader()) {
                         self.compact(l);
-                        last = self.nodes[l].raft.propose(1, vec![1]).unwrap().unwrap().0;
+                        if let Some(p) = self.nodes[l].raft.propose(1, vec![1]).unwrap() {
+                            last = p.0;
+                        }
                     }
                 }
                 self.step();
-                if last > 0 && round % 50 == 49 && self.nodes.iter().all(|n| n.raft.commit >= last) {
+                self.retire();
+                let there = self.first.is_none()
+                    || self.leader().is_some_and(|r| r.members().1.is(&self.target) && r.is_settled());
+                let part = |n: &&Node| self.first.is_none() || self.target.has(&all[n.raft.me]);
+                let done =
+                    self.nodes.iter().filter(part).all(|n| n.raft.commit >= last && n.raft.log.vote.joined);
+                if last > 0 && round % 50 == 49 && done && there {
                     break;
                 }
             }
-            let show = |n: &Node| {
-                let l = &n.raft.log;
-                format!("{:?} {:?} {:?} commit {}", l.vote, l.base, l.last(), n.raft.commit)
-            };
-            assert!(last > 0, "no leader: {:#?}", self.nodes.iter().map(show).collect::<Vec<_>>());
+            assert!(last > 0, "no leader: {:#?}", self.show());
             for (i, n) in self.nodes.iter().enumerate() {
-                assert!(n.raft.commit >= last, "node {i} stays behind: {} of {last}", n.raft.commit);
+                if self.first.is_some() && !self.target.has(&all[i]) {
+                    continue;
+                }
+                let (at, to) = (n.raft.commit, &self.target);
+                assert!(at >= last, "node {i} stays behind: {at} of {last}, {to:?} {:#?}", self.show());
                 assert!(n.raft.log.vote.joined);
+                if self.target.witness.contains(&all[i]) {
+                    continue;
+                }
                 let state: HashMap<u64, &Vec<u8>> = n.state.iter().map(|(i, d)| (*i, d)).collect();
                 for (at, d) in &self.acked {
                     assert_eq!(state.get(at), Some(&d), "node {i} lost {at}");
@@ -932,8 +1467,18 @@ mod tests {
         }
     }
 
-    fn run(n: usize, seed: u64, wipes: bool) -> usize {
-        let mut w = World::new(n, seed);
+    fn run(n: usize, seed: u64, wipes: bool, first: Option<Members>) -> usize {
+        struct Say(usize, u64);
+        impl Drop for Say {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    eprintln!("this was seed {} with {} nodes", self.1, self.0);
+                }
+            }
+        }
+        let _say = Say(n, seed);
+        let moves = first.is_some();
+        let mut w = World::with(n, seed, first);
         w.loss = w.chance(20);
         let mut wiped = None;
         for _ in 0..3000 {
@@ -942,6 +1487,19 @@ mod tests {
                 w.propose();
             }
             let i = w.chance(n as u64) as usize;
+            if moves {
+                w.retire();
+                let old = w.target.clone();
+                if w.chance(400) == 0 {
+                    w.retarget();
+                }
+                // Not down to two nodes while one of them has lost its disk.
+                let whole = |x: Id| w.nodes[x].raft.log.vote.joined;
+                let wide = |r: &Raft<Mem>| !w.is_narrow(&r.members().1);
+                if !wiped.is_none_or(whole) && !w.leader().is_some_and(wide) {
+                    w.target = old;
+                }
+            }
             match w.chance(150) {
                 0 if w.nodes[i].up => w.crash(i),
                 1 | 2 if !w.nodes[i].up => w.start(i),
@@ -954,15 +1512,12 @@ mod tests {
                 6 if w.nodes[i].up => w.compact(i),
                 7 if wipes && n > 1 => {
                     // One disk at a time is what it has to survive.
-                    let whole = |x: &Node| x.raft.log.vote.joined && x.raft.log.last().1 > 0;
-                    let others = (0..n).filter(|o| *o != i).all(|o| whole(&w.nodes[o]));
-                    if others && wiped.is_none_or(|x: Id| whole(&w.nodes[x])) {
-                        w.crash(i);
-                        w.nodes[i].raft.log = Mem::default();
-                        w.nodes[i].safe.clear();
-                        w.mail.retain(|m| m.1 != i && m.2 != i);
-                        w.open.retain(|k, _| k.0 != i && k.1 != i);
-                        w.start(i);
+                    let whole =
+                        |x: Id| w.nodes[x].raft.log.vote.joined || moves && !w.target.has(&w.names[x]);
+                    if w.is_spare(i) && wiped.is_none_or(whole) {
+                        // A node that is not in it any more may not lose that as well.
+                        let vote = w.nodes[i].raft.log.vote;
+                        w.wipe(i, if vote.left { vote } else { Vote::default() });
                         wiped = Some(i);
                     }
                 }
@@ -981,7 +1536,7 @@ mod tests {
         let acked: usize = std::thread::scope(|s| {
             let part = |t| {
                 move || {
-                    let one = |i: u64| run([1, 2, 3, 3, 5][i as usize % 5], i + 1, i % 2 == 0);
+                    let one = |i: u64| run([1, 2, 3, 3, 5][i as usize % 5], i + 1, i % 2 == 0, None);
                     (t..seeds).step_by(threads as usize).map(one).sum::<usize>()
                 }
             };
@@ -989,6 +1544,65 @@ mod tests {
             l.into_iter().map(|t| t.join().unwrap()).sum()
         });
         assert!(acked as u64 > seeds * 50, "only {acked} writes in {seeds} runs");
+    }
+
+    #[test]
+    fn nodes_come_and_go() {
+        let seeds = std::env::var("RAFT_SEEDS").map_or(200, |s| s.parse().unwrap());
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+        let acked: usize = std::thread::scope(|s| {
+            let part = |t| {
+                move || {
+                    let one = |i: u64| {
+                        let names = |r: std::ops::Range<usize>| r.map(|n| n.to_string()).collect::<Vec<_>>();
+                        let (data, witness) = [(1, 0), (2, 1), (3, 0), (2, 0), (2, 1)][i as usize % 5];
+                        let first = Members {
+                            data: names(0..data),
+                            witness: names(data..data + witness),
+                            version: 1,
+                        };
+                        run(3 + i as usize % 3, i + 1, i % 2 == 0, Some(first))
+                    };
+                    let from = std::env::var("RAFT_FROM").map_or(0, |s| s.parse().unwrap());
+                    (from + t..from + seeds).step_by(threads as usize).map(one).sum::<usize>()
+                }
+            };
+            let l: Vec<_> = (0..threads).map(|t| s.spawn(part(t))).collect();
+            l.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert!(acked as u64 > seeds * 25, "only {acked} writes in {seeds} runs");
+    }
+
+    #[test]
+    fn two_copies_and_a_witness_survive_one() {
+        // Late messages can cost a leader its office, so this waits for one that is not a witness.
+        let lead = |w: &mut World, what: &str| {
+            for _ in 0..2000 {
+                w.step();
+                let l = w.nodes.iter().position(|n| n.up && n.raft.is_sure() && !n.raft.witness);
+                if let Some(l) = l {
+                    return l;
+                }
+            }
+            panic!("{what}: {:#?}", w.show());
+        };
+        for seed in 1..200 {
+            let first = Members { data: vec!["0".into(), "1".into()], witness: vec!["2".into()], version: 1 };
+            let mut w = World::with(3, seed, Some(first));
+            for lost in 0..3 {
+                let l = lead(&mut w, "all are there");
+                assert!(w.nodes[l].raft.propose(1, vec![6]).unwrap().is_some());
+                (0..w.chance(60)).for_each(|_| w.step());
+                w.crash(lost);
+                (0..100).for_each(|_| w.step());
+                let l = lead(&mut w, &format!("seed {seed}, without {lost}"));
+                assert!(w.nodes[l].raft.propose(1, vec![7]).unwrap().is_some());
+                (0..w.chance(60)).for_each(|_| w.step());
+                w.start(lost);
+                (0..200).for_each(|_| w.step());
+            }
+            w.settle();
+        }
     }
 
     #[test]

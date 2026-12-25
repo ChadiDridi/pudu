@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use parking_lot::{Condvar, Mutex};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
@@ -29,7 +30,7 @@ pub mod raft;
 pub mod wire;
 
 use log::DiskLog;
-use raft::{Copy, Id, Log, Msg, Raft, Reply};
+use raft::{Copy, Id, Log, Members, Msg, Raft, Reply};
 use wire::{Answer, Change, Request, Response};
 
 /// How long a request waits for a leader, and for the others to have it.
@@ -71,6 +72,7 @@ enum Event {
     /// The state after this entry is in place.
     Copied {
         last: (u64, u64),
+        members: (u64, Members),
     },
     CopyFailed,
 }
@@ -94,7 +96,7 @@ struct Shared {
     /// Another node wants to copy the state.
     wanted: bool,
     /// The state of another node is here, to be put in place.
-    arrived: Option<(u64, u64)>,
+    arrived: Option<Arrived>,
     copying: bool,
     broken: Option<String>,
     stop: bool,
@@ -153,15 +155,24 @@ pub fn incoming(data: &Path) -> PathBuf {
 
 const ARRIVED: &str = "arrived.json";
 
-/// The entry after which the state was copied, if all of it is here.
-pub fn arrived(incoming: &Path) -> Result<Option<(u64, u64)>> {
+/// A copy of the state of another node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Arrived {
+    /// The entry after which it was made.
+    pub index: u64,
+    pub term: u64,
+    /// Who took part then, and since which entry.
+    #[serde(default)]
+    pub members: (u64, Members),
+}
+
+/// What was copied, if all of it is here.
+pub fn arrived(incoming: &Path) -> Result<Option<Arrived>> {
     let p = incoming.join(ARRIVED);
     if !p.exists() {
         return Ok(None);
     }
-    let v: Value = serde_json::from_slice(&std::fs::read(&p)?)?;
-    let n = |k: &str| v[k].as_u64().with_context(|| format!("{}: no {k}", p.display()));
-    Ok(Some((n("index")?, n("term")?)))
+    Ok(Some(serde_json::from_slice(&std::fs::read(&p)?).with_context(|| p.display().to_string())?))
 }
 
 fn unavailable(m: impl Into<String>) -> anyhow::Error {
@@ -190,18 +201,19 @@ impl Cluster {
             eprintln!("cluster: the data of this node is what the cluster will begin with");
         }
         let copied = arrived(&incoming(&engine.cfg.data))?;
-        if let Some(last) = copied {
-            if raft_log.term(last.0) != Some(last.1) {
-                raft_log.reset(last.0, last.1)?;
+        if let Some(a) = copied {
+            if raft_log.term(a.index) != Some(a.term) {
+                raft_log.set_members(a.members.0, &a.members.1)?;
+                raft_log.reset(a.index, a.term)?;
                 raft_log.sync()?;
             }
-            write_checkpoint(&dir, last.0)?;
+            write_checkpoint(&dir, a.index)?;
             std::fs::remove_dir_all(incoming(&engine.cfg.data))?;
         }
         let checkpoint = read_checkpoint(&dir)?.max(raft_log.base().0).max(data);
         let applied = checkpoint.max(engine.applied());
         let reader = raft_log.reader();
-        let mut raft = Raft::new(me, names.len(), raft_log, cfg.timeout_ms, crate::entry::random(), 0);
+        let mut raft = Raft::new(me, &names, None, raft_log, cfg.timeout_ms, crate::entry::random(), 0);
         raft.data = data;
         let mine = &engine.cfg.tls;
         let tls = ClientTls {

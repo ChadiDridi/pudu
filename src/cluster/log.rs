@@ -11,7 +11,7 @@ use flate2::Crc;
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 
-use super::raft::{Entry, Log, Vote};
+use super::raft::{Entry, Log, Members, Vote};
 use crate::storage::write_atomic;
 
 /// Length, checksum, index, term and time in front of the data.
@@ -80,6 +80,9 @@ pub struct DiskLog {
     last: (u64, u64),
     vote: Vote,
     names: Vec<String>,
+    /// Who takes part: before the first entry, and as the entries change it.
+    members: Option<(u64, Members)>,
+    changes: Vec<(u64, Members)>,
     unsynced: bool,
     /// Entries are kept up to this size, for nodes that come back.
     keep: u64,
@@ -105,10 +108,16 @@ impl DiskLog {
             let v: Value = serde_json::from_slice(&std::fs::read(&p)?).with_context(|| format!("{p:?}"))?;
             vote.term = v["term"].as_u64().context("vote.json has no term")?;
             vote.joined = v["joined"] == true;
+            vote.left = v["left"] == true;
             // A vote for a node that is not here any more was still a vote.
             let find = |n: &str| names.iter().position(|x| x == n).unwrap_or(usize::MAX);
             vote.vote = v["vote"].as_str().map(find);
         }
+        let p = dir.join("members.json");
+        let members = match p.exists() {
+            true => serde_json::from_slice(&std::fs::read(&p)?).with_context(|| format!("{p:?}"))?,
+            false => None,
+        };
         let mut found: Vec<(u64, u64, u64, PathBuf)> = Vec::new();
         for e in std::fs::read_dir(dir)? {
             let path = e?.path();
@@ -133,6 +142,8 @@ impl DiskLog {
             last: (0, 0),
             vote,
             names: names.to_vec(),
+            members,
+            changes: vec![],
             unsynced: false,
             keep,
             file: (keep / 8).clamp(64 << 10, 32 << 20),
@@ -154,7 +165,10 @@ impl DiskLog {
         Reader(self.parts.clone())
     }
 
-    fn note(&mut self, index: u64, term: u64) {
+    fn note(&mut self, index: u64, term: u64, data: &[u8]) {
+        if let Some(m) = Members::parse(data) {
+            self.changes.push((index, m));
+        }
         self.last = (index, term);
         if self.terms.last().is_none_or(|t| t.1 != term) {
             self.terms.push((index, term));
@@ -186,7 +200,7 @@ impl DiskLog {
             }
             at.push(pos as u32);
             pos += (HEAD + len) as u64;
-            self.note(e.index, e.term);
+            self.note(e.index, e.term, &data);
         }
         if pos < size {
             if !newest {
@@ -213,26 +227,6 @@ impl DiskLog {
     /// Bytes on disk.
     pub fn size(&self) -> u64 {
         self.parts.read().iter().map(|p| p.len).sum()
-    }
-
-    /// Removes files that only hold entries up to `index`, as far as more than `keep` is there.
-    pub fn compact(&mut self, index: u64) -> Result<()> {
-        loop {
-            let size = self.size();
-            let mut l = self.parts.write();
-            let done = l.len() > 1 && l[1].first <= index + 1 && size - l[0].len > self.keep;
-            if !done {
-                return Ok(());
-            }
-            let old = l.remove(0);
-            self.base = (l[0].first - 1, l[0].before);
-            drop(l);
-            std::fs::remove_file(&old.path)?;
-            // One entry stays to say what term the first ones are of.
-            while self.terms.len() > 1 && self.terms[1].0 <= self.base.0 {
-                self.terms.remove(0);
-            }
-        }
     }
 }
 
@@ -282,7 +276,7 @@ impl Log for DiskLog {
             p.at.push(p.len as u32);
             p.len += b.len() as u64;
             drop(parts);
-            self.note(e.index, e.term);
+            self.note(e.index, e.term, &e.data);
         }
         Ok(())
     }
@@ -305,6 +299,7 @@ impl Log for DiskLog {
         }
         drop(l);
         self.unsynced = true;
+        self.changes.retain(|c| c.0 < from);
         self.terms.retain(|t| t.0 < from);
         let term = if from - 1 == self.base.0 { self.base.1 } else { self.term(from - 1).unwrap_or(0) };
         self.last = (from - 1, term);
@@ -330,6 +325,7 @@ impl Log for DiskLog {
         self.generation += 1;
         let old: Vec<Part> = std::mem::take(&mut *self.parts.write());
         self.terms.clear();
+        self.changes.clear();
         (self.base, self.last) = ((index, term), (index, term));
         self.begin(index + 1, term)?;
         old.iter().try_for_each(|p| std::fs::remove_file(&p.path))?;
@@ -345,7 +341,10 @@ impl Log for DiskLog {
             return Ok(());
         }
         let name = v.vote.map(|i| self.names.get(i).cloned().unwrap_or_default());
-        let j = json!({"term": v.term, "vote": name, "joined": v.joined});
+        let mut j = json!({"term": v.term, "vote": name, "joined": v.joined});
+        if v.left {
+            j["left"] = json!(true);
+        }
         write_atomic(&self.dir.join("vote.json"), j.to_string().as_bytes())?;
         self.vote = v;
         Ok(())
@@ -361,6 +360,44 @@ impl Log for DiskLog {
             self.unsynced = false;
         }
         Ok(())
+    }
+
+    fn members(&self) -> Option<(u64, Members)> {
+        self.members.clone()
+    }
+
+    fn set_members(&mut self, index: u64, m: &Members) -> Result<()> {
+        let new = (index, m.clone());
+        if self.members.as_ref() != Some(&new) {
+            write_atomic(&self.dir.join("members.json"), &serde_json::to_vec(&new)?)?;
+            self.members = Some(new);
+        }
+        Ok(())
+    }
+
+    fn changes(&self) -> Vec<(u64, Members)> {
+        self.changes.clone()
+    }
+
+    /// Removes files that only hold entries up to `index`, as far as more than `keep` is there.
+    fn compact(&mut self, index: u64) -> Result<()> {
+        loop {
+            let size = self.size();
+            let mut l = self.parts.write();
+            let done = l.len() > 1 && l[1].first <= index + 1 && size - l[0].len > self.keep;
+            if !done {
+                return Ok(());
+            }
+            let old = l.remove(0);
+            self.base = (l[0].first - 1, l[0].before);
+            drop(l);
+            std::fs::remove_file(&old.path)?;
+            // One entry stays to say what term the first ones are of.
+            while self.terms.len() > 1 && self.terms[1].0 <= self.base.0 {
+                self.terms.remove(0);
+            }
+            self.changes.retain(|c| c.0 > self.base.0);
+        }
     }
 }
 
@@ -402,7 +439,7 @@ mod tests {
         assert_eq!((l.base(), l.last(), l.vote()), ((0, 0), (0, 0), Vote::default()));
         add(&mut l, 5, 1, 10);
         add(&mut l, 5, 3, 10);
-        l.set_vote(Vote { term: 3, vote: Some(1), joined: true }).unwrap();
+        l.set_vote(Vote { term: 3, vote: Some(1), joined: true, left: true }).unwrap();
         l.truncate(8).unwrap();
         assert_eq!(l.last(), (7, 3));
         add(&mut l, 4, 4, 10);
@@ -410,7 +447,7 @@ mod tests {
         check(&l);
         let l = open(&d);
         assert_eq!((l.last(), l.term(5), l.term(7), l.term(8)), ((11, 4), Some(1), Some(3), Some(4)));
-        assert_eq!(l.vote(), Vote { term: 3, vote: Some(1), joined: true });
+        assert_eq!(l.vote(), Vote { term: 3, vote: Some(1), joined: true, left: true });
         check(&l);
         // A torn write at the end, and damage further ahead.
         let p = l.parts.read()[0].path.clone();

@@ -82,8 +82,8 @@ impl Cluster {
                             _ => {}
                         }
                     }
-                    Event::Copied { last } => {
-                        raft.copied(last)?;
+                    Event::Copied { last, members } => {
+                        raft.copied(last, &members)?;
                         std::fs::remove_dir_all(incoming(&self.app.engine.cfg.data))?;
                         copying = false;
                         eprintln!("cluster: the copy is in place");
@@ -150,7 +150,7 @@ impl Cluster {
             if !making {
                 let to = checkpoint.min(keep_from).min(raft.commit);
                 if to > compacted {
-                    raft.log.compact(to)?;
+                    raft.compact(to)?;
                     compacted = to;
                 }
             }
@@ -170,11 +170,12 @@ impl Cluster {
             let (msg, fresh) = match box_.recv_timeout(pause) {
                 Ok(m) => {
                     last = Some(match &m {
-                        Msg::Append { term, prev, commit, sure, .. } => Msg::Append {
+                        Msg::Append { term, prev, commit, sure, witness, .. } => Msg::Append {
                             term: *term,
                             prev: *prev,
                             commit: *commit,
                             sure: *sure,
+                            witness: *witness,
                             entries: vec![],
                         },
                         m => m.clone(),

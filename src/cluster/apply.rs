@@ -12,7 +12,7 @@ const TRIES: u64 = 3;
 enum Job {
     Entry(u64),
     Show,
-    Install((u64, u64)),
+    Install(Arrived),
 }
 
 impl Cluster {
@@ -29,8 +29,8 @@ impl Cluster {
             if s.stop || s.broken.is_some() {
                 return None;
             }
-            if let Some(last) = s.arrived.take() {
-                return Some(Job::Install(last));
+            if let Some(a) = s.arrived.take() {
+                return Some(Job::Install(a));
             }
             if std::mem::take(&mut s.wanted) {
                 return Some(Job::Show);
@@ -73,17 +73,17 @@ impl Cluster {
                     }
                     let _ = self.events.send(Event::Offer { index, name: made.is_ok().then_some(name) });
                 }
-                Job::Install(last) => {
+                Job::Install(a) => {
                     engine.replace(&incoming(&engine.cfg.data)).context("cannot put the copy in place")?;
-                    write_checkpoint(&self.dir, last.0)?;
+                    write_checkpoint(&self.dir, a.index)?;
                     {
                         let mut s = self.shared.lock();
-                        (s.applied, s.checkpoint) = (last.0, last.0);
+                        (s.applied, s.checkpoint) = (a.index, a.index);
                         // Nobody knows what became of these.
-                        s.waiting.retain(|i, _| *i > last.0);
+                        s.waiting.retain(|i, _| *i > a.index);
                     }
                     self.changed.notify_all();
-                    let _ = self.events.send(Event::Copied { last });
+                    let _ = self.events.send(Event::Copied { last: (a.index, a.term), members: a.members });
                 }
             }
         }
@@ -147,7 +147,7 @@ impl Cluster {
             let from = &me.names[c.from];
             match me.fetch(&c) {
                 Ok(()) => {
-                    me.shared.lock().arrived = Some(c.last);
+                    me.shared.lock().arrived = Some(c.arrived());
                     me.changed.notify_all();
                 }
                 Err(e) => {
@@ -205,7 +205,7 @@ impl Cluster {
         for d in std::iter::once(to.clone()).chain(directories(&to.join("indices"))?) {
             std::fs::File::open(d)?.sync_all()?;
         }
-        write_atomic(&to.join(ARRIVED), json!({"index": c.last.0, "term": c.last.1}).to_string().as_bytes())
+        write_atomic(&to.join(ARRIVED), &serde_json::to_vec(&c.arrived())?)
     }
 
     fn fetch_part(&self, c: &Copy, name: &str, at: u64) -> Result<Vec<u8>> {
@@ -213,6 +213,12 @@ impl Cluster {
         let a = self.post(&self.slow, c.from, "copy", &[], what.as_bytes())?;
         anyhow::ensure!(a.status == 200, "{}", String::from_utf8_lossy(&a.body));
         Ok(a.body)
+    }
+}
+
+impl Copy {
+    fn arrived(&self) -> Arrived {
+        Arrived { index: self.last.0, term: self.last.1, members: self.members.clone() }
     }
 }
 
