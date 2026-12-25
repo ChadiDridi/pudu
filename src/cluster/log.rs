@@ -422,6 +422,7 @@ mod tests {
         assert_eq!((l.last(), l.term(0), l.term(1)), ((0, 0), Some(0), None));
         add(&mut l, 2, 5, 1);
         check(&open(&d));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -454,5 +455,6 @@ mod tests {
         assert_eq!((l.base(), l.last()), ((500, 7), (503, 8)));
         check(&l);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
