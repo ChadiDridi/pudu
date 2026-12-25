@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -23,6 +23,7 @@ use tantivy::{
     TantivyDocument, Term, TERMINATED,
 };
 
+use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
 use crate::mapping::{DynamicStrings, Flat, Mapping, Target, SEQ_NO, VERSION};
@@ -205,14 +206,14 @@ struct WriteState {
     last_use: Instant,
     meta_dirty: bool,
     deleted: bool,
+    /// A batch is being written.
+    busy: bool,
 }
 
 pub struct Idx {
     pub name: String,
     pub uuid: String,
     pub created: i64,
-    /// The entry of the cluster log that created it.
-    pub born: u64,
     dir: PathBuf,
     pub fields: Fields,
     index: Index,
@@ -253,7 +254,7 @@ pub fn new_id() -> String {
     (0..13).rev().map(|i| CHARS[(n >> (i * 5)) as usize & 31] as char).collect()
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp)?;
@@ -277,7 +278,7 @@ impl Idx {
         let (schema, fields) = schema();
         let tdir = dir.join("index");
         let meta_path = dir.join("meta.json");
-        let (mut index, mapping, settings, uuid, created, born);
+        let (mut index, mapping, settings, uuid, created);
         if let Some((m, s)) = create {
             // Built aside and renamed, so that a crash cannot leave half an index.
             let tmp = dir.with_file_name(format!("{TMP}{name}"));
@@ -292,15 +293,14 @@ impl Idx {
                 ..Default::default()
             };
             Index::builder().schema(schema).settings(ts).create_in_dir(tmp.join("index"))?;
-            (mapping, settings, uuid, created, born) = (m, s, new_id(), dates::now_ms(), entry::index());
-            write_atomic(&tmp.join("meta.json"), &meta_json(&mapping, &settings, &uuid, created, born))?;
+            (mapping, settings, uuid, created) = (m, s, new_id(), dates::now_ms());
+            write_atomic(&tmp.join("meta.json"), &meta_json(&mapping, &settings, &uuid, created))?;
             std::fs::rename(&tmp, &dir)?;
             index = Index::open_in_dir(&tdir)?;
         } else {
             let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path)?)
                 .with_context(|| format!("{}", meta_path.display()))?;
             settings = flat_settings(&meta["settings"]);
-            born = meta["born"].as_u64().unwrap_or(0);
             uuid = meta["uuid"].as_str().unwrap_or_default().to_string();
             created = meta["created"].as_i64().unwrap_or(0);
             mapping = {
@@ -329,7 +329,6 @@ impl Idx {
         Ok(Idx {
             blocked: AtomicBool::new(is_on(setting(&settings, "blocks.write"))),
             stamps: Default::default(),
-            born,
             name: name.to_string(),
             uuid,
             created,
@@ -353,6 +352,7 @@ impl Idx {
                 last_use: Instant::now(),
                 meta_dirty: false,
                 deleted: false,
+                busy: false,
             }),
             last_commit: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             cfg,
@@ -360,7 +360,7 @@ impl Idx {
     }
 
     fn save_meta(&self) -> Result<()> {
-        let b = meta_json(&self.mapping.read(), &self.settings.read(), &self.uuid, self.created, self.born);
+        let b = meta_json(&self.mapping.read(), &self.settings.read(), &self.uuid, self.created);
         write_atomic(&self.dir.join("meta.json"), &b)
     }
 
@@ -388,12 +388,7 @@ impl Idx {
         if w.replay {
             w.pending.clear();
             w.pending_bytes = 0;
-            let mut records = w.wal.replay()?;
-            // A batch without its mark was cut short, and never acknowledged.
-            if let Some(end) = records.iter().rposition(|r| matches!(r, Record::Mark(_))) {
-                records.truncate(end + 1);
-            }
-            for r in records {
+            for r in w.wal.replay()? {
                 match r {
                     Record::Index { id, fresh, source, stamp } => {
                         let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
@@ -503,19 +498,29 @@ impl Idx {
     /// Applies writes in order. Each one succeeds or fails alone; the outer error means that
     /// nothing was acknowledged (disk full, index deleted).
     pub fn apply(&self, ops: Vec<Op>) -> Result<Vec<Result<Done>>> {
+        guard(&self.cfg)?;
         if self.blocked.load(Ordering::Relaxed) {
             let m = format!("index [{}] blocked by: [FORBIDDEN/8/index write (api)];", self.name);
             return Err(EsError::new(403, "cluster_block_exception", m).into());
         }
         let mut w = self.write.lock();
         let w = &mut *w;
+        if std::mem::take(&mut w.busy) {
+            // The last batch ended in a panic, halfway through.
+            w.wal.discard();
+            w.writer = None;
+            w.replay = true;
+        }
         self.ensure_writer(w)?;
         if entry::index() > 0 && entry::index() <= w.applied {
-            // Seen before a restart.
+            // Seen before a restart. Nobody waits for the answer.
+            entry::go_to(entry::place() + ops.len() as u64);
             let done = |id| Done { id, outcome: Outcome::Noop, stamp: Stamp::default() };
             return Ok(ops.iter().map(|_| Ok(done(String::new()))).collect());
         }
+        w.busy = true;
         let r = self.apply_locked(w, ops);
+        w.busy = false;
         if r.is_err() {
             // The writer may hold documents the log does not, or be dead: rebuild from the log.
             w.wal.discard();
@@ -534,7 +539,9 @@ impl Idx {
 
     fn apply_locked(&self, w: &mut WriteState, ops: Vec<Op>) -> Result<Vec<Result<Done>>> {
         let mut out = Vec::with_capacity(ops.len());
-        for op in ops {
+        let (place, n) = (entry::place(), ops.len() as u64);
+        for (i, op) in ops.into_iter().enumerate() {
+            entry::go_to(place + i as u64);
             let (id, source, create, check) = match op {
                 Op::Index { id, source, create, check } => (id, source, create, check),
                 Op::Update { id, body, check } => {
@@ -605,9 +612,11 @@ impl Idx {
             let outcome = if current.is_some() { Outcome::Updated } else { Outcome::Created };
             out.push(Ok(Done { id, outcome, stamp }));
         }
+        entry::go_to(place + n);
         w.wal.mark(entry::index());
         w.applied = w.applied.max(entry::index());
-        w.wal.flush(self.cfg.storage.durability == Durability::Request)?;
+        // The log of the cluster has it on disk already.
+        w.wal.flush(self.cfg.storage.durability == Durability::Request && entry::index() == 0)?;
         if w.wal.len > 0 {
             w.dirty_since.get_or_insert_with(Instant::now);
             self.dirty.store(true, Ordering::Release);
@@ -814,8 +823,12 @@ impl Idx {
     }
 
     pub fn delete_by_query(&self, q: &Value) -> Result<usize> {
+        guard(&self.cfg)?;
         let mut w = self.write.lock();
         self.ensure_writer(&mut w)?;
+        if entry::index() > 0 && entry::index() <= w.applied {
+            return Ok(0);
+        }
         self.commit_locked(&mut w, false)?;
         let s = self.reader.searcher();
         let (q, failure) = crate::search::query_for(self, &s, q)?;
@@ -838,17 +851,23 @@ impl Idx {
             w.applied = w.applied.max(entry::index());
             // Not in the log, so it has to be committed before it is acknowledged.
             self.commit_locked(&mut w, true)?;
+        } else if entry::index() > 0 {
+            // Doing it again after a restart might find something written later.
+            w.wal.mark(entry::index());
+            w.applied = entry::index();
+            w.wal.flush(false)?;
         }
         Ok(n)
     }
 
-    /// Merges into as few segments as memory allows, usually one.
+    /// Merges into as few segments as memory allows, usually one. Writes go on meanwhile.
     pub fn force_merge(&self) -> Result<()> {
-        let mut w = self.write.lock();
-        self.ensure_writer(&mut w)?;
-        self.commit_locked(&mut w, false)?;
-        let writer = w.writer.as_mut().unwrap();
-        let mut segments = self.index.searchable_segment_metas()?;
+        let mut segments = {
+            let mut w = self.write.lock();
+            self.ensure_writer(&mut w)?;
+            self.commit_locked(&mut w, false)?;
+            self.index.searchable_segment_metas()?
+        };
         segments.sort_by_key(|s| s.num_docs());
         while !segments.is_empty() {
             let mut docs = 0;
@@ -859,10 +878,23 @@ impl Idx {
             let n = fits.count().max(1);
             let group: Vec<_> = segments.drain(..n).collect();
             if n > 1 || group[0].has_deletes() {
-                writer.merge(&group.iter().map(|s| s.id()).collect::<Vec<_>>()).wait()?;
+                let mut w = self.write.lock();
+                self.ensure_writer(&mut w)?;
+                // The merge policy may have been faster.
+                let there: Vec<SegmentId> = self.index.searchable_segment_ids()?;
+                let group: Vec<SegmentId> =
+                    group.iter().map(|s| s.id()).filter(|s| there.contains(s)).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                let merge = w.writer.as_mut().unwrap().merge(&group);
+                drop(w);
+                merge.wait()?;
             }
         }
-        writer.garbage_collect_files().wait()?;
+        let mut w = self.write.lock();
+        self.ensure_writer(&mut w)?;
+        w.writer.as_ref().unwrap().garbage_collect_files().wait()?;
         self.reader.reload()?;
         Ok(())
     }
@@ -877,7 +909,10 @@ impl Idx {
 
     /// Changes settings; `null` removes one.
     pub fn put_settings(&self, new: &Value) -> Result<()> {
-        let _w = self.write.lock();
+        guard(&self.cfg)?;
+        let mut w = self.write.lock();
+        // What was written before this has to be on disk first.
+        w.wal.sync()?;
         {
             let mut s = self.settings.write();
             let Some(o) = s.as_object_mut() else { return Ok(()) };
@@ -898,8 +933,11 @@ impl Idx {
     }
 
     pub fn put_mapping(&self, m: &Value) -> Result<()> {
+        guard(&self.cfg)?;
         // Same order as in `apply`: the writer lock first.
-        let _w = self.write.lock();
+        let mut w = self.write.lock();
+        // What was written before this has to be on disk first.
+        w.wal.sync()?;
         self.mapping
             .write()
             .merge_json(m)
@@ -949,6 +987,40 @@ impl Idx {
         w.writer.as_ref().map(|_| w.last_use)
     }
 
+    /// Links what belongs to the current state into another directory.
+    fn freeze(&self, to: &Path) -> Result<()> {
+        let mut w = self.write.lock();
+        if w.dirty_since.is_some() {
+            self.commit_locked(&mut w, true)?;
+        }
+        std::fs::create_dir_all(to)?;
+        std::fs::copy(self.dir.join("meta.json"), to.join("meta.json"))?;
+        let (from, into) = (self.dir.join("index"), to.join("index"));
+        // Merges go on. As long as the list of segments is the same, its files are there.
+        for _ in 0..100 {
+            let meta = std::fs::read(from.join("meta.json"))?;
+            let mut files: Vec<PathBuf> = Vec::new();
+            for s in &self.index.load_metas()?.segments {
+                use tantivy::index::SegmentComponent::*;
+                files.extend(
+                    [Postings, Positions, FastFields, FieldNorms, Terms, Store].map(|c| s.relative_path(c)),
+                );
+                files.extend(s.has_deletes().then(|| s.relative_path(Delete)));
+            }
+            let _ = std::fs::remove_dir_all(&into);
+            std::fs::create_dir_all(&into)?;
+            let linked = files.iter().try_for_each(|f| std::fs::hard_link(from.join(f), into.join(f)));
+            if linked.is_ok() && std::fs::read(from.join("meta.json"))? == meta {
+                std::fs::write(into.join("meta.json"), &meta)?;
+                // What Tantivy may delete one day.
+                files.push("meta.json".into());
+                std::fs::write(into.join(".managed.json"), serde_json::to_vec(&files)?)?;
+                return Ok(());
+            }
+        }
+        bail!("the segments keep changing")
+    }
+
     fn close_writer(&self, w: &mut WriteState) {
         if let Err(e) = self.commit_locked(w, false) {
             eprintln!("error: index {}: {e:#}", self.name);
@@ -973,8 +1045,8 @@ pub struct IdxStats {
     pub bytes: u64,
 }
 
-fn meta_json(m: &Mapping, settings: &Value, uuid: &str, created: i64, born: u64) -> Vec<u8> {
-    json!({"uuid": uuid, "created": created, "born": born, "settings": settings, "mappings": m.to_json()})
+fn meta_json(m: &Mapping, settings: &Value, uuid: &str, created: i64) -> Vec<u8> {
+    json!({"uuid": uuid, "created": created, "settings": settings, "mappings": m.to_json()})
         .to_string()
         .into_bytes()
 }
@@ -1149,6 +1221,14 @@ pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Mapping {
     m
 }
 
+/// In a cluster everything has to come from its log, or the nodes would no longer be the same.
+fn guard(cfg: &Config) -> Result<()> {
+    if cfg.cluster.is_some() && entry::index() == 0 {
+        bail!("this change did not go through the log of the cluster, which is a bug");
+    }
+    Ok(())
+}
+
 /// Everything that is not an index: templates, aliases, ingest pipelines, saved UI objects.
 #[derive(Default)]
 pub struct ClusterState {
@@ -1158,7 +1238,6 @@ pub struct ClusterState {
 pub struct Engine {
     pub cfg: Arc<Config>,
     pub started: Instant,
-    pub cluster_uuid: String,
     indices: RwLock<BTreeMap<String, Arc<Idx>>>,
     /// Serializes creating and deleting indices.
     admin: Mutex<()>,
@@ -1166,6 +1245,11 @@ pub struct Engine {
     roll: Mutex<()>,
     state: RwLock<ClusterState>,
     exec: Executor,
+    /// In a cluster, the state is written once for each entry of the log, when all of it is done.
+    changed: AtomicBool,
+    /// Directories to delete after that.
+    doomed: Mutex<Vec<PathBuf>>,
+    cluster: OnceLock<Weak<Cluster>>,
     /// For things that outlive a request and need to come back here.
     me: std::sync::OnceLock<std::sync::Weak<Engine>>,
     _lock: std::fs::File,
@@ -1292,36 +1376,32 @@ impl Engine {
         } else {
             Executor::multi_thread(threads, "search-")?
         };
+        if cfg.cluster.is_none() && cfg.data.join("cluster").exists() {
+            bail!(
+                "{} belongs to a node of a cluster, but there is no [cluster] in the configuration.\n\
+                 To go on without the others, delete {}",
+                cfg.data.display(),
+                cfg.data.join("cluster").display()
+            );
+        }
+        let incoming = crate::cluster::incoming(&cfg.data);
+        if cfg.cluster.is_some() && crate::cluster::arrived(&incoming)?.is_some() {
+            Self::adopt(&cfg.data, &incoming)?;
+        }
         let cfg = Arc::new(cfg);
-        let mut indices = BTreeMap::new();
-        for e in std::fs::read_dir(&root)? {
-            let e = e?;
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(TMP) || name.starts_with(DEL) {
-                std::fs::remove_dir_all(e.path())?; // left over from a crash
-                continue;
-            }
-            let idx = Idx::open(e.path(), &name, None, cfg.clone(), exec.clone())
-                .with_context(|| format!("cannot open index {name}"))?;
-            indices.insert(name, Arc::new(idx));
-        }
-        let mut state = ClusterState::default();
-        let p = cfg.data.join("state.json");
-        if p.exists() {
-            state.sections =
-                serde_json::from_slice(&std::fs::read(&p)?).with_context(|| format!("{}", p.display()))?;
-        }
-        let uuid = state.sections.entry("cluster".into()).or_default().entry("uuid".into());
-        let cluster_uuid = uuid.or_insert_with(|| json!(new_id())).as_str().unwrap_or_default().to_string();
+        let state = Self::load_state(&cfg)?;
+        let indices = Self::load_indices(&cfg, &state, &exec)?;
         let e = Engine {
             cfg,
             started: Instant::now(),
-            cluster_uuid,
             indices: RwLock::new(indices),
             admin: Mutex::new(()),
             roll: Mutex::new(()),
             state: RwLock::new(state),
             exec,
+            changed: Default::default(),
+            doomed: Default::default(),
+            cluster: Default::default(),
             me: Default::default(),
             _lock: lock,
         };
@@ -1329,8 +1409,166 @@ impl Engine {
         Ok(e)
     }
 
+    fn load_state(cfg: &Config) -> Result<ClusterState> {
+        let mut state = ClusterState::default();
+        let p = cfg.data.join("state.json");
+        if p.exists() {
+            state.sections =
+                serde_json::from_slice(&std::fs::read(&p)?).with_context(|| format!("{}", p.display()))?;
+        }
+        let about = state.sections.entry("cluster".into()).or_default();
+        about.entry("uuid".into()).or_insert_with(|| json!(new_id()));
+        if cfg.cluster.is_none() {
+            about.remove("indices");
+            about.remove("applied");
+        }
+        Ok(state)
+    }
+
+    fn load_indices(
+        cfg: &Arc<Config>,
+        state: &ClusterState,
+        exec: &Executor,
+    ) -> Result<BTreeMap<String, Arc<Idx>>> {
+        let known = state.sections["cluster"].get("indices");
+        let mut indices = BTreeMap::new();
+        for e in std::fs::read_dir(cfg.data.join("indices"))? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let half = known.is_some_and(|l| l.get(&name).is_none());
+            if name.starts_with(TMP) || name.starts_with(DEL) || half {
+                std::fs::remove_dir_all(e.path())?; // left over from a crash
+                continue;
+            }
+            let idx = Idx::open(e.path(), &name, None, cfg.clone(), exec.clone())
+                .with_context(|| format!("cannot open index {name}"))?;
+            indices.insert(name, Arc::new(idx));
+        }
+        let lost =
+            known.and_then(Value::as_object).into_iter().flatten().find(|(n, _)| !indices.contains_key(*n));
+        if let Some((n, _)) = lost {
+            bail!("the files of index {n} are gone, see docs/CLUSTER.md on replacing a node");
+        }
+        Ok(indices)
+    }
+
+    pub fn set_cluster(&self, c: &Arc<Cluster>) {
+        let _ = self.cluster.set(Arc::downgrade(c));
+    }
+
+    /// The cluster that changes have to go to, `None` while one that came from it is carried out.
+    pub fn cluster(&self) -> Option<Arc<Cluster>> {
+        if entry::index() > 0 {
+            return None;
+        }
+        self.cluster.get()?.upgrade()
+    }
+
+    /// Nodes of a cluster agree on one soon after they first meet.
+    pub fn cluster_uuid(&self) -> String {
+        if self.cfg.cluster.is_some() && self.state_get("cluster", "common").is_none() {
+            return "_na_".into();
+        }
+        self.own_uuid()
+    }
+
+    pub fn own_uuid(&self) -> String {
+        self.state_get("cluster", "uuid").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    /// The last entry of the cluster log after which the state was written.
+    pub fn applied(&self) -> u64 {
+        self.state_get("cluster", "applied").and_then(|v| v.as_u64()).unwrap_or(0)
+    }
+
+    /// An index in a log that is after everything any index here has seen, 0 if there is no data
+    /// at all.
+    pub fn beginning(&self) -> Result<u64> {
+        let blank = self.state.read().sections.iter().all(|(n, s)| n == "cluster" || s.is_empty());
+        let mut last = u64::from(!blank).max(self.applied());
+        for i in self.all() {
+            i.refresh()?;
+            last = last.max(i.write.lock().applied).max(1);
+        }
+        Ok(last)
+    }
+
     fn save_state(&self, s: &ClusterState) -> Result<()> {
+        if entry::index() > 0 {
+            self.changed.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
         write_atomic(&self.cfg.data.join("state.json"), &serde_json::to_vec(&s.sections)?)
+    }
+
+    /// An entry of the cluster log is applied. What it changed besides documents gets valid on disk
+    /// in one step, so a crash leaves all of it or nothing.
+    pub fn finish(&self, index: u64) -> Result<()> {
+        if self.changed.swap(false, Ordering::Relaxed) {
+            self.stamp(index)?;
+        }
+        for d in std::mem::take(&mut *self.doomed.lock()) {
+            std::fs::remove_dir_all(&d)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the state as the one after entry `index`, which nothing before it has to be read
+    /// again for.
+    fn stamp(&self, index: u64) -> Result<()> {
+        self.sync()?;
+        let list: Map<String, Value> =
+            self.indices.read().iter().map(|(n, i)| (n.clone(), json!(i.uuid))).collect();
+        let mut s = self.state.write();
+        let about = s.sections.entry("cluster".into()).or_default();
+        about.insert("indices".into(), list.into());
+        about.insert("applied".into(), json!(index));
+        write_atomic(&self.cfg.data.join("state.json"), &serde_json::to_vec(&s.sections)?)
+    }
+
+    /// Makes a copy of everything as it is after entry `index`. The files are shared, so this
+    /// takes neither time nor space.
+    pub fn freeze(&self, index: u64, to: &Path) -> Result<()> {
+        let _ = std::fs::remove_dir_all(to);
+        std::fs::create_dir_all(to.join("indices"))?;
+        self.stamp(index)?;
+        for i in self.all() {
+            i.freeze(&to.join("indices").join(&i.name)).with_context(|| format!("index {}", i.name))?;
+        }
+        std::fs::copy(self.cfg.data.join("state.json"), to.join("state.json"))?;
+        Ok(())
+    }
+
+    /// Puts the files of a copy in the place of what is in the data directory. After a crash in
+    /// between, it can be repeated.
+    fn adopt(data: &Path, from: &Path) -> Result<()> {
+        let (new, root) = (from.join("indices"), data.join("indices"));
+        if new.exists() {
+            if root.exists() {
+                std::fs::remove_dir_all(&root)?;
+            }
+            std::fs::rename(&new, &root)?;
+        }
+        write_atomic(&data.join("state.json"), &std::fs::read(from.join("state.json"))?)
+    }
+
+    /// Goes on with a copy of the state of another node.
+    pub fn replace(&self, from: &Path) -> Result<()> {
+        let _r = self.roll.lock();
+        let _g = self.admin.lock();
+        for (_, i) in std::mem::take(&mut *self.indices.write()) {
+            let mut w = i.write.lock();
+            w.deleted = true;
+            w.writer = None;
+        }
+        Self::adopt(&self.cfg.data, from)?;
+        let state = Self::load_state(&self.cfg)?;
+        *self.indices.write() = Self::load_indices(&self.cfg, &state, &self.exec)?;
+        *self.state.write() = state;
+        self.changed.store(false, Ordering::Relaxed);
+        self.doomed.lock().clear();
+        crate::ingest::forget();
+        Ok(())
     }
 
     pub fn state_get(&self, section: &str, name: &str) -> Option<Value> {
@@ -1343,7 +1581,7 @@ impl Engine {
 
     /// Stores a value, or removes it with `None`. Returns whether it existed.
     pub fn state_put(&self, section: &str, name: &str, v: Option<Value>) -> Result<bool> {
-        self.settle()?;
+        guard(&self.cfg)?;
         let mut s = self.state.write();
         let sec = s.sections.entry(section.to_string()).or_default();
         let existed = match v {
@@ -1602,10 +1840,6 @@ impl Engine {
         check_name(name)?;
         let _g = self.admin.lock();
         if let Some(i) = self.index(name) {
-            // Left from this very entry of the cluster log, cut short by a crash.
-            if entry::index() > 0 && i.born == entry::index() {
-                return Ok(i);
-            }
             let msg = format!("index [{name}/{}] already exists", i.uuid);
             return Err(EsError::bad("resource_already_exists_exception", msg).into());
         }
@@ -1613,7 +1847,7 @@ impl Engine {
             let msg = format!("index [{name}] already exists as alias or data stream");
             return Err(EsError::bad("resource_already_exists_exception", msg).into());
         }
-        self.settle()?;
+        guard(&self.cfg)?;
         let templates = self.matching_templates(like);
         let mut settings = json!({});
         for t in templates.iter().chain([body]) {
@@ -1637,6 +1871,7 @@ impl Engine {
         let idx =
             Arc::new(Idx::open(dir, name, Some((mapping, settings)), self.cfg.clone(), self.exec.clone())?);
         self.indices.write().insert(name.to_string(), idx.clone());
+        self.changed.store(entry::index() > 0, Ordering::Relaxed);
         let mut actions = Vec::new();
         for t in templates.iter().chain([body]) {
             for (alias, o) in t.get("aliases").and_then(Value::as_object).into_iter().flatten() {
@@ -1677,8 +1912,8 @@ impl Engine {
     }
 
     pub fn delete(&self, name: &str) -> Result<()> {
+        guard(&self.cfg)?;
         let _g = self.admin.lock();
-        self.settle()?;
         if self.index(name).is_none() {
             return Err(EsError::index_not_found(name).into());
         }
@@ -1712,6 +1947,12 @@ impl Engine {
             let mut w = idx.write.lock();
             w.deleted = true;
             w.writer = None;
+        }
+        if entry::index() > 0 {
+            // The state still says it is there.
+            self.changed.store(true, Ordering::Relaxed);
+            self.doomed.lock().push(idx.dir.clone());
+            return Ok(());
         }
         // Renamed first, so that a crash cannot leave half an index.
         let tmp = idx.dir.with_file_name(format!("{DEL}{name}"));
@@ -1769,17 +2010,10 @@ impl Engine {
             }
         }
         all.retain(|_, t| !t.is_empty());
+        guard(&self.cfg)?;
         let mut s = self.state.write();
         s.sections.insert("aliases".into(), all.into_iter().map(|(a, t)| (a, Value::Object(t))).collect());
         self.save_state(&s)
-    }
-
-    /// In a cluster, what the state refers to has to be on disk before the state is.
-    fn settle(&self) -> Result<()> {
-        if entry::index() > 0 {
-            self.sync()?;
-        }
-        Ok(())
     }
 
     /// Puts the logs of all indices on disk.

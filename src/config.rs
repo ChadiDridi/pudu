@@ -1,5 +1,6 @@
 //! `pudu.toml`. Every setting has a default, so running without a file works.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -18,6 +19,7 @@ pub struct Config {
     pub retention: Vec<Retention>,
     /// Lets alerts send mail.
     pub smtp: Option<Smtp>,
+    pub cluster: Option<Cluster>,
 }
 
 impl Default for Config {
@@ -31,6 +33,7 @@ impl Default for Config {
             tls: Tls::default(),
             retention: vec![],
             smtp: None,
+            cluster: None,
         }
     }
 }
@@ -91,6 +94,38 @@ pub struct Tls {
     pub key: Option<PathBuf>,
     /// Refuse clients without a certificate signed by this authority.
     pub client_ca: Option<PathBuf>,
+}
+
+/// Several servers that hold the same data.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cluster {
+    /// Which of the nodes this one is.
+    pub name: String,
+    /// What the nodes show each other, at least 16 characters.
+    pub secret: String,
+    /// The address of every node, this one included, such as `https://10.0.0.1:9200`.
+    pub nodes: BTreeMap<String, String>,
+    /// Trust only this authority when connecting to other nodes, instead of the public ones.
+    pub ca: Option<PathBuf>,
+    /// Take any certificate.
+    #[serde(default)]
+    pub insecure: bool,
+    /// How long nobody may hear from the leader before there is an election.
+    #[serde(default = "two_seconds")]
+    pub timeout_ms: u64,
+    /// How much of the log is kept for nodes that were away. Those that missed more copy
+    /// everything.
+    #[serde(default = "log_size")]
+    pub log_mb: u64,
+}
+
+fn two_seconds() -> u64 {
+    2000
+}
+
+fn log_size() -> u64 {
+    256
 }
 
 /// A server that takes mail from alerts.
@@ -230,6 +265,26 @@ impl Config {
                 && (self.tls.cert.is_some() || self.tls.client_ca.is_none()),
             "tls.cert and tls.key belong together, and tls.client_ca needs both"
         );
+        if let Some(c) = &self.cluster {
+            anyhow::ensure!(c.secret.len() >= 16, "cluster.secret must be at least 16 characters long");
+            anyhow::ensure!(
+                c.nodes.contains_key(&c.name),
+                "cluster.nodes must contain this node, {:?}",
+                c.name
+            );
+            anyhow::ensure!(c.timeout_ms >= 100, "cluster.timeout_ms must be at least 100");
+            for (n, a) in &c.nodes {
+                let good = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+                anyhow::ensure!(
+                    !n.is_empty() && n.len() <= 40 && n.chars().all(good),
+                    "cluster.nodes: {n:?} is not a good name, use a-z, 0-9 and -"
+                );
+                anyhow::ensure!(
+                    a.starts_with("http://") || a.starts_with("https://"),
+                    "cluster.nodes: the address of {n} must begin with http:// or https://"
+                );
+            }
+        }
         if let Some(s) = &self.smtp {
             anyhow::ensure!(s.from.contains('@'), "smtp.from must be a mail address");
             anyhow::ensure!(

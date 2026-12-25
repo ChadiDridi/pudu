@@ -75,12 +75,15 @@ impl Wal {
         Ok(Wal { dir: dir.to_path_buf(), generation: newest, file, len, unsynced: false, buf: Vec::new() })
     }
 
-    /// Reads all records. A torn record at the end (power cut) is cut off.
+    /// Reads all records. What is after the last complete batch was never acknowledged, and is cut
+    /// off. Batches end with a mark, but in version 0.1 each record was one.
     pub fn replay(&mut self) -> Result<Vec<Record>> {
         self.file.seek(SeekFrom::Start(0))?;
         let mut r = BufReader::new(&self.file);
         let mut out = Vec::new();
         let mut good = 0u64;
+        // The end of the last batch: records and bytes.
+        let mut whole = (0, 0u64);
         loop {
             let mut head = [0u8; 8];
             if r.read_exact(&mut head).is_err() {
@@ -100,9 +103,18 @@ impl Wal {
                 break;
             }
             let Some(rec) = decode(&body) else { break };
+            let ends = match &rec {
+                Record::Mark(_) => true,
+                Record::Index { stamp, .. } | Record::Delete { stamp, .. } => stamp.is_none(),
+            };
             out.push(rec);
             good += 8 + len;
+            if ends {
+                whole = (out.len(), good);
+            }
         }
+        out.truncate(whole.0);
+        good = whole.1;
         if good < self.len {
             eprintln!("warning: {:?}: dropped {} bytes of an incomplete write", self.dir, self.len - good);
             self.file.set_len(good)?;
@@ -210,8 +222,10 @@ mod tests {
         let st = Stamp { seq: 7, version: 2 };
         w.buffer(OP_INDEX, "a", st, b"{}");
         w.buffer(OP_DELETE, "b", st, b"");
+        w.mark(4);
         w.flush(true).unwrap();
         w.buffer(OP_INDEX, "c", st, b"{\"x\":1}");
+        w.mark(5);
         w.flush(true).unwrap();
         let p = path(&dir, w.generation);
         let len = w.len;
@@ -219,12 +233,15 @@ mod tests {
         OpenOptions::new().write(true).open(&p).unwrap().set_len(len - 3).unwrap();
         let mut w = Wal::open(&dir, None).unwrap();
         let recs = w.replay().unwrap();
-        assert_eq!(recs.len(), 2);
+        // Only the mark of the second batch is broken, but then nothing of it counts.
+        assert_eq!(recs.len(), 3);
         assert_eq!(recs[1], Record::Delete { id: "b".into(), stamp: Some(st) });
+        assert_eq!(recs[2], Record::Mark(4));
         // Appending after a repair must produce a readable log again.
         w.buffer(OP_FRESH, "d", st, b"{}");
+        w.mark(5);
         w.flush(false).unwrap();
-        assert_eq!(w.replay().unwrap().len(), 3);
+        assert_eq!(w.replay().unwrap().len(), 5);
         w.rotate().unwrap();
         assert_eq!(w.replay().unwrap().len(), 0);
         assert!(!p.exists());

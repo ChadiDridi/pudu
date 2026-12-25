@@ -1,30 +1,35 @@
 //! What a cluster makes the same on every node while it applies an entry of its log: the
 //! clock and generated ids. Without a cluster nothing is set and both come from this machine.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, Debug)]
-pub struct Entry {
-    pub index: u64,
-    pub now: i64,
+struct Entry {
+    index: u64,
+    now: i64,
     ids: u64,
+    drawn: u64,
 }
 
 thread_local! {
     static CURRENT: Cell<Option<Entry>> = const { Cell::new(None) };
+    static FAILED: RefCell<Option<Failure>> = const { RefCell::new(None) };
 }
 
-/// Runs `f` as the application of log entry `index`, written at `now`.
-pub fn run<R>(index: u64, now: i64, f: impl FnOnce() -> R) -> R {
+/// Runs `f` as the application of log entry `index`, written at `now`. An error means that this
+/// node could not do what the others did.
+pub fn run<R>(index: u64, now: i64, f: impl FnOnce() -> R) -> Result<R, Failure> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             CURRENT.set(None);
         }
     }
-    CURRENT.set(Some(Entry { index, now, ids: 0 }));
+    CURRENT.set(Some(Entry { index, now, ids: 0, drawn: 0 }));
+    FAILED.take();
     let _reset = Reset;
-    f()
+    let r = f();
+    FAILED.take().map_or(Ok(r), Err)
 }
 
 /// The number of the entry being applied, 0 when there is none.
@@ -34,6 +39,19 @@ pub fn index() -> u64 {
 
 pub fn now() -> Option<i64> {
     CURRENT.get().map(|e| e.now)
+}
+
+/// How many documents of this entry came before.
+pub fn place() -> u64 {
+    CURRENT.get().map_or(0, |e| e.ids)
+}
+
+/// Goes to a document of this entry, so that its id does not depend on what was done for the
+/// ones before it.
+pub fn go_to(n: u64) {
+    if let Some(e) = CURRENT.get() {
+        CURRENT.set(Some(Entry { ids: n, drawn: 0, ..e }));
+    }
 }
 
 /// A number no other call returns, on any node, but the same call on each node does.
@@ -47,8 +65,11 @@ pub fn next_id() -> Option<u64> {
 
 /// Random, but the same on every node while an entry is applied.
 pub fn random() -> u64 {
-    if let Some(n) = next_id() {
-        return crate::sketch::mix(n ^ 0x9e37_79b9_7f4a_7c15);
+    if let Some(mut e) = CURRENT.get() {
+        e.drawn += 1;
+        CURRENT.set(Some(e));
+        let mix = crate::sketch::mix;
+        return mix(mix((e.index << 24 | e.ids) ^ 0x9e37_79b9_7f4a_7c15) ^ e.drawn);
     }
     let mut b = [0; 8];
     let read =
@@ -57,4 +78,66 @@ pub fn random() -> u64 {
         return crate::sketch::mix(crate::dates::now_ms() as u64);
     }
     u64::from_le_bytes(b)
+}
+
+/// Something that this machine could not do.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub text: String,
+    /// Surely the disk, and not a mistake in this program that all nodes share.
+    pub disk: bool,
+}
+
+/// To be told about every error that may be the fault of this machine, such as a full disk. The
+/// other nodes do not have it, so this one must not go on as if nothing was.
+pub fn check(e: &anyhow::Error) {
+    use tantivy::TantivyError::*;
+    let disk = e.chain().any(|c| {
+        c.is::<std::io::Error>()
+            || matches!(
+                c.downcast_ref(),
+                Some(
+                    IoError(_)
+                        | OpenDirectoryError(_)
+                        | OpenReadError(_)
+                        | OpenWriteError(_)
+                        | DataCorruption(_)
+                )
+            )
+    });
+    let maybe =
+        matches!(e.downcast_ref(), Some(ErrorInThread(_) | SystemError(_) | LockFailure(..) | Poisoned));
+    if index() > 0 && (disk || maybe) {
+        FAILED.set(Some(Failure { text: format!("{e:#}"), disk }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_on_every_node() {
+        let node = |skip: bool| {
+            run(7, 1000, || {
+                let mut out = vec![now().unwrap() as u64];
+                for n in 0..3 {
+                    go_to(n);
+                    if skip && n == 0 {
+                        continue;
+                    }
+                    out.extend([next_id().unwrap(), random(), random()]);
+                }
+                out.split_off(out.len() - 6)
+            })
+            .unwrap()
+        };
+        let a = node(false);
+        assert_eq!(a, node(true));
+        assert!(a[1] != a[2] && a[0] != a[3]);
+        assert_eq!((index(), now()), (0, None));
+        let full = std::io::Error::other("disk full");
+        assert!(run(8, 0, || check(&anyhow::Error::from(full).context("x"))).is_err());
+        assert!(run(8, 0, || check(&anyhow::anyhow!("a mistake"))).is_ok());
+    }
 }

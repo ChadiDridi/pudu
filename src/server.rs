@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use crate::api::{router, App};
+use crate::cluster::Cluster;
 use crate::config::Config;
 use crate::storage::Engine;
 use crate::{net, pipeline};
@@ -16,6 +17,7 @@ pub struct Server {
     pub addr: SocketAddr,
     pub https: bool,
     app: Arc<App>,
+    cluster: Option<Arc<Cluster>>,
     stop: Arc<AtomicBool>,
     http: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
@@ -43,17 +45,30 @@ pub async fn start(cfg: Config) -> Result<Server> {
     let engine = Arc::new(tokio::task::spawn_blocking(move || Engine::open(cfg)).await??);
     engine.register();
     let app = Arc::new(App::new(engine.clone()));
+    let mut threads = Vec::new();
+    let mut cluster = None;
+    if engine.cfg.cluster.is_some() {
+        let a = app.clone();
+        let (c, l) = tokio::task::spawn_blocking(move || Cluster::start(a)).await??;
+        (cluster, threads) = (Some(c), l);
+    }
     for p in &paths {
         let r = pipeline::start(&engine, p, addr.port())?;
         app.pipelines.lock().push(r);
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (s, a) = (stop.clone(), app.clone());
+    let (s, a, c) = (stop.clone(), app.clone(), cluster.clone());
     let upkeep = std::thread::Builder::new().name("upkeep".into()).spawn(move || {
         let mut ticks = 0u64;
         while !s.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(250));
             ticks += 1;
+            if let Some(c) = &c {
+                c.tick();
+                if ticks % 20 == 0 {
+                    c.checkpoint();
+                }
+            }
             if ticks % 20 == 0 {
                 a.engine.maintain();
                 a.expire_cursors();
@@ -63,7 +78,7 @@ pub async fn start(cfg: Config) -> Result<Server> {
             }
         }
     })?;
-    let mut threads = vec![upkeep];
+    threads.push(upkeep);
     // Apart from each other: a mail server that does not answer must not delay the next check.
     for (name, f) in [("alerts", App::run_alerts as fn(&App)), ("messages", App::send_alerts)] {
         let (s, a) = (stop.clone(), app.clone());
@@ -89,10 +104,20 @@ pub async fn start(cfg: Config) -> Result<Server> {
             tokio::spawn(async move { s.await })
         }
     };
-    Ok(Server { addr, app, https, stop, http: Some(tx), task, threads })
+    Ok(Server { addr, app, cluster, https, stop, http: Some(tx), task, threads })
 }
 
 impl Server {
+    /// Returns when this node of a cluster cannot go on, and why.
+    pub async fn broken(&self) -> String {
+        loop {
+            if let Some(b) = self.cluster.as_ref().and_then(|c| c.broken()) {
+                return b;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     /// Stops taking requests, then commits everything.
     pub async fn stop(mut self) {
         if let Some(tx) = self.http.take() {
@@ -102,18 +127,30 @@ impl Server {
         let _ = tokio::time::timeout(Duration::from_secs(3), &mut self.task).await;
         self.stop.store(true, Ordering::Relaxed);
         let (app, threads) = (self.app.clone(), std::mem::take(&mut self.threads));
+        let cluster = self.cluster.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            app.pipelines.lock().iter_mut().for_each(pipeline::Running::stop);
+            // Pipelines hand over what they have, unless there is nobody to take it.
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let c = &cluster;
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let _ = wait.recv_timeout(Duration::from_secs(5));
+                    c.iter().for_each(|c| c.stop());
+                });
+                app.pipelines.lock().iter_mut().for_each(pipeline::Running::stop);
+                drop(done);
+            });
             // A message may still wait for an answer. It is sent again after the next start.
             let end = std::time::Instant::now() + Duration::from_secs(4);
             for t in threads {
-                while !t.is_finished()
-                    && (std::time::Instant::now() < end || t.thread().name() != Some("messages"))
-                {
-                    std::thread::sleep(Duration::from_millis(20));
+                let name = t.thread().name().unwrap_or("").to_string();
+                let waits = name == "messages" || name.starts_with("to-") || name == "copy";
+                while !t.is_finished() && (std::time::Instant::now() < end || !waits) {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
             app.engine.shutdown();
+            cluster.iter().for_each(|c| c.checkpoint());
         })
         .await;
     }

@@ -22,6 +22,18 @@ impl EsError {
         Self::bad("parsing_exception", reason)
     }
 
+    /// What a client is told about an error of any kind.
+    pub fn of(e: &anyhow::Error) -> Self {
+        if let Some(e) = e.downcast_ref::<EsError>() {
+            return e.clone();
+        }
+        if let Some(tantivy::TantivyError::InvalidArgument(m)) = e.downcast_ref() {
+            return EsError::bad("illegal_argument_exception", m.clone());
+        }
+        eprintln!("error: {e:#}");
+        EsError::new(500, "internal_error", format!("{e:#}"))
+    }
+
     pub fn index_not_found(name: &str) -> Self {
         Self::new(404, "index_not_found_exception", format!("no such index [{name}]"))
     }

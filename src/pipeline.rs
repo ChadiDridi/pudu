@@ -14,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::conf::{self, Cond, Plugin, Stmt};
+use crate::error::EsError;
 use crate::event::{Event, Template};
 use crate::filters::{eval, Env, Opts, Program};
 use crate::inputs;
@@ -314,8 +315,8 @@ impl Pending<'_> {
         while let Some(entry) = self.stores.first_entry() {
             let (index, pipeline) = entry.key();
             let ops = entry.get().iter().map(|(t, e)| operation(t, e)).collect();
-            match crate::ingest::write(engine, index, pipeline.as_deref(), ops) {
-                Ok(results) => {
+            match crate::ingest::write(engine, index, pipeline.as_deref(), ops, false) {
+                Ok((_, results)) => {
                     for (r, (_, ev)) in results.into_iter().zip(entry.get()) {
                         match r {
                             Ok(_) => {
@@ -326,7 +327,7 @@ impl Pending<'_> {
                     }
                 }
                 // An index that cannot exist will not exist later either.
-                Err(e) if e.downcast_ref::<crate::error::EsError>().is_some() => {
+                Err(e) if e.downcast_ref::<EsError>().is_some_and(|e| e.status < 500 && e.status != 429) => {
                     self.dead.extend(entry.get().iter().map(|(_, ev)| (format!("[{index}] {e}"), *ev)));
                 }
                 Err(e) => return Err(e),

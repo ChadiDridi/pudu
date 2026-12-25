@@ -1,0 +1,224 @@
+//! What is different about requests when there are several nodes: which of them has to answer,
+//! and which changes all of them have to make.
+
+use anyhow::Result;
+use axum::http::Method;
+use serde_json::{json, Value};
+
+use super::{failure, not_found, ok, App, Call, Reply};
+use crate::cluster::http::HERE;
+use crate::cluster::wire::{Answer, Change, Request, Response};
+use crate::cluster::Cluster;
+use crate::config::Role;
+use crate::entry;
+use crate::error::EsError;
+use crate::storage::new_id;
+
+/// Separates the name of a node from what it keeps for a client, such as a scroll.
+const MARK: char = '~';
+
+impl App {
+    /// Handles a request that another node sent, or that all nodes carry out.
+    pub fn perform(&self, r: &Request, role: Role) -> Response {
+        let method = Method::from_bytes(r.method.as_bytes()).unwrap_or(Method::GET);
+        let c =
+            Call { method, path: r.path.clone(), params: r.params.clone(), body: r.body.as_slice().into() };
+        let r = c.route(self, role).unwrap_or_else(|e| {
+            entry::check(&e);
+            failure(&e)
+        });
+        Response { status: r.status, json: r.ctype == "application/json", body: r.body }
+    }
+
+    /// Whether this node has to do what only one may do. Without a cluster it always is.
+    pub fn leads(&self) -> bool {
+        self.engine.cfg.cluster.is_none() || self.engine.cluster().is_some_and(|c| c.leads())
+    }
+
+    /// The color of the cluster, how many nodes are there, and how many there should be.
+    pub(super) fn health(&self) -> (String, usize, usize) {
+        let Some(c) = self.engine.cluster() else { return ("green".into(), 1, 1) };
+        let v = c.about();
+        let nodes = v["nodes"].as_array().map_or(&[][..], |l| l);
+        let up = nodes.iter().filter(|n| n["up"] == true).count();
+        (v["status"].as_str().unwrap_or("red").to_string(), up.max(1), nodes.len().max(1))
+    }
+
+    /// The name of this server in answers.
+    pub(super) fn node(&self) -> String {
+        self.engine.cfg.cluster.as_ref().map_or("pudu".into(), |c| c.name.clone())
+    }
+
+    /// An id for something that this server keeps for a client.
+    pub(super) fn own_id(&self) -> String {
+        match &self.engine.cfg.cluster {
+            Some(c) => format!("{}{MARK}{}", c.name, new_id()),
+            None => new_id(),
+        }
+    }
+}
+
+fn reply(r: Response) -> Result<Reply> {
+    if r.status >= 400 {
+        // An error like any other here, for those who look at them.
+        let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+        if let (Some(kind), Some(reason)) = (v["error"]["type"].as_str(), v["error"]["reason"].as_str()) {
+            return Err(EsError::new(r.status, crate::cluster::wire::known(kind), reason).into());
+        }
+        if r.status >= 500 {
+            return Err(anyhow::anyhow!("a bug made this request fail, see the log of the leader"));
+        }
+    }
+    let ctype = if r.json { "application/json" } else { "text/plain" };
+    Ok(Reply { status: r.status, ctype, body: r.body, csp: false })
+}
+
+impl Call<'_> {
+    fn request(&self) -> Request {
+        Request {
+            method: self.method.to_string(),
+            path: self.path.clone(),
+            params: self.params.clone(),
+            body: self.body.to_vec(),
+        }
+    }
+
+    /// The ids in a request of things that one node keeps.
+    fn kept(&self, p: &[&str]) -> Vec<String> {
+        let body = || self.json().unwrap_or_default();
+        let text = |v: &Value| match v {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).map(Into::into).collect(),
+            v => v.as_str().map(Into::into).into_iter().collect(),
+        };
+        match p {
+            ["_search", "scroll", id] => vec![id.to_string()],
+            ["_search", "scroll"] => match self.param("scroll_id") {
+                Some(id) => vec![id.into()],
+                None => text(&body()["scroll_id"]),
+            },
+            ["_pit"] => text(&body()["id"]),
+            ["_async_search", "status", id] | ["_async_search", id] => vec![id.to_string()],
+            ["_tasks", id] => vec![id.to_string()],
+            [.., "_search" | "_async_search"] if self.body.windows(5).any(|w| w == b"\"pit\"") => {
+                text(&body()["pit"]["id"])
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Answers a request that does not end at this node. `None` if it does.
+    pub(super) fn clustered(
+        &self,
+        app: &App,
+        c: &Cluster,
+        role: Role,
+        m: &str,
+        p: &[&str],
+    ) -> Option<Result<Reply>> {
+        if self.param(HERE).is_none() {
+            let sep = if p.first() == Some(&"_tasks") { ':' } else { MARK };
+            for id in self.kept(p) {
+                let owner = id.split_once(sep).and_then(|(n, _)| c.id(n)).filter(|n| *n != c.me);
+                if let Some(n) = owner {
+                    return Some(c.ask(n, &self.request(), role).and_then(reply));
+                }
+            }
+            // One node checks the rules, so it is the one that knows about them.
+            let one = matches!((m, p), ("GET", ["_pudu", "alert", ..]) | ("POST", ["_pudu", "lifecycle"]));
+            if one {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                match c.ask_leader(&self.request(), role, end) {
+                    Ok(Some(r)) => return Some(reply(r)),
+                    Ok(None) => {}
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+        match (m, p) {
+            ("GET", ["_pudu", "cluster"]) => {
+                return Some(ok(if self.param(HERE).is_some() { c.about_here() } else { c.about() }));
+            }
+            (_, ["_pudu", "cluster", ..]) => return Some(Err(not_found().into())),
+            // Finds documents and writes them again one by one, so they have to be here.
+            ("POST", [_, "_update_by_query"] | ["_reindex"]) => {
+                if let Err(e) = c.catch_up() {
+                    return Some(Err(e));
+                }
+            }
+            _ => {}
+        }
+        self.is_shared(m, p).then(|| self.share(app, c, p))
+    }
+
+    /// Whether every node has to carry out a request. That is so for all that are not known to
+    /// change nothing, or to send their changes themselves.
+    fn is_shared(&self, m: &str, p: &[&str]) -> bool {
+        let api = match p {
+            [i, api, ..] if !i.starts_with('_') || *i == "_all" => api,
+            [api, ..] => api,
+            [] => "",
+        };
+        if m == "GET" {
+            return matches!(api, "_refresh" | "_flush");
+        }
+        let alone = match api {
+            "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
+            | "_async_search" => true,
+            "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
+            "_monitoring" | "_cluster" | "_tasks" => true,
+            "_ingest" => p.last() == Some(&"_simulate"),
+            "_index_template" => p.get(1).is_some_and(|p| p.starts_with("_simulate")),
+            "_scripts" => p.last() == Some(&"_execute"),
+            "_ilm" => p.last() == Some(&"retry"),
+            "_pudu" => matches!(p, ["_pudu", "lifecycle"] | ["_pudu", "alert", "_test"]),
+            _ => false,
+        };
+        !alone
+    }
+
+    fn share(&self, app: &App, c: &Cluster, p: &[&str]) -> Result<Reply> {
+        let mut r = self.request();
+        // The result is kept here, not everywhere.
+        r.params.remove("wait_for_completion");
+        let a = share(c, r)?;
+        if a.ctype == "application/json" && p.last() == Some(&"_delete_by_query") {
+            return self.finish(app, "indices:data/write/delete/byquery", serde_json::from_slice(&a.body)?);
+        }
+        Ok(a)
+    }
+
+    /// A rollover that this node decided on. Another one may have been faster.
+    pub(super) fn share_rollover(&self, c: &Cluster, old: &str, body: &Value) -> Result<Value> {
+        let mut r = self.request();
+        r.params = [("pudu_from".to_string(), old.to_string())].into();
+        let mut b = body.clone();
+        if let Some(b) = b.as_object_mut() {
+            b.remove("conditions");
+        }
+        r.body = if b.is_null() { vec![] } else { b.to_string().into_bytes() };
+        Ok(serde_json::from_slice(&share(c, r)?.body)?)
+    }
+
+    /// What only comes from the log.
+    pub(super) fn entry_only(&self, app: &App, m: &str, p: &[&str]) -> Option<Result<Reply>> {
+        let ("PUT", ["_pudu", "cluster", "uuid", id]) = (m, p) else { return None };
+        if entry::index() == 0 {
+            return None;
+        }
+        let e = &app.engine;
+        let put = |k: &str, v: Value| e.state_put("cluster", k, Some(v));
+        Some(match e.state_get("cluster", "common") {
+            Some(_) => ok(json!({})),
+            None => {
+                put("uuid", json!(id)).and_then(|_| put("common", json!(true))).and_then(|_| ok(json!({})))
+            }
+        })
+    }
+}
+
+fn share(c: &Cluster, r: Request) -> Result<Reply> {
+    match c.submit(Change::Request(r))? {
+        Answer::Response(r) => reply(r),
+        Answer::Docs(_) => Err(anyhow::anyhow!("the leader gave the wrong kind of answer")),
+    }
+}

@@ -55,6 +55,9 @@ impl App {
 
     /// Runs the rules that are due.
     pub fn run_alerts(&self) {
+        if !self.leads() {
+            return;
+        }
         let rules = self.engine.state_list(RULES);
         self.lasts.lock().retain(|id, _| rules.contains_key(id));
         for (id, v) in &rules {
@@ -118,6 +121,9 @@ impl App {
 
     /// Sends the messages that are due, and records how it went.
     pub fn send_alerts(&self) {
+        if !self.leads() {
+            return;
+        }
         let now = now_ms();
         let mut due: Vec<(String, Value, Notice)> = Vec::new();
         for (id, s) in self.engine.state_list(STATES) {

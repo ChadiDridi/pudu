@@ -481,6 +481,18 @@ function consolePage() {
 
 // ---- Manage ----------------------------------------------------------------
 
+const HEALTH = { green: ['✓', 'All nodes are there', 'muted'], yellow: ['▲', 'Some nodes are missing', 'danger'], red: ['✕', 'No leader: nothing can be written', 'danger'] };
+
+function nodes(c) {
+  const [icon, text, cls] = HEALTH[c.status];
+  const there = (n) => (n.up === false ? h('span', { class: 'danger nowrap' }, '▲ Away') : n.up ? '✓ There' : '–');
+  return h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', { class: 'grow' }, 'Nodes'), h('span', { class: cls }, `${icon} ${text}`)),
+    h('div', { class: 'scroll' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'State'), h('th', {}, 'Role'), h('th', { class: 'num' }, 'Changes behind'), h('th', {}, 'Address'))),
+      h('tbody', {}, c.nodes.map((n) => h('tr', {}, h('td', {}, n.name, n.name === c.asked && h('span', { class: 'muted' }, ' (this one)')), h('td', {}, there(n)), h('td', {}, n.leader ? 'Leader' : 'Follower'),
+        h('td', { class: 'num' }, n.behind === null || n.up === false ? '–' : num(n.behind)), h('td', {}, n.url)))))));
+}
+
 async function manage() {
   const [st, list] = await Promise.all([api('GET', '/_pudu/status'), api('GET', '/_cat/indices/*?format=json&bytes=b')]);
   const tile = (l, v) => h('div', { class: 'card tile' }, h('div', { class: 'muted' }, l), h('div', { class: 'v' }, v));
@@ -488,6 +500,7 @@ async function manage() {
   const act = (n, t, f, cls = '') => h('button', { class: `link ${cls}`, 'aria-label': `${t} ${n}`, onclick: guard(f) }, t);
   return h('div', { class: 'stack' }, h('h1', {}, 'Manage'),
     h('div', { class: 'tiles' }, tile('Documents', big(st.docs)), tile('Disk', bytes(st.disk_bytes)), tile('Memory', bytes(st.memory.private_bytes)), tile('Uptime', up < 60 ? `${up} s` : up < 3600 ? `${Math.floor(up / 60)} min` : up < 172800 ? `${Math.floor(up / 3600)} h` : `${Math.floor(up / 86400)} days`), tile('Version', st.version)),
+    st.cluster && nodes(st.cluster),
     h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Indices')), h('div', { class: 'scroll' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', { class: 'num' }, 'Documents'), h('th', { class: 'num' }, 'Disk'), h('th', { class: 'num' }, 'Bytes per document'), h('th', {}))),
       h('tbody', {}, list.map((i) => h('tr', {}, h('td', {}, h('a', { href: link('discover', { i: i.index, from: '' }) }, i.index)), h('td', { class: 'num' }, num(Number(i['docs.count']))), h('td', { class: 'num' }, bytes(Number(i['store.size']))),

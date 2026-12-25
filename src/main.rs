@@ -116,12 +116,17 @@ fn serve(args: &[&str]) -> Result<()> {
             s.addr,
             s.addr
         );
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
+        let broken = tokio::select! {
+            _ = tokio::signal::ctrl_c() => None,
+            _ = term.recv() => None,
+            b = s.broken() => Some(b),
+        };
         eprintln!("stopping");
         s.stop().await;
-        Ok(())
+        match broken {
+            // Whatever started this server can try again, for instance when there is space.
+            Some(b) => bail!("this node cannot go on: {b}"),
+            None => Ok(()),
+        }
     })
 }

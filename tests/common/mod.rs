@@ -53,6 +53,12 @@ impl T {
         }
     }
 
+    /// Waits until the server says that it cannot go on.
+    pub fn broken(&self) -> String {
+        let b = self.server.as_ref().unwrap().broken();
+        self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), b).await.unwrap() })
+    }
+
     pub fn raw(&self, m: &str, path: &str, body: &str, extra: &str) -> (u16, String, String) {
         let mut s = TcpStream::connect(self.addr).unwrap();
         let auth = self.auth.as_ref().map_or(String::new(), |a| format!("Authorization: {a}\r\n"));

@@ -1,0 +1,541 @@
+//! How messages, writes and their results are written down.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::OnceLock;
+
+use anyhow::{bail, Context, Result};
+use parking_lot::Mutex;
+
+use super::raft::{Ballot, Entry, Msg, Reply};
+use crate::error::EsError;
+use crate::storage::{Check, Done, Op, Outcome};
+use crate::wal::Stamp;
+
+/// What an entry does. An entry without data does nothing.
+pub enum Change {
+    Docs(Vec<Docs>),
+    Request(Request),
+}
+
+/// Writes to one index.
+pub struct Docs {
+    pub index: String,
+    pub refresh: bool,
+    pub ops: Vec<Op>,
+}
+
+/// An API request.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Request {
+    pub method: String,
+    pub path: Vec<String>,
+    pub params: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// The answer to a request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Response {
+    pub status: u16,
+    pub json: bool,
+    pub body: Vec<u8>,
+}
+
+/// The index that was written to, and what became of each write. Or why nothing was written.
+pub type Written = Result<(String, Vec<Result<Done, EsError>>), EsError>;
+
+pub enum Answer {
+    Docs(Vec<Written>),
+    Response(Response),
+}
+
+#[derive(Default)]
+pub struct Out(pub Vec<u8>);
+
+impl Out {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+
+    pub fn num(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.0.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.num(b.len() as u64);
+        self.0.extend_from_slice(b);
+    }
+
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+
+    fn error(&mut self, e: &EsError) {
+        self.num(e.status as u64);
+        self.str(e.kind);
+        self.str(&e.reason);
+    }
+
+    fn check(&mut self, c: &Check) {
+        let flags = u8::from(c.seq.is_some()) | u8::from(c.external.is_some()) << 1;
+        self.u8(flags | u8::from(c.external.is_some_and(|e| e.1)) << 2);
+        if let Some(s) = c.seq {
+            self.num(s);
+        }
+        if let Some(e) = c.external {
+            self.num(e.0);
+        }
+    }
+}
+
+pub struct In<'a>(pub &'a [u8]);
+
+impl<'a> In<'a> {
+    fn u8(&mut self) -> Result<u8> {
+        let (a, rest) = self.0.split_first().context("the message is cut off")?;
+        self.0 = rest;
+        Ok(*a)
+    }
+
+    pub fn num(&mut self) -> Result<u64> {
+        let (mut v, mut shift) = (0, 0);
+        loop {
+            let b = self.u8()?;
+            v |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Ok(v);
+            }
+            shift += 7;
+            if shift > 63 {
+                bail!("a number in the message is too long");
+            }
+        }
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8]> {
+        let n = self.num()? as usize;
+        if n > self.0.len() {
+            bail!("the message is cut off");
+        }
+        let (a, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(a)
+    }
+
+    fn str(&mut self) -> Result<String> {
+        Ok(std::str::from_utf8(self.bytes()?)?.to_string())
+    }
+
+    fn list<T>(&mut self, f: impl Fn(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let n = self.num()? as usize;
+        let mut out = Vec::with_capacity(n.min(self.0.len()));
+        for _ in 0..n {
+            out.push(f(self)?);
+        }
+        Ok(out)
+    }
+
+    fn error(&mut self) -> Result<EsError> {
+        let status = self.num()? as u16;
+        Ok(EsError { status, kind: known(&self.str()?), reason: self.str()? })
+    }
+
+    fn check(&mut self) -> Result<Check> {
+        let f = self.u8()?;
+        let seq = (f & 1 > 0).then(|| self.num()).transpose()?;
+        let external = (f & 2 > 0).then(|| self.num()).transpose()?.map(|v| (v, f & 4 > 0));
+        Ok(Check { seq, external })
+    }
+}
+
+/// Names of errors are part of the program, and there are few of them.
+pub fn known(s: &str) -> &'static str {
+    static ALL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut l = ALL.get_or_init(Default::default).lock();
+    if let Some(k) = l.get(s) {
+        return k;
+    }
+    let k: &'static str = Box::leak(s.to_string().into_boxed_str());
+    l.insert(k);
+    k
+}
+
+/// Logs shrink to a fifth, which counts for the disk and the network alike.
+fn pack(b: Vec<u8>) -> Vec<u8> {
+    if b.len() > 512 {
+        if let Ok(mut z) = zstd::bulk::compress(&b, 1) {
+            if z.len() < b.len() {
+                z.insert(0, 1);
+                z.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                return z;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(b.len() + 1);
+    out.push(0);
+    out.extend_from_slice(&b);
+    out
+}
+
+fn unpack(b: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    match b.split_first() {
+        Some((0, rest)) => Ok(rest.into()),
+        Some((1, rest)) if rest.len() > 4 => {
+            let (z, n) = rest.split_at(rest.len() - 4);
+            let n = u32::from_le_bytes(n.try_into().unwrap()) as usize;
+            Ok(zstd::bulk::decompress(z, n)?.into())
+        }
+        _ => bail!("the message cannot be unpacked"),
+    }
+}
+
+impl Change {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Out::default();
+        match self {
+            Change::Docs(l) => {
+                o.u8(1);
+                o.num(l.len() as u64);
+                for d in l {
+                    o.str(&d.index);
+                    o.u8(d.refresh.into());
+                    o.num(d.ops.len() as u64);
+                    for op in &d.ops {
+                        match op {
+                            Op::Index { id, source, create, check } => {
+                                o.u8(u8::from(*create) | u8::from(id.is_some()) << 1);
+                                id.iter().for_each(|i| o.str(i));
+                                o.check(check);
+                                o.str(source);
+                            }
+                            Op::Update { id, body, check } => {
+                                o.u8(4);
+                                o.str(id);
+                                o.check(check);
+                                o.str(&body.to_string());
+                            }
+                            Op::Delete { id, check } => {
+                                o.u8(5);
+                                o.str(id);
+                                o.check(check);
+                            }
+                        }
+                    }
+                }
+            }
+            Change::Request(r) => {
+                o.u8(2);
+                r.write(&mut o);
+            }
+        }
+        pack(o.0)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Change> {
+        let b = unpack(b)?;
+        let mut i = In(&b);
+        Ok(match i.u8()? {
+            1 => Change::Docs(i.list(|i| {
+                Ok(Docs {
+                    index: i.str()?,
+                    refresh: i.u8()? > 0,
+                    ops: i.list(|i| {
+                        Ok(match i.u8()? {
+                            4 => {
+                                let (id, check) = (i.str()?, i.check()?);
+                                Op::Update { id, body: serde_json::from_slice(i.bytes()?)?, check }
+                            }
+                            5 => Op::Delete { id: i.str()?, check: i.check()? },
+                            f @ 0..=3 => {
+                                let id = (f & 2 > 0).then(|| i.str()).transpose()?;
+                                Op::Index { id, create: f & 1 > 0, check: i.check()?, source: i.str()? }
+                            }
+                            f => bail!("unknown write {f}: is this node older than the leader?"),
+                        })
+                    })?,
+                })
+            })?),
+            2 => Change::Request(Request::read(&mut i)?),
+            f => bail!("unknown entry {f}: is this node older than the leader?"),
+        })
+    }
+}
+
+impl Request {
+    fn write(&self, o: &mut Out) {
+        o.str(&self.method);
+        o.num(self.path.len() as u64);
+        self.path.iter().for_each(|p| o.str(p));
+        o.num(self.params.len() as u64);
+        self.params.iter().for_each(|(k, v)| {
+            o.str(k);
+            o.str(v);
+        });
+        o.bytes(&self.body);
+    }
+
+    fn read(i: &mut In) -> Result<Request> {
+        Ok(Request {
+            method: i.str()?,
+            path: i.list(|i| i.str())?,
+            params: i.list(|i| Ok((i.str()?, i.str()?)))?.into_iter().collect(),
+            body: i.bytes()?.to_vec(),
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Out::default();
+        self.write(&mut o);
+        pack(o.0)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Request> {
+        Request::read(&mut In(&unpack(b)?))
+    }
+}
+
+const OUTCOMES: [Outcome; 5] =
+    [Outcome::Created, Outcome::Updated, Outcome::Deleted, Outcome::NotFound, Outcome::Noop];
+
+impl Answer {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Out::default();
+        match self {
+            Answer::Response(r) => {
+                o.u8(1);
+                o.num(r.status as u64);
+                o.u8(r.json.into());
+                o.bytes(&r.body);
+            }
+            Answer::Docs(l) => {
+                o.u8(2);
+                o.num(l.len() as u64);
+                for w in l {
+                    match w {
+                        Err(e) => {
+                            o.u8(0);
+                            o.error(e);
+                        }
+                        Ok((index, l)) => {
+                            o.u8(1);
+                            o.str(index);
+                            o.num(l.len() as u64);
+                            for r in l {
+                                match r {
+                                    Err(e) => {
+                                        o.u8(9);
+                                        o.error(e);
+                                    }
+                                    Ok(d) => {
+                                        o.u8(OUTCOMES.iter().position(|x| *x == d.outcome).unwrap() as u8);
+                                        o.str(&d.id);
+                                        o.num(d.stamp.seq);
+                                        o.num(d.stamp.version);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pack(o.0)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Answer> {
+        let b = unpack(b)?;
+        let mut i = In(&b);
+        Ok(match i.u8()? {
+            1 => Answer::Response(Response {
+                status: i.num()? as u16,
+                json: i.u8()? > 0,
+                body: i.bytes()?.to_vec(),
+            }),
+            2 => Answer::Docs(i.list(|i| {
+                if i.u8()? == 0 {
+                    return Ok(Err(i.error()?));
+                }
+                let index = i.str()?;
+                let l = i.list(|i| {
+                    let k = i.u8()?;
+                    if k == 9 {
+                        return Ok(Err(i.error()?));
+                    }
+                    let outcome = *OUTCOMES.get(k as usize).context("unknown outcome")?;
+                    let id = i.str()?;
+                    Ok(Ok(Done { id, outcome, stamp: Stamp { seq: i.num()?, version: i.num()? } }))
+                })?;
+                Ok(Ok((index, l)))
+            })?),
+            f => bail!("unknown answer {f}"),
+        })
+    }
+}
+
+impl Msg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Out::default();
+        match self {
+            Msg::Vote { term, pre, last, first } => {
+                o.u8(1);
+                [*term, last.0, last.1].into_iter().for_each(|n| o.num(n));
+                o.u8(u8::from(*pre) | u8::from(*first) << 1);
+            }
+            Msg::Append { term, prev, commit, sure, entries } => {
+                o.u8(2);
+                [*term, prev.0, prev.1, *commit].into_iter().for_each(|n| o.num(n));
+                o.u8((*sure).into());
+                o.num(entries.len() as u64);
+                for e in entries {
+                    [e.index, e.term, e.time as u64].into_iter().for_each(|n| o.num(n));
+                    // Packed already.
+                    o.bytes(&e.data);
+                }
+            }
+            Msg::Snapshot { term, last, name } => {
+                o.u8(3);
+                [*term, last.0, last.1].into_iter().for_each(|n| o.num(n));
+                o.str(name);
+            }
+        }
+        o.0
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Msg> {
+        let mut i = In(b);
+        Ok(match i.u8()? {
+            1 => {
+                let (term, last) = (i.num()?, (i.num()?, i.num()?));
+                let f = i.u8()?;
+                Msg::Vote { term, pre: f & 1 > 0, last, first: f & 2 > 0 }
+            }
+            2 => Msg::Append {
+                term: i.num()?,
+                prev: (i.num()?, i.num()?),
+                commit: i.num()?,
+                sure: i.u8()? > 0,
+                entries: i.list(|i| {
+                    let (index, term, time) = (i.num()?, i.num()?, i.num()? as i64);
+                    Ok(Entry { index, term, time, data: i.bytes()?.to_vec() })
+                })?,
+            },
+            3 => Msg::Snapshot { term: i.num()?, last: (i.num()?, i.num()?), name: i.str()? },
+            f => bail!("unknown message {f}"),
+        })
+    }
+}
+
+const BALLOTS: [Ballot; 4] = [Ballot::Yes, Ballot::No, Ballot::Found, Ballot::Abstain];
+
+impl Reply {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Out::default();
+        match self {
+            Reply::Vote { term, pre, ballot } => {
+                o.u8(1);
+                o.num(*term);
+                o.u8((*pre).into());
+                o.u8(BALLOTS.iter().position(|b| b == ballot).unwrap() as u8);
+            }
+            Reply::Append { term, ok, index } => {
+                o.u8(2);
+                o.num(*term);
+                o.u8((*ok).into());
+                o.num(*index);
+            }
+            Reply::Busy { term } => {
+                o.u8(3);
+                o.num(*term);
+            }
+        }
+        o.0
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Reply> {
+        let mut i = In(b);
+        Ok(match i.u8()? {
+            1 => {
+                let (term, pre) = (i.num()?, i.u8()? > 0);
+                Reply::Vote { term, pre, ballot: *BALLOTS.get(i.u8()? as usize).context("unknown ballot")? }
+            }
+            2 => Reply::Append { term: i.num()?, ok: i.u8()? > 0, index: i.num()? },
+            3 => Reply::Busy { term: i.num()? },
+            f => bail!("unknown reply {f}"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn everything_comes_back() {
+        let check = Check { seq: Some(300), external: None };
+        let ext = Check { seq: None, external: Some((7, true)) };
+        let long = "x".repeat(2000);
+        let c = Change::Docs(vec![
+            Docs {
+                index: "a".into(),
+                refresh: true,
+                ops: vec![
+                    Op::Index { id: None, source: "{}".into(), create: true, check: Check::default() },
+                    Op::Index { id: Some("ü".into()), source: long.clone(), create: false, check: ext },
+                    Op::Update { id: "u".into(), body: json!({"doc": {"a": 1.5}}), check },
+                    Op::Delete { id: "d".into(), check },
+                ],
+            },
+            Docs { index: "b".into(), refresh: false, ops: vec![] },
+        ]);
+        let b = c.encode();
+        assert!(b.len() < 200);
+        let Change::Docs(l) = Change::decode(&b).unwrap() else { panic!() };
+        assert_eq!((l.len(), l[0].index.as_str(), l[0].refresh, l[1].ops.len()), (2, "a", true, 0));
+        assert!(matches!(&l[0].ops[0], Op::Index { id: None, create: true, .. }));
+        assert!(matches!(&l[0].ops[1], Op::Index { id: Some(i), source, create: false, check }
+            if i == "ü" && *source == long && *check == ext));
+        assert!(
+            matches!(&l[0].ops[2], Op::Update { body, check: c, .. } if body["doc"]["a"] == 1.5 && *c == check)
+        );
+        assert!(matches!(&l[0].ops[3], Op::Delete { id, .. } if id == "d"));
+        assert!(Change::decode(&b[..b.len() - 9]).is_err() && Change::decode(b"").is_err());
+
+        let r = Request {
+            method: "PUT".into(),
+            path: vec!["a b".into(), "_mapping".into()],
+            params: [("x".into(), "1".into())].into(),
+            body: vec![0, 255],
+        };
+        assert_eq!(Request::decode(&r.encode()).unwrap(), r);
+
+        let e = EsError::new(409, "version_conflict_engine_exception", "no");
+        let d = Done { id: "1".into(), outcome: Outcome::Deleted, stamp: Stamp { seq: 1 << 40, version: 3 } };
+        let a = Answer::Docs(vec![Ok(("i".into(), vec![Ok(d.clone()), Err(e.clone())])), Err(e)]);
+        let Answer::Docs(l) = Answer::decode(&a.encode()).unwrap() else { panic!() };
+        let (i, x) = l[0].as_ref().unwrap();
+        assert_eq!((i.as_str(), x[0].as_ref().unwrap()), ("i", &d));
+        assert_eq!(x[1].as_ref().unwrap_err().kind, "version_conflict_engine_exception");
+        assert_eq!(l[1].as_ref().unwrap_err().status, 409);
+
+        let entries = vec![Entry { index: 9, term: 2, time: -5, data: vec![1, 2, 3] }];
+        for m in [
+            Msg::Vote { term: 1, pre: true, last: (3, 4), first: false },
+            Msg::Append { term: 300, prev: (8, 2), commit: 7, sure: true, entries },
+            Msg::Snapshot { term: 5, last: (6, 7), name: "s".into() },
+        ] {
+            assert_eq!(Msg::decode(&m.encode()).unwrap(), m);
+        }
+        for r in [
+            Reply::Vote { term: 1, pre: false, ballot: Ballot::Abstain },
+            Reply::Append { term: 2, ok: true, index: 1 << 33 },
+            Reply::Busy { term: 3 },
+        ] {
+            assert_eq!(Reply::decode(&r.encode()).unwrap(), r);
+        }
+    }
+}

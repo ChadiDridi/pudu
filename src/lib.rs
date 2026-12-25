@@ -6,6 +6,7 @@ pub mod alerts;
 pub mod api;
 pub mod auth;
 pub mod beats;
+pub mod cluster;
 pub mod columns;
 pub mod conf;
 pub mod config;

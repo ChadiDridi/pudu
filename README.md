@@ -20,8 +20,8 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.1) and runs on one node. It covers the parts of the Elastic stack that
-> most small setups use, not all of it: see [what is missing](#what-is-missing).
+> Pudu is young (version 0.1). It covers the parts of the Elastic stack that most small setups use,
+> not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
 
@@ -100,6 +100,7 @@ distinct counts are estimates in both and may differ by a few percent.
 | Logstash filters | `cidr`, `clone`, `csv`, `date`, `dissect`, `drop`, `fingerprint`, `geoip`, `grok`, `json`, `kv`, `mutate`, `prune`, `ruby` ([a subset](docs/PIPELINES.md#ruby)), `split`, `syslog_pri`, `translate`, `truncate`, `urldecode`, `useragent` |
 | Logstash outputs | `elasticsearch` (this server or others), `email`, `file`, `http`, `kafka`, `null`, `redis`, `stdout`, `syslog`, `tcp`, `udp` |
 | Alerts | [rules on searches](docs/ALERTS.md), messages by webhook, Slack and mail |
+| Several nodes | [full copies](docs/CLUSTER.md) that take over when a node fails; no sharding |
 | Security | HTTPS, client certificates, TLS for inputs and outputs, users with roles |
 | Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; alert rules |
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
@@ -108,7 +109,10 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 
 ### What is missing
 
-- **More than one node.** No replicas, no sharding. Back up the data directory.
+- **Sharding.** Every node of a [cluster](docs/CLUSTER.md) holds all data, so the smallest disk is the
+  limit, and writes do not get faster with more nodes.
+- Snapshots to other storage. Stop the server, or use a file system that can do it, and copy the data
+  directory.
 - SQL and ES|QL.
 - Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
   other suggesters, `percolator`.

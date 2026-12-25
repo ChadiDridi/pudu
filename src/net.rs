@@ -368,6 +368,17 @@ impl Http {
     }
 }
 
+/// Whether a request surely never arrived.
+pub fn never_sent(e: &anyhow::Error) -> bool {
+    use ureq::{Error, Timeout};
+    e.downcast_ref::<Error>().is_some_and(|e| match e {
+        Error::Io(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+        Error::HostNotFound | Error::ConnectionFailed => true,
+        Error::Timeout(t) => matches!(t, Timeout::Connect | Timeout::Resolve),
+        _ => false,
+    })
+}
+
 pub fn basic(user: &str, password: &str) -> String {
     use base64::Engine as _;
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}")))

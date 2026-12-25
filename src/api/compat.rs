@@ -177,13 +177,13 @@ impl Call<'_> {
             .into()),
             ("GET", ["_nodes", ..]) => self.nodes(app),
             ("GET", ["_license"]) => ok(json!({"license": {
-                "status": "active", "uid": e.cluster_uuid, "type": "basic", "issue_date": "2024-01-01T00:00:00.000Z",
+                "status": "active", "uid": e.cluster_uuid(), "type": "basic", "issue_date": "2024-01-01T00:00:00.000Z",
                 "issue_date_in_millis": 1_704_067_200_000i64, "max_nodes": 1000, "max_resource_units": null,
                 "issued_to": "pudu", "issuer": "pudu", "start_date_in_millis": -1
             }})),
             ("GET", ["_xpack"]) => ok(json!({
                 "build": {"hash": "pudu", "date": "2024-01-01T00:00:00.000Z"},
-                "license": {"uid": e.cluster_uuid, "type": "basic", "mode": "basic", "status": "active"},
+                "license": {"uid": e.cluster_uuid(), "type": "basic", "mode": "basic", "status": "active"},
                 "features": features()
             })),
             ("GET", ["_xpack", "usage"]) => ok(features().into()),
@@ -245,26 +245,48 @@ impl Call<'_> {
             Some(x) => self.indices(app, x)?.len(),
             None => app.engine.all().len(),
         };
+        let (status, up, all) = app.health();
         ok(json!({
-            "cluster_name": "pudu", "status": "green", "timed_out": false, "number_of_nodes": 1,
-            "number_of_data_nodes": 1, "active_primary_shards": n, "active_shards": n, "relocating_shards": 0,
-            "initializing_shards": 0, "unassigned_shards": 0, "unassigned_primary_shards": 0,
-            "delayed_unassigned_shards": 0, "number_of_pending_tasks": 0, "number_of_in_flight_fetch": 0,
-            "task_max_waiting_in_queue_millis": 0, "active_shards_percent_as_number": 100.0
+            "cluster_name": "pudu", "status": status, "timed_out": false, "number_of_nodes": up,
+            "number_of_data_nodes": up, "active_primary_shards": n, "active_shards": n * up,
+            "relocating_shards": 0, "initializing_shards": 0, "unassigned_shards": n * (all - up),
+            "unassigned_primary_shards": 0, "delayed_unassigned_shards": 0, "number_of_pending_tasks": 0,
+            "number_of_in_flight_fetch": 0, "task_max_waiting_in_queue_millis": 0,
+            "active_shards_percent_as_number": 100.0 * up as f64 / all as f64
         }))
     }
 
     fn nodes(&self, app: &App) -> Result<Reply> {
+        let node = |name: &str, addr: &str| {
+            let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+            json!({
+                "name": name, "ip": host, "host": host, "version": ES_VERSION, "build_flavor": "default",
+                "roles": ["data", "ingest", "master"], "http": {"publish_address": addr}
+            })
+        };
         let e = &app.engine;
-        let addr = e.cfg.listen.as_str();
-        let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+        let mut nodes = Map::new();
+        let mut all = 1;
+        match e.cluster() {
+            None => {
+                let mut n = node("pudu", &e.cfg.listen);
+                n["process"] = json!({"mem": {"resident_in_bytes": memory().0}});
+                nodes.insert(e.cluster_uuid(), n);
+            }
+            Some(c) => {
+                let v = c.about();
+                let l = v["nodes"].as_array().cloned().unwrap_or_default();
+                all = l.len();
+                for n in l.iter().filter(|n| n["up"] != false) {
+                    let s = |k: &str| n[k].as_str().unwrap_or_default();
+                    let addr = s("url").split("://").last().unwrap_or_default();
+                    nodes.insert(s("name").to_string(), node(s("name"), addr));
+                }
+            }
+        }
         ok(json!({
-            "_nodes": {"total": 1, "successful": 1, "failed": 0}, "cluster_name": "pudu",
-            "nodes": {e.cluster_uuid.as_str(): {
-                "name": "pudu", "ip": host, "host": host, "version": ES_VERSION, "build_flavor": "default",
-                "roles": ["data", "ingest", "master"], "http": {"publish_address": addr},
-                "process": {"mem": {"resident_in_bytes": memory().0}}
-            }}
+            "_nodes": {"total": all, "successful": nodes.len(), "failed": all - nodes.len()},
+            "cluster_name": "pudu", "nodes": nodes
         }))
     }
 
@@ -388,7 +410,7 @@ impl Call<'_> {
         if !self.flag("keep_on_completion") {
             return raw(200, k.to_json(None, false));
         }
-        let id = storage::new_id();
+        let id = app.own_id();
         let answer = k.to_json(Some(&id), false);
         let mut all = app.kept.lock();
         all.insert(id, k);

@@ -21,11 +21,13 @@ use crate::docs::Runtime;
 use crate::error::EsError;
 use crate::event::Event;
 use crate::filters::url_decode;
+use crate::outputs::url_encode;
 use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::storage::{self, glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome};
 use crate::{ingest, lifecycle, pipeline, ui};
 
 mod alert;
+mod cluster;
 mod compat;
 
 /// The Elasticsearch version whose API this follows. Clients refuse to talk to unknown ones.
@@ -62,6 +64,8 @@ pub struct App {
     alerting: Mutex<()>,
     /// Large bodies being processed at once are what could exhaust memory.
     slots: tokio::sync::Semaphore,
+    /// In a cluster, writes may have to wait for other nodes. Some slots are left for the rest.
+    writes: tokio::sync::Semaphore,
     /// Kilobytes of request bodies that may be in memory at once.
     bodies: tokio::sync::Semaphore,
     bodies_kb: u32,
@@ -81,6 +85,7 @@ impl App {
             lasts: Mutex::default(),
             alerting: Mutex::default(),
             slots: tokio::sync::Semaphore::new(16),
+            writes: tokio::sync::Semaphore::new(12),
             bodies: tokio::sync::Semaphore::new(bodies_kb as usize),
             bodies_kb,
         }
@@ -119,6 +124,9 @@ impl App {
 
     /// Carries out what lifecycle policies and retention rules ask for.
     pub fn run_lifecycle(&self) {
+        if !self.leads() {
+            return;
+        }
         let jobs = match lifecycle::jobs(&self.engine, crate::dates::now_ms()) {
             Ok(j) => j,
             Err(e) => return eprintln!("error: lifecycle: {e:#}"),
@@ -177,14 +185,7 @@ fn error_json(e: &EsError) -> Value {
 }
 
 fn to_es(e: &anyhow::Error) -> EsError {
-    if let Some(e) = e.downcast_ref::<EsError>() {
-        return e.clone();
-    }
-    if let Some(tantivy::TantivyError::InvalidArgument(m)) = e.downcast_ref() {
-        return EsError::bad("illegal_argument_exception", m.clone());
-    }
-    eprintln!("error: {e:#}");
-    EsError::new(500, "internal_error", format!("{e:#}"))
+    EsError::of(e)
 }
 
 fn failure(e: &anyhow::Error) -> Reply {
@@ -196,7 +197,7 @@ fn failure(e: &anyhow::Error) -> Reply {
 }
 
 /// Reads a body of about `len` bytes; `None` when it is longer than `limit` or broken off.
-async fn read_body(mut body: Body, len: usize, limit: usize) -> Option<Vec<u8>> {
+pub async fn read_body(mut body: Body, len: usize, limit: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len.min(limit));
     while let Some(f) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
         if let Ok(data) = f.ok()?.into_data() {
@@ -222,6 +223,12 @@ fn known_host(host: &str, allowed: &[String]) -> bool {
 
 async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResponse<Body> {
     let (parts, body) = req.into_parts();
+    if parts.uri.path().starts_with(crate::cluster::http::PATH) {
+        // Not held up by anything clients do, or nodes would wait for each other.
+        if let Some(c) = app.engine.cluster() {
+            return c.answer(parts, body).await;
+        }
+    }
     let head = parts.method == Method::HEAD;
     let limit = app.engine.cfg.storage.max_body_mb << 20;
     let reply = 'r: {
@@ -247,6 +254,13 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
                 break 'r failure(&e.into());
             }
         }
+        let reads = ["search", "_count", "_mget", "_pit", "_field_caps"];
+        let writes =
+            parts.method != Method::GET && !head && !reads.iter().any(|r| parts.uri.path().contains(r));
+        let _write = match app.engine.cfg.cluster {
+            Some(_) if writes => Some(app.writes.acquire().await),
+            _ => None,
+        };
         let _slot = app.slots.acquire().await;
         let get = |h| parts.headers.get(h).and_then(|v: &header::HeaderValue| v.to_str().ok());
         let len = get(header::CONTENT_LENGTH).and_then(|l| l.parse().ok()).unwrap_or(1 << 20);
@@ -425,13 +439,20 @@ impl<'a> Call<'a> {
         // HEAD is answered like GET, the body is dropped later.
         let m = if self.method == Method::HEAD { "GET" } else { self.method.as_str() };
         self.authorize(role, m, &p)?;
+        if let Some(c) = app.engine.cluster() {
+            if let Some(r) = self.clustered(app, &c, role, m, &p) {
+                return r;
+            }
+        } else if let Some(r) = self.entry_only(app, m, &p) {
+            return r;
+        }
         if let Some(r) = self.compat(app, m, &p) {
             return r;
         }
         let e = &app.engine;
         match (m, &p[..]) {
             ("GET", []) => ok(json!({
-                "name": "pudu", "cluster_name": "pudu", "cluster_uuid": e.cluster_uuid,
+                "name": "pudu", "cluster_name": "pudu", "cluster_uuid": e.cluster_uuid(),
                 "version": {
                     "number": ES_VERSION, "build_flavor": "default", "build_type": "tar", "build_hash": "pudu",
                     "build_date": "2024-01-01T00:00:00.000Z", "build_snapshot": false, "lucene_version": "9.12.0",
@@ -471,7 +492,7 @@ impl<'a> Call<'a> {
                 let ttl = self.ttl("keep_alive")?;
                 let snap = Arc::new(search::snapshot(self.indices(app, i)?)?);
                 let n = snap.len();
-                let id = storage::new_id();
+                let id = app.own_id();
                 let mut p = app.pits.lock();
                 if p.len() >= MAX_CURSORS {
                     return Err(
@@ -580,8 +601,8 @@ impl<'a> Call<'a> {
             ("POST" | "GET", [i, "_refresh"]) => self.each_index(app, i, Idx::refresh),
             ("POST" | "GET", ["_flush"]) => self.each_index(app, "*", Idx::refresh),
             ("POST" | "GET", [i, "_flush"]) => self.each_index(app, i, Idx::refresh),
-            ("POST", ["_forcemerge"]) => self.each_index(app, "*", Idx::force_merge),
-            ("POST", [i, "_forcemerge"]) => self.each_index(app, i, Idx::force_merge),
+            ("POST", ["_forcemerge"]) => self.force_merge(app, "*"),
+            ("POST", [i, "_forcemerge"]) => self.force_merge(app, i),
             ("GET", ["_stats", ..]) => self.stats(app, ""),
             ("GET", [i, "_stats", ..]) => self.stats(app, i),
 
@@ -826,11 +847,11 @@ impl<'a> Call<'a> {
             t.pop_first();
         }
         t.insert(id, (action.to_string(), r));
-        ok(json!({"task": format!("pudu:{id}")}))
+        ok(json!({"task": format!("{}:{id}", app.node())}))
     }
 
     fn task(app: &App, id: &str) -> Result<Reply> {
-        let n = id.strip_prefix("pudu:").and_then(|n| n.parse::<u64>().ok());
+        let n = id.split_once(':').filter(|(n, _)| *n == app.node()).and_then(|(_, n)| n.parse::<u64>().ok());
         let t = app.tasks.lock();
         let Some((action, r)) = n.and_then(|n| t.get(&n)) else {
             let m = format!("task [{id}] isn't running and hasn't stored its results");
@@ -840,7 +861,7 @@ impl<'a> Call<'a> {
         ok(json!({
             "completed": true,
             "task": {
-                "node": "pudu", "id": n, "type": "transport", "action": action, "cancellable": false,
+                "node": app.node(), "id": n, "type": "transport", "action": action, "cancellable": false,
                 "status": {
                     "total": status("total"), "updated": status("updated"), "created": status("created"),
                     "deleted": status("deleted"), "version_conflicts": status("version_conflicts"), "noops": status("noops")
@@ -882,14 +903,15 @@ impl<'a> Call<'a> {
                         None => Op::Index { id: Some(id), source, create: false, check },
                     });
                 }
-                for r in ingest::write_to(&app.engine, &idx, &idx.name, self.param("pipeline"), ops)? {
+                let (_, l) = ingest::write(&app.engine, &idx.name, self.param("pipeline"), ops, false)?;
+                for r in l {
                     match r {
                         Ok(d) => match d.outcome {
                             Outcome::Deleted => deleted += 1,
                             Outcome::Noop => noops += 1,
                             _ => updated += 1,
                         },
-                        Err(e) => match to_es(&e) {
+                        Err(e) => match e {
                             e if e.status == 409 => {
                                 conflicts += 1;
                                 if !go_on {
@@ -904,7 +926,7 @@ impl<'a> Call<'a> {
                     break 'all;
                 }
             }
-            self.after_write(&idx)?;
+            self.after_write(app, &idx.name)?;
         }
         failures.truncate(100);
         let r = json!({
@@ -980,12 +1002,13 @@ impl<'a> Call<'a> {
                     }
                     ops.push(Op::Index { id: Some(id), source, create, check: Check::default() });
                 }
-                for r in ingest::write(&app.engine, dest, b["dest"]["pipeline"].as_str(), ops)? {
+                let (_, l) = ingest::write(&app.engine, dest, b["dest"]["pipeline"].as_str(), ops, false)?;
+                for r in l {
                     match r {
                         Ok(Done { outcome: Outcome::Created, .. }) => created += 1,
                         Ok(Done { outcome: Outcome::Updated, .. }) => updated += 1,
                         Ok(_) => {}
-                        Err(e) => match to_es(&e) {
+                        Err(e) => match e {
                             e if e.status == 409 => conflicts += 1,
                             e => failures.push(error_json(&e)),
                         },
@@ -997,7 +1020,7 @@ impl<'a> Call<'a> {
             }
         }
         if created + updated > 0 {
-            self.after_write(&*app.engine.write_target(dest)?)?;
+            self.after_write(app, dest)?;
         }
         failures.truncate(100);
         let total = created + updated + noops + conflicts + failures.len();
@@ -1009,11 +1032,16 @@ impl<'a> Call<'a> {
         self.finish(app, "indices:data/write/reindex", r)
     }
 
-    fn after_write(&self, idx: &Idx) -> Result<()> {
-        match self.param("refresh") {
-            Some("" | "true" | "wait_for") => idx.refresh(),
-            _ => Ok(()),
+    /// Whether searches have to find what was written as soon as this is answered.
+    fn refreshes(&self) -> bool {
+        matches!(self.param("refresh"), Some("" | "true" | "wait_for"))
+    }
+
+    fn after_write(&self, app: &App, index: &str) -> Result<()> {
+        if self.refreshes() {
+            app.call("POST", &format!("/{}/_refresh", url_encode(index)), &Value::Null)?;
         }
+        Ok(())
     }
 
     fn write_doc(&self, app: &App, index: &str, id: Option<&str>, create: bool) -> Result<Reply> {
@@ -1026,12 +1054,12 @@ impl<'a> Call<'a> {
     }
 
     fn one(&self, app: &App, index: &str, op: Op) -> Result<Reply> {
-        let r = ingest::write(&app.engine, index, self.param("pipeline"), vec![op])?.pop().unwrap()?;
-        let idx = app.engine.write_target(index)?;
-        self.after_write(&idx)?;
-        let mut j = result_json(&idx.name, &r);
+        let (name, mut l) =
+            ingest::write(&app.engine, index, self.param("pipeline"), vec![op], self.refreshes())?;
+        let r = l.pop().ok_or_else(|| anyhow::anyhow!("no result"))??;
+        let mut j = result_json(&name, &r);
         if self.param("_source").is_some_and(|s| s != "false") || self.json()?.get("_source").is_some() {
-            if let Some(d) = idx.get(&r.id)? {
+            if let Some(d) = app.engine.index(&name).map(|i| i.get(&r.id)).transpose()?.flatten() {
                 j["get"] = json!({"found": true, "_seq_no": d.stamp.seq, "_primary_term": 1, "_source": serde_json::from_str::<Value>(&d.source)?});
             }
         }
@@ -1105,46 +1133,42 @@ impl<'a> Call<'a> {
         }
         let mut items: Vec<Value> = vec![Value::Null; n];
         let mut errors = false;
-        for ((index, pipe), ops) in groups {
-            let (mut pos, mut list) = (Vec::new(), Vec::new());
+        let mut batches = Vec::with_capacity(groups.len());
+        let mut places = Vec::with_capacity(groups.len());
+        for ((index, pipeline), ops) in groups {
+            let (mut place, mut list) = (Vec::with_capacity(ops.len()), Vec::with_capacity(ops.len()));
             for (i, name, op) in ops {
-                pos.push((
-                    i,
-                    name,
-                    match &op {
-                        Op::Index { id, .. } => id.clone(),
-                        Op::Update { id, .. } | Op::Delete { id, .. } => Some(id.clone()),
-                    },
-                ));
+                let id = match &op {
+                    Op::Index { id, .. } => id.clone(),
+                    Op::Update { id, .. } | Op::Delete { id, .. } => Some(id.clone()),
+                };
+                place.push((i, name, id));
                 list.push(op);
             }
-            let fail = |id: &Option<String>, e: &anyhow::Error| {
-                let e = to_es(e);
-                json!({"_index": index, "_id": id, "status": e.status, "error": error_json(&e)})
+            places.push((index.clone(), place));
+            batches.push(ingest::Batch { index, pipeline, ops: list });
+        }
+        let written = ingest::write_all(&app.engine, batches, self.refreshes())?;
+        for ((index, place), w) in places.into_iter().zip(written) {
+            let mut fail = |id: &Option<String>, e: &EsError| {
+                errors = true;
+                json!({"_index": index, "_id": id, "status": e.status, "error": error_json(e)})
             };
-            match ingest::write(&app.engine, &index, pipe.as_deref(), list) {
-                Ok(res) => {
-                    let idx = app.engine.write_target(&index)?;
-                    for ((i, name, id), r) in pos.into_iter().zip(res) {
+            match w {
+                Ok((name, l)) => {
+                    for ((i, action, id), r) in place.into_iter().zip(l) {
                         let v = match r {
                             Ok(d) => {
-                                let mut v = result_json(&idx.name, &d);
+                                let mut v = result_json(&name, &d);
                                 v["status"] = json!(status_of(d.outcome));
                                 v
                             }
-                            Err(e) => {
-                                errors = true;
-                                fail(&id, &e)
-                            }
+                            Err(e) => fail(&id, &e),
                         };
-                        items[i] = json!({ name: v });
+                        items[i] = json!({ action: v });
                     }
-                    self.after_write(&idx)?;
                 }
-                Err(e) => {
-                    errors = true;
-                    pos.into_iter().for_each(|(i, name, id)| items[i] = json!({ name: fail(&id, &e) }));
-                }
+                Err(e) => place.into_iter().for_each(|(i, a, id)| items[i] = json!({ a: fail(&id, &e) })),
             }
         }
         ok(json!({"took": t.elapsed().as_millis() as u64, "errors": errors, "items": items}))
@@ -1249,7 +1273,7 @@ impl<'a> Call<'a> {
         let req = Request::parse(&b)?;
         let snap = search::snapshot(self.indices(app, index)?)?;
         let addrs = search::all_matches(&snap, &req, MAX_SCROLL)?;
-        let id = storage::new_id();
+        let id = app.own_id();
         let mut s = app.scrolls.lock();
         if s.len() >= MAX_CURSORS {
             return Err(
@@ -1335,6 +1359,23 @@ impl<'a> Call<'a> {
         ok(json!({"_shards": {"total": l.len(), "successful": l.len(), "failed": 0}}))
     }
 
+    fn force_merge(&self, app: &App, expr: &str) -> Result<Reply> {
+        if crate::entry::index() == 0 {
+            return self.each_index(app, expr, Idx::force_merge);
+        }
+        // Nothing else in the log could go on meanwhile.
+        let l = self.indices(app, expr)?;
+        let r = self.each_index(app, expr, |_| Ok(()));
+        std::thread::Builder::new().name("merge".into()).spawn(move || {
+            for i in l {
+                if let Err(e) = i.force_merge() {
+                    eprintln!("error: index {}: merge: {e:#}", i.name);
+                }
+            }
+        })?;
+        r
+    }
+
     fn mappings(&self, app: &App, expr: &str) -> Result<Reply> {
         let l = self.indices(app, expr)?;
         ok(l.iter()
@@ -1366,8 +1407,15 @@ impl<'a> Call<'a> {
         };
         let conditions = b.get("conditions").cloned().unwrap_or_else(|| json!({}));
         let met = lifecycle::conditions(&idx, &conditions)?;
-        let roll = lifecycle::fulfilled(&met) && !self.flag("dry_run");
-        let (old, name) = if roll {
+        // Another node of the cluster may have done it already.
+        let late = self.param("pudu_from").is_some_and(|n| n != idx.name);
+        let mut roll = lifecycle::fulfilled(&met) && !self.flag("dry_run") && !late;
+        let (old, name) = if let (true, Some(c)) = (roll, e.cluster()) {
+            let r = self.share_rollover(&c, &idx.name, &b)?;
+            roll = r["rolled_over"] == true;
+            let s = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+            (s("old_index"), s("new_index"))
+        } else if roll {
             e.rollover(target, new, &b)?
         } else {
             let next = match new {
@@ -1630,6 +1678,7 @@ impl<'a> Call<'a> {
         })).collect();
         let (rss, private) = memory();
         ok(json!({
+            "cluster": e.cluster().map(|c| c.about()),
             "version": env!("CARGO_PKG_VERSION"), "uptime_seconds": e.started.elapsed().as_secs(),
             "memory": {"resident_bytes": rss, "private_bytes": private},
             "indices": all.len(), "docs": docs, "disk_bytes": bytes, "pipelines": pipes,
@@ -1664,12 +1713,15 @@ impl<'a> Call<'a> {
                 }
                 v
             }
-            ["health"] => vec![vec![
-                ("cluster", "pudu".into()),
-                ("status", "green".into()),
-                ("node.total", "1".into()),
-                ("shards", e.all().len().to_string()),
-            ]],
+            ["health"] => {
+                let (status, up, _) = app.health();
+                vec![vec![
+                    ("cluster", "pudu".into()),
+                    ("status", status),
+                    ("node.total", up.to_string()),
+                    ("shards", (e.all().len() * up).to_string()),
+                ]]
+            }
             ["count", x @ ..] => {
                 let s = search::snapshot(self.indices(app, x.first().unwrap_or(&"*"))?)?;
                 vec![vec![("count", search::count(&s, &json!({"match_all": {}}), None)?.to_string())]]
@@ -1679,11 +1731,32 @@ impl<'a> Call<'a> {
                 .into_iter()
                 .flat_map(|(a, t)| t.into_iter().map(move |(i, _)| vec![("alias", a.clone()), ("index", i)]))
                 .collect(),
-            ["nodes"] => vec![vec![
-                ("name", "pudu".into()),
-                ("version", ES_VERSION.into()),
-                ("ram.current", human(memory().0)),
-            ]],
+            ["nodes"] => match e.cluster() {
+                None => vec![vec![
+                    ("name", "pudu".into()),
+                    ("version", ES_VERSION.into()),
+                    ("ram.current", human(memory().0)),
+                ]],
+                Some(c) => {
+                    let v = c.about();
+                    let s = |v: &Value| crate::event::display(v);
+                    let row = |n: &Value| {
+                        let up = match n["up"].as_bool() {
+                            Some(true) => "up",
+                            Some(false) => "down",
+                            None => "-",
+                        };
+                        vec![
+                            ("name", s(&n["name"])),
+                            ("master", if n["leader"] == true { "*".into() } else { "-".into() }),
+                            ("state", up.to_string()),
+                            ("behind", if n["behind"].is_null() { "-".into() } else { s(&n["behind"]) }),
+                            ("url", s(&n["url"])),
+                        ]
+                    };
+                    v["nodes"].as_array().into_iter().flatten().map(row).collect()
+                }
+            },
             [] => {
                 return Ok(Reply {
                     status: 200,
