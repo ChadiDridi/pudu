@@ -102,7 +102,10 @@ impl Nodes {
     fn same(&self) -> Value {
         wait("all nodes to catch up", || {
             let l: Vec<Value> = self.up().map(|t| here(t)["applied"].clone()).collect();
-            l.windows(2).all(|w| w[0] == w[1]) && self.up().all(|t| here(t)["applied"] == here(t)["commit"])
+            // The nodes agree on the name of the cluster by themselves, soon after they first meet.
+            let named = |t: &T| t.ok("GET", "/", Value::Null)["cluster_uuid"] != "_na_";
+            l.windows(2).all(|w| w[0] == w[1])
+                && self.up().all(|t| here(t)["applied"] == here(t)["commit"] && named(t))
         });
         let all: Vec<Value> = self.up().map(content).collect();
         for w in all.windows(2) {
