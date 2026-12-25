@@ -340,12 +340,16 @@ impl Http {
         };
         let mut a = sent.with_context(|| format!("{method} {url}"))?;
         let status = a.status().as_u16();
-        let body = a
-            .body_mut()
-            .with_config()
-            .limit(1 << 30)
-            .read_to_vec()
-            .with_context(|| format!("{method} {url}"))?;
+        let mut body = Vec::new();
+        // These have none, even if they say how it is compressed.
+        if method != "HEAD" && !matches!(status, 204 | 304) {
+            let mut r = a.body_mut().with_config().limit(1 << 30).reader();
+            match r.read_to_end(&mut body).map_err(ureq::Error::from) {
+                Err(ureq::Error::Decompress(_, e))
+                    if body.is_empty() && e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                r => drop(r.with_context(|| format!("{method} {url}"))?),
+            }
+        }
         Ok(Answer { status, body })
     }
 

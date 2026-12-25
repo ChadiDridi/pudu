@@ -255,3 +255,29 @@ fn mistakes_in_outputs_are_errors_at_startup() {
         assert!(e.contains(want), "{conf}: {e}");
     }
 }
+
+#[test]
+fn answers_without_a_body() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    let all = [
+        ("HEAD", "200 OK\r\nContent-Length: 648"),
+        ("POST", "204 No Content"),
+        ("GET", "304 Not Modified"),
+        ("PUT", "200 OK\r\nContent-Length: 0"),
+    ];
+    let server = std::thread::spawn(move || {
+        for (_, a) in all {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]).unwrap();
+            // Many servers say how they would have packed what is not there.
+            write!(s, "HTTP/1.1 {a}\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n").unwrap();
+        }
+    });
+    let http = Http::new(&ClientTls::default(), Duration::from_secs(5)).unwrap();
+    for (method, a) in all {
+        let r = http.send(method, &url, &[], b"").unwrap_or_else(|e| panic!("{method} {a}: {e:#}"));
+        assert_eq!((r.status.to_string(), r.body.len()), (a[..3].to_string(), 0));
+    }
+    server.join().unwrap();
+}
