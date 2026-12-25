@@ -24,6 +24,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Start what pipelines send events to
         run: |
+          for i in redis:7-alpine axllent/mailpit redpandadata/redpanda:v24.2.7; do
+            docker pull -q $i || { sleep 15; docker pull -q $i; }
+          done
           docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
           docker run -d -p 127.0.0.1:11025:1025 -p 127.0.0.1:18025:8025 axllent/mailpit
           docker run -d -p 127.0.0.1:19093:19093 -p 127.0.0.1:18082:18082 redpandadata/redpanda:v24.2.7 \

@@ -369,7 +369,8 @@ fn a_new_disk() {
     let kept = || {
         let log = std::fs::read_dir(l.data(0).join("cluster")).unwrap().map(|e| e.unwrap());
         log.filter(|e| e.file_name().to_string_lossy().starts_with("log-"))
-            .map(|e| e.metadata().unwrap().len())
+            // One of them may be deleted just now.
+            .filter_map(|e| Some(e.metadata().ok()?.len()))
             .sum::<u64>()
     };
     wait("the log to get shorter", || kept() < 2 << 20);
