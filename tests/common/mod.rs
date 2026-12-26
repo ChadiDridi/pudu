@@ -11,6 +11,8 @@ use pudu::config::Config;
 use pudu::server::{self, Server};
 use serde_json::{json, Value};
 
+pub mod nodes;
+
 pub struct T {
     pub addr: SocketAddr,
     pub dir: PathBuf,

@@ -1,6 +1,7 @@
 //! Turning merged results into the answer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use rustc_hash::FxHashMap;
@@ -12,9 +13,9 @@ use super::{auto_limit, plain, Agg, Cut, Grid, Kind, Metric, Pick, Rounding, AUT
 use crate::dates;
 use crate::error::EsError;
 use crate::geo;
-use crate::query::keyword_term;
 use crate::script::V;
-use crate::search::{Renderer, Snapshot};
+use crate::search::{Hit, Renderer, Request, Snapshot};
+use crate::shards::read::Visit;
 
 /// What planning found out that rendering needs.
 #[derive(Default)]
@@ -26,32 +27,82 @@ pub struct Info {
     pub total: u64,
 }
 
-struct State<'a> {
+/// Where to ask about what other nodes found.
+pub struct More<'a, 'b> {
+    pub visit: &'a mut Visit<'b>,
+    /// The body of the whole request.
+    pub body: &'a str,
+    /// All `top_hits` in it.
+    pub tops: Vec<Arc<Request>>,
+}
+
+struct State<'a, 'b> {
     info: &'a Info,
     snap: &'a Snapshot,
+    more: Option<More<'a, 'b>>,
+    /// Hits that others will show, all at once, and which of the `top_hits` they are for.
+    later: Vec<(usize, Hit)>,
     /// Buckets that may still be made.
     budget: usize,
     /// By the address of the request they are for.
     tops: HashMap<usize, Renderer<'a>>,
 }
 
+/// The place of a hit that is shown later has an object with its number under this name.
+const LATER: &str = "\0later";
+
 /// Renders the merged results.
-pub fn finish(
+pub fn finish<'a>(
     aggs: &[Agg],
     mut parts: Vec<Partial>,
-    info: &Info,
-    snap: &Snapshot,
+    info: &'a Info,
+    snap: &'a Snapshot,
+    more: Option<More<'a, '_>>,
 ) -> Result<Map<String, Value>> {
     if parts.is_empty() {
         parts = aggs.iter().map(|a| Partial::empty(&a.kind)).collect();
     }
-    let mut state = State { info, snap, budget: MAX_BUCKETS, tops: HashMap::new() };
+    let mut state = State { info, snap, more, later: vec![], budget: MAX_BUCKETS, tops: HashMap::new() };
     let (real, pipes): (Vec<&Agg>, Vec<&Agg>) = aggs.iter().partition(|a| !a.name.is_empty());
     let mut out = state.all(real.into_iter(), parts, info.total)?;
     for p in pipes {
         siblings(&p.pipes, &mut out);
     }
+    if !state.later.is_empty() {
+        let mut shown = state.ask()?;
+        out.values_mut().for_each(|v| fill(v, &mut shown));
+    }
     Ok(out)
+}
+
+/// Puts hits where they belong. Those that could not be had are left out.
+fn fill(v: &mut Value, shown: &mut [Option<Value>]) {
+    let number = |v: &Value| v.get(LATER).and_then(Value::as_u64).map(|n| n as usize);
+    match v {
+        Value::Array(a) => {
+            for v in a.iter_mut() {
+                match number(v) {
+                    Some(n) => *v = shown[n].take().unwrap_or(Value::Null),
+                    None => fill(v, shown),
+                }
+            }
+        }
+        Value::Object(o) => {
+            if let Some(Value::Array(l)) = o.get_mut("hits") {
+                if l.iter().any(|v| number(v).is_some()) {
+                    l.iter_mut().for_each(|v| {
+                        if let Some(n) = number(v) {
+                            *v = shown[n].take().unwrap_or(Value::Null);
+                        }
+                    });
+                    l.retain(|v| !v.is_null());
+                    return;
+                }
+            }
+            o.values_mut().for_each(|v| fill(v, shown));
+        }
+        _ => {}
+    }
 }
 
 fn finite(v: f64) -> Value {
@@ -227,7 +278,7 @@ fn rank(v: &[(Key, Bucket)], subs: &[Agg], order: &[(String, bool)], scores: &[f
     let mut idx: Vec<usize> = (0..v.len()).collect();
     idx.sort_by(|&x, &y| {
         for (n, (o, asc)) in order.iter().enumerate() {
-            let c = if o == "_key" { v[x].0.cmp(&v[y].0) } else { keys[x][n].total_cmp(&keys[y][n]) };
+            let c = if o == "_key" { v[x].0.order(&v[y].0) } else { keys[x][n].total_cmp(&keys[y][n]) };
             // Buckets without a value go last either way.
             let c = match (keys[x][n].is_nan(), keys[y][n].is_nan()) {
                 (false, false) if !asc => c.reverse(),
@@ -238,12 +289,12 @@ fn rank(v: &[(Key, Bucket)], subs: &[Agg], order: &[(String, bool)], scores: &[f
                 return c;
             }
         }
-        v[x].0.cmp(&v[y].0)
+        v[x].0.order(&v[y].0)
     });
     idx
 }
 
-impl<'a> State<'a> {
+impl State<'_, '_> {
     /// `count` is how many documents there are around these aggregations.
     fn all<'b>(
         &mut self,
@@ -340,12 +391,25 @@ impl<'a> State<'a> {
                     });
                     return Ok(json!({"top": top.collect::<Vec<_>>()}));
                 }
-                let key = std::sync::Arc::as_ptr(req) as usize;
+                let key = Arc::as_ptr(req) as usize;
                 if !self.tops.contains_key(&key) {
                     self.tops.insert(key, Renderer::new(self.snap, req.clone(), self.info.now)?);
                 }
                 let max = hits.iter().filter_map(|h| h.score).reduce(f32::max);
-                let shown = self.tops[&key].render(hits.into_iter().skip(req.from).take(req.size))?;
+                let page = hits.into_iter().skip(req.from).take(req.size);
+                let (far, here): (Vec<_>, Vec<_>) =
+                    page.enumerate().partition(|(_, h)| self.snap.is_far(h.index));
+                let mut shown: BTreeMap<usize, Value> = BTreeMap::new();
+                let places: Vec<usize> = here.iter().map(|x| x.0).collect();
+                let texts = self.tops[&key].render(here.into_iter().map(|x| x.1))?;
+                shown.extend(places.into_iter().zip(texts));
+                let same = |m: &More| m.tops.iter().position(|t| Arc::ptr_eq(t, req));
+                let top = self.more.as_ref().and_then(same).unwrap_or(0);
+                for (place, h) in far {
+                    shown.insert(place, json!({ LATER: self.later.len() }));
+                    self.later.push((top, h));
+                }
+                let shown: Vec<Value> = shown.into_values().collect();
                 // How many there are is filled in by the bucket around.
                 json!({"hits": {"total": {"value": 0, "relation": "eq"}, "max_score": max, "hits": shown}})
             }
@@ -381,8 +445,11 @@ impl<'a> State<'a> {
                 let (mut scores, mut back, mut all) = (vec![], vec![], 0);
                 if *pick == Pick::Significant {
                     all = crate::search::documents(self.snap)?;
-                    let known = |(k, b): &(Key, Bucket)| (self.background(field, k).max(b.count), b.count);
-                    let counts: Vec<(u64, u64)> = v.iter().map(known).collect();
+                    all += self.more.as_ref().map_or(0, |m| m.visit.documents());
+                    let keys: Vec<Key> = v.iter().map(|(k, _)| k.clone()).collect();
+                    let known = v.iter().zip(self.background(field, &keys)?);
+                    let counts: Vec<(u64, u64)> =
+                        known.map(|((_, b), n)| (n.max(b.count), b.count)).collect();
                     let score = |(bg, fg): &(u64, u64)| {
                         let (own, other) = (*fg as f64 / count as f64, *bg as f64 / all as f64);
                         (own - other) * (own / other)
@@ -693,16 +760,34 @@ impl<'a> State<'a> {
         Ok(json!({"buckets": buckets, "interval": format!("{size}{}", AUTO[unit].2)}))
     }
 
-    /// In how many documents of the whole index a term is.
-    fn background(&self, field: &str, k: &Key) -> u64 {
-        let Key::S(word) = k else { return 0 };
-        let mut n = 0;
-        for (idx, s) in self.snap {
-            if let Some(t) = keyword_term(idx.fields.keyword, &idx.mapping.read().resolve(field), word) {
-                n += s.doc_freq(&t).unwrap_or(0);
+    /// In how many documents of the whole index each term is.
+    fn background(&mut self, field: &str, keys: &[Key]) -> Result<Vec<u64>> {
+        let mut out = crate::search::frequencies(self.snap, field, keys);
+        if let Some(m) = &mut self.more {
+            let far = m.visit.terms(field, keys)?;
+            out.iter_mut().zip(far).for_each(|(a, b)| *a += b);
+        }
+        Ok(out)
+    }
+
+    /// Lets others show their hits.
+    fn ask(&mut self) -> Result<Vec<Option<Value>>> {
+        let later = std::mem::take(&mut self.later);
+        let mut out: Vec<Option<Value>> = vec![None; later.len()];
+        let mut by: BTreeMap<usize, (Vec<usize>, Vec<Hit>)> = BTreeMap::new();
+        for (n, (top, h)) in later.into_iter().enumerate() {
+            let l = by.entry(top).or_default();
+            l.0.push(n);
+            l.1.push(h);
+        }
+        let Some(m) = &mut self.more else { return Ok(out) };
+        for (top, (places, hits)) in by {
+            let texts = m.visit.show((m.body, self.info.now), Some(top), hits)?;
+            for (n, t) in places.into_iter().zip(texts) {
+                out[n] = t.map(|t| serde_json::from_str(&t)).transpose()?;
             }
         }
-        n
+        Ok(out)
     }
 }
 

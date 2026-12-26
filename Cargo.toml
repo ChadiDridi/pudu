@@ -31,7 +31,7 @@ rustc-hash = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha2 = "0.10"
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "zstd-compression"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "fs", "signal", "time", "sync", "macros"] }
@@ -40,6 +40,7 @@ toml = "0.9"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 webpki-roots = "1"
 zstd = { version = "0.14", default-features = false }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 
 # Backtraces with line numbers are enough, and full debug information takes gigabytes.
 [profile.dev]

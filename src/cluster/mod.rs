@@ -3,11 +3,14 @@
 //! Every change is an entry in a log. The nodes agree on its order (`raft`), and each of them
 //! carries it out entry by entry (`apply`). So all nodes have all documents, any of them answers
 //! searches, and as long as most of them are there, nothing is lost and writes go on.
+//!
+//! With `cluster.copies`, some indices are divided into parts, which belong to groups of nodes
+//! (see `shards`). Each group is a cluster of its own, with its own log, whose number is not 0.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -20,7 +23,8 @@ use crate::api::App;
 use crate::config::{self, Role};
 use crate::error::EsError;
 use crate::net::{never_sent, ClientTls, Http};
-use crate::storage::write_atomic;
+use crate::shards::Shards;
+use crate::storage::{write_atomic, Engine};
 
 mod apply;
 mod driver;
@@ -34,7 +38,7 @@ use raft::{Copy, Id, Log, Members, Msg, Raft, Reply};
 use wire::{Answer, Change, Request, Response};
 
 /// How long a request waits for a leader, and for the others to have it.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Why a write was not taken. It is certain that it will not happen.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +73,8 @@ enum Event {
         index: u64,
         name: Option<String>,
     },
+    /// What the plan says about who takes part, read after this node asked.
+    Confirm(Members),
     /// The state after this entry is in place.
     Copied {
         last: (u64, u64),
@@ -98,21 +104,70 @@ struct Shared {
     /// The state of another node is here, to be put in place.
     arrived: Option<Arrived>,
     copying: bool,
+    /// Who takes part, and whether that is decided.
+    members: (Members, bool),
     broken: Option<String>,
     stop: bool,
 }
 
-pub struct Cluster {
-    cfg: config::Cluster,
-    /// In the order of their numbers.
-    names: Vec<String>,
-    pub me: Id,
-    dir: PathBuf,
-    app: Arc<App>,
-    /// For questions while a client waits, for messages that have to be quick, and for others.
+/// Connections to the other nodes, for questions while a client waits, for messages that have to be
+/// quick, and for others.
+#[derive(Clone)]
+pub struct Lines {
     fast: Http,
     quick: Http,
     slow: Http,
+}
+
+impl Lines {
+    fn new(cfg: &config::Cluster, mine: &config::Tls) -> Result<Lines> {
+        let tls = ClientTls {
+            ca: cfg.ca.clone(),
+            insecure: cfg.insecure,
+            identity: mine.client_ca.as_ref().and(mine.cert.clone().zip(mine.key.clone())),
+        };
+        Ok(Lines {
+            fast: Http::new(&tls, Duration::from_millis(cfg.timeout_ms))?,
+            quick: Http::new(&tls, Duration::from_millis((cfg.timeout_ms * 4).max(10_000)))?,
+            slow: Http::new(&tls, PATIENCE + Duration::from_secs(15))?,
+        })
+    }
+}
+
+/// What makes one group of nodes differ from another.
+pub struct Setup {
+    /// 0 for all nodes, with everything that is not divided.
+    pub group: u32,
+    /// Where it keeps what it has.
+    pub data: PathBuf,
+    /// `None` for a node that only votes.
+    pub engine: Option<Arc<Engine>>,
+    /// Who takes part as long as the log says nothing else. `None` if it is always everybody.
+    pub first: Option<Members>,
+    /// Bytes of the log to keep.
+    pub keep: u64,
+}
+
+pub struct Cluster {
+    cfg: config::Cluster,
+    pub group: u32,
+    /// In the order of their numbers.
+    names: Vec<String>,
+    pub me: Id,
+    data: PathBuf,
+    dir: PathBuf,
+    engine: Option<Arc<Engine>>,
+    /// Only the group of all nodes answers requests.
+    app: Option<Arc<App>>,
+    lines: Lines,
+    /// The group of all nodes, for another one.
+    hub: Weak<Cluster>,
+    /// Who should take part.
+    target: Mutex<Option<Members>>,
+    /// Threads that talk to other nodes.
+    senders: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// For the group of all nodes: the others.
+    shards: OnceLock<Arc<Shards>>,
     /// Settings that must be the same everywhere.
     rules: String,
     events: mpsc::Sender<Event>,
@@ -179,15 +234,56 @@ fn unavailable(m: impl Into<String>) -> anyhow::Error {
     EsError::new(503, "master_not_discovered_exception", m).into()
 }
 
+fn busy() -> anyhow::Error {
+    EsError::new(429, "es_rejected_execution_exception", "too many writes are waiting").into()
+}
+
 impl Cluster {
     /// Opens the log and starts to talk to the other nodes. Returns the threads as well.
     pub fn start(app: Arc<App>) -> Result<(Arc<Cluster>, Vec<std::thread::JoinHandle<()>>)> {
         let engine = app.engine.clone();
         let cfg = engine.cfg.cluster.clone().context("no [cluster] in the configuration")?;
+        let lines = Lines::new(&cfg, &engine.cfg.tls)?;
+        let setup = Setup {
+            group: 0,
+            data: engine.cfg.data.clone(),
+            keep: cfg.log_mb << 20,
+            first: None,
+            engine: Some(engine.clone()),
+        };
+        // Settings that must be the same everywhere.
+        let rules = format!("1;{}", engine.cfg.storage.dynamic_strings);
+        Cluster::open(setup, cfg, lines, rules, Some(app), Weak::new())
+    }
+
+    /// The same for some of the nodes, which decide on parts of indices.
+    pub fn start_group(
+        self: &Arc<Self>,
+        setup: Setup,
+    ) -> Result<(Arc<Cluster>, Vec<std::thread::JoinHandle<()>>)> {
+        Cluster::open(
+            setup,
+            self.cfg.clone(),
+            self.lines.clone(),
+            self.rules.clone(),
+            None,
+            Arc::downgrade(self),
+        )
+    }
+
+    fn open(
+        setup: Setup,
+        cfg: config::Cluster,
+        lines: Lines,
+        rules: String,
+        app: Option<Arc<App>>,
+        hub: Weak<Cluster>,
+    ) -> Result<(Arc<Cluster>, Vec<std::thread::JoinHandle<()>>)> {
+        let Setup { group, data: root, engine, first, keep } = setup;
         let names: Vec<String> = cfg.nodes.keys().cloned().collect();
         let me = names.iter().position(|n| *n == cfg.name).context("cluster.name")?;
-        let dir = engine.cfg.data.join("cluster");
-        let mut raft_log = DiskLog::open(&dir, &names, cfg.log_mb << 20)?;
+        let dir = root.join("cluster");
+        let mut raft_log = DiskLog::open(&dir, &names, keep)?;
         for e in std::fs::read_dir(&dir)? {
             let e = e?;
             if e.file_name().to_string_lossy().starts_with("snap-") {
@@ -195,12 +291,14 @@ impl Cluster {
             }
         }
         let began = Instant::now();
-        let data =
-            if !raft_log.vote().joined && raft_log.last() == (0, 0) { engine.beginning()? } else { 0 };
+        let data = match &engine {
+            Some(e) if group == 0 && !raft_log.vote().joined && raft_log.last() == (0, 0) => e.beginning()?,
+            _ => 0,
+        };
         if data > 0 && names.len() > 1 {
             eprintln!("cluster: the data of this node is what the cluster will begin with");
         }
-        let copied = arrived(&incoming(&engine.cfg.data))?;
+        let copied = arrived(&incoming(&root))?;
         if let Some(a) = copied {
             if raft_log.term(a.index) != Some(a.term) {
                 raft_log.set_members(a.members.0, &a.members.1)?;
@@ -208,22 +306,14 @@ impl Cluster {
                 raft_log.sync()?;
             }
             write_checkpoint(&dir, a.index)?;
-            std::fs::remove_dir_all(incoming(&engine.cfg.data))?;
+            std::fs::remove_dir_all(incoming(&root))?;
         }
         let checkpoint = read_checkpoint(&dir)?.max(raft_log.base().0).max(data);
-        let applied = checkpoint.max(engine.applied());
+        let applied = checkpoint.max(engine.as_ref().map_or(0, |e| e.applied()));
         let reader = raft_log.reader();
-        let mut raft = Raft::new(me, &names, None, raft_log, cfg.timeout_ms, crate::entry::random(), 0);
+        let mut raft = Raft::new(me, &names, first, raft_log, cfg.timeout_ms, crate::entry::random(), 0);
         raft.data = data;
-        let mine = &engine.cfg.tls;
-        let tls = ClientTls {
-            ca: cfg.ca.clone(),
-            insecure: cfg.insecure,
-            identity: mine.client_ca.as_ref().and(mine.cert.clone().zip(mine.key.clone())),
-        };
-        let fast = Http::new(&tls, Duration::from_millis(cfg.timeout_ms))?;
-        let quick = Http::new(&tls, Duration::from_millis((cfg.timeout_ms * 4).max(10_000)))?;
-        let slow = Http::new(&tls, PATIENCE + Duration::from_secs(15))?;
+        raft.witness = engine.is_none();
         let (events, inbox) = mpsc::channel();
         let shared = Shared {
             applied,
@@ -234,15 +324,20 @@ impl Cluster {
             ..Default::default()
         };
         let c = Arc::new(Cluster {
-            rules: format!("1;{}", engine.cfg.storage.dynamic_strings),
+            rules,
             room_max: (config::available_memory() / 16).clamp(16 << 20, 256 << 20) as usize,
-            fast,
-            quick,
-            slow,
+            group,
+            lines,
             rounds: Default::default(),
             round_over: Condvar::new(),
+            data: root,
             dir,
+            engine,
             app,
+            hub,
+            target: Default::default(),
+            senders: Default::default(),
+            shards: Default::default(),
             names,
             me,
             events,
@@ -255,25 +350,71 @@ impl Cluster {
             began,
             cfg,
         });
-        engine.set_cluster(&c);
+        c.engine.iter().for_each(|e| e.set_cluster(&c));
         let mut threads = Vec::new();
         let mut spawn = |name: String, f: Box<dyn FnOnce(Arc<Cluster>) + Send>| -> Result<()> {
             let c = c.clone();
             threads.push(std::thread::Builder::new().name(name).spawn(move || f(c))?);
             Ok(())
         };
-        let mut peers = Vec::new();
-        for i in 0..c.names.len() {
-            let (tx, rx) = mpsc::channel();
-            peers.push(tx);
-            if i != me {
-                spawn(format!("to-{}", c.names[i]), Box::new(move |c| c.send_to(i, rx)))?;
-            }
+        if c.engine.is_some() {
+            spawn("apply".into(), Box::new(move |c| c.apply(reader)))?;
         }
-        spawn("apply".into(), Box::new(move |c| c.apply(reader)))?;
-        spawn("raft".into(), Box::new(move |c| c.drive(raft, inbox, peers)))?;
+        spawn("raft".into(), Box::new(move |c| c.drive(raft, inbox)))?;
         drop(spawn);
         Ok((c, threads))
+    }
+
+    /// Prepares for groups with some of the nodes.
+    pub fn divide(&self, s: Arc<Shards>) {
+        let _ = self.shards.set(s);
+    }
+
+    /// The groups with some of the nodes, if there can be any.
+    pub fn shards(&self) -> Option<&Arc<Shards>> {
+        self.shards.get()
+    }
+
+    /// The threads that talk to other nodes, which end soon after `stop`.
+    pub fn senders(&self) -> Vec<std::thread::JoinHandle<()>> {
+        std::mem::take(&mut *self.senders.lock())
+    }
+
+    /// Only votes, and has no data.
+    pub fn is_witness(&self) -> bool {
+        self.engine.is_none()
+    }
+
+    pub fn engine(&self) -> Option<&Arc<Engine>> {
+        self.engine.as_ref()
+    }
+
+    /// Says who should take part.
+    pub fn aim(&self, to: Members) {
+        *self.target.lock() = Some(to);
+    }
+
+    /// Who takes part, if this node leads and that is decided.
+    pub fn members(&self) -> Option<Members> {
+        let s = self.shared.lock();
+        (s.sure && s.members.1).then(|| s.members.0.clone())
+    }
+
+    /// The last entry that is carried out here.
+    pub fn applied(&self) -> u64 {
+        self.shared.lock().applied
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.shared.lock().stop
+    }
+
+    /// What to call it in messages.
+    fn title(&self) -> String {
+        match self.group {
+            0 => "cluster".into(),
+            g => format!("cluster: group {g}"),
+        }
     }
 
     pub fn stop(&self) {
@@ -292,7 +433,7 @@ impl Cluster {
     fn fail(&self, why: String) {
         let mut s = self.shared.lock();
         if s.broken.is_none() && !s.stop {
-            eprintln!("error: cluster: {why}");
+            eprintln!("error: {}: {why}", self.title());
             s.broken = Some(why);
         }
         s.leader = None;
@@ -301,6 +442,11 @@ impl Cluster {
         drop(s);
         self.leading.store(0, Ordering::Relaxed);
         self.changed.notify_all();
+    }
+
+    /// Stops this node, because it cannot go on.
+    pub fn give_up(&self, why: String) {
+        self.fail(why);
     }
 
     fn now(&self) -> u64 {
@@ -346,7 +492,7 @@ impl Cluster {
     }
 
     /// Waits until an entry is carried out here. Returns whether it is.
-    fn wait_for(&self, index: u64, end: Instant) -> bool {
+    pub fn wait_for(&self, index: u64, end: Instant) -> bool {
         let mut s = self.shared.lock();
         while s.applied < index {
             if s.broken.is_some() || s.stop || self.changed.wait_until(&mut s, end).timed_out() {
@@ -375,19 +521,23 @@ impl Cluster {
     /// Makes all nodes carry out a change. Returns what came of it when most nodes have it, and
     /// it is done here.
     pub fn submit(&self, change: Change) -> Result<Answer> {
-        let data = change.encode();
+        self.submit_data(&change.encode())
+    }
+
+    /// The same for a change that is written down already.
+    pub fn submit_data(&self, data: &[u8]) -> Result<Answer> {
         let end = Instant::now() + PATIENCE;
         loop {
             let leader = self.leader(end)?;
             let done = if leader == self.me {
                 let (tx, rx) = mpsc::sync_channel(1);
-                self.propose(data.clone(), Box::new(move |r| drop(tx.send(r))));
+                self.propose(data.to_vec(), Box::new(move |r| drop(tx.send(r))));
                 match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
                     Ok(r) => r,
                     Err(_) => return Err(self.unknown()),
                 }
             } else {
-                self.submit_to(leader, &data)?
+                self.submit_to(self.group, leader, data)?
             };
             match done {
                 Ok((index, a)) => {
@@ -395,10 +545,7 @@ impl Cluster {
                     self.wait_for(index, end);
                     return Ok(a);
                 }
-                Err(Refusal::Busy) => {
-                    let m = "too many writes are waiting";
-                    return Err(EsError::new(429, "es_rejected_execution_exception", m).into());
-                }
+                Err(Refusal::Busy) => return Err(busy()),
                 Err(Refusal::NotLeader) if Instant::now() < end => {
                     // The news will arrive soon.
                     std::thread::sleep(Duration::from_millis(20));
@@ -416,14 +563,14 @@ impl Cluster {
         EsError::new(503, "timeout_exception", m).into()
     }
 
-    fn submit_to(&self, leader: Id, data: &[u8]) -> Result<Result<(u64, Answer), Refusal>> {
-        match self.post(&self.slow, leader, "submit", &[], data) {
+    fn submit_to(&self, group: u32, to: Id, data: &[u8]) -> Result<Result<(u64, Answer), Refusal>> {
+        match self.post_to(group, &self.lines.slow, to, "submit", &[], data) {
             Ok(a) => match a.status {
                 200 => {
                     let mut i = wire::In(&a.body);
                     Ok(Ok((i.num()?, Answer::decode(i.0)?)))
                 }
-                421 => Ok(Err(Refusal::NotLeader)),
+                421 | 404 => Ok(Err(Refusal::NotLeader)),
                 429 => Ok(Err(Refusal::Busy)),
                 409 | 403 => Err(unavailable(String::from_utf8_lossy(&a.body))),
                 _ => Err(self.unknown()),
@@ -437,10 +584,34 @@ impl Cluster {
         }
     }
 
+    /// Lets the leader of a group that this node may not be in carry out a change. `None` if it
+    /// does not lead.
+    pub fn submit_to_group(&self, group: u32, leader: &str, change: &Change) -> Result<Option<Answer>> {
+        let to = self.id(leader).context("unknown node")?;
+        match self.submit_to(group, to, &change.encode())? {
+            Ok((_, a)) => Ok(Some(a)),
+            Err(Refusal::NotLeader) => Ok(None),
+            Err(Refusal::Busy) => Err(busy()),
+        }
+    }
+
+    /// Asks a node something about a group. Returns the status and the answer.
+    pub fn ask_group(&self, group: u32, node: &str, what: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+        let to = self.id(node).context("unknown node")?;
+        let a = self.post_to(group, &self.lines.slow, to, what, &[], body)?;
+        Ok((a.status, a.body))
+    }
+
+    /// Whether a node answers at all, and soon.
+    pub fn is_there(&self, node: &str) -> bool {
+        let Some(to) = self.id(node) else { return false };
+        self.post(&self.lines.fast, to, "leader", &[], b"").is_ok()
+    }
+
     /// Lets one node answer a request as if it had come to it.
     pub fn ask(&self, node: Id, r: &Request, role: Role) -> Result<Response> {
         if node == self.me {
-            return Ok(self.app.perform(r, role));
+            return Ok(self.perform(r, role));
         }
         let role = match role {
             Role::Admin => "admin",
@@ -448,10 +619,19 @@ impl Cluster {
             Role::Read => "read",
         };
         let gone = || unavailable(format!("node {} does not answer", self.names[node]));
-        let a = self.post(&self.slow, node, "ask", &[(http::ROLE, role)], &r.encode()).map_err(|_| gone())?;
+        let a = self
+            .post(&self.lines.slow, node, "ask", &[(http::ROLE, role)], &r.encode())
+            .map_err(|_| gone())?;
         match (a.status, Answer::decode(&a.body)) {
             (200, Ok(Answer::Response(r))) => Ok(r),
             _ => Err(gone()),
+        }
+    }
+
+    fn perform(&self, r: &Request, role: Role) -> Response {
+        match &self.app {
+            Some(a) => a.perform(r, role),
+            None => Response { status: 404, json: true, body: b"{}".to_vec() },
         }
     }
 
@@ -494,7 +674,7 @@ impl Cluster {
             r.begun += 1;
             let this = r.begun;
             drop(r);
-            let a = self.post(&self.fast, leader, "told", &[], b"").ok().filter(|a| a.status == 200);
+            let a = self.post(&self.lines.fast, leader, "told", &[], b"").ok().filter(|a| a.status == 200);
             r = self.rounds.lock();
             (r.running, r.done) = (false, this);
             r.index = a.and_then(|a| String::from_utf8(a.body).ok()?.parse().ok());
@@ -521,6 +701,18 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(20));
         }
         true
+    }
+
+    /// Waits until this node knows everything that was decided before. Unlike with `fresh`, a
+    /// leader is needed for that. Returns whether it worked.
+    pub fn is_up_to_date(&self) -> bool {
+        let leader = self.shared.lock().leader;
+        let index = match leader {
+            None => None,
+            Some(l) if l == self.me => self.told(),
+            Some(l) => self.told_by(l),
+        };
+        index.is_some_and(|i| self.wait_for(i, Instant::now() + Duration::from_secs(5)))
     }
 
     /// What there is to know about the cluster, from its leader if there is one.
@@ -576,7 +768,7 @@ impl Cluster {
     /// Called every few hundred milliseconds from a background thread.
     pub fn tick(&self) {
         // The nodes began with names of their own for the cluster. One of them wins.
-        let e = &self.app.engine;
+        let Some(e) = &self.engine else { return };
         if self.leads()
             && e.state_get("cluster", "common").is_none()
             && !self.asked.swap(true, Ordering::Relaxed)
@@ -599,7 +791,8 @@ impl Cluster {
         if applied == last || self.broken().is_some() {
             return;
         }
-        let r = self.app.engine.sync().and_then(|()| write_checkpoint(&self.dir, applied));
+        let Some(e) = &self.engine else { return };
+        let r = e.sync().and_then(|()| write_checkpoint(&self.dir, applied));
         match r {
             Ok(()) => {
                 let mut s = self.shared.lock();
@@ -615,11 +808,20 @@ impl Cluster {
         let old = l.insert(id, what.to_string());
         if old.as_deref() != Some(what) && !(old.is_none() && what.is_empty()) {
             match what {
-                "" => eprintln!("cluster: node {} is there again", self.names[id]),
-                w => eprintln!("cluster: node {}: {w}", self.names[id]),
+                "" => eprintln!("{}: node {} is there again", self.title(), self.names[id]),
+                w => eprintln!("{}: node {}: {w}", self.title(), self.names[id]),
             }
         }
     }
+}
+
+/// Begins anew in another directory, with nothing but what this node promised.
+pub fn leave(from: &Path, to: &Path, names: &[String]) -> Result<()> {
+    if to.join("vote.json").exists() || !from.join("vote.json").exists() {
+        return Ok(());
+    }
+    let vote = DiskLog::open(from, names, 0)?.vote();
+    DiskLog::open(to, names, 0)?.set_vote(vote.leave())
 }
 
 fn read_checkpoint(dir: &Path) -> Result<u64> {

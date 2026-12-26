@@ -6,6 +6,7 @@
 Makes its own documents. Scores are compared where they are a formula rather than BM25.
 """
 import json
+import os
 import random
 import sys
 
@@ -93,7 +94,7 @@ N = 1500
 docs = [document(n) for n in range(N)]
 for base in (es, pudu):
     call(base, "DELETE", "/types")
-    status, r = call(base, "PUT", "/types", {"settings": {"number_of_shards": 1}, "mappings": MAPPING})
+    status, r = call(base, "PUT", "/types", {"settings": {"number_of_shards": int(os.environ.get("SHARDS", 1))}, "mappings": MAPPING})
     assert status == 200, r
     for i in range(0, N, 300):
         bulk = "".join(f'{{"index":{{"_id":"{i + n}"}}}}\n{json.dumps(d)}\n' for n, d in enumerate(docs[i:i + 300]))

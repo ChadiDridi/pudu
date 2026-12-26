@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
+use serde_json::Value;
 
 use super::raft::{Ballot, Entry, Members, Msg, Reply};
 use crate::error::EsError;
@@ -15,6 +16,59 @@ use crate::wal::Stamp;
 pub enum Change {
     Docs(Vec<Docs>),
     Request(Request),
+    /// For a group of nodes: something to do with parts of indices.
+    Parts(Vec<PartWork>),
+    /// Fields that came with documents of some parts.
+    Learn(Vec<Learn>),
+    /// Something about the groups, see `shards::accept`.
+    Plan(Vec<u8>),
+}
+
+/// Something to do with a part of an index.
+pub struct PartWork {
+    /// Of the index.
+    pub uuid: String,
+    pub part: u32,
+    /// Of the settings and the mapping that the sender goes by. An older part cannot do this.
+    pub version: u64,
+    /// What there is to know about the index, for parts that do not.
+    pub about: Option<Value>,
+    pub work: Work,
+}
+
+pub enum Work {
+    Write {
+        ops: Vec<Op>,
+        refresh: bool,
+        /// Do not wait for the index to learn about new fields.
+        last: bool,
+    },
+    /// Deletes what matches a query.
+    Delete(Value),
+    Refresh,
+    Merge,
+    /// The index is gone.
+    Drop,
+}
+
+pub struct Learn {
+    pub index: String,
+    pub uuid: String,
+    pub fields: Vec<(String, Value)>,
+}
+
+/// What became of some work.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartAnswer {
+    /// The part does not know enough about its index, or is not there. Nothing was done.
+    Stale,
+    /// See `storage::Wrote`.
+    Wrote {
+        done: Vec<Result<Done, EsError>>,
+        news: Vec<(String, Value)>,
+    },
+    Count(u64),
+    Failed(EsError),
 }
 
 /// Writes to one index.
@@ -47,6 +101,7 @@ pub type Written = Result<(String, Vec<Result<Done, EsError>>), EsError>;
 pub enum Answer {
     Docs(Vec<Written>),
     Response(Response),
+    Parts(Vec<PartAnswer>),
 }
 
 #[derive(Default)]
@@ -88,6 +143,61 @@ impl Out {
         }
         if let Some(e) = c.external {
             self.num(e.0);
+        }
+    }
+
+    fn json(&mut self, v: &Value) {
+        self.str(&v.to_string());
+    }
+
+    fn ops(&mut self, l: &[Op]) {
+        self.num(l.len() as u64);
+        for op in l {
+            match op {
+                Op::Index { id, source, create, check } => {
+                    self.u8(u8::from(*create) | u8::from(id.is_some()) << 1);
+                    id.iter().for_each(|i| self.str(i));
+                    self.check(check);
+                    self.str(source);
+                }
+                Op::Update { id, body, check } => {
+                    self.u8(4);
+                    self.str(id);
+                    self.check(check);
+                    self.json(body);
+                }
+                Op::Delete { id, check } => {
+                    self.u8(5);
+                    self.str(id);
+                    self.check(check);
+                }
+            }
+        }
+    }
+
+    fn done(&mut self, l: &[Result<Done, EsError>]) {
+        self.num(l.len() as u64);
+        for r in l {
+            match r {
+                Err(e) => {
+                    self.u8(9);
+                    self.error(e);
+                }
+                Ok(d) => {
+                    self.u8(OUTCOMES.iter().position(|x| *x == d.outcome).unwrap() as u8);
+                    self.str(&d.id);
+                    self.num(d.stamp.seq);
+                    self.num(d.stamp.version);
+                }
+            }
+        }
+    }
+
+    fn fields(&mut self, l: &[(String, Value)]) {
+        self.num(l.len() as u64);
+        for (path, def) in l {
+            self.str(path);
+            self.json(def);
         }
     }
 }
@@ -150,6 +260,43 @@ impl<'a> In<'a> {
         let external = (f & 2 > 0).then(|| self.num()).transpose()?.map(|v| (v, f & 4 > 0));
         Ok(Check { seq, external })
     }
+
+    fn json(&mut self) -> Result<Value> {
+        Ok(serde_json::from_slice(self.bytes()?)?)
+    }
+
+    fn ops(&mut self) -> Result<Vec<Op>> {
+        self.list(|i| {
+            Ok(match i.u8()? {
+                4 => {
+                    let (id, check) = (i.str()?, i.check()?);
+                    Op::Update { id, body: i.json()?, check }
+                }
+                5 => Op::Delete { id: i.str()?, check: i.check()? },
+                f @ 0..=3 => {
+                    let id = (f & 2 > 0).then(|| i.str()).transpose()?;
+                    Op::Index { id, create: f & 1 > 0, check: i.check()?, source: i.str()? }
+                }
+                f => bail!("unknown write {f}: is this node older than the leader?"),
+            })
+        })
+    }
+
+    fn done(&mut self) -> Result<Vec<Result<Done, EsError>>> {
+        self.list(|i| {
+            let k = i.u8()?;
+            if k == 9 {
+                return Ok(Err(i.error()?));
+            }
+            let outcome = *OUTCOMES.get(k as usize).context("unknown outcome")?;
+            let id = i.str()?;
+            Ok(Ok(Done { id, outcome, stamp: Stamp { seq: i.num()?, version: i.num()? } }))
+        })
+    }
+
+    fn fields(&mut self) -> Result<Vec<(String, Value)>> {
+        self.list(|i| Ok((i.str()?, i.json()?)))
+    }
 }
 
 /// Names of errors are part of the program, and there are few of them.
@@ -165,7 +312,7 @@ pub fn known(s: &str) -> &'static str {
 }
 
 /// Logs shrink to a fifth, which counts for the disk and the network alike.
-fn pack(b: Vec<u8>) -> Vec<u8> {
+pub fn pack(b: Vec<u8>) -> Vec<u8> {
     if b.len() > 512 {
         if let Ok(mut z) = zstd::bulk::compress(&b, 1) {
             if z.len() < b.len() {
@@ -181,7 +328,7 @@ fn pack(b: Vec<u8>) -> Vec<u8> {
     out
 }
 
-fn unpack(b: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+pub fn unpack(b: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     match b.split_first() {
         Some((0, rest)) => Ok(rest.into()),
         Some((1, rest)) if rest.len() > 4 => {
@@ -203,33 +350,50 @@ impl Change {
                 for d in l {
                     o.str(&d.index);
                     o.u8(d.refresh.into());
-                    o.num(d.ops.len() as u64);
-                    for op in &d.ops {
-                        match op {
-                            Op::Index { id, source, create, check } => {
-                                o.u8(u8::from(*create) | u8::from(id.is_some()) << 1);
-                                id.iter().for_each(|i| o.str(i));
-                                o.check(check);
-                                o.str(source);
-                            }
-                            Op::Update { id, body, check } => {
-                                o.u8(4);
-                                o.str(id);
-                                o.check(check);
-                                o.str(&body.to_string());
-                            }
-                            Op::Delete { id, check } => {
-                                o.u8(5);
-                                o.str(id);
-                                o.check(check);
-                            }
-                        }
-                    }
+                    o.ops(&d.ops);
                 }
             }
             Change::Request(r) => {
                 o.u8(2);
                 r.write(&mut o);
+            }
+            Change::Parts(l) => {
+                o.u8(3);
+                o.num(l.len() as u64);
+                for p in l {
+                    o.str(&p.uuid);
+                    o.num(p.part.into());
+                    o.num(p.version);
+                    o.u8(p.about.is_some().into());
+                    p.about.iter().for_each(|a| o.json(a));
+                    match &p.work {
+                        Work::Write { ops, refresh, last } => {
+                            o.u8(1);
+                            o.u8(u8::from(*refresh) | u8::from(*last) << 1);
+                            o.ops(ops);
+                        }
+                        Work::Delete(q) => {
+                            o.u8(2);
+                            o.json(q);
+                        }
+                        Work::Refresh => o.u8(3),
+                        Work::Merge => o.u8(4),
+                        Work::Drop => o.u8(5),
+                    }
+                }
+            }
+            Change::Learn(l) => {
+                o.u8(4);
+                o.num(l.len() as u64);
+                for n in l {
+                    o.str(&n.index);
+                    o.str(&n.uuid);
+                    o.fields(&n.fields);
+                }
+            }
+            Change::Plan(b) => {
+                o.u8(5);
+                o.bytes(b);
             }
         }
         pack(o.0)
@@ -239,27 +403,31 @@ impl Change {
         let b = unpack(b)?;
         let mut i = In(&b);
         Ok(match i.u8()? {
-            1 => Change::Docs(i.list(|i| {
-                Ok(Docs {
-                    index: i.str()?,
-                    refresh: i.u8()? > 0,
-                    ops: i.list(|i| {
-                        Ok(match i.u8()? {
-                            4 => {
-                                let (id, check) = (i.str()?, i.check()?);
-                                Op::Update { id, body: serde_json::from_slice(i.bytes()?)?, check }
-                            }
-                            5 => Op::Delete { id: i.str()?, check: i.check()? },
-                            f @ 0..=3 => {
-                                let id = (f & 2 > 0).then(|| i.str()).transpose()?;
-                                Op::Index { id, create: f & 1 > 0, check: i.check()?, source: i.str()? }
-                            }
-                            f => bail!("unknown write {f}: is this node older than the leader?"),
-                        })
-                    })?,
+            1 => Change::Docs(i.list(|i| Ok(Docs { index: i.str()?, refresh: i.u8()? > 0, ops: i.ops()? }))?),
+            2 => Change::Request(Request::read(&mut i)?),
+            3 => Change::Parts(i.list(|i| {
+                Ok(PartWork {
+                    uuid: i.str()?,
+                    part: i.num()? as u32,
+                    version: i.num()?,
+                    about: (i.u8()? > 0).then(|| i.json()).transpose()?,
+                    work: match i.u8()? {
+                        1 => {
+                            let f = i.u8()?;
+                            Work::Write { refresh: f & 1 > 0, last: f & 2 > 0, ops: i.ops()? }
+                        }
+                        2 => Work::Delete(i.json()?),
+                        3 => Work::Refresh,
+                        4 => Work::Merge,
+                        5 => Work::Drop,
+                        f => bail!("unknown work {f}: is this node older than the leader?"),
+                    },
                 })
             })?),
-            2 => Change::Request(Request::read(&mut i)?),
+            4 => {
+                Change::Learn(i.list(|i| Ok(Learn { index: i.str()?, uuid: i.str()?, fields: i.fields()? }))?)
+            }
+            5 => Change::Plan(i.bytes()?.to_vec()),
             f => bail!("unknown entry {f}: is this node older than the leader?"),
         })
     }
@@ -323,21 +491,29 @@ impl Answer {
                         Ok((index, l)) => {
                             o.u8(1);
                             o.str(index);
-                            o.num(l.len() as u64);
-                            for r in l {
-                                match r {
-                                    Err(e) => {
-                                        o.u8(9);
-                                        o.error(e);
-                                    }
-                                    Ok(d) => {
-                                        o.u8(OUTCOMES.iter().position(|x| *x == d.outcome).unwrap() as u8);
-                                        o.str(&d.id);
-                                        o.num(d.stamp.seq);
-                                        o.num(d.stamp.version);
-                                    }
-                                }
-                            }
+                            o.done(l);
+                        }
+                    }
+                }
+            }
+            Answer::Parts(l) => {
+                o.u8(3);
+                o.num(l.len() as u64);
+                for a in l {
+                    match a {
+                        PartAnswer::Stale => o.u8(0),
+                        PartAnswer::Wrote { done, news } => {
+                            o.u8(1);
+                            o.done(done);
+                            o.fields(news);
+                        }
+                        PartAnswer::Count(n) => {
+                            o.u8(2);
+                            o.num(*n);
+                        }
+                        PartAnswer::Failed(e) => {
+                            o.u8(3);
+                            o.error(e);
                         }
                     }
                 }
@@ -359,17 +535,16 @@ impl Answer {
                 if i.u8()? == 0 {
                     return Ok(Err(i.error()?));
                 }
-                let index = i.str()?;
-                let l = i.list(|i| {
-                    let k = i.u8()?;
-                    if k == 9 {
-                        return Ok(Err(i.error()?));
-                    }
-                    let outcome = *OUTCOMES.get(k as usize).context("unknown outcome")?;
-                    let id = i.str()?;
-                    Ok(Ok(Done { id, outcome, stamp: Stamp { seq: i.num()?, version: i.num()? } }))
-                })?;
-                Ok(Ok((index, l)))
+                Ok(Ok((i.str()?, i.done()?)))
+            })?),
+            3 => Answer::Parts(i.list(|i| {
+                Ok(match i.u8()? {
+                    0 => PartAnswer::Stale,
+                    1 => PartAnswer::Wrote { done: i.done()?, news: i.fields()? },
+                    2 => PartAnswer::Count(i.num()?),
+                    3 => PartAnswer::Failed(i.error()?),
+                    f => bail!("unknown answer {f}"),
+                })
             })?),
             f => bail!("unknown answer {f}"),
         })

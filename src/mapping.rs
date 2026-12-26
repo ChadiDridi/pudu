@@ -523,11 +523,13 @@ impl Mapping {
             let Some(def) = def.as_object() else { bail!("Expected map for property [{path}]") };
             let ty = def.get("type").and_then(Value::as_str);
             let nested = ty == Some("nested");
+            // Documents may use a path in both ways, and so it is written down like that.
+            let both = def.contains_key("properties") && !matches!(ty, None | Some("object" | "nested"));
             let object = nested
                 || def.contains_key("properties")
                 || matches!(ty, None | Some("object")) && def.get("enabled") != Some(&json!(false));
             if object {
-                if self.fields.contains_key(&path) {
+                if self.fields.contains_key(&path) && !both {
                     if !lenient {
                         bail!("can't merge a non object mapping [{path}] with an object mapping");
                     }
@@ -552,6 +554,15 @@ impl Mapping {
                 }
                 if let Some(sub) = def.get("properties").and_then(Value::as_object) {
                     self.merge_props(&path, sub, lenient)?;
+                }
+                if both {
+                    let mut own = def.clone();
+                    own.shift_remove("properties");
+                    match FieldType::from_json(&own) {
+                        Ok(t) => self.define(path, t, &own, lenient)?,
+                        Err(_) if lenient => {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 continue;
             }
@@ -648,6 +659,40 @@ impl Mapping {
         }
         self.fields.insert(path, ty);
         Ok(())
+    }
+
+    /// Fields that `base` does not have, or not like this, and how they are defined.
+    pub fn news(&self, base: &Mapping) -> Vec<(String, Value)> {
+        let new =
+            |(p, t): &(&String, &FieldType)| base.fields.get(*p) != Some(t) && !self.subs.contains_key(*p);
+        self.fields.iter().filter(new).map(|(p, _)| (p.clone(), self.definition(p))).collect()
+    }
+
+    /// Takes a field over that a document elsewhere brought, by the same rules as if it had come
+    /// here. Returns whether that changed something.
+    pub fn learn(&mut self, path: &str, def: &Value) -> bool {
+        let Some(def) = def.as_object() else { return false };
+        let Ok(t) = FieldType::from_json(def) else { return false };
+        match (self.fields.get(path), &t) {
+            (Some(FieldType::Long), FieldType::Double) => {
+                self.fields.insert(path.to_string(), t);
+                self.defs.remove(path);
+                true
+            }
+            (Some(FieldType::Vector(old)), FieldType::Vector(new)) if old.dims == 0 && new.dims > 0 => {
+                self.fields.insert(path.to_string(), t);
+                self.defs.insert(path.to_string(), Value::Object(def.clone()));
+                true
+            }
+            (Some(_), _) => false,
+            (None, _) => {
+                !self.runtime.contains_key(path)
+                    && !self.aliases.contains_key(path)
+                    && self.dynamic_at(path) == Dynamic::True
+                    && self.fields.len() < self.max_fields
+                    && self.define(path.to_string(), t, def, true).is_ok()
+            }
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -915,6 +960,9 @@ impl Mapping {
                 if k.dims == 0 {
                     k.dims = v.len();
                     self.fields.insert(path.to_string(), FieldType::Vector(k.clone()));
+                    if let Some(d) = self.defs.get_mut(path) {
+                        d["dims"] = json!(k.dims);
+                    }
                     *changed = true;
                 }
                 k.encode(path, &v)?.into_iter().for_each(|w| push(&mut out.number, path, OwnedValue::I64(w)));

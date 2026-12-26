@@ -27,6 +27,7 @@ use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
 use crate::mapping::{DynamicStrings, Flat, Mapping, Target, SEQ_NO, VERSION};
+use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
 use crate::{dates, entry, error::EsError};
 
@@ -208,12 +209,43 @@ struct WriteState {
     deleted: bool,
     /// A batch is being written.
     busy: bool,
+    /// For a part: what its index knows. Fields that are not in here have to be learned there
+    /// first, so that all parts see them alike.
+    base: Option<Arc<Mapping>>,
+    /// The same with the fields of documents that are waiting for that.
+    learned: Option<Mapping>,
+}
+
+/// The setting with the groups that have the parts of an index.
+const PARTS: &str = "pudu.parts";
+
+/// What is known about an index when it is created.
+struct New {
+    mapping: Mapping,
+    settings: Value,
+    uuid: String,
+    created: i64,
+    version: u64,
+    part: Option<u32>,
+}
+
+/// What became of the writes to a part.
+#[derive(Default)]
+pub struct Wrote {
+    /// The first of them. If there are less than there were writes, the others have to come again,
+    /// after their index learned about the fields.
+    pub done: Vec<Result<Done>>,
+    pub news: Vec<(String, Value)>,
 }
 
 pub struct Idx {
     pub name: String,
     pub uuid: String,
     pub created: i64,
+    /// Which part of an index this is. It then has the uuid of the index as its name.
+    pub part: Option<u32>,
+    /// The last entry of the cluster log that changed the settings or the mapping.
+    version: AtomicU64,
     dir: PathBuf,
     pub fields: Fields,
     index: Index,
@@ -244,9 +276,23 @@ fn missing(id: &str) -> anyhow::Error {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+const CHARS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+
+/// The part of an index with `n` of them that a document belongs to.
+pub fn part_of(id: &str, n: u32) -> u32 {
+    // Those that a part made up say which one it was.
+    let b = id.as_bytes();
+    if b.len() == 16 && b[0] == b's' {
+        let digit = |b: u8| CHARS.iter().position(|c| *c == b).map(|n| n as u32);
+        if let (Some(a), Some(b)) = (digit(b[1]), digit(b[2])) {
+            return (a * 32 + b) % n;
+        }
+    }
+    (crate::sketch::hash_bytes(b) >> 32) as u32 % n
+}
+
 /// Increasing ids: neighbours share a long prefix, which the term dictionary compresses well.
 pub fn new_id() -> String {
-    const CHARS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
     if let Some(n) = entry::next_id() {
         // Starts with a letter the ids of a single server do not reach before the year 2500.
         return format!(
@@ -273,18 +319,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl Idx {
-    fn open(
-        dir: PathBuf,
-        name: &str,
-        create: Option<(Mapping, Value)>,
-        cfg: Arc<Config>,
-        exec: Executor,
-    ) -> Result<Idx> {
+    fn open(dir: PathBuf, name: &str, create: Option<New>, cfg: Arc<Config>, exec: Executor) -> Result<Idx> {
         let (schema, fields) = schema();
         let tdir = dir.join("index");
         let meta_path = dir.join("meta.json");
-        let (mut index, mapping, settings, uuid, created);
-        if let Some((m, s)) = create {
+        let (mut index, mapping, settings, uuid, created, version, part);
+        if let Some(n) = create {
             // Built aside and renamed, so that a crash cannot leave half an index.
             let tmp = dir.with_file_name(format!("{TMP}{name}"));
             let _ = std::fs::remove_dir_all(&tmp);
@@ -298,8 +338,10 @@ impl Idx {
                 ..Default::default()
             };
             Index::builder().schema(schema).settings(ts).create_in_dir(tmp.join("index"))?;
-            (mapping, settings, uuid, created) = (m, s, new_id(), dates::now_ms());
-            write_atomic(&tmp.join("meta.json"), &meta_json(&mapping, &settings, &uuid, created))?;
+            (mapping, settings, uuid, created) = (n.mapping, n.settings, n.uuid, n.created);
+            (version, part) = (n.version, n.part);
+            let meta = meta_json(&mapping, &settings, &uuid, created, version, part);
+            write_atomic(&tmp.join("meta.json"), &meta)?;
             std::fs::rename(&tmp, &dir)?;
             index = Index::open_in_dir(&tdir)?;
         } else {
@@ -308,8 +350,10 @@ impl Idx {
             settings = flat_settings(&meta["settings"]);
             uuid = meta["uuid"].as_str().unwrap_or_default().to_string();
             created = meta["created"].as_i64().unwrap_or(0);
+            version = meta["version"].as_u64().unwrap_or(0);
+            part = meta["part"].as_u64().map(|p| p as u32);
             mapping = {
-                let mut m = mapping_for(&cfg, name, &settings);
+                let mut m = mapping_for(&cfg, meta["name"].as_str().unwrap_or(name), &settings);
                 m.merge_json(&meta["mappings"])?;
                 m
             };
@@ -319,9 +363,9 @@ impl Idx {
         index.set_executor(exec);
         // Log generation, next sequence number, last cluster entry. Version 0.1 had only the first.
         let payload = index.load_metas()?.payload.unwrap_or_default();
-        let mut parts = payload.split(':').map(|p| p.parse::<u64>().ok());
-        let mut part = || parts.next().flatten();
-        let (committed, next_seq, applied) = (part(), part(), part().unwrap_or(0));
+        let mut numbers = payload.split(':').map(|p| p.parse::<u64>().ok());
+        let mut next = || numbers.next().flatten();
+        let (committed, next_seq, applied) = (next(), next(), next().unwrap_or(0));
         let wal = Wal::open(&dir, committed)?;
         let reader = index
             .reader_builder()
@@ -331,7 +375,10 @@ impl Idx {
         let replay = wal.len > 0;
         let next_seq = next_seq
             .unwrap_or_else(|| reader.searcher().segment_readers().iter().map(|s| s.max_doc() as u64).sum());
+        let base = part.map(|_| Arc::new(mapping.clone()));
         Ok(Idx {
+            part,
+            version: AtomicU64::new(version),
             blocked: AtomicBool::new(is_on(setting(&settings, "blocks.write"))),
             stamps: Default::default(),
             name: name.to_string(),
@@ -358,6 +405,8 @@ impl Idx {
                 meta_dirty: false,
                 deleted: false,
                 busy: false,
+                base,
+                learned: None,
             }),
             last_commit: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             cfg,
@@ -365,8 +414,56 @@ impl Idx {
     }
 
     fn save_meta(&self) -> Result<()> {
-        let b = meta_json(&self.mapping.read(), &self.settings.read(), &self.uuid, self.created);
+        let (m, s) = (self.mapping.read(), self.settings.read());
+        let b = meta_json(&m, &s, &self.uuid, self.created, self.version(), self.part);
         write_atomic(&self.dir.join("meta.json"), &b)
+    }
+
+    /// Changes with the settings and the mapping.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn changed(&self) {
+        self.version.fetch_max(entry::index(), Ordering::AcqRel);
+    }
+
+    /// Everything a part has to know about its index.
+    pub fn about(&self) -> (u64, Value) {
+        // It may be newer than it says, but not older.
+        let (v, s, m) = (self.version(), self.settings.read().clone(), self.mapping.read().to_json());
+        (v, json!({"name": self.name, "created": self.created, "settings": s, "mappings": m}))
+    }
+
+    /// The groups that have the parts of this index. `None` if it is not divided.
+    pub fn groups(&self) -> Option<Vec<u32>> {
+        let s = self.settings.read();
+        let l = setting(&s, PARTS)?.as_array()?;
+        Some(l.iter().filter_map(|g| g.as_u64().map(|g| g as u32)).collect())
+    }
+
+    /// How many parts the index has, and on how many nodes each of them is. One that is not divided
+    /// counts as one part, however many nodes have it.
+    pub fn spread(&self) -> (usize, usize) {
+        let copies = self.cfg.cluster.as_ref().and_then(|c| c.copies);
+        self.groups().map_or((1, 1), |g| (g.len(), copies.unwrap_or(1)))
+    }
+
+    /// The name that clients know, also for a part.
+    fn title(&self) -> String {
+        self.mapping.read().index.clone()
+    }
+
+    /// An id for a document that came without one.
+    fn new_id(&self) -> String {
+        match self.part {
+            // The others count for themselves.
+            Some(p) => {
+                let digit = |n: u32| CHARS[n as usize & 31] as char;
+                format!("s{}{}{}", digit(p >> 5), digit(p), &new_id()[1..])
+            }
+            None => new_id(),
+        }
     }
 
     /// Makes sure a writer is open and knows every write in the log.
@@ -391,24 +488,11 @@ impl Idx {
             w.replay |= w.dirty_since.is_some();
         }
         if w.replay {
-            w.pending.clear();
-            w.pending_bytes = 0;
-            for r in w.wal.replay()? {
-                match r {
-                    Record::Index { id, fresh, source, stamp } => {
-                        let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
-                        w.next_seq = w.next_seq.max(stamp.seq + 1);
-                        let doc = self.build(&id, &source, stamp, w)?;
-                        self.put(w, &id, fresh, &source, stamp, doc)?;
-                    }
-                    Record::Delete { id, stamp } => {
-                        let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
-                        w.next_seq = w.next_seq.max(stamp.seq + 1);
-                        self.remove(w, &id, stamp)?;
-                    }
-                    Record::Mark(n) => w.applied = w.applied.max(n),
-                }
-            }
+            // These were taken already.
+            let base = w.base.take();
+            let r = self.replay(w);
+            w.base = base;
+            r?;
             w.replay = false;
             w.dirty_since.get_or_insert_with(Instant::now);
             self.dirty.store(true, Ordering::Release);
@@ -416,7 +500,30 @@ impl Idx {
         Ok(())
     }
 
-    /// The document to index, after the objects of its `nested` fields.
+    fn replay(&self, w: &mut WriteState) -> Result<()> {
+        w.pending.clear();
+        w.pending_bytes = 0;
+        for r in w.wal.replay()? {
+            match r {
+                Record::Index { id, fresh, source, stamp } => {
+                    let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
+                    w.next_seq = w.next_seq.max(stamp.seq + 1);
+                    let doc = self.build(&id, &source, stamp, w)?;
+                    self.put(w, &id, fresh, &source, stamp, doc)?;
+                }
+                Record::Delete { id, stamp } => {
+                    let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
+                    w.next_seq = w.next_seq.max(stamp.seq + 1);
+                    self.remove(w, &id, stamp)?;
+                }
+                Record::Mark(n) => w.applied = w.applied.max(n),
+            }
+        }
+        Ok(())
+    }
+
+    /// The document to index, after the objects of its `nested` fields. Nothing if the index has to
+    /// learn about it first, see `WriteState::learned`.
     fn build(
         &self,
         id: &str,
@@ -429,11 +536,21 @@ impl Idx {
         let mut flat = Flat::default();
         // The mapping rarely changes, but finding out needs a full pass, so take the write lock.
         // Nobody else writes to this index now, and readers only hold the lock briefly.
-        let changed = self
-            .mapping
-            .write()
-            .flatten(&parsed, &mut flat)
-            .map_err(|e| EsError::bad("document_parsing_exception", e.to_string()))?;
+        let changed = {
+            let mut m = self.mapping.write();
+            let r = m.flatten(&parsed, &mut flat);
+            match &w.base {
+                Some(b) if !matches!(r, Ok(false)) => {
+                    let new = std::mem::replace(&mut *m, (**b).clone());
+                    if r.is_ok() {
+                        w.learned = Some(new);
+                        return Ok(vec![]);
+                    }
+                }
+                _ => {}
+            }
+            r.map_err(|e| EsError::bad("document_parsing_exception", e.to_string()))?
+        };
         w.meta_dirty |= changed;
         flat.number.push((SEQ_NO.into(), OwnedValue::I64(stamp.seq as i64)));
         if stamp.version != 1 {
@@ -500,14 +617,71 @@ impl Idx {
         Ok(())
     }
 
+    /// Whether writes are allowed.
+    pub fn check_blocks(&self) -> Result<()> {
+        if self.blocked.load(Ordering::Relaxed) {
+            let m = format!("index [{}] blocked by: [FORBIDDEN/8/index write (api)];", self.title());
+            return Err(EsError::new(403, "cluster_block_exception", m).into());
+        }
+        Ok(())
+    }
+
+    /// The same as `apply` for a part. With `last` it learns about new fields by itself, because
+    /// the index will not.
+    pub fn apply_part(&self, ops: Vec<Op>, last: bool) -> Result<Wrote> {
+        let base = {
+            let mut w = self.write.lock();
+            w.learned = None;
+            if last {
+                w.base.take()
+            } else {
+                None
+            }
+        };
+        let r = self.apply(ops);
+        let mut w = self.write.lock();
+        w.base = base.or(w.base.take());
+        let news = match (w.learned.take(), &w.base) {
+            (Some(l), Some(b)) => l.news(b),
+            _ => vec![],
+        };
+        Ok(Wrote { done: r?, news })
+    }
+
+    /// A part gets to know what is new about its index.
+    fn update(&self, version: u64, about: &Value) -> Result<()> {
+        let mut w = self.write.lock();
+        // What was written before this has to be on disk first.
+        w.wal.sync()?;
+        let s = flat_settings(&about["settings"]);
+        let m = part_mapping(&self.cfg, about)?;
+        self.blocked.store(is_on(setting(&s, "blocks.write")), Ordering::Relaxed);
+        w.base = Some(Arc::new(m.clone()));
+        *self.settings.write() = s;
+        *self.mapping.write() = m;
+        self.version.store(version, Ordering::Release);
+        self.save_meta()
+    }
+
+    /// Fields that came with documents of a part.
+    pub fn learn(&self, fields: &[(String, Value)]) -> Result<()> {
+        guard(&self.cfg)?;
+        let mut w = self.write.lock();
+        w.wal.sync()?;
+        let mut m = self.mapping.write();
+        if fields.iter().fold(false, |any, (p, d)| m.learn(p, d) | any) {
+            drop(m);
+            self.changed();
+            self.save_meta()?;
+        }
+        Ok(())
+    }
+
     /// Applies writes in order. Each one succeeds or fails alone; the outer error means that
     /// nothing was acknowledged (disk full, index deleted).
     pub fn apply(&self, ops: Vec<Op>) -> Result<Vec<Result<Done>>> {
         guard(&self.cfg)?;
-        if self.blocked.load(Ordering::Relaxed) {
-            let m = format!("index [{}] blocked by: [FORBIDDEN/8/index write (api)];", self.name);
-            return Err(EsError::new(403, "cluster_block_exception", m).into());
-        }
+        self.check_blocks()?;
         let mut w = self.write.lock();
         let w = &mut *w;
         if std::mem::take(&mut w.busy) {
@@ -546,6 +720,10 @@ impl Idx {
         let mut out = Vec::with_capacity(ops.len());
         let (place, n) = (entry::place(), ops.len() as u64);
         for (i, op) in ops.into_iter().enumerate() {
+            if w.learned.is_some() {
+                self.look_at(w, op)?;
+                continue;
+            }
             entry::go_to(place + i as u64);
             let (id, source, create, check) = match op {
                 Op::Index { id, source, create, check } => (id, source, create, check),
@@ -582,7 +760,7 @@ impl Idx {
                 }
             };
             let fresh = id.is_none();
-            let id = id.unwrap_or_else(new_id);
+            let id = id.unwrap_or_else(|| self.new_id());
             if id.is_empty() || id.len() > 512 {
                 out.push(Err(
                     EsError::bad("illegal_argument_exception", "id must be 1 to 512 bytes long").into()
@@ -611,6 +789,9 @@ impl Idx {
                     continue;
                 }
             };
+            if w.learned.is_some() {
+                continue;
+            }
             w.next_seq += 1;
             w.wal.buffer(if fresh { OP_FRESH } else { OP_INDEX }, &id, stamp, source.as_bytes());
             self.put(w, &id, fresh, &source, stamp, doc)?;
@@ -627,6 +808,23 @@ impl Idx {
             self.dirty.store(true, Ordering::Release);
         }
         Ok(out)
+    }
+
+    /// Finds out about the fields of a write that has to wait.
+    fn look_at(&self, w: &mut WriteState, op: Op) -> Result<()> {
+        let source = match op {
+            Op::Index { source, .. } => source,
+            Op::Update { id, body, .. } => match self.merge_update(w, &id, body)? {
+                Ok(Change::Write(s)) => s,
+                _ => return Ok(()),
+            },
+            Op::Delete { .. } => return Ok(()),
+        };
+        if let (Some(m), Ok(doc)) = (&mut w.learned, serde_json::from_str(&source)) {
+            // It will fail again when its turn comes.
+            let _ = m.flatten(&doc, &mut Flat::default());
+        }
+        Ok(())
     }
 
     fn delete_one(&self, w: &mut WriteState, id: String) -> Result<Done> {
@@ -711,7 +909,7 @@ impl Idx {
                 (None, None) => return Ok(Err(missing(id))),
             };
             let version = self.current(w, id)?.map(|s| s.version);
-            let meta = json!({"_index": self.name, "_id": id, "_version": version, "_now": dates::now_ms(), "op": op});
+            let meta = json!({"_index": self.title(), "_id": id, "_version": version, "_now": dates::now_ms(), "op": op});
             let meta = meta.as_object().cloned().unwrap_or_default();
             return Ok(match crate::script::event::change(script, meta, &source) {
                 Err(m) => Err(bad(m).into()),
@@ -933,7 +1131,7 @@ impl Idx {
         {
             let mut s = self.settings.write();
             let Some(o) = s.as_object_mut() else { return Ok(()) };
-            for (k, v) in flat_settings(new).as_object().into_iter().flatten() {
+            for (k, v) in flat_settings(new).as_object().into_iter().flatten().filter(|(k, _)| *k != PARTS) {
                 if v.is_null() {
                     o.shift_remove(k);
                 } else {
@@ -946,6 +1144,7 @@ impl Idx {
             cur.max_fields = m.max_fields;
             cur.reject_malformed = m.reject_malformed;
         }
+        self.changed();
         self.save_meta()
     }
 
@@ -959,6 +1158,7 @@ impl Idx {
             .write()
             .merge_json(m)
             .map_err(|e| EsError::bad("illegal_argument_exception", e.to_string()))?;
+        self.changed();
         self.save_meta()
     }
 
@@ -1063,10 +1263,38 @@ pub struct IdxStats {
     pub bytes: u64,
 }
 
-fn meta_json(m: &Mapping, settings: &Value, uuid: &str, created: i64) -> Vec<u8> {
-    json!({"uuid": uuid, "created": created, "settings": settings, "mappings": m.to_json()})
-        .to_string()
-        .into_bytes()
+/// Whether a new index is not divided: those of Kibana and the like are small, and are read all
+/// the time.
+pub fn is_whole(name: &str, settings: &Value) -> bool {
+    let expands = setting(settings, "auto_expand_replicas").is_some_and(|v| *v != false && v != "false");
+    expands || name.starts_with('.') && !name.starts_with(".ds-")
+}
+
+fn meta_json(
+    m: &Mapping,
+    settings: &Value,
+    uuid: &str,
+    created: i64,
+    version: u64,
+    part: Option<u32>,
+) -> Vec<u8> {
+    let mut o = json!({"uuid": uuid, "created": created, "settings": settings, "mappings": m.to_json()});
+    if version > 0 {
+        o["version"] = json!(version);
+    }
+    if let Some(p) = part {
+        o["part"] = json!(p);
+        o["name"] = json!(m.index);
+    }
+    o.to_string().into_bytes()
+}
+
+/// The mapping of a part, from what its index says.
+fn part_mapping(cfg: &Config, about: &Value) -> Result<Mapping> {
+    let name = about["name"].as_str().unwrap_or_default();
+    let mut m = mapping_for(cfg, name, &flat_settings(&about["settings"]));
+    m.merge_json(&about["mappings"])?;
+    Ok(m)
 }
 
 pub fn dir_size(p: &Path) -> u64 {
@@ -1383,12 +1611,6 @@ pub enum AliasAction {
 
 impl Engine {
     pub fn open(cfg: Config) -> Result<Engine> {
-        let root = cfg.data.join("indices");
-        std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
-        let lock = std::fs::File::create(cfg.data.join("lock"))?;
-        if lock.try_lock().is_err() {
-            bail!("{} is in use by another pudu process", cfg.data.display());
-        }
         let threads = match cfg.storage.search_threads {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()).min(4),
             n => n,
@@ -1398,6 +1620,21 @@ impl Engine {
         } else {
             Executor::multi_thread(threads, "search-")?
         };
+        Self::open_with(cfg, exec)
+    }
+
+    /// Another one for data somewhere else, with the same threads.
+    pub fn open_beside(&self, cfg: Config) -> Result<Engine> {
+        Self::open_with(cfg, self.exec.clone())
+    }
+
+    fn open_with(cfg: Config, exec: Executor) -> Result<Engine> {
+        let root = cfg.data.join("indices");
+        std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
+        let lock = std::fs::File::create(cfg.data.join("lock"))?;
+        if lock.try_lock().is_err() {
+            bail!("{} is in use by another pudu process", cfg.data.display());
+        }
         if cfg.cluster.is_none() && cfg.data.join("cluster").exists() {
             bail!(
                 "{} belongs to a node of a cluster, but there is no [cluster] in the configuration.\n\
@@ -1582,11 +1819,7 @@ impl Engine {
     pub fn replace(&self, from: &Path) -> Result<()> {
         let _r = self.roll.lock();
         let _g = self.admin.lock();
-        for (_, i) in std::mem::take(&mut *self.indices.write()) {
-            let mut w = i.write.lock();
-            w.deleted = true;
-            w.writer = None;
-        }
+        self.abandon();
         Self::adopt(&self.cfg.data, from)?;
         let state = Self::load_state(&self.cfg)?;
         *self.indices.write() = Self::load_indices(&self.cfg, &state, &self.exec)?;
@@ -1735,6 +1968,11 @@ impl Engine {
         }
     }
 
+    /// The index that a write goes to, if there is one yet. Dates in the name are filled in.
+    pub fn find_target(&self, name: &str) -> Result<Option<Arc<Idx>>> {
+        self.existing_target(&date_name(name)?)
+    }
+
     /// Like `write_target`, without creating anything.
     pub fn existing_target(&self, name: &str) -> Result<Option<Arc<Idx>>> {
         if let Some(i) = self.index(name) {
@@ -1880,6 +2118,12 @@ impl Engine {
         if hidden {
             settings["hidden"] = json!(true);
         }
+        if let Some(o) = settings.as_object_mut() {
+            o.shift_remove(PARTS);
+        }
+        if let Some(l) = self.divide(name, &settings)? {
+            settings[PARTS] = json!(l);
+        }
         let mut mapping = mapping_for(&self.cfg, name, &settings);
         for t in &templates {
             if let Some(m) = t.get("mappings") {
@@ -1889,11 +2133,17 @@ impl Engine {
         if let Some(m) = body.get("mappings") {
             mapping.merge_json(m).map_err(|e| EsError::bad("mapper_parsing_exception", e.to_string()))?;
         }
-        let dir = self.cfg.data.join("indices").join(name);
-        let idx =
-            Arc::new(Idx::open(dir, name, Some((mapping, settings)), self.cfg.clone(), self.exec.clone())?);
-        self.indices.write().insert(name.to_string(), idx.clone());
-        self.changed.store(entry::index() > 0, Ordering::Relaxed);
+        let idx = self.add(
+            name,
+            New {
+                mapping,
+                settings,
+                uuid: new_id(),
+                created: dates::now_ms(),
+                version: entry::index(),
+                part: None,
+            },
+        )?;
         let mut actions = Vec::new();
         for t in templates.iter().chain([body]) {
             for (alias, o) in t.get("aliases").and_then(Value::as_object).into_iter().flatten() {
@@ -1902,6 +2152,74 @@ impl Engine {
         }
         self.alias_all(&actions)?;
         Ok(idx)
+    }
+
+    /// Which groups of nodes there are, if there are any.
+    pub fn plan(&self) -> Option<Plan> {
+        serde_json::from_value(self.state_get("shards", "plan")?).ok()
+    }
+
+    /// The groups that get the parts of a new index, or `None` if all nodes should have all of it.
+    fn divide(&self, name: &str, settings: &Value) -> Result<Option<Vec<u32>>> {
+        let Some(plan) = self.plan().filter(|p| p.copies > 0) else { return Ok(None) };
+        if is_whole(name, settings) {
+            return Ok(None);
+        }
+        let mut used: BTreeMap<u32, usize> = plan.ready().map(|g| (g, 0)).collect();
+        if used.is_empty() {
+            let m = "the groups of nodes that get the parts of indices have not met yet";
+            return Err(EsError::new(503, "unavailable_shards_exception", m).into());
+        }
+        for g in self.all().iter().filter_map(|i| i.groups()).flatten() {
+            used.entry(g).and_modify(|n| *n += 1);
+        }
+        let n = setting(settings, "number_of_shards").map(crate::event::display).and_then(|s| s.parse().ok());
+        let n: usize = n.unwrap_or(usize::MAX).clamp(1, used.len());
+        let mut l: Vec<(usize, u32)> = used.into_iter().map(|(g, n)| (n, g)).collect();
+        l.sort_unstable();
+        Ok(Some(l.into_iter().take(n).map(|(_, g)| g).collect()))
+    }
+
+    fn add(&self, name: &str, new: New) -> Result<Arc<Idx>> {
+        let dir = self.cfg.data.join("indices").join(name);
+        let idx = Arc::new(Idx::open(dir, name, Some(new), self.cfg.clone(), self.exec.clone())?);
+        self.indices.write().insert(name.to_string(), idx.clone());
+        self.changed.store(entry::index() > 0, Ordering::Relaxed);
+        Ok(idx)
+    }
+
+    /// A part of an index, with what is known about that. `None` if this is not enough: it is not
+    /// here, or older than `version`.
+    pub fn part(&self, uuid: &str, n: u32, version: u64, about: Option<&Value>) -> Result<Option<Arc<Idx>>> {
+        guard(&self.cfg)?;
+        let _g = self.admin.lock();
+        let Some(i) = self.index(uuid) else {
+            let Some(a) = about else { return Ok(None) };
+            let new = New {
+                mapping: part_mapping(&self.cfg, a)?,
+                settings: flat_settings(&a["settings"]),
+                uuid: uuid.to_string(),
+                created: a["created"].as_i64().unwrap_or(0),
+                version,
+                part: Some(n),
+            };
+            return self.add(uuid, new).map(Some);
+        };
+        match about {
+            _ if i.version() >= version => {}
+            Some(a) => i.update(version, a)?,
+            None => return Ok(None),
+        }
+        Ok(Some(i))
+    }
+
+    /// Lets go of all files, because the directory is about to be deleted.
+    pub fn abandon(&self) {
+        for (_, i) in std::mem::take(&mut *self.indices.write()) {
+            let mut w = i.write.lock();
+            w.deleted = true;
+            w.writer = None;
+        }
     }
 
     /// The composable index template for a name, with its own name as `_name`.

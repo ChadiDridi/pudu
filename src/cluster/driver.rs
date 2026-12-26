@@ -6,20 +6,17 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use super::*;
 
 impl Cluster {
-    pub(super) fn drive(
-        self: Arc<Self>,
-        raft: Raft<DiskLog>,
-        inbox: Receiver<Event>,
-        peers: Vec<Sender<Msg>>,
-    ) {
-        if let Err(e) = self.decide(raft, inbox, peers) {
+    pub(super) fn drive(self: Arc<Self>, raft: Raft<DiskLog>, inbox: Receiver<Event>) {
+        if let Err(e) = self.decide(raft, inbox) {
             self.fail(format!("{e:#}"));
         }
         self.leading.store(0, Relaxed);
     }
 
-    fn decide(&self, mut raft: Raft<DiskLog>, inbox: Receiver<Event>, peers: Vec<Sender<Msg>>) -> Result<()> {
+    fn decide(self: &Arc<Self>, mut raft: Raft<DiskLog>, inbox: Receiver<Event>) -> Result<()> {
         let n = self.names.len();
+        // Threads that send messages, for those nodes that got any.
+        let mut peers: Vec<Option<Sender<Msg>>> = (0..n).map(|_| None).collect();
         let pause = Duration::from_millis((self.cfg.timeout_ms / 16).clamp(5, 100));
         // Whether a message to a node is still without an answer.
         let mut busy = vec![false; n];
@@ -28,6 +25,8 @@ impl Cluster {
         let (mut copying, mut warned, mut compacted) = (false, false, 0);
         // When a copy for others was asked for, and whether it is being made.
         let (mut making, mut made) = (false, 0);
+        // When the plan was read because of a doubt.
+        let mut asked = 0;
         loop {
             let first = inbox.recv_timeout(pause).ok();
             {
@@ -46,7 +45,7 @@ impl Cluster {
                                 eprintln!(
                                     "error: cluster: the others began without this node, which has data of its \
                                      own. To join them, stop it and delete or move away {}",
-                                    self.app.engine.cfg.data.display()
+                                    self.data.display()
                                 );
                             }
                             let _ = answer.send(None);
@@ -82,21 +81,34 @@ impl Cluster {
                             _ => {}
                         }
                     }
+                    Event::Confirm(m) => raft.confirm(&m, now)?,
                     Event::Copied { last, members } => {
                         raft.copied(last, &members)?;
-                        std::fs::remove_dir_all(incoming(&self.app.engine.cfg.data))?;
+                        std::fs::remove_dir_all(incoming(&self.data))?;
                         copying = false;
-                        eprintln!("cluster: the copy is in place");
+                        eprintln!("{}: the copy is in place", self.title());
                     }
                     Event::CopyFailed => copying = false,
                 }
             }
             let now = self.now();
             raft.tick(now)?;
-            for (i, p) in peers.iter().enumerate() {
+            let target = self.target.lock().clone();
+            if let Some(t) = target {
+                raft.aim(&t, crate::dates::now_ms(), now)?;
+            }
+            if raft.doubt && now >= asked {
+                asked = now + self.cfg.timeout_ms;
+                self.ask_plan();
+            }
+            for (i, p) in peers.iter_mut().enumerate() {
                 if i != self.me && !busy[i] {
                     if let Some(m) = raft.message(i, now)? {
-                        busy[i] = p.send(m).is_ok();
+                        let to = match p {
+                            Some(p) => p,
+                            None => p.insert(self.line_to(i)?),
+                        };
+                        busy[i] = to.send(m).is_ok();
                     }
                 }
             }
@@ -128,8 +140,11 @@ impl Cluster {
                 let changed = new != (s.leader, s.sure, s.last, s.commit, s.term) || wanted;
                 if raft.leader != s.leader {
                     match raft.leader {
-                        Some(l) => eprintln!("cluster: {} leads", self.names[l]),
-                        None => eprintln!("cluster: no leader"),
+                        Some(l) => {
+                            let name = self.names.get(l).map_or("another node", |n| n);
+                            eprintln!("{}: {name} leads", self.title());
+                        }
+                        None => eprintln!("{}: no leader", self.title()),
                     }
                 }
                 if raft.is_sure() && !s.sure {
@@ -139,6 +154,14 @@ impl Cluster {
                 s.wanted |= wanted;
                 s.copying = copying;
                 (0..n).for_each(|i| s.progress[i] = raft.progress(i));
+                if s.members.0 != raft.members().1 {
+                    s.members.0 = raft.members().1.clone();
+                }
+                s.members.1 = raft.is_settled();
+                if raft.witness {
+                    // There is nothing to carry out.
+                    (s.applied, s.checkpoint) = (raft.commit, raft.commit);
+                }
                 if changed {
                     self.changed.notify_all();
                 }
@@ -160,6 +183,29 @@ impl Cluster {
     /// Deletes a copy that nobody needs any more.
     pub(super) fn discard(&self, name: &str) {
         let _ = std::fs::remove_dir_all(self.dir.join(name));
+    }
+
+    /// Finds out who should take part, because what this node remembers may be old.
+    fn ask_plan(&self) {
+        let events = self.events.clone();
+        let (group, hub) = (self.group, self.hub.clone());
+        let ask = move || {
+            let plan = hub.upgrade().filter(|h| h.is_up_to_date()).and_then(|h| h.shards()?.plan());
+            if let Some(g) = plan.as_ref().and_then(|p| p.groups.get(&group)) {
+                let _ = events.send(Event::Confirm(g.target.clone()));
+            }
+        };
+        let _ = std::thread::Builder::new().name("confirm".into()).spawn(ask);
+    }
+
+    /// Begins to send messages to a node.
+    fn line_to(self: &Arc<Self>, to: Id) -> Result<Sender<Msg>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        let name = format!("to-{}", self.names[to]);
+        let t = std::thread::Builder::new().name(name).spawn(move || me.send_to(to, rx))?;
+        self.senders.lock().push(t);
+        Ok(tx)
     }
 
     /// Carries messages to one node, one at a time.
@@ -196,11 +242,13 @@ impl Cluster {
                     }
                 }
             };
-            let reply = match self.post(&self.quick, to, "raft", &[], &msg.encode()) {
+            let reply = match self.post(&self.lines.quick, to, "raft", &[], &msg.encode()) {
                 Ok(a) if a.status == 200 => {
                     self.say(to, "");
                     Reply::decode(&a.body).ok()
                 }
+                // It does not know yet that it is in this group.
+                Ok(a) if a.status == 404 && self.group > 0 => None,
                 Ok(a) => {
                     self.say(to, &String::from_utf8_lossy(&a.body));
                     None

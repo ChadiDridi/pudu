@@ -191,9 +191,12 @@ fn run(p: &Ingest, index: &str, ops: Vec<Op>) -> (Vec<Op>, Piped) {
 /// Writes documents as they are, in a cluster on all nodes.
 fn store(engine: &Engine, docs: Vec<Docs>) -> Result<Vec<Written>> {
     match engine.cluster() {
-        Some(c) => match c.submit(Change::Docs(docs))? {
-            Answer::Docs(l) => Ok(l),
-            Answer::Response(_) => anyhow::bail!("a bug made this write fail, see the log of the leader"),
+        Some(c) => match c.shards().filter(|s| s.is_on() || engine.plan().is_some()) {
+            Some(s) => s.store(&c, docs),
+            None => match c.submit(Change::Docs(docs))? {
+                Answer::Docs(l) => Ok(l),
+                _ => anyhow::bail!("a bug made this write fail, see the log of the leader"),
+            },
         },
         None => Ok(apply(engine, docs)),
     }

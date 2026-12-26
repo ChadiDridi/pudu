@@ -13,6 +13,7 @@ pub const PATH: &str = "/_pudu/cluster/node/";
 const SECRET: &str = "x-pudu-secret";
 const NODE: &str = "x-pudu-node";
 const RULES: &str = "x-pudu-rules";
+const GROUP: &str = "x-pudu-group";
 pub(super) const ROLE: &str = "x-pudu-role";
 /// Bytes of a file per answer.
 const PIECE: u64 = 8 << 20;
@@ -43,7 +44,23 @@ impl Cluster {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<net::Answer> {
+        self.post_to(self.group, http, to, what, headers, body)
+    }
+
+    pub(super) fn post_to(
+        &self,
+        group: u32,
+        http: &Http,
+        to: Id,
+        what: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<net::Answer> {
         let mut h = vec![(SECRET, self.cfg.secret.as_str()), (NODE, self.name()), (RULES, &self.rules)];
+        let number = group.to_string();
+        if group > 0 {
+            h.push((GROUP, &number));
+        }
         h.extend(headers);
         http.send("POST", &format!("{}{PATH}{what}", self.url(to)), &h, body)
     }
@@ -69,6 +86,11 @@ impl Cluster {
             let m = "storage.dynamic_strings or the version is not the same on both nodes";
             return Err((409, m.into()));
         }
+        if let Some(g) = Some(get(GROUP)).filter(|g| !g.is_empty() && self.group == 0) {
+            let g = g.parse().map_err(|_| (400, "bad group".to_string()))?;
+            let c = self.shards().and_then(|s| s.local(g)).ok_or((404, "it is not in this group".into()))?;
+            return Box::pin(c.answer_to(parts, body)).await;
+        }
         let bug = |m: String| (500, m);
         let body = crate::api::read_body(body, 0, usize::MAX).await.ok_or((400, "broken off".to_string()))?;
         match parts.uri.path().strip_prefix(PATH).unwrap_or("") {
@@ -81,6 +103,26 @@ impl Cluster {
                     Ok(None) => Err((409, "it has data of its own, see its log".into())),
                     Err(_) => Err((503, "is stopping".into())),
                 }
+            }
+            "leader" => {
+                let leader = self.shared.lock().leader;
+                match leader.and_then(|l| self.names.get(l)) {
+                    Some(n) => Ok(n.clone().into_bytes()),
+                    None => Err((421, "it knows no leader".into())),
+                }
+            }
+            "members" => match self.members() {
+                Some(m) => serde_json::to_vec(&m).map_err(|e| bug(e.to_string())),
+                None => Err((421, "does not lead".into())),
+            },
+            "shape" => match self.shards() {
+                Some(s) => Ok(s.shape().to_string().into_bytes()),
+                None => Err((404, "has no groups".into())),
+            },
+            "read" => {
+                let s = self.shards().cloned().ok_or((404, "has no groups".to_string()))?;
+                let r = tokio::task::spawn_blocking(move || s.answer(&body)).await;
+                r.map_err(|e| bug(e.to_string()))?.map_err(|m| (503, m))
             }
             "told" => match self.told() {
                 Some(n) => Ok(n.to_string().into_bytes()),
@@ -109,8 +151,8 @@ impl Cluster {
                 };
                 let mut r = Request::decode(&body).map_err(|e| (400, e.to_string()))?;
                 r.params.insert(HERE.into(), String::new());
-                let app = self.app.clone();
-                let r = tokio::task::spawn_blocking(move || app.perform(&r, role)).await;
+                let me = self.clone();
+                let r = tokio::task::spawn_blocking(move || me.perform(&r, role)).await;
                 Ok(Answer::Response(r.map_err(|e| bug(e.to_string()))?).encode())
             }
             "copy" => {

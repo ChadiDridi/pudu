@@ -4,7 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use super::log::Reader;
 use super::*;
-use crate::entry;
+use crate::{entry, shards};
 
 /// Restarts after which an entry is given up that fails for no fault of the disk.
 const TRIES: u64 = 3;
@@ -43,13 +43,13 @@ impl Cluster {
     }
 
     fn carry_out(&self, log: &Reader) -> Result<()> {
-        let engine = &self.app.engine;
+        let engine = self.engine.as_ref().context("a node that only votes has nothing to do")?;
         while let Some(job) = self.next_job() {
             match job {
                 Job::Entry(index) => {
                     let e = log.get(index)?;
                     let term = e.term;
-                    let answer = self.carry_out_one(e).with_context(|| format!("entry {index}"))?;
+                    let answer = self.carry_out_one(engine, e).with_context(|| format!("entry {index}"))?;
                     let waiter = {
                         let mut s = self.shared.lock();
                         s.applied = index;
@@ -68,13 +68,13 @@ impl Cluster {
                     let name = format!("snap-{index}-{:08x}", entry::random() as u32);
                     let made = engine.freeze(index, &self.dir.join(&name));
                     if let Err(e) = &made {
-                        eprintln!("error: cluster: cannot make a copy for another node: {e:#}");
+                        eprintln!("error: {}: cannot make a copy for another node: {e:#}", self.title());
                         self.discard(&name);
                     }
                     let _ = self.events.send(Event::Offer { index, name: made.is_ok().then_some(name) });
                 }
                 Job::Install(a) => {
-                    engine.replace(&incoming(&engine.cfg.data)).context("cannot put the copy in place")?;
+                    engine.replace(&incoming(&self.data)).context("cannot put the copy in place")?;
                     write_checkpoint(&self.dir, a.index)?;
                     {
                         let mut s = self.shared.lock();
@@ -90,17 +90,29 @@ impl Cluster {
         Ok(())
     }
 
-    fn carry_out_one(&self, e: raft::Entry) -> Result<Answer> {
+    fn carry_out_one(&self, engine: &Engine, e: raft::Entry) -> Result<Answer> {
         let nothing = |status| Answer::Response(Response { status, json: true, body: b"{}".to_vec() });
         if e.data.is_empty() {
             return Ok(nothing(200));
         }
+        // Who takes part is not the business of the data.
+        if e.data[0] == raft::MEMBERS {
+            return Ok(nothing(200));
+        }
         let change = Change::decode(&e.data)?;
-        let engine = &self.app.engine;
         let r = entry::run(e.index, e.time, || {
             catch_unwind(AssertUnwindSafe(|| match change {
                 Change::Docs(l) => Answer::Docs(crate::ingest::apply(engine, l)),
-                Change::Request(r) => Answer::Response(self.app.perform(&r, Role::Admin)),
+                Change::Parts(l) => Answer::Parts(l.into_iter().map(|w| shards::work(engine, w)).collect()),
+                Change::Learn(l) => {
+                    shards::learn(engine, &l);
+                    nothing(200)
+                }
+                Change::Plan(b) => {
+                    shards::accept(engine, &b);
+                    nothing(200)
+                }
+                Change::Request(r) => Answer::Response(self.perform(&r, Role::Admin)),
             }))
         });
         let answer = match r {
@@ -142,7 +154,7 @@ impl Cluster {
 
     /// Gets the state of the leader, apart from everything else.
     pub(super) fn begin_copy(&self, c: Copy) {
-        let Some(me) = self.app.engine.cluster() else { return };
+        let Some(me) = self.engine.as_ref().and_then(|e| e.cluster()) else { return };
         let work = move || {
             let from = &me.names[c.from];
             match me.fetch(&c) {
@@ -151,7 +163,7 @@ impl Cluster {
                     me.changed.notify_all();
                 }
                 Err(e) => {
-                    eprintln!("error: cluster: cannot copy from {from}: {e:#}");
+                    eprintln!("error: {}: cannot copy from {from}: {e:#}", me.title());
                     for _ in 0..30 {
                         std::thread::sleep(Duration::from_millis(100));
                         if me.shared.lock().stop {
@@ -170,7 +182,7 @@ impl Cluster {
 
     fn fetch(&self, c: &Copy) -> Result<()> {
         use std::io::Write;
-        let to = incoming(&self.app.engine.cfg.data);
+        let to = incoming(&self.data);
         // What is there of the same copy need not be sent again.
         let mark = to.join("name");
         if std::fs::read_to_string(&mark).ok().as_deref() != Some(&c.name) {
@@ -181,7 +193,8 @@ impl Cluster {
         let list = self.fetch_part(c, "", 0)?;
         let list: Vec<(String, u64)> = serde_json::from_slice(&list)?;
         let size: u64 = list.iter().map(|f| f.1).sum();
-        eprintln!("cluster: this node is far behind, copying {} MB from {}", size >> 20, self.names[c.from]);
+        let from = &self.names[c.from];
+        eprintln!("{}: this node is far behind, copying {} MB from {from}", self.title(), size >> 20);
         for (name, len) in &list {
             anyhow::ensure!(http::is_plain(name), "bad file name {name:?}");
             let path = to.join(name);
@@ -210,7 +223,7 @@ impl Cluster {
 
     fn fetch_part(&self, c: &Copy, name: &str, at: u64) -> Result<Vec<u8>> {
         let what = json!([c.name, name, at]).to_string();
-        let a = self.post(&self.slow, c.from, "copy", &[], what.as_bytes())?;
+        let a = self.post(&self.lines.slow, c.from, "copy", &[], what.as_bytes())?;
         anyhow::ensure!(a.status == 200, "{}", String::from_utf8_lossy(&a.body));
         Ok(a.body)
     }

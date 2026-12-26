@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::dates::{self, parse_duration};
 use crate::error::EsError;
+use crate::shards::read::{stats, Stat};
 use crate::storage::{glob, setting, Engine, Idx};
 
 /// A request to make, and why.
@@ -49,12 +50,13 @@ fn parse_size(s: &str) -> Option<u64> {
 }
 
 /// Checks each rollover condition against an index.
-pub fn conditions(i: &Idx, c: &Value) -> Result<Vec<Condition>> {
+pub fn conditions(i: &Idx, stats: &Stat, c: &Value) -> Result<Vec<Condition>> {
     let mut out = Vec::new();
     let Some(c) = c.as_object().filter(|c| !c.is_empty()) else {
         return Ok(out);
     };
-    let stats = i.stats();
+    // Those about one shard are about the average one.
+    let parts = i.groups().map_or(1, |g| g.len() as u64);
     let age = dates::now_ms() - i.created;
     for (k, v) in c {
         let text = crate::event::display(v);
@@ -66,8 +68,10 @@ pub fn conditions(i: &Idx, c: &Value) -> Result<Vec<Condition>> {
         };
         let met = match what {
             "age" => age >= parse_duration(&text).ok_or_else(bad)?,
-            "docs" | "primary_shard_docs" => stats.docs >= text.parse::<u64>().map_err(|_| bad())?,
-            "size" | "primary_shard_size" => stats.bytes >= parse_size(&text).ok_or_else(bad)?,
+            "docs" => stats.docs >= text.parse::<u64>().map_err(|_| bad())?,
+            "primary_shard_docs" => stats.docs / parts >= text.parse::<u64>().map_err(|_| bad())?,
+            "size" => stats.bytes >= parse_size(&text).ok_or_else(bad)?,
+            "primary_shard_size" => stats.bytes / parts >= parse_size(&text).ok_or_else(bad)?,
             _ => return Err(bad().into()),
         };
         out.push(Condition { text: format!("[{k}: {text}]"), met, min });
@@ -107,7 +111,7 @@ fn save(i: &Idx, p: Map<String, Value>) -> Job {
 }
 
 /// The next steps of an index with a policy. An error is something the user has to fix.
-fn step(e: &Engine, i: &Idx, name: &str, now: i64) -> Result<Vec<Job>, String> {
+fn step(e: &Engine, i: &Arc<Idx>, name: &str, now: i64) -> Result<Vec<Job>, String> {
     let Some(policy) = e.state_get("ilm_policy", name) else {
         return Err(format!("policy [{name}] does not exist"));
     };
@@ -125,8 +129,9 @@ fn step(e: &Engine, i: &Idx, name: &str, now: i64) -> Result<Vec<Job>, String> {
             ));
         };
         if is_target(&target) {
-            let met = conditions(i, roll).map_err(|e| e.to_string())?;
-            if !fulfilled(&met) || i.stats().docs == 0 {
+            let st = one(e, i).map_err(|e| e.to_string())?;
+            let met = conditions(i, &st, roll).map_err(|e| e.to_string())?;
+            if !fulfilled(&met) || st.docs == 0 {
                 return Ok(vec![]);
             }
             let why = met.iter().filter(|c| c.met).map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -179,6 +184,10 @@ fn step(e: &Engine, i: &Idx, name: &str, now: i64) -> Result<Vec<Job>, String> {
     Ok(out)
 }
 
+fn one(e: &Engine, i: &Arc<Idx>) -> Result<Stat> {
+    Ok(stats(e, std::slice::from_ref(i))?.remove(0))
+}
+
 /// Rollover for streams that only say how long to keep data.
 fn auto_rollover(keep: Option<i64>) -> Value {
     const DAY: i64 = 86_400_000;
@@ -223,7 +232,8 @@ pub fn jobs(e: &Engine, now: i64) -> Result<Vec<Job>> {
             continue;
         };
         let keep = l["data_retention"].as_str().and_then(parse_duration);
-        if last.stats().docs > 0 && fulfilled(&conditions(last, &auto_rollover(keep))?) {
+        let st = one(e, last)?;
+        if st.docs > 0 && fulfilled(&conditions(last, &st, &auto_rollover(keep))?) {
             let why = "data stream lifecycle".to_string();
             out.push(Job { method: "POST", path: format!("/{name}/_rollover"), body: json!({}), why });
         }
@@ -251,23 +261,21 @@ fn retention(e: &Engine, now: i64, out: &mut Vec<Job>) -> Result<()> {
     for r in &e.cfg.retention {
         let mut list = Vec::new();
         let max_age = r.max_age.as_deref().and_then(parse_duration);
-        for i in e.all() {
+        let fits = |i: &Arc<Idx>| glob(&r.pattern, e.stream_of(&i.name).as_deref().unwrap_or(&i.name));
+        let all: Vec<Arc<Idx>> = e.all().into_iter().filter(fits).collect();
+        for (st, i) in stats(e, &all)?.into_iter().zip(all) {
             let stream = e.stream_of(&i.name);
-            if !glob(&r.pattern, stream.as_deref().unwrap_or(&i.name)) {
-                continue;
-            }
             // What a data stream writes to cannot be deleted, so it is replaced early enough.
             let writing = stream.as_ref().filter(|s| e.stream(s).is_some_and(|l| l.last() == Some(&i.name)));
             if let Some(s) = writing {
                 let old = max_age.is_some_and(|a| now - i.created > (a / 10).max(DAY.min(a)));
-                let st = i.stats();
                 let big = r.max_size_mb.is_some_and(|m| st.bytes > (m << 20) / 10);
                 if st.docs > 0 && (old || big) {
                     let why = format!("retention of {}", r.pattern);
                     out.push(Job { method: "POST", path: format!("/{s}/_rollover"), body: json!({}), why });
                 }
             }
-            list.push((crate::search::newest_timestamp(&i)?.unwrap_or(i.created), i, writing.is_some()));
+            list.push((st.newest.unwrap_or(i.created), (i, st.bytes), writing.is_some()));
         }
         list.sort_by_key(|(t, ..)| *t);
         let mut delete = |i: &Idx, why: String| {
@@ -276,20 +284,20 @@ fn retention(e: &Engine, now: i64, out: &mut Vec<Job>) -> Result<()> {
         if let Some(age) = max_age {
             // An index created recently may be about to receive old data: leave it alone.
             let old = |t: i64, i: &Idx| t < now - age && i.created < now - age.min(DAY);
-            for (_, i, _) in list.iter().filter(|(t, i, w)| !w && old(*t, i)) {
+            for (_, (i, _), _) in list.iter().filter(|(t, i, w)| !w && old(*t, &i.0)) {
                 delete(i, format!("older than {}", r.max_age.as_deref().unwrap_or_default()));
             }
-            list.retain(|(t, i, w)| *w || !old(*t, i));
+            list.retain(|(t, i, w)| *w || !old(*t, &i.0));
         }
         if let Some(max) = r.max_size_mb {
-            let mut total: u64 = list.iter().map(|(_, i, _)| i.bytes()).sum();
+            let mut total: u64 = list.iter().map(|(_, i, _)| i.1).sum();
             // The newest index is being written to and always stays.
             let n = list.len().saturating_sub(1);
-            for (_, i, _) in list.iter().take(n).filter(|x| !x.2) {
+            for (_, (i, bytes), _) in list.iter().take(n).filter(|x| !x.2) {
                 if total <= max << 20 {
                     break;
                 }
-                total -= i.bytes();
+                total -= bytes;
                 delete(i, format!("{} is larger than {max} MB", r.pattern));
             }
         }
@@ -309,7 +317,7 @@ fn show_age(ms: i64) -> String {
 }
 
 /// The answer of `_ilm/explain` for one index.
-pub fn explain(e: &Engine, i: &Idx) -> Value {
+pub fn explain(e: &Engine, i: &Arc<Idx>) -> Value {
     let Some(name) = policy_of(i) else {
         return json!({"index": i.name, "managed": false});
     };

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EsError {
     pub status: u16,
     pub kind: &'static str,

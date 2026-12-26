@@ -34,6 +34,7 @@ pub mod scan;
 pub mod script;
 pub mod search;
 pub mod server;
+pub mod shards;
 pub mod sketch;
 pub mod storage;
 pub mod ui;

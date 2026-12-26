@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{failure, not_found, ok, App, Call, Reply};
 use crate::cluster::http::HERE;
-use crate::cluster::wire::{Answer, Change, Request, Response};
+use crate::cluster::wire::{Answer, Change, Request, Response, Work};
 use crate::cluster::Cluster;
 use crate::config::Role;
 use crate::entry;
@@ -144,7 +144,7 @@ impl Call<'_> {
             _ => {}
         }
         if self.is_shared(m, p) {
-            return Some(self.share(app, c, p));
+            return Some(self.share(app, c, m, p));
         }
         let about_itself = match p {
             [] | ["_cat", "nodes" | "health"] => true,
@@ -187,19 +187,50 @@ impl Call<'_> {
         !alone
     }
 
-    fn share(&self, app: &App, c: &Cluster, p: &[&str]) -> Result<Reply> {
+    fn share(&self, app: &App, c: &Cluster, m: &str, p: &[&str]) -> Result<Reply> {
+        // An index that is new is divided over the groups there are.
+        let creates = matches!((m, p), ("PUT", [i]) if !i.starts_with('_'))
+            || matches!((m, p), ("PUT" | "POST", ["_data_stream", ..]));
+        if let (true, Some(s)) = (creates, c.shards()) {
+            s.wait()?;
+        }
         let mut r = self.request();
         // The result is kept here, not everywhere.
         r.params.remove("wait_for_completion");
-        let a = share(c, r)?;
-        if a.ctype == "application/json" && p.last() == Some(&"_delete_by_query") {
-            return self.finish(app, "indices:data/write/delete/byquery", serde_json::from_slice(&a.body)?);
+        let (expr, api) = match p {
+            [api] => ("*", *api),
+            [i, api] => (*i, *api),
+            _ => ("", ""),
+        };
+        let kind =
+            Some(api).filter(|a| matches!(*a, "_refresh" | "_flush" | "_forcemerge" | "_delete_by_query"));
+        let Some(api) = kind else { return share(c, r) };
+        c.fresh();
+        let l = self.indices(app, expr)?;
+        let whole = l.iter().any(|i| i.groups().is_none());
+        // What is wrong with the request shows there as well.
+        let a = if whole || api == "_delete_by_query" || l.is_empty() { Some(share(c, r)?) } else { None };
+        if api != "_delete_by_query" {
+            self.on_parts(app, &l, || if api == "_forcemerge" { Work::Merge } else { Work::Refresh })?;
+            let n: usize = l.iter().map(|i| i.spread().0).sum();
+            return match a {
+                Some(a) if n == l.len() => Ok(a),
+                _ => ok(json!({"_shards": {"total": n, "successful": n, "failed": 0}})),
+            };
         }
-        Ok(a)
+        let mut a: Value = a.map_or(Ok(Value::Null), |a| serde_json::from_slice(&a.body))?;
+        let q = self.search_body(app)?.get("query").cloned().unwrap_or_default();
+        let n = self.on_parts(app, &l, || Work::Delete(q.clone()))?;
+        for k in ["total", "deleted"] {
+            a[k] = json!(a[k].as_u64().unwrap_or(0) + n);
+        }
+        a["batches"] = json!(a["total"].as_u64().unwrap_or(0).div_ceil(1000));
+        self.finish(app, "indices:data/write/delete/byquery", a)
     }
 
     /// A rollover that this node decided on. Another one may have been faster.
     pub(super) fn share_rollover(&self, c: &Cluster, old: &str, body: &Value) -> Result<Value> {
+        c.shards().map_or(Ok(()), |s| s.wait())?;
         let mut r = self.request();
         r.params = [("pudu_from".to_string(), old.to_string())].into();
         let mut b = body.clone();
@@ -230,6 +261,6 @@ impl Call<'_> {
 fn share(c: &Cluster, r: Request) -> Result<Reply> {
     match c.submit(Change::Request(r))? {
         Answer::Response(r) => reply(r),
-        Answer::Docs(_) => Err(anyhow::anyhow!("the leader gave the wrong kind of answer")),
+        _ => Err(anyhow::anyhow!("the leader gave the wrong kind of answer")),
     }
 }

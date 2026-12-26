@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use crate::api::{router, App};
 use crate::cluster::Cluster;
 use crate::config::Config;
+use crate::shards::Shards;
 use crate::storage::Engine;
 use crate::{net, pipeline};
 
@@ -49,7 +50,16 @@ pub async fn start(cfg: Config) -> Result<Server> {
     let mut cluster = None;
     if engine.cfg.cluster.is_some() {
         let a = app.clone();
-        let (c, l) = tokio::task::spawn_blocking(move || Cluster::start(a)).await??;
+        let (c, mut l) = tokio::task::spawn_blocking(move || Cluster::start(a)).await??;
+        let (hub, e) = (c.clone(), engine.clone());
+        let s = tokio::task::spawn_blocking(move || {
+            let cfg = e.cfg.cluster.clone().context("no [cluster]")?;
+            let s = Shards::new(&hub, e, cfg)?;
+            hub.divide(s.clone());
+            Ok::<_, anyhow::Error>(s)
+        });
+        let s = s.await??;
+        l.push(std::thread::Builder::new().name("shards".into()).spawn(move || s.run())?);
         (cluster, threads) = (Some(c), l);
     }
     for p in &paths {
@@ -142,10 +152,9 @@ impl Server {
             });
             // A message may still wait for an answer. It is sent again after the next start.
             let end = std::time::Instant::now() + Duration::from_secs(4);
-            for t in threads {
-                let name = t.thread().name().unwrap_or("").to_string();
-                let waits = name == "messages" || name.starts_with("to-") || name == "copy";
-                while !t.is_finished() && (std::time::Instant::now() < end || !waits) {
+            threads.into_iter().for_each(|t| drop(t.join()));
+            for t in cluster.iter().flat_map(|c| c.senders()) {
+                while !t.is_finished() && std::time::Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }

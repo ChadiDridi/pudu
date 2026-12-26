@@ -21,8 +21,24 @@ use crate::geo;
 use crate::search::Request;
 
 use pipes::Pipe;
-pub use render::{finish, Info};
-pub use run::{merge, plan, Partial, Plan, Run};
+pub use render::{finish, Info, More};
+pub use run::{merge, plan, Key, Partial, Plan, Run};
+
+/// Collects all `top_hits` among some aggregations.
+pub fn tops(l: &[Agg], out: &mut Vec<Arc<Request>>) {
+    for a in l {
+        if let Kind::TopHits(r) = &a.kind {
+            out.push(r.clone());
+        }
+        tops(&a.subs, out);
+    }
+}
+
+/// Whether the documents are needed again when the results are there.
+pub fn looks_back(l: &[Agg]) -> bool {
+    let own = |a: &Agg| matches!(a.kind, Kind::TopHits(_) | Kind::Terms { pick: Pick::Significant, .. });
+    l.iter().any(|a| own(a) || looks_back(&a.subs))
+}
 
 /// Same default as `search.max_buckets`.
 const MAX_BUCKETS: usize = 65_536;

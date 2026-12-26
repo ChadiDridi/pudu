@@ -1,9 +1,10 @@
 //! Mergeable summaries for the `cardinality` and `percentiles` aggregations.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 /// Distinct count: exact up to `EXACT` values, then HyperLogLog with 2^14 registers (0.8% error).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Distinct {
     Exact(FxHashSet<u64>),
     Hll(Box<[u8]>),
@@ -90,7 +91,7 @@ impl Distinct {
 }
 
 /// Quantiles from logarithmic bins (DDSketch): at most 1% relative error on the value.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Quantiles {
     /// Bin number to count, for the positive and the negative values.
     bins: [FxHashMap<i32, u64>; 2],

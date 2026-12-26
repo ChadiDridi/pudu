@@ -118,6 +118,18 @@ pub struct Cluster {
     /// everything.
     #[serde(default = "log_size")]
     pub log_mb: u64,
+    /// How many nodes have each document. New indices are then divided over the nodes. Without
+    /// this, every node has everything.
+    pub copies: Option<usize>,
+    /// Into how many parts an index is divided at most, as many as there are nodes by default.
+    pub shards: Option<usize>,
+}
+
+impl Cluster {
+    /// The most parts an index can have.
+    pub fn parts(&self) -> usize {
+        self.shards.unwrap_or(self.nodes.len())
+    }
 }
 
 fn two_seconds() -> u64 {
@@ -273,6 +285,14 @@ impl Config {
                 c.name
             );
             anyhow::ensure!(c.timeout_ms >= 100, "cluster.timeout_ms must be at least 100");
+            anyhow::ensure!(
+                c.copies.is_none_or(|n| (1..=c.nodes.len()).contains(&n)),
+                "cluster.copies must be between 1 and the number of nodes"
+            );
+            anyhow::ensure!(
+                c.shards.is_none_or(|n| (1..=256).contains(&n)),
+                "cluster.shards must be between 1 and 256"
+            );
             for (n, a) in &c.nodes {
                 let good = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
                 anyhow::ensure!(

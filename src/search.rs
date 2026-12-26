@@ -6,36 +6,130 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::columnar::StrColumn;
 use tantivy::query::{AllQuery, BooleanQuery, EnableScoring, Query};
 use tantivy::{BitSet, DocAddress, DocId, Score, Searcher, SegmentOrdinal, SegmentReader, TERMINATED};
 
-use crate::aggs::{self, Partial, Plan, Run};
+use crate::aggs::{self, Key, Partial, Plan, Run};
 use crate::columns::{self, Col};
 use crate::dates;
 use crate::docs::{self, Bound, DocHost, Failure, Program, Runtime, Type};
 use crate::error::EsError;
 use crate::geo;
 use crate::mapping::{FieldType, Mapping, Span, Target};
-use crate::query::{term_word, Ctx, Inner, KNN};
+use crate::query::{keyword_term, term_word, Ctx, Inner, KNN};
 use crate::scan::{self, Level};
-use crate::storage::{analyzer, glob, stored, Idx};
+use crate::shards::read::{Far, Row, Visit};
+use crate::storage::{analyzer, glob, stored, Engine, Idx};
 
 /// Same default as `index.max_result_window`.
 pub const MAX_WINDOW: usize = 10_000;
 const MAX_SORT: usize = 4;
 
-/// The indices a search runs on, frozen at one point in time.
-pub type Snapshot = Vec<(Arc<Idx>, Searcher)>;
+/// An index, or a part of one.
+pub struct Place {
+    /// Its number. What is sorted alike comes in the order of these.
+    pub at: usize,
+    pub idx: Arc<Idx>,
+    pub searcher: Searcher,
+    /// What has the documents of a divided index, which itself has none.
+    part: Option<Arc<Idx>>,
+}
 
-pub fn snapshot(indices: Vec<Arc<Idx>>) -> Result<Snapshot> {
-    indices.into_iter().map(|i| i.searcher().map(|s| (i, s))).collect()
+impl Place {
+    pub fn data(&self) -> &Idx {
+        self.part.as_ref().unwrap_or(&self.idx)
+    }
+
+    pub fn row(&self, a: DocAddress) -> Result<Row> {
+        let ((id, source), st) =
+            (stored(&self.searcher, &self.idx.fields, a)?, self.data().stamp(&self.searcher, a)?);
+        Ok(Row { id, source, seq: st.seq, version: st.version })
+    }
+}
+
+/// The indices a search runs on, frozen at one point in time.
+#[derive(Default)]
+pub struct Snapshot {
+    /// What is on this node. Divided indices are among them, because what a request asks for
+    /// depends on their fields.
+    here: Vec<Place>,
+    /// The name of each index, and the number after its last place.
+    names: Vec<(String, usize)>,
+    /// The parts of divided indices.
+    far: Option<Far>,
+}
+
+pub fn snapshot(e: &Engine, indices: Vec<Arc<Idx>>) -> Result<Snapshot> {
+    let mut s = Snapshot::default();
+    let (mut divided, mut end) = (Vec::new(), 0);
+    for i in indices {
+        let at = end;
+        end += match i.groups() {
+            Some(g) => {
+                divided.push((at, i.clone()));
+                g.len()
+            }
+            None => 1,
+        };
+        s.names.push((i.name.clone(), end));
+        s.here.push(Place { at, searcher: i.searcher()?, idx: i, part: None });
+    }
+    if !divided.is_empty() {
+        s.far = Some(Far::new(e, &divided)?);
+    }
+    Ok(s)
+}
+
+impl Snapshot {
+    /// Adds a part of an index on this node.
+    pub fn add(&mut self, at: usize, idx: Arc<Idx>, part: Arc<Idx>, searcher: Searcher) {
+        self.here.push(Place { at, idx, searcher, part: Some(part) });
+    }
+
+    /// Everything on this node.
+    pub fn here(&self) -> &[Place] {
+        &self.here
+    }
+
+    pub fn place(&self, at: usize) -> Option<&Place> {
+        self.here.iter().find(|p| p.at == at)
+    }
+
+    /// How many places there are.
+    pub fn len(&self) -> usize {
+        self.names.last().map_or(0, |n| n.1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether other groups have to be asked about a place.
+    pub fn is_far(&self, at: usize) -> bool {
+        self.far.as_ref().is_some_and(|f| f.has(at))
+    }
+
+    /// Stays as it is on other nodes too, as long as it is used at least this often.
+    pub fn keep(&mut self, ttl: Duration) -> Result<()> {
+        self.far.as_mut().map_or(Ok(()), |f| f.keep(ttl))
+    }
+
+    /// The other nodes can forget about it.
+    pub fn close(&self) {
+        self.far.iter().for_each(Far::close);
+    }
+
+    fn index_of(&self, at: usize) -> usize {
+        self.names.partition_point(|n| n.1 <= at)
+    }
 }
 
 pub fn newest_timestamp(i: &Idx) -> Result<Option<i64>> {
@@ -112,7 +206,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SortVal {
     Null,
     I(i64),
@@ -165,7 +259,7 @@ impl SortVal {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hit {
     pub index: usize,
     /// The place of its segment in the order they were written.
@@ -176,7 +270,17 @@ pub struct Hit {
     /// The value that hits are collapsed on.
     pub group: Option<SortVal>,
     /// What `top_metrics` asked for.
+    #[serde(with = "crate::shards::read::text")]
     pub extra: Vec<Value>,
+}
+
+/// One of the vectors closest to the one asked for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Near {
+    at: usize,
+    segment: u32,
+    doc: DocId,
+    score: Score,
 }
 
 /// A parsed search body, independent of any index.
@@ -219,6 +323,11 @@ fn perr<T>(m: impl Into<String>) -> Result<T> {
 
 impl Request {
     pub fn parse(b: &Value) -> Result<Request> {
+        Request::parse_at(b, dates::now_ms())
+    }
+
+    /// The same as if it had come at some time, in milliseconds.
+    pub fn parse_at(b: &Value, now: i64) -> Result<Request> {
         let empty = Map::new();
         let o = match b {
             Value::Object(o) => o,
@@ -231,7 +340,7 @@ impl Request {
                 "query" | "from" | "size" | "sort" | "search_after" | "aggs" | "aggregations" | "_source" | "highlight"
                     | "fields" | "docvalue_fields" | "min_score" | "pit" | "script_fields" | "runtime_mappings"
                     | "knn" | "post_filter" | "collapse"
-                    // These change nothing here: totals are always exact, and there are no shards.
+                    // These change nothing here: totals are always exact.
                     | "track_total_hits" | "track_scores" | "timeout" | "terminate_after" | "version"
                     | "seq_no_primary_term" | "stored_fields" | "explain" | "profile" | "stats"
             );
@@ -242,7 +351,6 @@ impl Request {
                 return perr(format!("search option [{k}] is not supported"));
             }
         }
-        let now = dates::now_ms();
         let num = |k: &str, d: usize| match o.get(k) {
             None | Some(Value::Null) => Ok(d),
             Some(v) => match v.as_u64().or_else(|| v.as_str()?.parse().ok()) {
@@ -658,11 +766,31 @@ struct SegMain {
     keys: Vec<RankKey>,
 }
 
-#[derive(Default)]
-struct Fruit {
+/// What was found in a segment, an index or several of them.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Fruit {
     count: u64,
-    hits: Vec<Hit>,
+    pub hits: Vec<Hit>,
     aggs: Vec<Partial>,
+    globals: Vec<Partial>,
+}
+
+impl Fruit {
+    fn add(&mut self, f: Fruit) {
+        self.count += f.count;
+        self.hits.extend(f.hits);
+        aggs::merge(&mut self.aggs, f.aggs);
+        aggs::merge(&mut self.globals, f.globals);
+    }
+
+    /// Puts the hits in order. Of those that are collapsed, only the first stays.
+    fn sort(&mut self, req: &Request) {
+        self.hits.sort_by(|a, b| compare(&req.sort, a, b));
+        if req.collapse.is_some() {
+            let mut seen = std::collections::HashSet::new();
+            self.hits.retain(|h| seen.insert(h.group.as_ref().map(|g| g.json().to_string())));
+        }
+    }
 }
 
 fn compare(sort: &[Sort], a: &Hit, b: &Hit) -> Ordering {
@@ -864,10 +992,7 @@ impl Collector for Main {
     fn merge_fruits(&self, f: Vec<tantivy::Result<Fruit>>) -> tantivy::Result<Fruit> {
         let mut out = Fruit::default();
         for f in f {
-            let f = f?;
-            out.count += f.count;
-            out.hits.extend(f.hits);
-            aggs::merge(&mut out.aggs, f.aggs);
+            out.add(f?);
         }
         Ok(out)
     }
@@ -995,20 +1120,54 @@ impl SegmentCollector for SegMain {
                 }
             })
             .collect();
-        Ok(Fruit { count: self.count, hits, aggs: self.aggs.finish()? })
+        Ok(Fruit { count: self.count, hits, aggs: self.aggs.finish()?, globals: vec![] })
     }
 }
 
 pub struct Response {
     took: u128,
     pub total: u64,
-    shards: usize,
+    pub shards: Shards,
     /// How to show the total.
     pub show: Total,
     max_score: Option<f32>,
     /// Rendered hits: `_source` is copied as stored, without parsing it.
     pub hits: Vec<String>,
     pub aggs: Option<Value>,
+}
+
+/// How many places were searched, how many of them could not be, and why.
+#[derive(Default)]
+pub struct Shards {
+    total: usize,
+    failed: Option<(usize, EsError)>,
+}
+
+impl Shards {
+    fn new(snap: &Snapshot, visit: Option<&Visit<'_>>) -> Result<Shards> {
+        let s = Shards { total: snap.len(), failed: visit.and_then(Visit::failures) };
+        match s.failed {
+            // Then there is nothing to show.
+            Some((n, e)) if n == s.total => Err(e.into()),
+            _ => Ok(s),
+        }
+    }
+
+    /// Why something is missing.
+    pub fn failure(&self) -> Option<&EsError> {
+        self.failed.as_ref().map(|f| &f.1)
+    }
+
+    pub fn json(&self) -> Value {
+        let failed = self.failed.as_ref().map_or(0, |f| f.0);
+        let mut o =
+            json!({"total": self.total, "successful": self.total - failed, "skipped": 0, "failed": failed});
+        if let Some(e) = self.failure() {
+            o["failures"] =
+                json!([{"shard": 0, "index": null, "reason": {"type": e.kind, "reason": e.reason}}]);
+        }
+        o
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -1023,7 +1182,6 @@ pub enum Total {
 impl Response {
     /// `extra` is put first: `"_scroll_id":"x",` for instance.
     pub fn to_json(&self, extra: &str) -> String {
-        let n = self.shards;
         let max = self.max_score.map_or("null".into(), |s| json!(s).to_string());
         let total = match self.show {
             Total::Object => format!("\"total\":{{\"value\":{},\"relation\":\"eq\"}},", self.total),
@@ -1031,8 +1189,8 @@ impl Response {
             Total::Hidden => String::new(),
         };
         let mut s = format!(
-            "{{{extra}\"took\":{},\"timed_out\":false,\"_shards\":{{\"total\":{n},\"successful\":{n},\"skipped\":0,\"failed\":0}},\"hits\":{{{total}\"max_score\":{max},\"hits\":[{}]}}",
-            self.took, self.hits.join(",")
+            "{{{extra}\"took\":{},\"timed_out\":false,\"_shards\":{},\"hits\":{{{total}\"max_score\":{max},\"hits\":[{}]}}",
+            self.took, self.shards.json(), self.hits.join(",")
         );
         if let Some(a) = &self.aggs {
             let _ = write!(s, ",\"aggregations\":{a}");
@@ -1048,35 +1206,69 @@ fn sets(q: &dyn Query, s: &Searcher) -> Result<Sets> {
     Ok(Arc::new(move |r| scan::bitset(&*w, r)))
 }
 
-pub fn count(snap: &Snapshot, q: &Value, runtime: Option<&Value>) -> Result<u64> {
-    let (now, failure) = (dates::now_ms(), Failure::default());
+/// How many documents match a query, in each place on this node.
+pub fn counts(snap: &Snapshot, q: &Value, runtime: Option<&Value>, now: i64) -> Result<Vec<(usize, u64)>> {
+    let failure = Failure::default();
     let runtime = Runtime::parse_all(runtime)?;
-    let mut n = 0;
-    for (idx, s) in snap {
+    let mut out = Vec::with_capacity(snap.here.len());
+    for p in &snap.here {
         let q = {
-            let m = idx.mapping.read();
-            Ctx::new(idx.fields, &m, s, &runtime, now, failure.clone()).parse(q)?
+            let m = p.idx.mapping.read();
+            Ctx::new(p.idx.fields, &m, &p.searcher, &runtime, now, failure.clone()).parse(q)?
         };
-        n += q.count(s)? as u64;
+        out.push((p.at, q.count(&p.searcher)? as u64));
         failure.check()?;
+    }
+    Ok(out)
+}
+
+/// How many documents match a query, in each index.
+pub fn count_each(snap: &Snapshot, q: &Value, runtime: Option<&Value>) -> Result<(Vec<u64>, Shards)> {
+    let now = dates::now_ms();
+    let mut l = counts(snap, q, runtime, now)?;
+    let mut visit = snap.far.as_ref().map(Far::visit);
+    if let Some(v) = &mut visit {
+        l.extend(v.count(q, runtime, now)?);
+    }
+    let mut out = vec![0; snap.names.len()];
+    l.into_iter().for_each(|(at, n)| out[snap.index_of(at)] += n);
+    Ok((out, Shards::new(snap, visit.as_ref())?))
+}
+
+pub fn count(snap: &Snapshot, q: &Value, runtime: Option<&Value>) -> Result<(u64, Shards)> {
+    let (l, s) = count_each(snap, q, runtime)?;
+    Ok((l.into_iter().sum(), s))
+}
+
+/// How many documents there are on this node, without counting the objects of `nested` fields.
+pub fn documents(snap: &Snapshot) -> Result<u64> {
+    let mut n = 0;
+    for p in &snap.here {
+        let m = p.idx.mapping.read();
+        n += match m.has_nested() {
+            true => {
+                let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &[], 0, Failure::default());
+                ctx.whole(Box::new(AllQuery)).count(&p.searcher)? as u64
+            }
+            false => p.searcher.num_docs(),
+        };
     }
     Ok(n)
 }
 
-/// How many documents there are, without counting the objects of `nested` fields.
-pub fn documents(snap: &Snapshot) -> Result<u64> {
-    let mut n = 0;
-    for (idx, s) in snap {
-        let m = idx.mapping.read();
-        n += match m.has_nested() {
-            true => {
-                let ctx = Ctx::new(idx.fields, &m, s, &[], 0, Failure::default());
-                ctx.whole(Box::new(AllQuery)).count(s)? as u64
+/// In how many documents on this node each of some terms is.
+pub fn frequencies(snap: &Snapshot, field: &str, keys: &[Key]) -> Vec<u64> {
+    let mut out = vec![0; keys.len()];
+    for p in &snap.here {
+        let target = p.idx.mapping.read().resolve(field);
+        for (n, k) in out.iter_mut().zip(keys) {
+            let Key::S(word) = k else { continue };
+            if let Some(t) = keyword_term(p.idx.fields.keyword, &target, word) {
+                *n += p.searcher.doc_freq(&t).unwrap_or(0);
             }
-            false => s.num_docs(),
-        };
+        }
     }
-    Ok(n)
+    out
 }
 
 /// A query for one index, and where to look for the errors of its scripts after it ran.
@@ -1087,12 +1279,78 @@ pub fn query_for(idx: &Idx, s: &Searcher, q: &Value) -> Result<(Box<dyn Query>, 
     Ok((q, failure))
 }
 
-/// The documents of an index that match a query.
-pub fn matches(idx: &Idx, s: &Searcher, q: &Value) -> Result<std::collections::HashSet<DocAddress>> {
-    let (q, failure) = query_for(idx, s, q)?;
-    let found = s.search(&q, &tantivy::collector::DocSetCollector)?;
+/// The documents of a place that match a query, up to a number of them, in the order they were
+/// written. That is the same on every node of a cluster.
+pub fn written(p: &Place, q: &Value, max: usize) -> Result<Vec<DocAddress>> {
+    let (q, failure) = query_for(&p.idx, &p.searcher, q)?;
+    let found = p.searcher.search(&q, &tantivy::collector::DocSetCollector)?;
     failure.check()?;
-    Ok(found)
+    let mut l = found
+        .into_iter()
+        .map(|a| Ok((p.data().stamp(&p.searcher, a)?.seq, a)))
+        .collect::<Result<Vec<_>>>()?;
+    l.sort_unstable();
+    l.truncate(max);
+    Ok(l.into_iter().map(|(_, a)| a).collect())
+}
+
+/// The documents of some indices that match a query, page by page.
+pub struct Pages<'a> {
+    snap: &'a Snapshot,
+    visit: Option<Visit<'a>>,
+    query: &'a Value,
+    left: usize,
+    next: usize,
+    found: std::vec::IntoIter<DocAddress>,
+    at: usize,
+}
+
+impl<'a> Pages<'a> {
+    /// At most `max` documents. The snapshot has to be kept until they are read.
+    pub fn new(snap: &'a Snapshot, query: &'a Value, max: usize) -> Pages<'a> {
+        let visit = snap.far.as_ref().map(Far::visit);
+        Pages { snap, visit, query, left: max, next: 0, found: vec![].into_iter(), at: 0 }
+    }
+
+    /// Up to `n` documents of one index, and its name.
+    pub fn next(&mut self, n: usize) -> Result<Option<(&'a str, Vec<Row>)>> {
+        while self.found.len() == 0 {
+            if self.next == self.snap.len() {
+                return Ok(None);
+            }
+            self.at = self.next;
+            self.next += 1;
+            let l = match (&mut self.visit, self.snap.is_far(self.at)) {
+                (Some(v), true) => v.written(self.at, self.query, self.left)?,
+                _ => match self.snap.place(self.at) {
+                    Some(p) => written(p, self.query, self.left)?,
+                    None => vec![],
+                },
+            };
+            self.left -= l.len();
+            self.found = l.into_iter();
+        }
+        let page: Vec<DocAddress> = self.found.by_ref().take(n).collect();
+        let l = rows(self.snap, &mut self.visit, &page.iter().map(|a| (self.at, *a)).collect::<Vec<_>>())?;
+        Ok(Some((&self.snap.names[self.snap.index_of(self.at)].0, l)))
+    }
+}
+
+/// Reads documents.
+fn rows(snap: &Snapshot, visit: &mut Option<Visit<'_>>, l: &[(usize, DocAddress)]) -> Result<Vec<Row>> {
+    let gone = || EsError::new(404, "search_context_missing_exception", "a document is gone");
+    let far = match visit {
+        Some(v) if l.iter().any(|x| snap.is_far(x.0)) => v.read(l)?,
+        _ => vec![],
+    };
+    let mut far = far.into_iter();
+    l.iter()
+        .map(|(at, a)| match far.next().flatten() {
+            Some(r) => Ok(r),
+            None if snap.is_far(*at) => Err(gone().into()),
+            None => snap.place(*at).ok_or_else(gone)?.row(*a),
+        })
+        .collect()
 }
 
 /// Objects of a `nested` field to show with each hit.
@@ -1187,51 +1445,57 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
     Ok(SortPlan { sort: s.clone(), target, nested, names, path: ctx.path.clone() })
 }
 
-/// Finds the vectors closest to those asked for, over all indices.
-fn nearest(snap: &Snapshot, req: &Request, failure: &Failure) -> Result<Vec<Vec<scan::Found>>> {
-    let mut out: Vec<Vec<scan::Found>> = snap.iter().map(|_| vec![]).collect();
+/// Finds the vectors closest to those asked for, for each time that something was asked for.
+pub fn nearest(snap: &Snapshot, req: &Request) -> Result<Vec<Vec<Near>>> {
+    let failure = Failure::default();
+    let mut out = Vec::with_capacity(req.knn.len());
     for b in &req.knn {
-        let k = match b.get("k").and_then(Value::as_u64) {
-            Some(k) => k as usize,
-            None => req.size.max(1),
-        };
-        let boost = b.get("boost").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        let k = req.neighbors(b);
         let mut all = Vec::new();
-        for (n, (idx, s)) in snap.iter().enumerate() {
-            let m = idx.mapping.read();
-            let ctx = Ctx::new(idx.fields, &m, s, &req.runtime, req.now, failure.clone());
-            all.extend(ctx.nearest(b, k, 0)?.into_iter().map(|h| (n, h)));
+        for p in &snap.here {
+            let m = p.idx.mapping.read();
+            let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &req.runtime, req.now, failure.clone());
+            let near = ctx.nearest(b, k, 0)?.into_iter();
+            all.extend(near.map(|(segment, doc, score)| Near { at: p.at, segment, doc, score }));
         }
-        all.sort_by(|a, b| b.1 .2.total_cmp(&a.1 .2).then((a.0, a.1 .0, a.1 .1).cmp(&(b.0, b.1 .0, b.1 .1))));
-        all.truncate(k);
-        for (n, (idx, s)) in snap.iter().enumerate() {
-            let own = all.iter().filter(|h| h.0 == n).map(|(_, h)| (h.0, h.1, h.2 * boost)).collect();
-            let m = idx.mapping.read();
-            out[n].push(Ctx::new(idx.fields, &m, s, &[], req.now, failure.clone()).found(own));
-        }
+        out.push(all);
     }
-    Ok(out)
+    failure.check()?;
+    Ok(req.closest(out))
 }
 
-pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
-    let t0 = Instant::now();
+/// A search of what is on this node.
+struct Look<'a> {
+    fruit: Fruit,
+    shown: BTreeMap<usize, Shown<'a>>,
+    info: aggs::Info,
+}
+
+/// What a request looks for, without the closest vectors.
+fn query_of(ctx: &Ctx<'_>, req: &Request) -> Result<(Box<dyn Query>, Vec<Inner>)> {
+    let q = ctx.parse(&req.query)?;
+    Ok((q, std::mem::take(&mut *ctx.inner.borrow_mut())))
+}
+
+fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Failure) -> Result<Look<'a>> {
     let mut out = Fruit::default();
-    let mut globals = Vec::new();
-    let mut shown = Vec::new();
+    let mut shown = BTreeMap::new();
     let mut info = aggs::Info { now: req.now, ..Default::default() };
-    let failure = Failure::default();
-    let near = nearest(snap, req, &failure)?;
-    let top = req.from + req.size;
-    for (n, ((idx, s), near)) in snap.iter().zip(near).enumerate() {
+    for Place { at, idx, searcher: s, part } in &snap.here {
         let (main, q) = {
             let m = idx.mapping.read();
             let ctx = Ctx::new(idx.fields, &m, s, &req.runtime, req.now, failure.clone());
-            let mut q = ctx.parse(&req.query)?;
+            let (mut q, inner) = query_of(&ctx, req)?;
             if !near.is_empty() {
-                let near = near.into_iter().map(|f| Box::new(f) as Box<dyn Query>);
-                q = Box::new(BooleanQuery::union(std::iter::once(q).chain(near).collect()));
+                let own = near.iter().zip(&req.knn).map(|(l, b)| {
+                    let boost = b.get("boost").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    // This has none of the vectors of a divided index, only its fields.
+                    let own = l.iter().filter(|n| n.at == *at && !snap.is_far(*at));
+                    Box::new(ctx.found(own.map(|n| (n.segment, n.doc, n.score * boost)).collect()))
+                        as Box<dyn Query>
+                });
+                q = Box::new(BooleanQuery::union(std::iter::once(q).chain(own).collect()));
             }
-            let inner = std::mem::take(&mut *ctx.inner.borrow_mut());
             let post = match &req.post_filter {
                 Some(f) => Some(sets(&*ctx.parse(f)?, s)?),
                 None => None,
@@ -1253,7 +1517,7 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
             if !req.globals.is_empty() {
                 let plans = aggs::plan(&req.globals, &ctx, &mut info)?;
                 let all = Main {
-                    index: n,
+                    index: *at,
                     ranks: vec![],
                     sort: vec![],
                     top: 0,
@@ -1263,13 +1527,13 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
                     post: None,
                     collapse: None,
                 };
-                aggs::merge(&mut globals, s.search(&ctx.whole(Box::new(AllQuery)), &all)?.aggs);
+                aggs::merge(&mut out.globals, s.search(&ctx.whole(Box::new(AllQuery)), &all)?.aggs);
             }
             let main = Main {
-                index: n,
-                ranks: idx.ranks(s)?,
+                index: *at,
+                ranks: part.as_ref().unwrap_or(idx).ranks(s)?,
                 sort,
-                top: if req.size == 0 { 0 } else { top },
+                top: req.top(),
                 after,
                 aggs: Arc::new(plans),
                 min_score: req.min_score,
@@ -1284,34 +1548,126 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
                     None => None,
                 },
             };
-            shown.push(Shown::new(&ctx, (idx, s), req, q.box_clone(), inner)?);
+            shown.insert(*at, Shown::new(&ctx, (idx, s), req, q.box_clone(), inner)?);
             (main, q)
         };
         if req.size == 0 && req.aggs.is_empty() && req.min_score.is_none() && main.post.is_none() {
             out.count += q.count(s)? as u64;
             continue;
         }
-        let f = s.search(&q, &main)?;
-        out.count += f.count;
-        out.hits.extend(f.hits);
-        aggs::merge(&mut out.aggs, f.aggs);
+        out.add(s.search(&q, &main)?);
     }
     failure.check()?;
-    out.hits.sort_by(|a, b| compare(&req.sort, a, b));
-    if req.collapse.is_some() {
-        let mut seen = std::collections::HashSet::new();
-        out.hits.retain(|h| seen.insert(h.group.as_ref().map(|g| g.json().to_string())));
+    Ok(Look { fruit: out, shown, info })
+}
+
+/// Searches what is on this node for another one. The hits are the best ones, in order, and shown
+/// if that is wanted.
+pub fn run_part(
+    snap: &Snapshot,
+    req: &Request,
+    near: &[Vec<Near>],
+    show: bool,
+) -> Result<(Fruit, Vec<String>)> {
+    let failure = Failure::default();
+    let Look { mut fruit, shown, .. } = look(snap, req, near, &failure)?;
+    fruit.sort(req);
+    fruit.hits.truncate(req.top());
+    let mut texts = Vec::new();
+    if show {
+        for h in &fruit.hits {
+            texts.push(render_hit(shown.get(&h.index), req, h)?);
+        }
     }
+    failure.check()?;
+    Ok((fruit, texts))
+}
+
+/// Shows hits of what is on this node: of a request, or of one of the `top_hits` in it.
+pub fn show(snap: &Snapshot, req: &Request, top: Option<usize>, hits: Vec<Hit>) -> Result<Vec<String>> {
+    if let Some(n) = top {
+        let Some(r) = req.tops().get(n).cloned() else { return perr("there are not as many top_hits") };
+        let l = Renderer::new(snap, r, req.now)?.render(hits.into_iter())?;
+        return Ok(l.into_iter().map(|v| v.to_string()).collect());
+    }
+    let failure = Failure::default();
+    let mut shown = BTreeMap::new();
+    for p in snap.here.iter().filter(|p| hits.iter().any(|h| h.index == p.at)) {
+        let m = p.idx.mapping.read();
+        let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &req.runtime, req.now, failure.clone());
+        let (q, inner) = query_of(&ctx, req)?;
+        shown.insert(p.at, Shown::new(&ctx, (&p.idx, &p.searcher), req, q, inner)?);
+    }
+    let l = hits.iter().map(|h| render_hit(shown.get(&h.index), req, h)).collect::<Result<_>>()?;
+    failure.check()?;
+    Ok(l)
+}
+
+/// Runs a request, whose body has to be given again for other nodes.
+pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
+    let t0 = Instant::now();
+    let failure = Failure::default();
+    let mut near = if req.knn.is_empty() { vec![] } else { nearest(snap, req)? };
+    let mut visit = None;
+    let (mut out, shown, mut info, text);
+    match &snap.far {
+        None => {
+            text = String::new();
+            Look { fruit: out, shown, info } = look(snap, req, &near, &failure)?;
+        }
+        Some(far) => {
+            text = body.to_string();
+            let mut v = far.visit();
+            if !req.knn.is_empty() {
+                let mut all = near;
+                for l in v.nearest(&text, req.now)? {
+                    all.iter_mut().zip(l).for_each(|(a, b)| a.extend(b));
+                }
+                near = req.closest(all);
+            }
+            // Only what is not divided takes time here.
+            let empty = snap.here.iter().all(|p| p.searcher.num_docs() == 0);
+            let more = aggs::looks_back(&req.aggs) || aggs::looks_back(&req.globals);
+            let go = |v: &mut Visit<'_>| v.search((&text, req.now), &near, (req.from, req.size), more, empty);
+            let l;
+            if empty {
+                // What is wrong with a request shows here already.
+                Look { fruit: out, shown, info } = look(snap, req, &near, &failure)?;
+                l = go(&mut v)?;
+            } else {
+                let both = std::thread::scope(|s| {
+                    let others = s.spawn(|| go(&mut v));
+                    let here = look(snap, req, &near, &failure);
+                    (here, others.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                });
+                (Look { fruit: out, shown, info }, l) = (both.0?, both.1?);
+            }
+            l.into_iter().for_each(|f| out.add(f));
+            visit = Some(v);
+        }
+    }
+    out.sort(req);
     let max_score = out.hits.iter().filter_map(|h| h.score).reduce(f32::max);
-    let mut hits = Vec::new();
-    for h in out.hits.iter().skip(req.from).take(req.size) {
-        hits.push(render_hit(&shown[h.index], req, h)?);
+    let page: Vec<Hit> = out.hits.into_iter().skip(req.from).take(req.size).collect();
+    let mut hits = Vec::with_capacity(page.len());
+    let mut far = vec![];
+    if let Some(v) = &mut visit {
+        let l = page.iter().filter(|h| snap.is_far(h.index)).cloned().collect();
+        far = v.show((&text, req.now), None, l)?;
+    }
+    let mut far = far.into_iter();
+    for h in &page {
+        match snap.is_far(h.index) {
+            true => hits.extend(far.next().flatten()),
+            false => hits.push(render_hit(shown.get(&h.index), req, h)?),
+        }
     }
     let mut aggs = None;
-    for (defs, parts, total) in [(&req.aggs, out.aggs, out.count), (&req.globals, globals, 0)] {
+    for (defs, parts, total) in [(&req.aggs, out.aggs, out.count), (&req.globals, out.globals, 0)] {
         if !defs.is_empty() {
             info.total = total;
-            let v = aggs::finish(defs, parts, &info, snap)?;
+            let more = visit.as_mut().map(|v| aggs::More { visit: v, body: &text, tops: req.tops() });
+            let v = aggs::finish(defs, parts, &info, snap, more)?;
             aggs.get_or_insert_with(Map::new).extend(v);
         }
     }
@@ -1321,14 +1677,48 @@ pub fn run(snap: &Snapshot, req: &Request) -> Result<Response> {
         show: Total::default(),
         took: t0.elapsed().as_millis(),
         total: out.count,
-        shards: snap.len(),
+        shards: Shards::new(snap, visit.as_ref())?,
         max_score,
         hits,
         aggs,
     })
 }
 
-fn render_hit(on: &Shown<'_>, req: &Request, h: &Hit) -> Result<String> {
+impl Request {
+    /// How many hits have to be found.
+    fn top(&self) -> usize {
+        if self.size == 0 {
+            0
+        } else {
+            self.from + self.size
+        }
+    }
+
+    /// How many vectors a part of `knn` wants.
+    fn neighbors(&self, b: &Value) -> usize {
+        b.get("k").and_then(Value::as_u64).map_or(self.size.max(1), |k| k as usize)
+    }
+
+    /// Of the closest vectors in several places, those that are the closest of all.
+    fn closest(&self, mut l: Vec<Vec<Near>>) -> Vec<Vec<Near>> {
+        for (l, b) in l.iter_mut().zip(&self.knn) {
+            let place = |n: &Near| (n.at, n.segment, n.doc);
+            l.sort_by(|a, b| b.score.total_cmp(&a.score).then(place(a).cmp(&place(b))));
+            l.truncate(self.neighbors(b));
+        }
+        l
+    }
+
+    /// All `top_hits` in the aggregations, always in the same order.
+    fn tops(&self) -> Vec<Arc<Request>> {
+        let mut out = Vec::new();
+        [&self.aggs, &self.globals].iter().for_each(|l| aggs::tops(l, &mut out));
+        out
+    }
+}
+
+fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> {
+    let on = on.ok_or_else(|| anyhow::anyhow!("a hit of an index that was not searched"))?;
     let (idx, s) = (on.idx, on.searcher);
     let (id, src) = stored(s, &idx.fields, h.addr)?;
     let score = h.score.map_or("null".into(), |s| json!(s).to_string());
@@ -1390,18 +1780,19 @@ fn render_hit(on: &Shown<'_>, req: &Request, h: &Hit) -> Result<String> {
 /// Renders the hits of a request that is part of another one: `top_hits`.
 pub struct Renderer<'a> {
     request: Arc<Request>,
-    shown: Vec<Shown<'a>>,
+    shown: BTreeMap<usize, Shown<'a>>,
     failure: Failure,
 }
 
 impl<'a> Renderer<'a> {
     pub fn new(snap: &'a Snapshot, request: Arc<Request>, now: i64) -> Result<Renderer<'a>> {
         let failure = Failure::default();
-        let mut shown = Vec::new();
-        for (idx, s) in snap {
-            let m = idx.mapping.read();
-            let ctx = Ctx::new(idx.fields, &m, s, &request.runtime, now, failure.clone());
-            shown.push(Shown::new(&ctx, (idx, s), &request, Box::new(AllQuery), vec![])?);
+        let mut shown = BTreeMap::new();
+        for p in &snap.here {
+            let m = p.idx.mapping.read();
+            let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &request.runtime, now, failure.clone());
+            let all = Box::new(AllQuery);
+            shown.insert(p.at, Shown::new(&ctx, (&p.idx, &p.searcher), &request, all, vec![])?);
         }
         Ok(Renderer { request, shown, failure })
     }
@@ -1409,8 +1800,8 @@ impl<'a> Renderer<'a> {
     pub fn render(&self, hits: impl Iterator<Item = Hit>) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         for h in hits {
-            let on = &self.shown[h.index];
-            out.push(match on.nested(&self.request, &h)? {
+            let on = self.shown.get(&h.index);
+            out.push(match on.map(|on| on.nested(&self.request, &h)).transpose()?.flatten() {
                 Some(v) => v,
                 None => serde_json::from_str(&render_hit(on, &self.request, &h)?)?,
             });
@@ -1806,21 +2197,21 @@ fn object_at(v: &Value, path: &str, n: usize) -> Value {
     visit(v, &path.split('.').collect::<Vec<_>>(), &mut left).cloned().unwrap_or(Value::Null)
 }
 
-/// Every match in the requested order, for the scroll API: no window limit.
-pub fn all_matches(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<(usize, DocAddress)>> {
+/// Every match on this node: no window limit.
+pub fn all_hits(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
     let failure = Failure::default();
-    for (n, (idx, s)) in snap.iter().enumerate() {
+    for p in &snap.here {
         let (q, sort) = {
-            let m = idx.mapping.read();
-            let ctx = Ctx::new(idx.fields, &m, s, &req.runtime, req.now, failure.clone());
+            let m = p.idx.mapping.read();
+            let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &req.runtime, req.now, failure.clone());
             let sort =
-                req.sort.iter().map(|s| plan_sort(&ctx, s, idx.fields.names)).collect::<Result<_>>()?;
+                req.sort.iter().map(|s| plan_sort(&ctx, s, p.idx.fields.names)).collect::<Result<_>>()?;
             (ctx.parse(&req.query)?, sort)
         };
         let c = Main {
-            index: n,
-            ranks: idx.ranks(s)?,
+            index: p.at,
+            ranks: p.data().ranks(&p.searcher)?,
             sort,
             top: limit + 1,
             after: None,
@@ -1829,13 +2220,33 @@ pub fn all_matches(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<(
             post: None,
             collapse: None,
         };
-        hits.extend(s.search(&q, &c)?.hits);
-        if hits.len() > limit {
-            let m = format!("scroll is limited to {limit} documents, narrow the query or use search_after");
-            return Err(EsError::bad("illegal_argument_exception", m).into());
-        }
+        hits.extend(p.searcher.search(&q, &c)?.hits);
+        few(hits.len(), limit)?;
     }
     failure.check()?;
+    Ok(hits)
+}
+
+fn few(n: usize, limit: usize) -> Result<()> {
+    if n > limit {
+        let m = format!("scroll is limited to {limit} documents, narrow the query or use search_after");
+        return Err(EsError::bad("illegal_argument_exception", m).into());
+    }
+    Ok(())
+}
+
+/// Every match in the requested order, for the scroll API. The snapshot has to be kept.
+pub fn all_matches(
+    snap: &Snapshot,
+    req: &Request,
+    body: &Value,
+    limit: usize,
+) -> Result<Vec<(usize, DocAddress)>> {
+    let mut hits = all_hits(snap, req, limit)?;
+    if let Some(f) = &snap.far {
+        hits.extend(f.visit().matches((&body.to_string(), req.now), limit)?);
+        few(hits.len(), limit)?;
+    }
     hits.sort_by(|a, b| compare(&req.sort, a, b));
     Ok(hits.into_iter().map(|h| (h.index, h.addr)).collect())
 }
@@ -1843,23 +2254,19 @@ pub fn all_matches(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<(
 /// Renders documents found by [`all_matches`].
 pub fn fetch(snap: &Snapshot, addrs: &[(usize, DocAddress)], total: u64) -> Result<Response> {
     let t0 = Instant::now();
-    let mut hits = Vec::new();
-    for (i, a) in addrs {
-        let (idx, s) = &snap[*i];
-        let (id, src) = stored(s, &idx.fields, *a)?;
-        hits.push(format!(
-            "{{\"_index\":{},\"_id\":{},\"_score\":null,\"_source\":{src}}}",
-            json!(idx.name),
-            json!(id)
-        ));
-    }
+    let mut visit = snap.far.as_ref().map(Far::visit);
+    let rows = rows(snap, &mut visit, addrs)?;
+    let hits = addrs.iter().zip(rows).map(|((at, _), r)| {
+        let index = json!(snap.names[snap.index_of(*at)].0);
+        format!("{{\"_index\":{index},\"_id\":{},\"_score\":null,\"_source\":{}}}", json!(r.id), r.source)
+    });
     Ok(Response {
         show: Total::default(),
         took: t0.elapsed().as_millis(),
         total,
-        shards: snap.len(),
+        hits: hits.collect(),
+        shards: Shards::new(snap, None)?,
         max_score: None,
-        hits,
         aggs: None,
     })
 }

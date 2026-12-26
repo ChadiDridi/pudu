@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use indexmap::IndexSet;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tantivy::query::{EnableScoring, Weight};
 use tantivy::schema::Field;
@@ -211,7 +212,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
 }
 
 /// A bucket key that means the same in every segment.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Key {
     /// No value.
     Null,
@@ -236,7 +237,7 @@ impl Key {
         }
     }
 
-    pub fn cmp(&self, o: &Key) -> std::cmp::Ordering {
+    pub fn order(&self, o: &Key) -> std::cmp::Ordering {
         match (self, o) {
             (Key::F(a), Key::F(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
             // The same field can hold integers in one index and decimals in another.
@@ -245,7 +246,7 @@ impl Key {
             (Key::Many(a), Key::Many(b)) => a
                 .iter()
                 .zip(b)
-                .map(|(a, b)| a.cmp(b))
+                .map(|(a, b)| a.order(b))
                 .find(|c| c.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal),
             _ => Ord::cmp(self, o),
@@ -273,8 +274,8 @@ pub fn compare(parts: &[Part], a: &[Key], b: &[Key]) -> std::cmp::Ordering {
                     Less
                 }
             }
-            _ if p.desc => a.cmp(b).reverse(),
-            _ => a.cmp(b),
+            _ if p.desc => a.order(b).reverse(),
+            _ => a.order(b),
         };
         if c.is_ne() {
             return c;
@@ -302,13 +303,13 @@ pub fn after_key(parts: &[Part], after: &serde_json::Map<String, Value>) -> Vec<
     parts.iter().map(key).collect()
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Bucket {
     pub count: u64,
     pub subs: Vec<Partial>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Partial {
     /// Buckets, and how many documents a pruned term may have had.
     Buckets(FxHashMap<Key, Bucket>, u64),
@@ -323,10 +324,10 @@ pub enum Partial {
     /// How many points, and the sums of their coordinates.
     Center(u64, f64, f64),
     Hits(Vec<Hit>),
-    States(Vec<Value>),
+    States(#[serde(with = "crate::shards::read::text")] Vec<Value>),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Stats {
     pub count: u64,
     pub sum: f64,
@@ -343,7 +344,7 @@ impl Default for Stats {
 
 /// The outermost points, those in the west and in the east each for themselves: the smallest box
 /// around them may be the one across the date line.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Corners {
     pub top: f64,
     pub bottom: f64,
