@@ -374,6 +374,12 @@ impl Agg {
         matches!(self.kind, Kind::Global)
     }
 
+    /// Whether the result says something about documents that do not match the query.
+    pub fn compares_with_all(&self) -> bool {
+        matches!(self.kind, Kind::Terms { pick: Pick::Significant, .. })
+            || self.subs.iter().any(Agg::compares_with_all)
+    }
+
     /// Whether the scores of documents are looked at.
     pub fn needs_scores(&self) -> bool {
         let own = match &self.kind {

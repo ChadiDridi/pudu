@@ -24,7 +24,7 @@ use crate::docs::{self, Bound, DocHost, Failure, Program, Runtime, Type};
 use crate::error::EsError;
 use crate::geo;
 use crate::mapping::{FieldType, Mapping, Span, Target};
-use crate::query::{keyword_term, term_word, Ctx, Inner, KNN};
+use crate::query::{self, keyword_term, term_word, Ctx, Inner, KNN};
 use crate::scan::{self, Level};
 use crate::shards::read::{Far, Row, Visit};
 use crate::storage::{analyzer, glob, stored, Engine, Idx};
@@ -286,6 +286,8 @@ pub struct Near {
 /// A parsed search body, independent of any index.
 pub struct Request {
     pub query: Value,
+    /// What of each index may be seen, see `query::limited`.
+    only: Option<Value>,
     pub from: usize,
     pub size: usize,
     sort: Vec<Sort>,
@@ -428,13 +430,15 @@ impl Request {
             Some(a) if !a.is_null() => aggs::parse(a, now)?.into_iter().partition(aggs::Agg::is_global),
             _ => (vec![], vec![]),
         };
+        let query = query_in(o);
+        let (only, query) = query::limits(&query);
+        if only.is_some() && aggs.iter().chain(&globals).any(aggs::Agg::compares_with_all) {
+            let m = "[significant_terms] compares with all documents, but only some of them can be seen here";
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
         Ok(Request {
-            query: match o.get("query").filter(|q| !q.is_null()) {
-                Some(q) => q.clone(),
-                // Vectors alone are a query as well.
-                None if o.contains_key("knn") => json!({"match_none": {}}),
-                None => json!({"match_all": {}}),
-            },
+            query: query.clone(),
+            only: only.cloned(),
             from,
             size,
             sort,
@@ -456,6 +460,29 @@ impl Request {
             now,
         })
     }
+}
+
+/// The query of a search body, also if it has none.
+pub fn query_in(body: &Map<String, Value>) -> Value {
+    match body.get("query").filter(|q| !q.is_null()) {
+        Some(q) => q.clone(),
+        // Vectors alone are a query as well.
+        None if body.contains_key("knn") => json!({"match_none": {}}),
+        None => json!({"match_all": {}}),
+    }
+}
+
+/// For the parts of a request that are about one index.
+fn ctx_of<'a>(
+    idx: &Idx,
+    mapping: &'a Mapping,
+    s: &'a Searcher,
+    req: &'a Request,
+    failure: &Failure,
+) -> Ctx<'a> {
+    let mut c = Ctx::new(idx.fields, mapping, s, &req.runtime, req.now, failure.clone());
+    c.only = req.only.as_ref();
+    c
 }
 
 impl Request {
@@ -1208,13 +1235,16 @@ fn sets(q: &dyn Query, s: &Searcher) -> Result<Sets> {
 
 /// How many documents match a query, in each place on this node.
 pub fn counts(snap: &Snapshot, q: &Value, runtime: Option<&Value>, now: i64) -> Result<Vec<(usize, u64)>> {
-    let failure = Failure::default();
+    let failure = Failure::new(query::limits(q).0.is_some());
     let runtime = Runtime::parse_all(runtime)?;
     let mut out = Vec::with_capacity(snap.here.len());
     for p in &snap.here {
         let q = {
             let m = p.idx.mapping.read();
-            Ctx::new(p.idx.fields, &m, &p.searcher, &runtime, now, failure.clone()).parse(q)?
+            let mut ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &runtime, now, failure.clone());
+            let (only, q) = query::limits(q);
+            ctx.only = only;
+            ctx.visible(ctx.parse(q)?)?
         };
         out.push((p.at, q.count(&p.searcher)? as u64));
         failure.check()?;
@@ -1273,9 +1303,12 @@ pub fn frequencies(snap: &Snapshot, field: &str, keys: &[Key]) -> Vec<u64> {
 
 /// A query for one index, and where to look for the errors of its scripts after it ran.
 pub fn query_for(idx: &Idx, s: &Searcher, q: &Value) -> Result<(Box<dyn Query>, Failure)> {
-    let failure = Failure::default();
+    let failure = Failure::new(query::limits(q).0.is_some());
     let m = idx.mapping.read();
-    let q = Ctx::new(idx.fields, &m, s, &[], dates::now_ms(), failure.clone()).parse(q)?;
+    let mut ctx = Ctx::new(idx.fields, &m, s, &[], dates::now_ms(), failure.clone());
+    let (only, q) = query::limits(q);
+    ctx.only = only;
+    let q = ctx.visible(ctx.parse(q)?)?;
     Ok((q, failure))
 }
 
@@ -1447,14 +1480,14 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
 
 /// Finds the vectors closest to those asked for, for each time that something was asked for.
 pub fn nearest(snap: &Snapshot, req: &Request) -> Result<Vec<Vec<Near>>> {
-    let failure = Failure::default();
+    let failure = Failure::new(req.only.is_some());
     let mut out = Vec::with_capacity(req.knn.len());
     for b in &req.knn {
         let k = req.neighbors(b);
         let mut all = Vec::new();
         for p in &snap.here {
             let m = p.idx.mapping.read();
-            let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &req.runtime, req.now, failure.clone());
+            let ctx = ctx_of(&p.idx, &m, &p.searcher, req, &failure);
             let near = ctx.nearest(b, k, 0)?.into_iter();
             all.extend(near.map(|(segment, doc, score)| Near { at: p.at, segment, doc, score }));
         }
@@ -1484,7 +1517,7 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
     for Place { at, idx, searcher: s, part } in &snap.here {
         let (main, q) = {
             let m = idx.mapping.read();
-            let ctx = Ctx::new(idx.fields, &m, s, &req.runtime, req.now, failure.clone());
+            let ctx = ctx_of(idx, &m, s, req, failure);
             let (mut q, inner) = query_of(&ctx, req)?;
             if !near.is_empty() {
                 let own = near.iter().zip(&req.knn).map(|(l, b)| {
@@ -1527,7 +1560,10 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                     post: None,
                     collapse: None,
                 };
-                aggs::merge(&mut out.globals, s.search(&ctx.whole(Box::new(AllQuery)), &all)?.aggs);
+                aggs::merge(
+                    &mut out.globals,
+                    s.search(&ctx.visible(ctx.whole(Box::new(AllQuery)))?, &all)?.aggs,
+                );
             }
             let main = Main {
                 index: *at,
@@ -1549,7 +1585,7 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                 },
             };
             shown.insert(*at, Shown::new(&ctx, (idx, s), req, q.box_clone(), inner)?);
-            (main, q)
+            (main, ctx.visible(q)?)
         };
         if req.size == 0 && req.aggs.is_empty() && req.min_score.is_none() && main.post.is_none() {
             out.count += q.count(s)? as u64;
@@ -1569,7 +1605,7 @@ pub fn run_part(
     near: &[Vec<Near>],
     show: bool,
 ) -> Result<(Fruit, Vec<String>)> {
-    let failure = Failure::default();
+    let failure = Failure::new(req.only.is_some());
     let Look { mut fruit, shown, .. } = look(snap, req, near, &failure)?;
     fruit.sort(req);
     fruit.hits.truncate(req.top());
@@ -1590,11 +1626,11 @@ pub fn show(snap: &Snapshot, req: &Request, top: Option<usize>, hits: Vec<Hit>) 
         let l = Renderer::new(snap, r, req.now)?.render(hits.into_iter())?;
         return Ok(l.into_iter().map(|v| v.to_string()).collect());
     }
-    let failure = Failure::default();
+    let failure = Failure::new(req.only.is_some());
     let mut shown = BTreeMap::new();
     for p in snap.here.iter().filter(|p| hits.iter().any(|h| h.index == p.at)) {
         let m = p.idx.mapping.read();
-        let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &req.runtime, req.now, failure.clone());
+        let ctx = ctx_of(&p.idx, &m, &p.searcher, req, &failure);
         let (q, inner) = query_of(&ctx, req)?;
         shown.insert(p.at, Shown::new(&ctx, (&p.idx, &p.searcher), req, q, inner)?);
     }
@@ -1606,7 +1642,7 @@ pub fn show(snap: &Snapshot, req: &Request, top: Option<usize>, hits: Vec<Hit>) 
 /// Runs a request, whose body has to be given again for other nodes.
 pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
     let t0 = Instant::now();
-    let failure = Failure::default();
+    let failure = Failure::new(req.only.is_some());
     let mut near = if req.knn.is_empty() { vec![] } else { nearest(snap, req)? };
     let mut visit = None;
     let (mut out, shown, mut info, text);
@@ -2200,14 +2236,14 @@ fn object_at(v: &Value, path: &str, n: usize) -> Value {
 /// Every match on this node: no window limit.
 pub fn all_hits(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
-    let failure = Failure::default();
+    let failure = Failure::new(req.only.is_some());
     for p in &snap.here {
         let (q, sort) = {
             let m = p.idx.mapping.read();
-            let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &req.runtime, req.now, failure.clone());
+            let ctx = ctx_of(&p.idx, &m, &p.searcher, req, &failure);
             let sort =
                 req.sort.iter().map(|s| plan_sort(&ctx, s, p.idx.fields.names)).collect::<Result<_>>()?;
-            (ctx.parse(&req.query)?, sort)
+            (ctx.visible(ctx.parse(&req.query)?)?, sort)
         };
         let c = Main {
             index: p.at,

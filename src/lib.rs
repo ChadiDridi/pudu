@@ -33,6 +33,7 @@ pub mod query;
 pub mod scan;
 pub mod script;
 pub mod search;
+pub mod security;
 pub mod server;
 pub mod shards;
 pub mod sketch;

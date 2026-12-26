@@ -18,7 +18,8 @@ use super::repo::{IndexData, Manifest, Repo};
 use super::{is_meant, missing, repository, unknown, STATE};
 use crate::api::App;
 use crate::error::EsError;
-use crate::ingest::write;
+use crate::ingest::{write, Batch};
+use crate::security::Who;
 use crate::storage::restore::{assemble, Files, DIRECT};
 use crate::storage::{flat_settings, new_id, Op};
 
@@ -243,7 +244,8 @@ fn put(app: &App, job: &Job, uuid: &str, ops: Vec<Op>) -> Result<()> {
     let index = format!("{DIRECT}{uuid}");
     let mut left = ops;
     for n in 0.. {
-        let r = write(&app.engine, &index, Some("_none"), again(&left), false);
+        let b = Batch { index: index.clone(), pipeline: Some("_none".into()), ops: again(&left), seen: true };
+        let r = write(&app.engine, &Who::system(), b, false);
         // With their versions, it does no harm to write documents twice.
         let error = match r {
             Err(e) => EsError::of(&e),

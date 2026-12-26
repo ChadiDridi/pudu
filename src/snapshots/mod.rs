@@ -13,10 +13,10 @@ use serde_json::{json, Map, Value};
 
 use crate::api::App;
 use crate::cluster::wire::Request;
-use crate::config::Role;
 use crate::dates::now_ms;
 use crate::error::EsError;
 use crate::outputs::url_encode;
+use crate::security::Who;
 use crate::storage::glob;
 
 pub mod back;
@@ -128,7 +128,7 @@ pub fn check_nodes(app: &App, name: &str, def: &Value) -> Result<Vec<String>> {
                 params: [(crate::cluster::http::HERE.to_string(), String::new())].into(),
                 body: body.into_bytes(),
             };
-            let r = c.ask(c.id(n).context("unknown node")?, &r, Role::Admin)?;
+            let r = c.ask(c.id(n).context("unknown node")?, &r, &Who::system())?;
             nodes.push(n.to_string());
             if r.status != 200 {
                 let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();

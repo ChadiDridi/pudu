@@ -1,0 +1,924 @@
+//! Who may do what, and see what.
+
+mod common;
+
+use std::time::Duration;
+
+use common::nodes::Nodes;
+use common::*;
+use pudu::config::{Audit, Config, User, Watch};
+use serde_json::{json, Value};
+
+const PW: &str = "pass-word:1";
+
+/// Somebody who uses a server.
+struct As<'a>(&'a T, String);
+
+impl As<'_> {
+    fn raw(&self, m: &str, p: &str, b: Value) -> (u16, String) {
+        let b = match b {
+            Value::Null => String::new(),
+            Value::String(s) => s,
+            v => v.to_string(),
+        };
+        let h = format!("Authorization: {}\r\nContent-Type: application/json\r\n", self.1);
+        let (st, _, b) = self.0.raw(m, p, &b, &h);
+        (st, b)
+    }
+
+    fn req(&self, m: &str, p: &str, b: Value) -> (u16, Value) {
+        let (st, b) = self.raw(m, p, b);
+        (st, serde_json::from_str(&b).unwrap_or(Value::String(b)))
+    }
+
+    #[track_caller]
+    fn ok(&self, m: &str, p: &str, b: Value) -> Value {
+        let (st, v) = self.req(m, p, b);
+        assert!(st < 300, "{m} {p}: {st} {v}");
+        v
+    }
+
+    #[track_caller]
+    fn no(&self, m: &str, p: &str, b: Value) {
+        let (st, v) = self.req(m, p, b.clone());
+        assert_eq!(st, 403, "{m} {p} {b}: {v}");
+        assert_eq!(v["error"]["type"], "security_exception", "{v}");
+    }
+
+    /// The `n` of what a search finds.
+    #[track_caller]
+    fn find(&self, i: &str, b: Value) -> Vec<i64> {
+        ns(&self.ok("POST", &format!("/{i}/_search"), b))
+    }
+}
+
+fn ns(r: &Value) -> Vec<i64> {
+    let l = r["hits"]["hits"].as_array().unwrap_or_else(|| panic!("{r}"));
+    let mut l: Vec<i64> = l.iter().map(|h| h["_source"]["n"].as_i64().unwrap()).collect();
+    l.sort();
+    l
+}
+
+fn of<'a>(t: &'a T, user: &str) -> As<'a> {
+    As(t, pudu::net::basic(user, PW))
+}
+
+fn with_root(cfg: &mut Config) {
+    // Making one takes a while.
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = HASH.get_or_init(|| pudu::auth::hash(PW).unwrap());
+    cfg.auth.users = vec![User::new("root", hash.clone(), "admin")];
+}
+
+fn server(change: impl Fn(&mut Config)) -> T {
+    let d = dir();
+    let mut cfg = config(&d);
+    with_root(&mut cfg);
+    change(&mut cfg);
+    T::with(cfg, d)
+}
+
+/// Makes a user with a role of the same name.
+fn add(t: &T, name: &str, role: Value) {
+    let root = of(t, "root");
+    root.ok("PUT", &format!("/_security/role/{name}"), role);
+    root.ok("PUT", &format!("/_security/user/{name}"), json!({"password": PW, "roles": [name]}));
+}
+
+fn can(names: &[&str], privileges: &[&str]) -> Value {
+    json!({"indices": [{"names": names, "privileges": privileges}]})
+}
+
+fn keys(v: &Value) -> Vec<&str> {
+    let mut l: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    l.sort();
+    l
+}
+
+#[test]
+fn roles_and_indices() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    for i in ["logs-1", "logs-2", "secret"] {
+        root.ok("POST", &format!("/{i}/_doc?refresh=true"), json!({"n": 1, "of": i}));
+    }
+    root.ok("PUT", "/logs-1/_alias/both", Value::Null);
+    root.ok("PUT", "/secret/_alias/both", Value::Null);
+    root.ok("PUT", "/secret/_alias/logs-alias", Value::Null);
+    add(&t, "ann", can(&["logs-*"], &["read"]));
+    let ann = of(&t, "ann");
+    assert_eq!(ann.ok("GET", "/_security/_authenticate", Value::Null)["roles"], json!(["ann"]));
+    // What is not named exactly is narrowed to what is allowed.
+    for p in ["_search", "*/_search", "_all/_search", "logs-*/_search", "*,-nope/_search"] {
+        let r = ann.raw("GET", &format!("/{p}"), Value::Null);
+        assert!(r.0 == 200 && r.1.contains("logs-1") && r.1.contains("logs-2"), "{p}: {r:?}");
+    }
+    assert_eq!(ann.ok("GET", "/logs-1,logs-2/_count", Value::Null)["count"], 2);
+    // An alias that somebody may read is worth as much as the index.
+    assert_eq!(ann.ok("GET", "/logs-alias/_count", Value::Null)["count"], 1);
+    for p in ["secret/_search", "logs-1,secret/_search", "both/_search", "secret/_count", "nope/_search"] {
+        ann.no("GET", &format!("/{p}"), Value::Null);
+    }
+    for p in [
+        "%3Csecret%3E",
+        "logs-1%2Csecret",
+        "%3Csec%7Bnow%2Fd%7Bret%7D%7D%3E,secret",
+        "logs-*,secret",
+        "*,secret",
+    ] {
+        let (st, v) = ann.raw("GET", &format!("/{p}/_search"), Value::Null);
+        assert!(matches!(st, 400 | 403), "{p}: {st} {v}");
+    }
+    let r = ann.ok("GET", "/secret,logs-1/_search?ignore_unavailable=true", Value::Null);
+    assert_eq!(r["hits"]["total"]["value"], 1);
+    let id = root.ok("GET", "/secret/_search", Value::Null)["hits"]["hits"][0]["_id"].clone();
+    let id = id.as_str().unwrap();
+    for p in ["_doc", "_source"] {
+        ann.no("GET", &format!("/secret/{p}/{id}"), Value::Null);
+        assert_eq!(ann.raw("HEAD", &format!("/secret/{p}/{id}"), Value::Null).0, 403);
+    }
+    // One part of a request that asks for many.
+    let r = ann.ok("POST", "/_mget", json!({"docs": [{"_index": "secret", "_id": id}]}));
+    assert!(
+        r["docs"][0].get("_source").is_none() && r["docs"][0]["error"]["type"] == "security_exception",
+        "{r}"
+    );
+    let r = ann.ok(
+        "POST",
+        "/_msearch",
+        json!("{\"index\":\"secret\"}\n{}\n{\"index\":\"logs-1\"}\n{}\n{}\n{\"size\":9}\n"),
+    );
+    assert_eq!((&r["responses"][0]["status"], ns(&r["responses"][1])), (&json!(403), vec![1]));
+    assert_eq!(r["responses"][2]["hits"]["total"]["value"], 3, "{r}");
+    ann.no("POST", "/logs-1,secret/_async_search", json!({}));
+    ann.no("POST", "/secret/_pit?keep_alive=1m", Value::Null);
+    ann.no("GET", "/secret/_field_caps?fields=*", Value::Null);
+    // Reading is not seeing how things are set up.
+    for p in ["logs-1", "logs-1/_mapping", "logs-1/_settings", "logs-1/_stats", "logs-1/_alias"] {
+        ann.no("GET", &format!("/{p}"), Value::Null);
+    }
+    for p in ["_mapping", "_alias", "_settings"] {
+        assert_eq!(ann.ok("GET", &format!("/{p}"), Value::Null), json!({}), "{p}");
+    }
+    assert_eq!(ann.raw("GET", "/_cat/indices", Value::Null), (200, String::new()));
+    let r = ann.raw("GET", "/_resolve/index/*", Value::Null).1;
+    assert!(r.contains("logs-1") && !r.contains("name\":\"secret") && !r.contains("both"), "{r}");
+    for (m, p) in [
+        ("PUT", "/logs-3"),
+        ("DELETE", "/logs-1"),
+        ("POST", "/logs-1/_doc"),
+        ("PUT", "/logs-1/_doc/1"),
+        ("PUT", "/logs-1/_create/1"),
+        ("POST", "/logs-1/_update/1"),
+        ("DELETE", "/logs-1/_doc/1"),
+        ("POST", "/logs-1/_delete_by_query"),
+        ("POST", "/logs-1/_update_by_query"),
+        ("PUT", "/logs-1/_mapping"),
+        ("PUT", "/logs-1/_settings"),
+        ("PUT", "/logs-1/_alias/logs-x"),
+        ("POST", "/logs-1/_refresh"),
+        ("POST", "/logs-1/_forcemerge"),
+        ("POST", "/logs-1/_rollover"),
+        ("PUT", "/_index_template/x"),
+        ("PUT", "/_ingest/pipeline/x"),
+        ("PUT", "/_ilm/policy/x"),
+        ("PUT", "/_scripts/x"),
+        ("PUT", "/_cluster/settings"),
+        ("GET", "/_cluster/state"),
+        ("GET", "/_nodes"),
+        ("GET", "/_pudu/status"),
+        ("PUT", "/_pudu/saved/dashboard/x"),
+        ("GET", "/_pudu/alert"),
+        ("PUT", "/_pudu/alert/x"),
+        ("GET", "/_snapshot"),
+        ("PUT", "/_snapshot/x"),
+        ("PUT", "/_security/user/ann"),
+        ("PUT", "/_security/role/ann"),
+        ("GET", "/_security/user"),
+        ("GET", "/_security/role/ann"),
+        ("POST", "/_security/api_key"),
+        ("PUT", "/_pudu/snapshots/_state/user/ann"),
+    ] {
+        ann.no(m, p, json!({"query": {"match_all": {}}}));
+    }
+    let r = ann.ok("POST", "/logs-9/_bulk", json!("{\"create\":{}}\n{\"n\":2}\n"));
+    assert_eq!((&r["errors"], &r["items"][0]["create"]["status"]), (&json!(true), &json!(403)));
+    assert_eq!(root.req("GET", "/logs-9", Value::Null).0, 404);
+
+    // What is asked for in advance, as Kibana does.
+    let r = ann.ok("POST", "/_security/user/_has_privileges", json!({
+        "cluster": ["monitor"], "index": [{"names": ["logs-1", "secret"], "privileges": ["read", "write"]}]
+    }));
+    assert_eq!(r["has_all_requested"], false);
+    assert_eq!(
+        r["index"],
+        json!({"logs-1": {"read": true, "write": false}, "secret": {"read": false, "write": false}})
+    );
+
+    // A role that changes does so at once.
+    root.ok("PUT", "/_security/role/ann", can(&["secret"], &["read", "view_index_metadata", "monitor"]));
+    ann.no("GET", "/logs-1/_search", Value::Null);
+    assert_eq!(ann.ok("GET", "/secret/_count", Value::Null)["count"], 1);
+    assert_eq!(keys(&ann.ok("GET", "/_mapping", Value::Null)), ["secret"]);
+    // Only the aliases that they may know of.
+    assert_eq!(ann.ok("GET", "/_alias", Value::Null)["secret"]["aliases"], json!({}));
+    let l = ann.raw("GET", "/_cat/indices", Value::Null).1;
+    assert!(l.contains("secret") && !l.contains("logs"), "{l}");
+    root.ok("DELETE", "/_security/role/ann", Value::Null);
+    ann.no("GET", "/secret/_search", Value::Null);
+    root.ok("PUT", "/_security/user/ann/_disable", Value::Null);
+    assert_eq!(ann.req("GET", "/", Value::Null).0, 401);
+    root.ok("PUT", "/_security/user/ann/_enable", Value::Null);
+    assert_eq!(ann.req("GET", "/", Value::Null).0, 200);
+    root.ok("DELETE", "/_security/user/ann", Value::Null);
+    assert_eq!(ann.req("GET", "/", Value::Null).0, 401);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &str| std::fs::metadata(t.dir.join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!([mode("data"), mode("data/state.json"), mode("data/session.key")], [0o700, 0o600, 0o600]);
+    }
+}
+
+#[test]
+fn roles_that_would_not_protect() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    for (why, r) in [
+        (
+            "fields",
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["x"]}}]}),
+        ),
+        ("unknown privilege", can(&["a"], &["raed"])),
+        (
+            "unknown option",
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "querry": {"match_all": {}}}]}),
+        ),
+        (
+            "bad query",
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": {"trem": {"a": 1}}}]}),
+        ),
+        ("bad text", json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": "{"}]})),
+        (
+            "template",
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": {"template": {"source": "x"}}}]}),
+        ),
+        ("no names", json!({"indices": [{"privileges": ["read"]}]})),
+        ("pattern", can(&["/a.*/"], &["read"])),
+        ("run as", json!({"run_as": ["root"]})),
+    ] {
+        assert_eq!(root.req("PUT", "/_security/role/x", r).0, 400, "{why}");
+    }
+    assert_eq!(root.req("PUT", "/_security/role/admin", json!({})).0, 400);
+    assert_eq!(root.req("DELETE", "/_security/role/superuser", Value::Null).0, 400);
+    // The one in the configuration is always as it says there.
+    assert_eq!(root.req("PUT", "/_security/user/root", json!({"password": PW, "roles": []})).0, 400);
+    assert_eq!(root.req("PUT", "/_security/user/root/_disable", Value::Null).0, 400);
+    assert_eq!(root.req("PUT", "/_security/user/x", json!({"password": "short", "roles": []})).0, 400);
+    assert_eq!(root.req("PUT", "/_security/user/a:b", json!({"password": PW, "roles": []})).0, 400);
+    assert_eq!(root.req("PUT", "/_security/user/x", json!({"roles": []})).0, 400);
+    let u = root.raw("GET", "/_security/user", Value::Null).1;
+    assert!(u.contains("root") && !u.contains("pbkdf2") && !u.contains("hash"), "{u}");
+    // Without users in the configuration, none of this would do anything.
+    let open = T::new();
+    assert_eq!(open.req("PUT", "/_security/user/x", json!({"password": PW, "roles": []})).0, 400);
+}
+
+/// Every second document of `people` is hidden from ann.
+fn people(t: &T) {
+    let root = of(t, "root");
+    root.ok("PUT", "/people", json!({"mappings": {"properties": {
+        "team": {"type": "keyword"}, "word": {"type": "keyword"}, "v": {"type": "dense_vector", "dims": 2},
+        "at": {"type": "date"}, "place": {"type": "geo_point"}, "in": {"type": "nested", "properties": {
+            "word": {"type": "keyword"}, "team": {"type": "keyword"}
+        }}
+    }}}));
+    let b: String = (1..=10)
+        .map(|n| {
+            let open = n % 2 == 1;
+            let w = format!("{}-{n}", if open { "open" } else { "hidden" });
+            let d = json!({
+                "n": n, "team": if open { "a" } else { "b" }, "word": w, "msg": format!("a word {w}"),
+                "v": [n, 1], "at": format!("2026-01-{n:02}"), "place": [n, n], "in": [{"word": w, "team": "a"}]
+            });
+            format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{d}\n")
+        })
+        .collect();
+    assert_eq!(root.ok("POST", "/people/_bulk?refresh=true", json!(b))["errors"], false);
+    add(
+        t,
+        "ann",
+        json!({"indices": [
+            {"names": ["people*"], "privileges": ["read"], "query": {"term": {"team": "a"}}},
+            {"names": ["mine*"], "privileges": ["all"]}
+        ]}),
+    );
+}
+
+const SEEN: [i64; 5] = [1, 3, 5, 7, 9];
+
+#[test]
+fn hidden_documents() {
+    let t = server(|_| {});
+    people(&t);
+    let ann = of(&t, "ann");
+    let i = "people";
+    let all = json!({"match_all": {}});
+    let shadow = json!({"team": {"type": "keyword", "script": "emit('a')"}});
+    for q in [
+        all.clone(),
+        json!({"match": {"msg": "word"}}),
+        json!({"bool": {"should": [{"term": {"team": "b"}}, {"term": {"team": "a"}}]}}),
+        json!({"bool": {"must_not": [{"term": {"team": "z"}}]}}),
+        json!({"query_string": {"query": "team:a OR team:b OR word:*"}}),
+        json!({"terms": {"_id": (1..=10).map(|n| n.to_string()).collect::<Vec<_>>()}}),
+        json!({"nested": {"path": "in", "query": {"term": {"in.team": "a"}}}}),
+        json!({"script": {"script": "true"}}),
+        json!({"function_score": {"query": {"match_all": {}}, "functions": [{"random_score": {}}]}}),
+        json!({"script_score": {"query": {"match_all": {}}, "script": "doc['n'].value"}}),
+        json!({"constant_score": {"filter": {"exists": {"field": "word"}}}}),
+        json!({"geo_distance": {"distance": "20000km", "place": [1, 1]}}),
+        // An end to the filter, if queries were put together as text.
+        json!({"pudu_only": {"indices": {"people": null}, "query": {"match_all": {}}}}),
+    ] {
+        let r = ann.req("POST", "/people/_search", json!({"query": q, "size": 100}));
+        if q.get("pudu_only").is_some() {
+            assert_ne!(r.0, 200, "{}", r.1);
+            continue;
+        }
+        assert_eq!(r.0, 200, "{q}: {}", r.1);
+        assert_eq!(ns(&r.1), SEEN, "{q}");
+        assert_eq!(r.1["hits"]["total"]["value"], 5, "{q}");
+        assert_eq!(ann.ok("POST", "/people/_count", json!({"query": q}))["count"], 5, "{q}");
+    }
+    // The filter looks at what was stored, whatever a request calls by the same name.
+    let b = json!({"query": all, "runtime_mappings": shadow, "size": 100});
+    assert_eq!(ann.find(i, b), SEEN);
+    let b = json!({"query": {"term": {"team": "a"}}, "runtime_mappings": shadow, "size": 100});
+    assert_eq!(ann.find(i, b), SEEN);
+    assert_eq!(ann.ok("GET", "/people/_search?q=hidden", Value::Null)["hits"]["total"]["value"], 0);
+    let r = ann.raw("GET", "/_cat/count/people", Value::Null).1;
+    assert_eq!(r.split_whitespace().last(), Some("5"));
+
+    // Nothing of the others anywhere in the answers.
+    let hides = |what: &str, r: (u16, String)| {
+        assert!(!r.1.contains("hidden"), "{what}: {}", r.1);
+        r
+    };
+    let near = |k: usize| json!({"field": "v", "query_vector": [2, 1], "k": k, "num_candidates": 50});
+    for b in [
+        json!({"knn": near(10)}),
+        json!({"knn": near(1)}),
+        json!({"query": {"knn": near(10)}}),
+        json!({"query": all, "sort": [{"_script": {"type": "string", "script": "doc['word'].value", "order": "desc"}}]}),
+        json!({"query": all, "sort": [{"word": "desc"}], "track_total_hits": false, "size": 3}),
+        json!({"query": all, "script_fields": {"w": {"script": "doc['word'].value"}}, "fields": ["*"]}),
+        json!({"query": all, "highlight": {"fields": {"msg": {}}}}),
+        json!({"query": {"nested": {"path": "in", "query": {"match_all": {}}, "inner_hits": {}}}}),
+        json!({"query": all, "collapse": {"field": "word"}}),
+        json!({"size": 0, "aggs": {"w": {"terms": {"field": "word", "size": 100}}}}),
+        json!({"size": 0, "aggs": {"w": {"terms": {"field": "word", "size": 100, "min_doc_count": 0}}}}),
+        json!({"size": 0, "query": {"term": {"n": 1}}, "aggs": {"w": {"terms": {"field": "word", "min_doc_count": 0}}}}),
+        json!({"size": 0, "aggs": {"g": {"global": {}, "aggs": {"w": {"terms": {"field": "word", "size": 100}}, "h": {"top_hits": {"size": 50}}}}}}),
+        json!({"size": 0, "aggs": {"r": {"rare_terms": {"field": "word"}}, "c": {"composite": {"size": 50, "sources": [{"w": {"terms": {"field": "word"}}}]}}}}),
+        json!({"size": 0, "aggs": {"n": {"nested": {"path": "in"}, "aggs": {"w": {"terms": {"field": "in.word", "size": 50}}, "back": {"reverse_nested": {}, "aggs": {"w": {"terms": {"field": "word", "size": 50}}}}}}}}),
+        json!({"size": 0, "aggs": {"f": {"filters": {"other_bucket": true, "filters": {"a": {"term": {"team": "a"}}}}, "aggs": {"t": {"top_hits": {"size": 50}}}}}}),
+        json!({"size": 0, "aggs": {"m": {"scripted_metric": {"init_script": "state.l = []", "map_script": "state.l.add(doc['word'].value)", "combine_script": "return state.l", "reduce_script": "return states"}}}}),
+        json!({"size": 0, "aggs": {"t": {"top_metrics": {"metrics": {"field": "word"}, "sort": {"n": "desc"}, "size": 10}}}}),
+    ] {
+        let r = hides(&b.to_string(), ann.raw("POST", "/people/_search", b.clone()));
+        assert!(r.0 == 200 || r.1.contains("not supported") || r.1.contains("unknown"), "{b}: {r:?}");
+    }
+    let b = json!({"size": 0, "aggs": {"all": {"global": {}, "aggs": {"n": {"value_count": {"field": "n"}}}}, "max": {"max": {"field": "n"}}, "c": {"cardinality": {"field": "word"}}}});
+    let r = ann.ok("POST", "/people/_search", b);
+    assert_eq!(r["aggregations"]["all"]["doc_count"], 5);
+    assert_eq!(r["aggregations"]["all"]["n"]["value"], 5);
+    assert_eq!(
+        (&r["aggregations"]["max"]["value"], &r["aggregations"]["c"]["value"]),
+        (&json!(9.0), &json!(5))
+    );
+    // The nearest of all is hidden, and does not take the place of the one that is not.
+    assert_eq!(ns(&ann.ok("POST", "/people/_search", json!({"knn": near(3)}))).len(), 3);
+    // What compares with all documents would tell something about them.
+    let b = json!({"size": 0, "query": {"term": {"team": "a"}}, "aggs": {"s": {"significant_terms": {"field": "word"}}}});
+    assert_eq!(ann.req("POST", "/people/_search", b).0, 400);
+    // A script that fails for one that is hidden would tell what is in it.
+    let trap = "if (doc['word'].value.startsWith('hidden')) { throw new Exception('found ' + doc['word'].value) } return true";
+    let r = hides("trap", ann.raw("POST", "/people/_search", json!({"query": {"script": {"script": trap}}})));
+    assert!(!r.1.contains("found"), "{r:?}");
+
+    // One at a time.
+    for n in 1..=10 {
+        let seen = n % 2 == 1;
+        for p in ["_doc", "_source"] {
+            let r = hides(p, ann.raw("GET", &format!("/people/{p}/{n}"), Value::Null));
+            assert_eq!(r.0, if seen { 200 } else { 404 }, "{p} {n}");
+            let r = ann.raw("HEAD", &format!("/people/{p}/{n}"), Value::Null);
+            assert_eq!(r.0, if seen { 200 } else { 404 }, "{p} {n}");
+        }
+    }
+    let ids: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
+    for r in [
+        ann.raw("POST", "/people/_mget", json!({"ids": ids})),
+        ann.raw(
+            "POST",
+            "/_mget",
+            json!({"docs": [{"_index": "people", "_id": "2"}, {"_index": "people", "_id": "1"}]}),
+        ),
+    ] {
+        assert!(hides("mget", r).1.contains("open-1"));
+    }
+    // A document that was just written is held back too, before it can be searched.
+    of(&t, "root").ok("PUT", "/people/_doc/new", json!({"n": 99, "team": "b", "word": "hidden"}));
+    assert_eq!(ann.req("GET", "/people/_doc/new", Value::Null).0, 404);
+    of(&t, "root").ok("PUT", "/people/_doc/new", json!({"n": 99, "team": "a", "word": "open"}));
+    assert_eq!(ann.req("GET", "/people/_doc/new", Value::Null).0, 200);
+    of(&t, "root").ok("DELETE", "/people/_doc/new?refresh=true", Value::Null);
+
+    // Page by page.
+    let r = ann.ok("POST", "/people/_search?scroll=1m", json!({"size": 2, "sort": [{"n": "desc"}]}));
+    let (mut got, id) = (ns(&r), r["_scroll_id"].clone());
+    loop {
+        let r = ann.ok("POST", "/_search/scroll", json!({"scroll_id": id, "scroll": "1m"}));
+        let l = ns(&r);
+        if l.is_empty() {
+            break;
+        }
+        got.extend(l);
+    }
+    got.sort();
+    assert_eq!(got, SEEN);
+    let pit = ann.ok("POST", "/people/_pit?keep_alive=1m", Value::Null)["id"].clone();
+    let b = json!({"pit": {"id": pit}, "size": 50, "sort": [{"n": "asc"}]});
+    assert_eq!(ns(&ann.ok("POST", "/_search", b)), SEEN);
+    let r = ann.ok("POST", "/people/_async_search?keep_on_completion=true", json!({"size": 50}));
+    assert_eq!(ns(&r["response"]), SEEN);
+    let r = ann.ok("POST", "/_msearch", json!("{\"index\":\"people\"}\n{\"size\":50}\n"));
+    assert_eq!(ns(&r["responses"][0]), SEEN);
+
+    // Copying takes only what is seen.
+    let b = json!({"source": {"index": "people"}, "dest": {"index": "mine"}});
+    assert_eq!(ann.ok("POST", "/_reindex?refresh=true", b)["created"], 5);
+    assert_eq!(ann.find("mine", json!({"size": 50})), SEEN);
+    assert_eq!(ann.find("mine,people", json!({"size": 50})).len(), 10);
+    ann.no("POST", "/_reindex", json!({"source": {"index": "mine"}, "dest": {"index": "other"}}));
+    ann.no("POST", "/_reindex", json!({"source": {"index": "other"}, "dest": {"index": "mine"}}));
+    let r = ann.req("POST", "/_reindex", json!({"source": {"index": "mine"}, "dest": {"index": "people"}}));
+    assert_eq!(r.0, 403, "{}", r.1);
+}
+
+#[test]
+fn hidden_documents_are_not_changed() {
+    let t = server(|_| {});
+    people(&t);
+    let root = of(&t, "root");
+    add(
+        &t,
+        "bob",
+        json!({"indices": [
+            {"names": ["people"], "privileges": ["read", "write"], "query": "{\"term\": {\"team\": \"a\"}}"}
+        ]}),
+    );
+    let bob = of(&t, "bob");
+    // Parts of the old document would end up in what the answer says.
+    bob.no("POST", "/people/_update/2", json!({"doc": {"team": "a"}}));
+    bob.no("POST", "/people/_update/1", json!({"doc": {"x": 1}}));
+    let b = "{\"update\":{\"_id\":\"2\"}}\n{\"doc\":{\"team\":\"a\"}}\n{\"index\":{\"_id\":\"11\"}}\n{\"n\":11,\"team\":\"a\"}\n";
+    let r = bob.ok("POST", "/people/_bulk?refresh=true", json!(b));
+    assert_eq!(
+        (&r["items"][0]["update"]["status"], &r["items"][1]["index"]["status"]),
+        (&json!(403), &json!(201))
+    );
+    let b = json!({"script": {"source": "ctx._source.seen = true"}, "query": {"match_all": {}}});
+    assert_eq!(bob.ok("POST", "/people/_update_by_query?refresh=true", b)["updated"], 6);
+    let n = root.ok("POST", "/people/_count", json!({"query": {"term": {"seen": true}}}))["count"].clone();
+    assert_eq!(n, 6);
+    let r = bob.ok("POST", "/people/_delete_by_query?refresh=true", json!({"query": {"match_all": {}}}));
+    assert_eq!(r["deleted"], 6);
+    assert_eq!(root.find("people", json!({"size": 50})), [2, 4, 6, 8, 10]);
+}
+
+#[test]
+fn aliases_with_filters() {
+    let t = server(|_| {});
+    people(&t);
+    let root = of(&t, "root");
+    let act = |a: Value| json!({"actions": [{"add": a}]});
+    let low = json!({"index": "people", "alias": "low", "filter": {"range": {"n": {"lte": 4}}}});
+    root.ok("POST", "/_aliases", act(low));
+    root.ok("PUT", "/people/_alias/people-high", json!({"filter": {"range": {"n": {"gte": 4}}}}));
+    assert_eq!(root.req("PUT", "/people/_alias/bad", json!({"filter": {"nope": {}}})).0, 400);
+    let all = json!({"size": 50});
+    assert_eq!(root.find("low", all.clone()), [1, 2, 3, 4]);
+    assert_eq!(root.find("people-high", all.clone()), [4, 5, 6, 7, 8, 9, 10]);
+    // What one of the names shows is shown.
+    assert_eq!(root.find("low,people-high", all.clone()).len(), 10);
+    assert_eq!(root.find("low,people", all.clone()).len(), 10);
+    assert_eq!(root.ok("GET", "/low/_count", Value::Null)["count"], 4);
+    let f = root.ok("GET", "/_alias/low", Value::Null);
+    assert_eq!(f["people"]["aliases"]["low"]["filter"], json!({"range": {"n": {"lte": 4}}}));
+    // Together with what a user may see.
+    let ann = of(&t, "ann");
+    assert_eq!(ann.find("people-high", all.clone()), [5, 7, 9]);
+    ann.no("GET", "/low/_search", Value::Null);
+    let b = json!({"source": {"index": "low"}, "dest": {"index": "copy"}});
+    assert_eq!(root.ok("POST", "/_reindex?refresh=true", b)["created"], 4);
+    let r = root.ok("POST", "/low/_delete_by_query?refresh=true", json!({"query": {"match_all": {}}}));
+    assert_eq!(r["deleted"], 4);
+    assert_eq!(root.find("people", all), [5, 6, 7, 8, 9, 10]);
+}
+
+#[test]
+fn no_way_around() {
+    let t = server(|_| {});
+    people(&t);
+    let root = of(&t, "root");
+    root.ok("PUT", "/other", Value::Null);
+    // May change everything about one index, and see half of it.
+    add(
+        &t,
+        "eve",
+        json!({"cluster": ["manage_own_api_key"], "indices": [
+            {"names": ["people"], "privileges": ["read", "manage", "write"], "query": {"term": {"team": "a"}}},
+            {"names": ["eve*"], "privileges": ["all"]}
+        ]}),
+    );
+    let eve = of(&t, "eve");
+    let act = |k: &str, a: Value| json!({"actions": [{k: a}]});
+    // Under another name, more could be seen of it.
+    eve.no("PUT", "/people/_alias/eve-1", Value::Null);
+    eve.no("POST", "/_aliases", act("add", json!({"index": "people", "alias": "eve-1"})));
+    eve.no(
+        "POST",
+        "/_aliases",
+        act("add", json!({"indices": ["people"], "aliases": ["eve-1"], "filter": {"match_all": {}}})),
+    );
+    eve.no("POST", "/_aliases", act("add", json!({"index": "peop*", "alias": "eve-1"})));
+    eve.no("POST", "/_aliases", act("add", json!({"index": "other", "alias": "eve-1"})));
+    eve.no("POST", "/_aliases", act("remove_index", json!({"index": "other"})));
+    // One of several is enough.
+    let b = json!({"actions": [
+        {"add": {"index": "eve", "alias": "eve-2"}}, {"add": {"index": "people", "alias": "eve-1"}}
+    ]});
+    eve.ok("PUT", "/eve", Value::Null);
+    eve.no("POST", "/_aliases", b);
+    eve.no("PUT", "/eve/_alias/other-name", Value::Null);
+    eve.no("PUT", "/eve3", json!({"aliases": {"other-name": {}}}));
+    eve.ok("PUT", "/eve3", json!({"aliases": {"eve-3": {}}}));
+    eve.ok("POST", "/_aliases", act("add", json!({"index": "eve", "alias": "eve-2"})));
+    eve.no("POST", "/eve-2/_rollover/other-1", Value::Null);
+    eve.no("DELETE", "/other", Value::Null);
+    eve.no("DELETE", "/eve,other", Value::Null);
+    assert_eq!(eve.req("GET", "/eve", Value::Null).0, 200, "all or nothing");
+    eve.no("PUT", "/_data_stream/other", Value::Null);
+
+    // A key has less than its maker, never more.
+    let key = |b: Value| {
+        let r = eve.ok("POST", "/_security/api_key", b);
+        As(&t, format!("ApiKey {}", r["encoded"].as_str().unwrap()))
+    };
+    let k = key(json!({"name": "k"}));
+    assert_eq!(k.find("people", json!({"size": 50})), SEEN);
+    k.no("GET", "/other/_search", Value::Null);
+    assert_eq!(k.req("POST", "/_security/api_key", json!({"name": "k2"})).0, 400);
+    let k = key(
+        json!({"name": "all", "role_descriptors": {"r": {"cluster": ["all"], "indices": [{"names": ["*"], "privileges": ["all"]}]}}}),
+    );
+    assert_eq!(k.find("people", json!({"size": 50})), SEEN);
+    k.no("GET", "/other/_search", Value::Null);
+    k.no("GET", "/_nodes", Value::Null);
+    let filter = json!({"range": {"n": {"gt": 4}}});
+    let k = key(
+        json!({"name": "less", "expiration": "1d", "role_descriptors": {"r": {"indices": [{"names": ["people"], "privileges": ["read"], "query": filter}]}}}),
+    );
+    assert_eq!(k.find("people", json!({"size": 50})), [5, 7, 9]);
+    k.no("GET", "/eve/_search", Value::Null);
+    k.no("POST", "/people/_doc", json!({}));
+    // They are listed without what is secret, and each only for its maker.
+    let l = eve.raw("GET", "/_security/api_key", Value::Null).1;
+    assert!(l.contains("\"less\"") && !l.contains("hash") && !l.contains("limited_by"), "{l}");
+    add(&t, "joe", json!({"cluster": ["manage_own_api_key"]}));
+    let joe = of(&t, "joe");
+    assert_eq!(joe.ok("GET", "/_security/api_key", Value::Null)["api_keys"], json!([]));
+    let r = joe.ok("DELETE", "/_security/api_key", json!({"name": "less"}));
+    assert_eq!(r["invalidated_api_keys"], json!([]));
+    let r = eve.ok("DELETE", "/_security/api_key", json!({"name": "less"}));
+    assert_eq!(r["invalidated_api_keys"].as_array().unwrap().len(), 1);
+    assert_eq!(k.req("GET", "/people/_search", Value::Null).0, 401);
+    let k = key(json!({"name": "short", "expiration": "300ms"}));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(k.req("GET", "/people/_search", Value::Null).0, 401);
+    // Without its owner, a key is nothing.
+    let k = key(json!({"name": "k3"}));
+    k.ok("GET", "/people/_search", Value::Null);
+    root.ok("DELETE", "/_security/user/eve", Value::Null);
+    assert_eq!(k.req("GET", "/people/_search", Value::Null).0, 401);
+    for h in ["ApiKey", "ApiKey eA==", "ApiKey eDp5", "Bearer x", "Basic", "Basic eA==", "Nope x", ""] {
+        assert_eq!(As(&t, h.into()).req("GET", "/", Value::Null).0, 401, "{h}");
+    }
+}
+
+#[test]
+fn writers() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    root.ok("PUT", "/old", Value::Null);
+    root.ok("PUT", "/secret", Value::Null);
+    root.ok("PUT", "/_index_template/s", json!({"index_patterns": ["s-*"], "data_stream": {}}));
+    let away = json!({"processors": [
+        {"set": {"if": "ctx.to != null", "field": "_index", "value": "{{to}}"}}
+    ]});
+    root.ok("PUT", "/_ingest/pipeline/away", away);
+    add(
+        &t,
+        "ship",
+        json!({"indices": [
+            {"names": ["new*", "s-*"], "privileges": ["create_doc", "auto_configure"]},
+            {"names": ["old", "gone"], "privileges": ["index"]},
+        ]}),
+    );
+    let ship = of(&t, "ship");
+    // An index of its own, and only new documents in it.
+    assert_eq!(ship.ok("POST", "/new/_doc?refresh=true", json!({"n": 1}))["result"], "created");
+    ship.ok("PUT", "/new/_create/1", json!({"n": 2}));
+    ship.no("PUT", "/new/_doc/1", json!({"n": 3}));
+    ship.no("DELETE", "/new/_doc/1", Value::Null);
+    ship.no("POST", "/new/_update/1", json!({"doc": {"n": 3}}));
+    assert_eq!(ship.req("PUT", "/new/_create/1", json!({"n": 2})).0, 409);
+    // Writing to what is there, but not making it.
+    ship.ok("PUT", "/old/_doc/1", json!({"n": 1}));
+    ship.ok("POST", "/old/_update/1", json!({"doc": {"n": 2}}));
+    ship.no("PUT", "/gone/_doc/1", json!({"n": 1}));
+    assert_eq!(root.req("GET", "/gone", Value::Null).0, 404);
+    ship.ok("POST", "/s-1/_doc", json!({"@timestamp": "2026-01-01"}));
+    // Its index has another name, but belongs to it.
+    let b = root.ok("GET", "/_data_stream/s-1", Value::Null);
+    let back = b["data_streams"][0]["indices"][0]["index_name"].as_str().unwrap().to_string();
+    ship.ok("POST", &format!("/{back}/_bulk"), json!("{\"create\":{}}\n{\"@timestamp\":\"2026-01-01\"}\n"));
+
+    // Each for itself, in the order in which they came.
+    let line = |op: &str, i: &str, id: Value| format!("{}\n", json!({op: {"_index": i, "_id": id}}));
+    let b = [
+        line("create", "new", json!("a")) + "{\"n\":1}\n",
+        line("index", "secret", json!("a")) + "{\"n\":1}\n",
+        line("index", "old", json!("a")) + "{\"n\":1}\n",
+        line("delete", "old", json!("a")),
+        line("index", "new", json!("a")) + "{\"n\":5}\n",
+        line("create", "nope", json!("a")) + "{\"n\":5}\n",
+        line("create", "new-2", json!("a")) + "{\"n\":5}\n",
+    ];
+    let r = ship.ok("POST", "/_bulk?refresh=true", json!(b.concat()));
+    let st: Vec<i64> = r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.as_object().unwrap().values().next().unwrap()["status"].as_i64().unwrap())
+        .collect();
+    assert_eq!(st, [201, 403, 201, 403, 403, 403, 201], "{r}");
+    assert_eq!(root.ok("GET", "/new/_doc/a", Value::Null)["_source"]["n"], 1);
+    assert_eq!(root.ok("GET", "/secret/_count", Value::Null)["count"], 0);
+    assert_eq!(root.req("GET", "/nope", Value::Null).0, 404);
+
+    // Through a pipeline that sends documents elsewhere.
+    ship.no("POST", "/new/_doc?pipeline=away", json!({"to": "secret"}));
+    ship.no("POST", "/new/_doc?pipeline=away", json!({"to": "nope"}));
+    assert_eq!(ship.ok("POST", "/new/_doc?pipeline=away", json!({"to": "new-3"}))["_index"], "new-3");
+    let b = "{\"create\":{}}\n{\"to\":\"secret\"}\n{\"create\":{}}\n{\"n\":1}\n{\"create\":{}}\n{\"to\":\"new-4\"}\n";
+    let r = ship.ok("POST", "/new/_bulk?pipeline=away", json!(b));
+    let st = |n: usize| r["items"][n]["create"]["status"].clone();
+    assert_eq!([st(0), st(1), st(2)], [403, 201, 201], "{r}");
+    root.ok("POST", "/_refresh", Value::Null);
+    assert_eq!(root.ok("GET", "/secret/_count", Value::Null)["count"], 0);
+    assert_eq!(root.req("GET", "/nope", Value::Null).0, 404);
+}
+
+#[test]
+fn what_others_left_here() {
+    let t = server(|_| {});
+    people(&t);
+    add(&t, "bob", can(&["people"], &["read"]));
+    let (ann, bob, root) = (of(&t, "ann"), of(&t, "bob"), of(&t, "root"));
+    let r = bob.ok("POST", "/people/_search?scroll=1m", json!({"size": 2}));
+    let scroll = json!({"scroll_id": r["_scroll_id"], "scroll": "1m"});
+    let pit = bob.ok("POST", "/people/_pit?keep_alive=1m", Value::Null)["id"].clone();
+    let later = bob.ok("POST", "/people/_async_search?keep_on_completion=true", json!({"size": 50}));
+    let later = format!("/_async_search/{}", later["id"].as_str().unwrap());
+    for u in [&ann, &root] {
+        assert_eq!(u.req("POST", "/_search/scroll", scroll.clone()).0, 404);
+        assert_eq!(u.req("POST", "/_search", json!({"pit": {"id": pit}})).0, 404);
+        assert_eq!(u.req("GET", &later, Value::Null).0, 404);
+        assert_eq!(u.req("DELETE", &later, Value::Null).0, 404);
+        assert_eq!(u.ok("DELETE", "/_pit", json!({"id": pit}))["num_freed"], 0);
+        assert_eq!(u.ok("DELETE", "/_search/scroll", json!({"scroll_id": r["_scroll_id"]}))["num_freed"], 0);
+    }
+    bob.ok("POST", "/_search/scroll", scroll.clone());
+    bob.ok("POST", "/_search", json!({"pit": {"id": pit}}));
+    bob.ok("GET", &later, Value::Null);
+    // It was made when more could be seen.
+    let less =
+        json!({"indices": [{"names": ["people"], "privileges": ["read"], "query": {"term": {"team": "a"}}}]});
+    root.ok("PUT", "/_security/role/bob", less);
+    assert_eq!(bob.req("POST", "/_search/scroll", scroll).0, 404);
+    assert_eq!(bob.req("POST", "/_search", json!({"pit": {"id": pit}})).0, 404);
+    assert_eq!(bob.req("GET", &later, Value::Null).0, 404);
+}
+
+/// The value of a cookie that an answer sets, or an empty one.
+fn cookie(head: &str, name: &str) -> String {
+    let start = format!("set-cookie: {name}=");
+    let l = head.lines().find(|l| l.to_ascii_lowercase().starts_with(&start));
+    let l = l.unwrap_or_else(|| panic!("no {name} in {head}"));
+    assert!(l.contains("HttpOnly") && l.contains("SameSite=Lax") && l.contains("Path=/"), "{l}");
+    l[start.len()..].split(';').next().unwrap().to_string()
+}
+
+#[test]
+fn sessions() {
+    let t = server(|_| {});
+    add(&t, "ann", can(&["mine*"], &["all"]));
+    let origin = format!("Origin: http://{}\r\n", t.addr);
+    let r = t.raw("GET", "/_pudu/login", "", "");
+    assert_eq!((r.0, r.2.as_str()), (200, r#"{"on":true,"sso":null,"user":null}"#));
+    // The page is there for everybody, and nothing behind it.
+    assert_eq!(t.raw("GET", "/_ui/", "", "").0, 200);
+    assert_eq!(t.raw("GET", "/_pudu/status", "", "").0, 401);
+    // A browser would ask by itself, unless it is the page that asks.
+    assert!(t.raw("GET", "/", "", "").1.to_lowercase().contains("www-authenticate"));
+    assert!(!t.raw("GET", "/", "", "X-Pudu-Ui: 1\r\n").1.to_lowercase().contains("www-authenticate"));
+
+    let body = json!({"username": "ann", "password": PW}).to_string();
+    let r = t.raw("POST", "/_pudu/login", &body, &origin);
+    assert_eq!(r.0, 200, "{}", r.2);
+    assert!(!r.1.contains("Secure"));
+    let c = cookie(&r.1, "pudu_session");
+    let https = t.raw("POST", "/_pudu/login", &body, "X-Forwarded-Proto: https\r\n");
+    assert!(https.1.contains("; Secure"), "{}", https.1);
+    let with = format!("Cookie: other=1; pudu_session={c}\r\n");
+    let r = t.raw("GET", "/_security/_authenticate", "", &with);
+    assert!(r.0 == 200 && r.2.contains("\"ann\""), "{}", r.2);
+    assert_eq!(t.raw("GET", "/_nodes", "", &with).0, 403);
+    let me = t.raw("GET", "/_pudu/login", "", &with).2;
+    assert!(me.contains("\"name\":\"ann\"") && me.contains("\"users\":false"), "{me}");
+    // Another site can make a browser send it.
+    assert_eq!(t.raw("PUT", "/mine", "", &with).0, 403);
+    assert_eq!(t.raw("PUT", "/mine", "", &format!("{with}Origin: http://evil.example\r\n")).0, 403);
+    assert_eq!(t.raw("PUT", "/mine", "", &format!("{with}{origin}")).0, 200);
+    let r = t.raw("POST", "/_pudu/login", &body, "Origin: http://evil.example\r\n");
+    assert_eq!(r.0, 403);
+
+    // Changed by somebody, or for another user.
+    let mut bad = c.clone().into_bytes();
+    bad[3] ^= 1;
+    for c in [String::from_utf8(bad).unwrap(), c.replace('.', ""), "x.y".into(), String::new()] {
+        assert_eq!(t.raw("GET", "/", "", &format!("Cookie: pudu_session={c}\r\n")).0, 401);
+    }
+    for b in [json!({"username": "ann", "password": "wrong-one"}), json!({"username": "no", "password": PW})]
+    {
+        let r = t.raw("POST", "/_pudu/login", &b.to_string(), &origin);
+        assert!(r.0 == 401 && !r.1.contains("set-cookie"), "{}", r.1);
+    }
+    assert_eq!(t.raw("POST", "/_pudu/login", "{}", &origin).0, 400);
+    let r = t.raw("POST", "/_pudu/logout", "", &format!("{with}{origin}"));
+    assert_eq!(cookie(&r.1, "pudu_session"), "");
+    // A new password ends what began with the old one.
+    let ann = of(&t, "ann");
+    ann.ok("POST", "/_security/user/_password", json!({"password": "another-one"}));
+    assert_eq!(t.raw("GET", "/", "", &with).0, 401);
+    assert_eq!(ann.req("GET", "/", Value::Null).0, 401);
+    As(&t, pudu::net::basic("ann", "another-one")).ok("GET", "/", Value::Null);
+    let root = of(&t, "root");
+    assert_eq!(root.req("POST", "/_security/user/_password", json!({"password": "another-one"})).0, 400);
+}
+
+#[test]
+fn audit() {
+    let t = server(|c| {
+        c.auth.audit = Some(Audit {
+            events: vec![Watch::Failed, Watch::Denied, Watch::Login, Watch::Security],
+            ..Default::default()
+        })
+    });
+    add(&t, "ann", can(&["mine*"], &["all"]));
+    let ann = of(&t, "ann");
+    ann.no("GET", "/other/_search?q=private-words", Value::Null);
+    ann.ok("PUT", "/mine", Value::Null);
+    let r = ann.ok("POST", "/_bulk", json!("{\"index\":{\"_index\":\"elsewhere\"}}\n{}\n"));
+    assert_eq!(r["errors"], true);
+    assert_eq!(As(&t, pudu::net::basic("ann", "not-the-one")).req("GET", "/", Value::Null).0, 401);
+    t.raw(
+        "POST",
+        "/_pudu/login",
+        &json!({"username": "ann", "password": PW}).to_string(),
+        "X-Forwarded-For: 10.1.2.3\r\n",
+    );
+    let l = std::fs::read_to_string(t.dir.join("data/audit.log")).unwrap();
+    assert!(!l.contains("not-the-one") && !l.contains(PW) && !l.contains("private-words"), "{l}");
+    let l: Vec<Value> = l.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let what: Vec<String> = l
+        .iter()
+        .map(|e| {
+            let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+            format!("{} {} {} {}", s("event.action"), s("user.name"), s("request.method"), s("url.path"))
+        })
+        .collect();
+    assert_eq!(
+        what,
+        [
+            "security_config_change root PUT /_security/role/ann",
+            "security_config_change root PUT /_security/user/ann",
+            "access_denied ann GET /other/_search",
+            "access_denied ann POST /_bulk",
+            "authentication_failed ann GET /",
+            "authentication_success ann POST /_pudu/login",
+        ]
+    );
+    assert!(l[3]["reason"].as_str().unwrap().contains("elsewhere"), "{}", l[3]);
+    assert_eq!(l[0]["origin.address"], "127.0.0.1");
+    assert_eq!(l[5]["origin.address"], "127.0.0.1 for 10.1.2.3");
+    assert_eq!(l[4]["response.status"], 401);
+}
+
+/// What was seen of who asks has to hold wherever the data is.
+#[test]
+fn several_nodes() {
+    let n = Nodes::down(3, with_root);
+    let mut n = n;
+    n.shape = Some(|c| {
+        c.copies = Some(1);
+        c.shards = Some(3);
+    });
+    (0..3).for_each(|i| n.start(i));
+    // The nodes have no user, so what looks at them has to say who it is.
+    let all = |n: &Nodes, f: &dyn Fn(&T) -> bool| n.up().all(f);
+    wait("all nodes", || {
+        all(&n, &|t| of(t, "root").req("GET", "/_pudu/cluster", Value::Null).1["ready"] != false)
+    });
+    wait("a leader", || of(&n[0], "root").req("PUT", "/first", Value::Null).0 == 200);
+    people(&n[0]);
+    let done = |t: &T| of(t, "ann").req("GET", "/people/_count", Value::Null).1["count"] == 5;
+    wait("everywhere", || all(&n, &done));
+    for t in n.up() {
+        let ann = of(t, "ann");
+        assert_eq!(ann.find("people", json!({"size": 50})), SEEN);
+        assert_eq!(ann.find("peop*", json!({"size": 50})), SEEN);
+        let shadow = json!({"team": {"type": "keyword", "script": "emit('a')"}});
+        assert_eq!(ann.find("people", json!({"size": 50, "runtime_mappings": shadow})), SEEN);
+        let b = json!({"size": 0, "aggs": {"g": {"global": {}, "aggs": {"w": {"terms": {"field": "word", "size": 50}}}}}});
+        let r = ann.raw("POST", "/people/_search", b).1;
+        assert!(r.contains("open-1") && !r.contains("hidden"), "{r}");
+        for i in 1..=10 {
+            let want = if i % 2 == 1 { 200 } else { 404 };
+            assert_eq!(ann.req("GET", &format!("/people/_doc/{i}"), Value::Null).0, want, "{i}");
+        }
+        let ids: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
+        assert!(!ann.raw("POST", "/people/_mget", json!({"ids": ids})).1.contains("hidden"));
+        ann.no("GET", "/first/_search", Value::Null);
+        ann.no("POST", "/people/_doc", json!({"n": 1}));
+        ann.no("DELETE", "/people", Value::Null);
+        ann.no("PUT", "/first/_alias/mine-x", Value::Null);
+        ann.no("PUT", "/_cluster/settings", json!({}));
+        ann.no("PUT", "/_security/role/ann", json!({"cluster": ["all"]}));
+        // Those between nodes are for nodes.
+        let me = ann.req("GET", "/first/_search?pudu_here=", Value::Null);
+        assert_eq!(me.0, 403, "{}", me.1);
+        let r = ann.ok("POST", "/people/_search?scroll=1m", json!({"size": 2, "sort": [{"n": "asc"}]}));
+        for other in n.up() {
+            let b = json!({"scroll_id": r["_scroll_id"], "scroll": "1m"});
+            assert_eq!(of(other, "root").req("POST", "/_search/scroll", b).0, 404);
+        }
+        let mut got = ns(&r);
+        for other in n.up() {
+            // Any node can go on.
+            got.extend(ns(&of(other, "ann").ok(
+                "POST",
+                "/_search/scroll",
+                json!({"scroll_id": r["_scroll_id"], "scroll": "1m"}),
+            )));
+        }
+        got.sort();
+        assert_eq!(got, SEEN);
+        let pit = ann.ok("POST", "/people/_pit?keep_alive=1m", Value::Null)["id"].clone();
+        assert_eq!(ns(&ann.ok("POST", "/_search", json!({"pit": {"id": pit}, "size": 50}))), SEEN);
+        let b =
+            "{\"create\":{\"_index\":\"mine\"}}\n{\"n\":1}\n{\"create\":{\"_index\":\"first\"}}\n{\"n\":1}\n";
+        let r = ann.ok("POST", "/_bulk?refresh=true", json!(b));
+        assert_eq!(
+            (&r["items"][0]["create"]["status"], &r["items"][1]["create"]["status"]),
+            (&json!(201), &json!(403))
+        );
+        let key = ann.req("POST", "/_security/api_key", json!({"name": "k"}));
+        assert_eq!(key.0, 403);
+        // The session of one is one of all.
+        let r = t.raw("POST", "/_pudu/login", &json!({"username": "ann", "password": PW}).to_string(), "");
+        let with = format!("Cookie: pudu_session={}\r\n", cookie(&r.1, "pudu_session"));
+        assert!(n.up().all(|o| o.raw("GET", "/_security/_authenticate", "", &with).0 == 200));
+    }
+    let b = json!({"source": {"index": "people"}, "dest": {"index": "mine-2"}});
+    assert_eq!(of(&n[1], "ann").ok("POST", "/_reindex?refresh=true", b)["created"], 5);
+    let r = of(&n[2], "root").ok(
+        "POST",
+        "/people/_delete_by_query?refresh=true",
+        json!({"query": {"match_all": {}}}),
+    );
+    assert_eq!(r["deleted"], 10);
+}

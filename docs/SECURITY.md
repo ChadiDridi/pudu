@@ -1,0 +1,185 @@
+# Security
+
+As long as `pudu.toml` names no user, directory or login server, everybody who can connect may do
+everything, and Pudu only listens on the machine it runs on. With at least one of them, everybody has to
+say who they are.
+
+## The first user
+
+```sh
+pudu hash-password        # asks for a password, prints its hash
+```
+
+```toml
+[[auth.users]]
+name = "admin"
+password_hash = "pbkdf2-sha256$..."
+role = "admin"            # or roles = ["read", "team-a"]
+```
+
+Users in `pudu.toml` can only be changed there. In a cluster, the file has to say the same on all nodes.
+More users, roles and API keys are made on the page *Manage* of the web interface, or with the API of
+Elasticsearch, and are known on all nodes at once. Passwords and keys are only kept as hashes.
+
+Turn on HTTPS (`[tls]`) when others than this machine connect, or passwords can be read on the way.
+
+## Roles
+
+These are always there: `admin` (or `superuser`), `read` (or `viewer`), `write` (only add, change and
+delete documents), `monitoring_user` and `ingest_admin`. Others are made like this:
+
+```sh
+curl -u admin -XPUT localhost:9200/_security/role/team-a -H 'Content-Type: application/json' -d '{
+  "cluster": ["monitor"],
+  "indices": [{
+    "names": ["logs-*"],
+    "privileges": ["read", "view_index_metadata"],
+    "query": {"term": {"team": "a"}}
+  }]
+}'
+curl -u admin -XPUT localhost:9200/_security/user/ann -H 'Content-Type: application/json' \
+  -d '{"password": "...", "roles": ["team-a"]}'
+```
+
+| On indices | |
+| --- | --- |
+| `read` | search, count, read documents |
+| `create_doc` | add new documents, never replace one |
+| `create`, `index`, `write` | also replace; also update; also delete |
+| `delete` | delete documents |
+| `auto_configure`, `create_index`, `delete_index` | create an index by writing to it; also with settings; delete it |
+| `view_index_metadata`, `monitor` | see mappings, settings and aliases; see sizes and numbers |
+| `maintenance`, `manage`, `manage_ilm` | refresh and merge; change settings, mappings and aliases; lifecycle |
+| `all` | everything |
+
+| On the cluster | |
+| --- | --- |
+| `monitor`, `manage` | see the state; change settings, templates, pipelines, policies, scripts and repositories |
+| `manage_index_templates`, `manage_pipeline`, `manage_ilm`, `manage_slm` | each of these alone, and `read_pipeline`, `read_ilm`, `read_slm` to only see them |
+| `create_snapshot`, `monitor_snapshot` | make snapshots; see them |
+| `manage_watcher`, `monitor_watcher` | change alert rules; see them |
+| `manage_dashboards` | change dashboards. Everybody who is logged in sees them, but only the data they may see |
+| `manage_security`, `read_security` | users, roles and all API keys |
+| `manage_own_api_key`, `manage_api_key` | make keys for oneself; end those of others |
+
+Names of indices can contain `*`, and are also those of aliases and data streams: who may read an alias
+may read what is behind it. A request for a pattern such as `*` is about what somebody may see of it. A
+request that names something else is refused.
+
+**What this means for you:**
+
+- Who may change alert rules (`manage_watcher`) can read everything with them, because rules see all
+  documents. Who may change pipelines or templates can change what others write.
+- Restoring snapshots needs `all`. Snapshots contain neither users nor roles nor keys: keep a copy
+  of `pudu.toml`, and make others again after a disaster.
+- Permissions for single fields (`field_security`) are not supported. A role that has them is refused
+  instead of doing nothing.
+
+### Some documents only
+
+With a `query`, those who have the role only see documents that match it: in searches, counts,
+aggregations, highlights, scripts, single documents and copies. If one of their roles shows all documents
+of an index, they see all. The query is about the fields as they were stored. A runtime field of the same name
+in a request does not change that.
+
+To keep this so, a few things are refused for them: updating documents (the old one would show),
+`significant_terms` (it compares with all documents) and `knn` within `nested`. How many
+documents an index has can still be seen with `monitor`, the names of fields with
+`view_index_metadata` or `read`, and scores depend a little on how frequent words are in all documents.
+
+Aliases can have a `filter` as well. That is for convenience: who may read the index itself is not held
+back by it.
+
+## API keys
+
+For programs. A key may do what its maker could do when it was made, or less:
+
+```sh
+curl -u ann -XPOST localhost:9200/_security/api_key -H 'Content-Type: application/json' -d '{
+  "name": "filebeat on web-1", "expiration": "90d",
+  "role_descriptors": {"ship": {"indices": [{"names": ["logs-*"], "privileges": ["create_doc", "auto_configure"]}]}}
+}'
+```
+
+The answer has the key in two forms, and it is the only time that it is shown: `encoded` for the header
+`Authorization: ApiKey ...`, and `id` and `api_key`, which Beats and Logstash want as `api_key: "id:api_key"`. A
+key ends when it expires, when it is ended (`DELETE /_security/api_key`), or when its owner in
+Pudu is deleted or disabled.
+
+## LDAP and Active Directory
+
+```toml
+[auth.ldap]
+url = "ldaps://ldap.example.org"        # or ldap:// with starttls = true
+user_dn = "uid={0},ou=people,dc=example,dc=org"
+roles = { "cn=ops,ou=groups,dc=example,dc=org" = ["admin"], "cn=dev,ou=groups,dc=example,dc=org" = ["team-a"] }
+default_roles = []                      # for everybody who is in there
+```
+
+Without `user_dn`, Pudu looks for the user first:
+
+```toml
+bind_dn = "cn=pudu,ou=services,dc=example,dc=org"
+bind_password = "..."
+user_base = "ou=people,dc=example,dc=org"
+user_filter = "(uid={0})"               # Active Directory: (sAMAccountName={0})
+```
+
+Groups are those in the attribute `memberOf` of the user (`group_attribute`). If the server does not have it,
+say where groups are: `group_base`, and `group_filter` where `{0}` is the entry of the user and `{1}` their
+name. The full name of a group counts, not only its first part. Passwords are asked about again after
+`cache_minutes` (5). Passwords are never sent without encryption, unless `allow_plain` is set.
+
+A user of the same name in Pudu comes first, also when they are disabled.
+
+## Single sign-on
+
+With any server that speaks OpenID Connect, such as Keycloak, Authentik, Entra ID, Okta or Google:
+
+```toml
+[auth.oidc]
+issuer = "https://login.example.org/realms/main"
+client_id = "pudu"
+client_secret = "..."
+redirect_url = "https://logs.example.org/_security/oidc/callback"   # tell the login server too
+title = "Example login"                 # the text of the button
+name_claim = "preferred_username"
+groups_claim = "groups"
+roles = { ops = ["admin"], dev = ["team-a"] }
+```
+
+Programs can send a token of that server as `Authorization: Bearer ...`. It has to be made for `client_id`, or
+for one of `audiences`. SAML and Kerberos are not supported.
+
+`ca` in both sections names a certificate of your own authority.
+
+## Sessions
+
+The web interface keeps a cookie that scripts cannot read and other sites cannot use. It ends after
+`auth.session_hours` (12), and at once when the password changes or the user is disabled or deleted. For
+those from LDAP or a login server, Pudu cannot know that they were locked out there: they stay until
+the session ends. *Log out* deletes the cookie; a copy of it would be good until the end.
+
+Passwords are slow to check on purpose, only a few are checked at once, and a wrong one is
+answered late. There is no lock after a number of attempts, because anybody could use that to lock others out.
+
+## Who did what
+
+```toml
+[auth.audit]
+path = "audit.log"                      # in the data directory
+max_mb = 100
+files = 5
+events = ["failed", "denied", "login", "security"]   # also "changes" and "all"
+```
+
+One JSON object for each line, with the fields that Elasticsearch uses: who, from where, what, and
+whether it was allowed. Passwords, queries and documents are not in it. Behind a proxy, both its address and what it
+says about the client (`X-Forwarded-For`) are there. In a cluster, each node writes down what came to it. A file input
+in a pipeline can bring the log into an index.
+
+## Between nodes
+
+Nodes prove to each other with `cluster.secret` that they belong together, and tell each other who a request is
+from. Whoever knows the secret may do everything. Update all nodes before you make the first role with this
+version: older ones only know `admin`, `write` and `read`.

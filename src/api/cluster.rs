@@ -1,31 +1,33 @@
 //! What is different about requests when there are several nodes: which of them has to answer,
 //! and which changes all of them have to make.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::http::Method;
 use serde_json::{json, Value};
 
+use super::security::limited;
 use super::{failure, not_found, ok, App, Call, Reply};
 use crate::cluster::http::HERE;
 use crate::cluster::wire::{Answer, Change, Request, Response, Work};
 use crate::cluster::Cluster;
-use crate::config::Role;
 use crate::entry;
 use crate::error::EsError;
-use crate::storage::new_id;
+use crate::security::Who;
+use crate::storage::{new_id, Resolved};
 
 /// Separates the name of a node from what it keeps for a client, such as a scroll.
 pub(super) const MARK: char = '~';
 
 impl App {
     /// Handles a request that another node sent, or that all nodes carry out.
-    pub fn perform(&self, r: &Request, role: Role) -> Response {
+    pub fn perform(&self, r: &Request, who: Arc<Who>) -> Response {
         let method = Method::from_bytes(r.method.as_bytes()).unwrap_or(Method::GET);
-        let c =
-            Call { method, path: r.path.clone(), params: r.params.clone(), body: r.body.as_slice().into() };
-        let r = c.route(self, role).unwrap_or_else(|e| {
+        let body = r.body.as_slice().into();
+        let c = Call { method, path: r.path.clone(), params: r.params.clone(), body, who };
+        let r = c.route(self).unwrap_or_else(|e| {
             entry::check(&e);
             failure(&e)
         });
@@ -72,7 +74,7 @@ pub(super) fn reply(r: Response) -> Result<Reply> {
         }
     }
     let ctype = if r.json { "application/json" } else { "text/plain" };
-    Ok(Reply { status: r.status, ctype, body: r.body, csp: false })
+    Ok(Reply { status: r.status, ctype, body: r.body, csp: false, more: vec![] })
 }
 
 impl Call<'_> {
@@ -108,37 +110,47 @@ impl Call<'_> {
         }
     }
 
-    /// Answers a request that does not end at this node. `None` if it does.
-    pub(super) fn clustered(
-        &self,
-        app: &App,
-        c: &Cluster,
-        role: Role,
-        m: &str,
-        p: &[&str],
-    ) -> Option<Result<Reply>> {
-        if self.param(HERE).is_none() {
-            let sep = if p.first() == Some(&"_tasks") { ':' } else { MARK };
-            for id in self.kept(p) {
-                let owner = id.split_once(sep).and_then(|(n, _)| c.id(n)).filter(|n| *n != c.me);
-                if let Some(n) = owner {
-                    return Some(c.ask(n, &self.request(), role).and_then(reply));
-                }
-            }
-            if super::snapshot::is_led(p) {
-                return self.led(c, role);
-            }
-            // One node checks the rules, so it is the one that knows about them.
-            let one = matches!((m, p), ("GET", ["_pudu", "alert", ..]) | ("POST", ["_pudu", "lifecycle"]));
-            if one {
-                let end = Instant::now() + Duration::from_secs(10);
-                match c.ask_leader(&self.request(), role, end) {
-                    Ok(Some(r)) => return Some(reply(r)),
-                    Ok(None) => {}
-                    Err(e) => return Some(Err(e)),
-                }
+    /// Lets another node answer, if that knows more. `None` if this one has to.
+    pub(super) fn elsewhere(&self, c: &Cluster, m: &str, p: &[&str]) -> Option<Result<Reply>> {
+        if self.param(HERE).is_some() {
+            return None;
+        }
+        let who = &self.who;
+        let sep = if p.first() == Some(&"_tasks") { ':' } else { MARK };
+        for id in self.kept(p) {
+            let owner = id.split_once(sep).and_then(|(n, _)| c.id(n)).filter(|n| *n != c.me);
+            if let Some(n) = owner {
+                return Some(c.ask(n, &self.request(), who).and_then(reply));
             }
         }
+        if super::snapshot::is_led(p) {
+            return self.led(c);
+        }
+        // One node checks the rules, so it is the one that knows about them.
+        let one = matches!((m, p), ("GET", ["_pudu", "alert", ..]) | ("POST", ["_pudu", "lifecycle"]));
+        let about_itself = match p {
+            [] | ["_cat", "nodes" | "health"] | ["_pudu", "cluster", ..] => true,
+            [i, ..] => matches!(*i, "_ui" | "favicon.ico" | "_cluster" | "_nodes" | "_license" | "_xpack"),
+        };
+        if !one {
+            // All nodes agree on changes, so it does not matter what this one knows. But it may matter
+            // for whether somebody may do that.
+            let decided = who.is_all() && self.is_shared(m, p);
+            if about_itself || decided || c.fresh() {
+                return None;
+            }
+        }
+        // It was away for long, or is new. The leader has everything.
+        match c.ask_leader(&self.request(), who, Instant::now() + Duration::from_secs(10)) {
+            Ok(None) => None,
+            Ok(Some(r)) => Some(reply(r)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Answers a request that is about the cluster, or lets all nodes carry it out. `None` if it is
+    /// neither.
+    pub(super) fn everywhere(&self, app: &App, c: &Cluster, m: &str, p: &[&str]) -> Option<Result<Reply>> {
         match (m, p) {
             ("GET", ["_pudu", "cluster"]) => {
                 return Some(ok(if self.param(HERE).is_some() { c.about_here() } else { c.about() }));
@@ -162,22 +174,7 @@ impl Call<'_> {
                 return Some(Err(e));
             }
         }
-        if self.is_shared(m, p) {
-            return Some(self.share(app, c, m, p));
-        }
-        let about_itself = match p {
-            [] | ["_cat", "nodes" | "health"] => true,
-            [i, ..] => matches!(*i, "_ui" | "favicon.ico" | "_cluster" | "_nodes" | "_license" | "_xpack"),
-        };
-        if about_itself || self.param(HERE).is_some() || c.fresh() {
-            return None;
-        }
-        // It was away for long, or is new. The leader has everything.
-        match c.ask_leader(&self.request(), role, Instant::now() + Duration::from_secs(10)) {
-            Ok(None) => None,
-            Ok(Some(r)) => Some(reply(r)),
-            Err(e) => Some(Err(e)),
-        }
+        self.is_shared(m, p).then(|| self.share(app, c, m, p))
     }
 
     fn restart_group(&self, c: &Cluster, g: &str) -> Result<Reply> {
@@ -210,7 +207,7 @@ impl Call<'_> {
             "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
             | "_async_search" => true,
             "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
-            "_monitoring" | "_tasks" => true,
+            "_monitoring" | "_tasks" | "_security" => true,
             "_cluster" => p != ["_cluster", "settings"],
             "_ingest" => p.last() == Some(&"_simulate"),
             "_index_template" => p.get(1).is_some_and(|p| p.starts_with("_simulate")),
@@ -235,6 +232,7 @@ impl Call<'_> {
         let mut r = self.request();
         // The result is kept here, not everywhere.
         r.params.remove("wait_for_completion");
+        self.narrowed(app, p, &mut r)?;
         let (expr, api) = match p {
             [api] => ("*", *api),
             [i, api] => (*i, *api),
@@ -244,7 +242,7 @@ impl Call<'_> {
             Some(api).filter(|a| matches!(*a, "_refresh" | "_flush" | "_forcemerge" | "_delete_by_query"));
         let Some(api) = kind else { return share(c, r) };
         c.fresh();
-        let l = self.indices(app, expr)?;
+        let Resolved { list: l, sights } = self.look(app, expr)?;
         let whole = l.iter().any(|i| i.groups().is_none());
         // What is wrong with the request shows there as well.
         let a = if whole || api == "_delete_by_query" || l.is_empty() { Some(share(c, r)?) } else { None };
@@ -257,7 +255,7 @@ impl Call<'_> {
             };
         }
         let mut a: Value = a.map_or(Ok(Value::Null), |a| serde_json::from_slice(&a.body))?;
-        let q = self.search_body(app)?.get("query").cloned().unwrap_or_default();
+        let q = limited(&self.search_body(app)?, sights.as_ref())["query"].clone();
         let n = self.on_parts(app, &l, || Work::Delete(q.clone()))?;
         for k in ["total", "deleted"] {
             a[k] = json!(a[k].as_u64().unwrap_or(0) + n);

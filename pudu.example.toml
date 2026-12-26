@@ -34,11 +34,36 @@ allow_anonymous = false
 # Without users: names this server may be called by, besides addresses and names without a dot.
 allowed_hosts = []
 
-# Roles: "admin" may do everything, "write" only add documents, "read" only search.
+# How long a login in the web interface lasts.
+session_hours = 12
+
+# "admin" may do everything, "write" only change documents, "read" only search. More roles, users and
+# API keys are made in the web interface, see docs/SECURITY.md.
 # [[auth.users]]
 # name = "admin"
 # password_hash = "..."      # from: pudu hash-password
 # role = "admin"
+
+# Users of a directory server.
+# [auth.ldap]
+# url = "ldaps://ldap.example.org"
+# user_dn = "uid={0},ou=people,dc=example,dc=org"
+# roles = { "cn=ops,ou=groups,dc=example,dc=org" = ["admin"] }
+
+# Single sign-on with OpenID Connect.
+# [auth.oidc]
+# issuer = "https://login.example.org/realms/main"
+# client_id = "pudu"
+# client_secret = "..."
+# redirect_url = "https://logs.example.org/_security/oidc/callback"
+# roles = { ops = ["admin"] }
+
+# A file that says who was let in, who was not, and who changed users.
+# [auth.audit]
+# path = "audit.log"                 # in the data directory
+# max_mb = 100
+# files = 5
+# events = ["failed", "denied", "login", "security"]    # also "changes" and "all"
 
 # HTTPS instead of HTTP. PEM files, read again when they change.
 # [tls]

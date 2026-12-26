@@ -1,16 +1,24 @@
 // Shared by the pages: requests, time ranges and values.
 
-import { compact, num } from './charts.js';
+import { compact, h, num } from './charts.js';
+
+/** Who is logged in. Without users, that is everybody. */
+export const me = { on: false, sso: null, user: null };
+
+/** Whether they may do something, see `door.rs`. */
+export const may = (what) => !me.on || !!me.user?.can[what];
 
 export async function api(method, path, body, type = 'application/json') {
   const r = await fetch(path, {
     method,
-    headers: body === undefined ? {} : { 'Content-Type': type },
+    // Without this, a browser would show its own window to log in.
+    headers: { 'X-Pudu-Ui': '1', ...(body !== undefined && { 'Content-Type': type }) },
     body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
   });
   const text = await r.text();
   let v = text;
   try { v = JSON.parse(text); } catch { /* plain text answers */ }
+  if (r.status === 401 && path !== '/_pudu/login') dispatchEvent(new Event('logged-out'));
   if (!r.ok) throw new Error(v?.error?.reason || `${r.status} ${text.slice(0, 200)}`);
   return v;
 }
@@ -135,11 +143,30 @@ export function guard(f) {
   };
 }
 
+// ---- Forms -----------------------------------------------------------------
+
+export const text = (v, o = {}) => h('input', { value: v ?? '', spellcheck: 'false', ...o });
+
+/** A dialog with a form. `rows` are pairs of a title and a field. */
+export function ask(title, rows, action, done, hint) {
+  const dlg = h('dialog', { 'aria-label': title, onclose: () => dlg.remove() }, h('form', { method: 'dialog', onsubmit: guard(async (e) => {
+    e.preventDefault();
+    go.disabled = true;
+    try { await done(); dlg.close(); } finally { go.disabled = false; }
+  }) }, h('h2', {}, title), hint && h('p', { class: 'muted' }, hint),
+  h('div', { class: 'form' }, rows.map(([t, e], i) => { e.id = `b-${i}`; return [h('label', { for: e.id }, t), e]; })),
+  h('div', { class: 'right' }, h('button', { type: 'button', onclick: () => dlg.close() }, 'Cancel'), h('button', { class: 'primary', id: 'b-go' }, action))));
+  const go = dlg.querySelector('#b-go');
+  document.body.append(dlg);
+  dlg.showModal();
+  return dlg;
+}
+
 // ---- Index patterns and fields ---------------------------------------------
 
 export async function indexNames() {
-  const l = await api('GET', '/_cat/indices/*?format=json&bytes=b');
-  return l.map((i) => i.index);
+  const l = await api('GET', '/_resolve/index/*');
+  return [...l.indices, ...l.data_streams, ...l.aliases].map((i) => i.name);
 }
 
 export function patterns(names) {

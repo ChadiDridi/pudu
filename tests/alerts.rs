@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use pudu::config::{Role, User};
+use pudu::config::User;
 use serde_json::{json, Value};
 
 /// Takes requests and keeps them.
@@ -275,12 +275,8 @@ fn trying_muting_and_names() {
 fn readers_see_no_secrets() {
     let d = dir();
     let mut cfg = config(&d);
-    for (name, role) in [("root", Role::Admin), ("eye", Role::Read)] {
-        cfg.auth.users.push(User {
-            name: name.into(),
-            password_hash: pudu::auth::hash("pw-1234567").unwrap(),
-            role,
-        });
+    for (name, role) in [("root", "admin"), ("eye", "read")] {
+        cfg.auth.users.push(User::new(name, pudu::auth::hash("pw-1234567").unwrap(), role));
     }
     let mut t = T::with(cfg, d);
     let login = |u: &str| Some(pudu::net::basic(u, "pw-1234567"));

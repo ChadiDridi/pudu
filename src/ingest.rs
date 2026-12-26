@@ -9,7 +9,9 @@ use serde_json::{Map, Value};
 use crate::cluster::wire::{Answer, Change, Docs, Written};
 use crate::error::EsError;
 use crate::filters::{ingested, Ingest, IngestCache};
-use crate::storage::{flat_settings, setting, Done, Engine, Idx, Op, Outcome};
+use crate::security::rights::{index as rights, Set};
+use crate::security::{forbidden, need_of, Who};
+use crate::storage::{date_name, flat_settings, setting, Done, Engine, Idx, Op, Outcome};
 use crate::wal::Stamp;
 
 fn cache() -> &'static IngestCache {
@@ -44,10 +46,81 @@ pub struct Batch {
     /// Instead of the default pipeline of the index. `_none` turns it off.
     pub pipeline: Option<String>,
     pub ops: Vec<Op>,
+    /// The documents were found with what the writer may see and change, so that only what pipelines
+    /// make of them is still to be looked at.
+    pub seen: bool,
 }
 
-/// Runs the pipelines and writes what they leave. The results are in the order of the batches.
-pub fn write_all(engine: &Engine, batches: Vec<Batch>, refresh: bool) -> Result<Vec<Written>> {
+/// Why somebody may not do some of the writes to an index: one place for each of them.
+fn refusals(engine: &Engine, who: &Who, index: &str, ops: &[Op]) -> Vec<Option<EsError>> {
+    let name = match date_name(index) {
+        Ok(n) => n,
+        // It is told why when it is written to.
+        Err(_) => return vec![None; ops.len()],
+    };
+    let stream = engine.stream_of(&name);
+    let on = |need: Set| {
+        let way = who.on(&name, need).or_else(|| who.on(stream.as_deref()?, need));
+        way.map(|s| s.is_some())
+    };
+    // Whether something is in the way of all of them.
+    let is_new = matches!(engine.find_target(&name), Ok(None));
+    let closed = is_new && on(rights::AUTO | rights::CREATE_INDEX).is_none();
+    let one = |op: &Op| {
+        let fine = !closed && on(need_of(op)).is_some();
+        if !fine {
+            return Some(forbidden(&name));
+        }
+        // It would become a part of the new document, and scripts can tell what is in the old one.
+        let blind = matches!(op, Op::Update { .. })
+            && (on(rights::UPDATE) == Some(true) || on(rights::READ) == Some(true));
+        blind.then(|| {
+            let m = format!("documents of [{name}] cannot be updated by those who only see some of them");
+            EsError::new(403, "security_exception", m)
+        })
+    };
+    ops.iter().map(one).collect()
+}
+
+/// Refuses at once to do what would be refused for each document.
+pub fn authorize(engine: &Engine, who: &Who, index: &str, op: &Op) -> Result<(), EsError> {
+    match refusals(engine, who, index, std::slice::from_ref(op)).pop().flatten() {
+        Some(e) if !who.is_all() => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Runs the pipelines and writes what they leave, as far as it is allowed. The results are in the
+/// order of the batches.
+pub fn write_all(engine: &Engine, who: &Who, batches: Vec<Batch>, refresh: bool) -> Result<Vec<Written>> {
+    if who.is_all() {
+        return write_batches(engine, who, batches, refresh);
+    }
+    let mut refused = Vec::with_capacity(batches.len());
+    let mut fine = Vec::with_capacity(batches.len());
+    for mut b in batches {
+        let l = if b.seen { vec![None; b.ops.len()] } else { refusals(engine, who, &b.index, &b.ops) };
+        let mut no = l.iter().map(Option::is_some);
+        b.ops.retain(|_| !no.next().unwrap_or(true));
+        // An index must not come into being because of nothing.
+        let some = !b.ops.is_empty() || l.is_empty();
+        refused.push((b.index.clone(), l, some));
+        if some {
+            fine.push(b);
+        }
+    }
+    let mut done = write_batches(engine, who, fine, refresh)?.into_iter();
+    let merge = |(index, l, some): (String, Vec<Option<EsError>>, bool)| {
+        let (name, r) =
+            if some { done.next().unwrap_or_else(|| Ok((index, vec![])))? } else { (index, vec![]) };
+        let mut r = r.into_iter();
+        let mut next = || r.next().unwrap_or_else(|| Err(EsError::new(500, "exception", "no result")));
+        Ok((name, l.into_iter().map(|e| e.map_or_else(&mut next, Err)).collect()))
+    };
+    Ok(refused.into_iter().map(merge).collect())
+}
+
+fn write_batches(engine: &Engine, who: &Who, batches: Vec<Batch>, refresh: bool) -> Result<Vec<Written>> {
     // The pipelines may have been changed through another node.
     if engine.cluster().is_some_and(|c| !c.is_fit_to_write()) {
         let m = "this node does not have all data yet";
@@ -66,7 +139,10 @@ pub fn write_all(engine: &Engine, batches: Vec<Batch>, refresh: bool) -> Result<
         let (ops, piped) = match p {
             None => (b.ops, None),
             Some(p) => {
-                let (ops, piped) = run(&p, &b.index, b.ops);
+                let (ops, mut piped) = run(&p, &b.index, b.ops);
+                if !who.is_all() {
+                    piped.keep_allowed(engine, who);
+                }
                 (ops, Some(piped))
             }
         };
@@ -100,7 +176,11 @@ pub fn write_all(engine: &Engine, batches: Vec<Batch>, refresh: bool) -> Result<
         let mut fill = p.out;
         for (d, at) in p.places {
             match done[d].take().unwrap() {
-                Ok((_, l)) => at.into_iter().zip(l).for_each(|(i, r)| fill[i] = Some(r)),
+                Ok((name, l)) => {
+                    let name: Arc<str> = name.into();
+                    let there = |d| Done { place: Some(name.clone()), ..d };
+                    at.into_iter().zip(l).for_each(|(i, r)| fill[i] = Some(r.map(there)));
+                }
                 Err(e) => at.into_iter().for_each(|i| fill[i] = Some(Err(e.clone()))),
             }
         }
@@ -115,13 +195,11 @@ pub fn write_all(engine: &Engine, batches: Vec<Batch>, refresh: bool) -> Result<
 /// The same for one batch.
 pub fn write(
     engine: &Engine,
-    index: &str,
-    pipeline: Option<&str>,
-    ops: Vec<Op>,
+    who: &Who,
+    batch: Batch,
     refresh: bool,
 ) -> Result<(String, Vec<Result<Done, EsError>>)> {
-    let b = Batch { index: index.into(), pipeline: pipeline.map(Into::into), ops };
-    Ok(write_all(engine, vec![b], refresh)?.pop().unwrap()?)
+    Ok(write_all(engine, who, vec![batch], refresh)?.pop().unwrap()?)
 }
 
 fn pipeline_for(engine: &Engine, b: &Batch) -> Result<Option<Arc<Ingest>>> {
@@ -152,6 +230,25 @@ struct Piped {
     places: Vec<(usize, Vec<usize>)>,
 }
 
+impl Piped {
+    /// Pipelines can send documents where their writer may not send them.
+    fn keep_allowed(&mut self, engine: &Engine, who: &Who) {
+        for (to, at, ops) in &mut self.away {
+            let l = refusals(engine, who, to, ops);
+            let mut no = l.iter().map(Option::is_some);
+            ops.retain(|_| !no.next().unwrap_or(true));
+            for (i, e) in at.iter().zip(&l) {
+                if let Some(e) = e {
+                    self.out[*i] = Some(Err(e.clone()));
+                }
+            }
+            let mut no = l.iter().map(Option::is_some);
+            at.retain(|_| !no.next().unwrap_or(true));
+        }
+        self.away.retain(|a| !a.2.is_empty());
+    }
+}
+
 fn run(p: &Ingest, index: &str, ops: Vec<Op>) -> (Vec<Op>, Piped) {
     let mut out = Vec::with_capacity(ops.len());
     let mut run = Vec::new();
@@ -178,9 +275,12 @@ fn run(p: &Ingest, index: &str, ops: Vec<Op>) -> (Vec<Op>, Piped) {
                 }
                 None
             }
-            Ok(None) => {
-                Some(Ok(Done { id: id.unwrap_or_default(), outcome: Outcome::Noop, stamp: Stamp::default() }))
-            }
+            Ok(None) => Some(Ok(Done {
+                id: id.unwrap_or_default(),
+                outcome: Outcome::Noop,
+                stamp: Stamp::default(),
+                place: None,
+            })),
             Err(m) => Some(Err(EsError::bad("illegal_argument_exception", m))),
         });
     }

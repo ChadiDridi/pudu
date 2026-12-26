@@ -12,6 +12,7 @@ use crate::dates::now_ms;
 use crate::entry;
 use crate::error::EsError;
 use crate::lifecycle;
+use crate::security::rights::index;
 use crate::shards::EXCLUDE;
 use crate::storage::{self, deep_merge, flat_settings, glob, mapping_for};
 
@@ -25,6 +26,8 @@ pub struct Kept {
     end: i64,
     /// The response as JSON.
     body: Arc<str>,
+    /// See `Who::mark`.
+    owner: String,
 }
 
 /// The parts of the Elastic stack, whether they belong to a basic licence, and whether they are
@@ -232,8 +235,8 @@ impl Call<'_> {
             ("GET", ["_resolve", "index", x]) => self.resolve_index(app, x),
             ("GET", ["_resolve", "cluster", rest @ ..]) => {
                 let some = match rest.first() {
-                    Some(x) => match e.resolve_with(x, true, false) {
-                        Ok(l) => !l.is_empty(),
+                    Some(x) => match e.look(x, true, false, &|n| self.may(n)) {
+                        Ok(l) => !l.list.is_empty(),
                         Err(e) => return Some(Err(e)),
                     },
                     None => false,
@@ -256,10 +259,15 @@ impl Call<'_> {
             ("POST" | "GET", [i, "_async_search"]) => self.async_start(app, i),
             ("GET", ["_async_search", "status", id]) => self.async_get(app, id, true),
             ("GET", ["_async_search", id]) => self.async_get(app, id, false),
-            ("DELETE", ["_async_search", id]) => match app.kept.lock().remove(*id) {
-                Some(_) => super::acknowledged(),
-                None => Err(gone(id)),
-            },
+            ("DELETE", ["_async_search", id]) => {
+                let mut all = app.kept.lock();
+                match all.get(*id).filter(|k| k.owner == self.who.mark()).is_some()
+                    && all.remove(*id).is_some()
+                {
+                    true => super::acknowledged(),
+                    false => Err(gone(id)),
+                }
+            }
             _ => return None,
         })
     }
@@ -329,7 +337,8 @@ impl Call<'_> {
         for (n, p) in e.state_list("ilm_policy").into_iter().filter(|(n, _)| glob(pat, n)) {
             let all = e.all();
             let used = all.iter().filter(|i| lifecycle::policy_of(i).as_deref() == Some(&n));
-            let used: Vec<&String> = used.map(|i| &i.name).collect();
+            let sees = |i: &&String| self.who.on(i, index::VIEW | index::MONITOR).is_some();
+            let used: Vec<&String> = used.map(|i| &i.name).filter(sees).collect();
             let names = |t: &Value| {
                 let s = flat_settings(t["template"].get("settings").unwrap_or(&Value::Null));
                 storage::setting(&s, "lifecycle.name").is_some_and(|x| x == n.as_str())
@@ -359,14 +368,18 @@ impl Call<'_> {
         let e = &app.engine;
         let hidden = self.wants_hidden();
         let fits = |n: &str, hide: bool| {
-            expr.split(',').fold(false, |hit, p| match p.strip_prefix('-') {
-                Some(p) => hit && !glob(p, n),
-                None => hit || (glob(p, n) && (hidden || !hide || !p.contains('*') || p.starts_with('.'))),
-            })
+            let shown = self.shows(n) || e.stream_of(n).is_some_and(|s| self.shows(&s));
+            shown
+                && expr.split(',').fold(false, |hit, p| match p.strip_prefix('-') {
+                    Some(p) => hit && !glob(p, n),
+                    None => {
+                        hit || (glob(p, n) && (hidden || !hide || !p.contains('*') || p.starts_with('.')))
+                    }
+                })
         };
         let mut of: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let aliases = e.aliases();
-        for (a, t) in &aliases {
+        for (a, t) in aliases.iter().filter(|(a, _)| self.shows(a)) {
             t.keys().for_each(|i| of.entry(i.clone()).or_default().push(a.clone()));
         }
         let mut indices = Vec::new();
@@ -439,7 +452,13 @@ impl Call<'_> {
             Some(_) => self.ttl("keep_alive")?,
             None => Duration::from_secs(5 * 86400),
         };
-        let k = Kept { expires: Instant::now() + ttl, start, end: now_ms(), body: body.into() };
+        let k = Kept {
+            expires: Instant::now() + ttl,
+            start,
+            end: now_ms(),
+            body: body.into(),
+            owner: self.who.mark(),
+        };
         if !self.flag("keep_on_completion") {
             return raw(200, k.to_json(None, false));
         }
@@ -460,7 +479,7 @@ impl Call<'_> {
     fn async_get(&self, app: &App, id: &str, status: bool) -> Result<Reply> {
         let ttl = self.param("keep_alive").map(|_| self.ttl("keep_alive")).transpose()?;
         let mut all = app.kept.lock();
-        let k = all.get_mut(id).ok_or_else(|| gone(id))?;
+        let k = all.get_mut(id).filter(|k| k.owner == self.who.mark()).ok_or_else(|| gone(id))?;
         if let Some(t) = ttl {
             k.expires = k.expires.max(Instant::now() + t);
         }
@@ -482,7 +501,7 @@ impl Call<'_> {
         for x in list {
             let mut v = json!({});
             if wants("aliases") {
-                v["aliases"] = super::aliases_of(app, &x.name);
+                v["aliases"] = self.aliases_of(app, &x.name);
             }
             if wants("mappings") {
                 v["mappings"] = x.mapping.read().to_json();

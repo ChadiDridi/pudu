@@ -31,7 +31,7 @@ pub async fn start(cfg: Config) -> Result<Server> {
         .await
         .with_context(|| format!("cannot listen on {}", cfg.listen))?;
     let addr = l.local_addr()?;
-    if !addr.ip().is_loopback() && cfg.auth.users.is_empty() && !cfg.auth.allow_anonymous {
+    if !addr.ip().is_loopback() && !cfg.auth.is_on() && !cfg.auth.allow_anonymous {
         bail!(
             "refusing to listen on {addr} without authentication: anyone could read and delete the data.\n\
              Add a user (see `pudu hash-password`), or set auth.allow_anonymous = true if the network is trusted."
@@ -45,7 +45,11 @@ pub async fn start(cfg: Config) -> Result<Server> {
     let paths = cfg.pipelines.clone();
     let engine = Arc::new(tokio::task::spawn_blocking(move || Engine::open(cfg)).await??);
     engine.register();
-    let app = App::new(engine.clone());
+    let app = App::new(engine.clone())?;
+    for r in app.users.strangers() {
+        // It may still come, through the API.
+        eprintln!("warning: there is no role [{r}] yet, which the configuration gives to somebody");
+    }
     // What a snapshot left when the server stopped in the middle of it.
     let _ = std::fs::remove_dir_all(crate::snapshots::make::root(&engine));
     let mut threads = Vec::new();
@@ -111,7 +115,7 @@ pub async fn start(cfg: Config) -> Result<Server> {
     let done = async {
         let _ = rx.await;
     };
-    let r = router(app.clone());
+    let r = router(app.clone()).into_make_service_with_connect_info::<net::Peer>();
     let task = match tls {
         Some(t) => {
             let s = axum::serve(net::TlsListener::new(l, t)?, r).with_graceful_shutdown(done);

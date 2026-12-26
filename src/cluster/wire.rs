@@ -290,7 +290,7 @@ impl<'a> In<'a> {
             }
             let outcome = *OUTCOMES.get(k as usize).context("unknown outcome")?;
             let id = i.str()?;
-            Ok(Ok(Done { id, outcome, stamp: Stamp { seq: i.num()?, version: i.num()? } }))
+            Ok(Ok(Done { id, outcome, stamp: Stamp { seq: i.num()?, version: i.num()? }, place: None }))
         })
     }
 
@@ -706,7 +706,12 @@ mod tests {
         assert_eq!(Request::decode(&r.encode()).unwrap(), r);
 
         let e = EsError::new(409, "version_conflict_engine_exception", "no");
-        let d = Done { id: "1".into(), outcome: Outcome::Deleted, stamp: Stamp { seq: 1 << 40, version: 3 } };
+        let d = Done {
+            id: "1".into(),
+            outcome: Outcome::Deleted,
+            stamp: Stamp { seq: 1 << 40, version: 3 },
+            place: None,
+        };
         let a = Answer::Docs(vec![Ok(("i".into(), vec![Ok(d.clone()), Err(e.clone())])), Err(e)]);
         let Answer::Docs(l) = Answer::decode(&a.encode()).unwrap() else { panic!() };
         let (i, x) = l[0].as_ref().unwrap();

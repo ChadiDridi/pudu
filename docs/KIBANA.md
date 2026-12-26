@@ -69,7 +69,8 @@ elasticsearch.hosts: ["http://10.0.0.1:9200", "http://10.0.0.2:9200", "http://10
 
 What does not work, because Pudu does not have what it is made of:
 
-- Users, roles, spaces with permissions, API keys.
+- Users and roles in Kibana. Pudu has them ([SECURITY.md](SECURITY.md)), but Kibana does not log people in
+  with them: everybody is the user in `kibana.yml`.
 - Machine learning, transforms, rollups, snapshots, cross-cluster search and Fleet.
 - ES|QL and SQL. Discover works in its usual mode, with KQL and Lucene.
 - Security, Observability and Search solutions.

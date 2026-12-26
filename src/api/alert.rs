@@ -7,10 +7,10 @@ use serde_json::{json, Value};
 
 use super::{acknowledged, not_found, ok, with, App, Call, Reply};
 use crate::alerts::{self, Last, Notice, Readings, Rule, State, Status, HISTORY};
-use crate::config::Role;
 use crate::dates::{format_ms, now_ms, parse_duration};
 use crate::error::EsError;
 use crate::outputs::url_encode;
+use crate::security::rights::cluster;
 
 const RULES: &str = "alert";
 const STATES: &str = "alert_state";
@@ -200,7 +200,7 @@ impl App {
     }
 
     /// A rule and how it is doing.
-    fn show_alert(&self, id: &str, v: &Value, role: Role) -> Value {
+    fn show_alert(&self, id: &str, v: &Value, whole: bool) -> Value {
         let updated = v["updated"].as_i64().unwrap_or(0);
         let s = state_of(self.engine.state_get(STATES, id).as_ref(), updated);
         let last = self.lasts.lock().get(id).cloned().filter(|l| l.updated == updated);
@@ -224,25 +224,27 @@ impl App {
             "last": last.map(|l| json!({
                 "time": format_ms(l.time), "took": l.took, "value": l.value, "groups": l.groups, "error": l.error,
             })),
-            "rule": if role == Role::Admin { v.clone() } else { alerts::masked(v) },
+            "rule": if whole { v.clone() } else { alerts::masked(v) },
         })
     }
 }
 
 impl Call<'_> {
-    pub(super) fn alert(&self, app: &App, role: Role, m: &str, p: &[&str]) -> Result<Reply> {
+    pub(super) fn alert(&self, app: &App, m: &str, p: &[&str]) -> Result<Reply> {
         let e = &app.engine;
         let smtp = e.cfg.smtp.as_ref();
+        // Passwords and the like are only for those who could change them.
+        let whole = self.who.cluster(cluster::WATCH);
         match (m, p) {
             ("GET", []) => {
                 let l = e.state_list(RULES);
                 ok(json!({
-                    "alerts": l.iter().map(|(id, v)| app.show_alert(id, v, role)).collect::<Vec<_>>(),
+                    "alerts": l.iter().map(|(id, v)| app.show_alert(id, v, whole)).collect::<Vec<_>>(),
                     "email": smtp.is_some(),
                 }))
             }
             ("GET", [id]) => match e.state_get(RULES, id) {
-                Some(v) => ok(app.show_alert(id, &v, role)),
+                Some(v) => ok(app.show_alert(id, &v, whole)),
                 None => Err(not_found().into()),
             },
             ("POST", ["_test"]) => self.test_alert(app),

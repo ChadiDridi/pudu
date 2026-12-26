@@ -47,6 +47,25 @@ pub struct Ctx<'a> {
     pub path: Option<String>,
     /// Queries with `inner_hits`.
     pub inner: Rc<RefCell<Vec<Inner>>>,
+    /// What of each index may be seen, see `limited`.
+    pub only: Option<&'a Value>,
+}
+
+/// The only key of a query that says which documents of which index may be seen.
+const ONLY: &str = "pudu_only";
+
+/// A query for those who do not see everything. For each index there is the filter for its documents,
+/// or `null` if all of them may be seen. Of others, nothing is. It has to be the outermost query.
+pub fn limited(query: Value, sights: &Value) -> Value {
+    json!({ONLY: {"indices": sights, "query": query}})
+}
+
+/// The parts of what `limited` made: what may be seen, and the query. What is broken shows nothing.
+pub fn limits(q: &Value) -> (Option<&Value>, &Value) {
+    match q.as_object().and_then(|o| o.get(ONLY)) {
+        Some(o) => (Some(&o["indices"]), &o["query"]),
+        None => (None, q),
+    }
 }
 
 /// Asks for the objects of a `nested` field that matched.
@@ -291,7 +310,45 @@ impl<'a> Ctx<'a> {
             env: OnceCell::new(),
             path: None,
             inner: Rc::default(),
+            only: None,
         }
+    }
+
+    /// What may be seen of this index. `None` if that is everything.
+    fn sight(&self) -> Result<Option<Q>> {
+        let Some(only) = self.only else { return Ok(None) };
+        let ctx = Ctx {
+            // A field that the request makes up must not take the place of a real one here.
+            runtime: &[],
+            env: OnceCell::new(),
+            zone: Zone::UTC,
+            path: None,
+            inner: Rc::default(),
+            only: None,
+            ..self.clone()
+        };
+        match only.get(&self.mapping.index) {
+            Some(Value::Null) => Ok(None),
+            Some(f) => ctx.parse(f).map(Some),
+            None => Ok(Some(none())),
+        }
+    }
+
+    /// The same for whole documents, where a mistake in the filter was or will be told elsewhere.
+    fn seen(&self) -> Option<Q> {
+        self.only.filter(|_| self.path.is_none())?;
+        self.sight().unwrap_or_else(|_| Some(none()))
+    }
+
+    /// Leaves out what may not be seen. Changes no scores.
+    pub fn visible(&self, q: Q) -> Result<Q> {
+        Ok(match self.sight()? {
+            Some(f) => Box::new(BooleanQuery::new(vec![
+                (Occur::Must, q),
+                (Occur::Must, Box::new(ConstScoreQuery::new(f, 0.0))),
+            ])),
+            None => q,
+        })
     }
 
     /// The same for the objects at a path.
@@ -754,6 +811,14 @@ impl<'a> Ctx<'a> {
         name: &'static str,
         open: impl Fn(&SegmentReader) -> tantivy::Result<Check> + Send + Sync + 'static,
     ) -> Q {
+        if let Some(inner) = self.seen() {
+            // Scripts must not get to see others: their errors would tell something about them.
+            let judge = move |r: &SegmentReader| {
+                let mut check = open(r)?;
+                Ok(Box::new(move |d, _| check(d)) as Judge)
+            };
+            return Box::new(Rescore { inner, judge: Arc::new(judge), picks: Picks::ByDoc });
+        }
         if !self.mapping.has_nested() {
             return Box::new(Scan { name, open: Arc::new(open) });
         }
@@ -768,6 +833,10 @@ impl<'a> Ctx<'a> {
     fn rescore(&self, inner: Q, min: Option<f64>, judge: OpenJudge) -> Q {
         let Some(min) = min else {
             return Box::new(Rescore { inner, judge, picks: Picks::All });
+        };
+        let inner = match self.seen() {
+            Some(_) => self.visible(inner).unwrap_or_else(|_| none()),
+            None => inner,
         };
         // The score of a document that is of another level is nobody's business.
         let level = self.mapping.has_nested().then(|| (self.fields.names, self.path.clone()));
@@ -1143,13 +1212,19 @@ impl<'a> Ctx<'a> {
         }
         let k = k.clamp(1, 10_000);
         let wide = b.get("num_candidates").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let filter = match b.get("filter") {
-            Some(Value::Array(a)) => Some(
-                self.sets(&every(a.iter().map(|q| self.parse_at(q, depth + 1)).collect::<Result<_>>()?))?,
-            ),
-            Some(q) => Some(self.sets(&self.parse_at(q, depth + 1)?)?),
-            None => None,
+        let mut filters: Vec<Q> = match b.get("filter") {
+            Some(Value::Array(a)) => a.iter().map(|q| self.parse_at(q, depth + 1)).collect::<Result<_>>()?,
+            Some(q) => vec![self.parse_at(q, depth + 1)?],
+            None => vec![],
         };
+        if let Some(f) = self.sight()? {
+            if self.path.is_some() {
+                let m = "[knn] inside of [nested] is not possible for those who do not see all documents";
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+            filters.push(f);
+        }
+        let filter = if filters.is_empty() { None } else { Some(self.sets(&every(filters))?) };
         let limit = b.get("similarity").and_then(Value::as_f64).map(|s| kind.limit(s as f32));
         // In objects of a nested field, the best of them stands for the document.
         let own = self.mapping.nested_around(&path).pop();

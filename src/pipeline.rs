@@ -17,8 +17,10 @@ use crate::conf::{self, Cond, Plugin, Stmt};
 use crate::error::EsError;
 use crate::event::{Event, Template};
 use crate::filters::{eval, Env, Opts, Program};
+use crate::ingest;
 use crate::inputs;
 use crate::outputs::{self, Elastic, Format, Remote, Target};
+use crate::security::Who;
 use crate::storage::{Check, Engine, Op};
 
 pub type Ack = Box<dyn FnOnce() + Send>;
@@ -315,7 +317,8 @@ impl Pending<'_> {
         while let Some(entry) = self.stores.first_entry() {
             let (index, pipeline) = entry.key();
             let ops = entry.get().iter().map(|(t, e)| operation(t, e)).collect();
-            match crate::ingest::write(engine, index, pipeline.as_deref(), ops, false) {
+            let b = ingest::Batch { index: index.clone(), pipeline: pipeline.clone(), ops, seen: true };
+            match ingest::write(engine, &Who::system(), b, false) {
                 Ok((_, results)) => {
                     for (r, (_, ev)) in results.into_iter().zip(entry.get()) {
                         match r {

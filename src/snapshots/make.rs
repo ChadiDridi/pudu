@@ -16,9 +16,9 @@ use super::{repository, STATE};
 use crate::api::App;
 use crate::cluster::wire::{known as known_kind, Request};
 use crate::cluster::Cluster;
-use crate::config::Role;
 use crate::dates::{format_ms, now_ms};
 use crate::error::EsError;
+use crate::security::Who;
 use crate::shards::parallel;
 use crate::storage::{Engine, Idx};
 
@@ -347,7 +347,7 @@ fn ask_node(
         let path = ["_pudu", "snapshots", "_part"].map(String::from).to_vec();
         let params = [(crate::cluster::http::HERE.to_string(), String::new())].into();
         let r = Request { method: "POST".into(), path, params, body: b.to_string().into_bytes() };
-        let r = c.ask(to, &r, Role::Admin)?;
+        let r = c.ask(to, &r, &Who::system())?;
         let v: Value = serde_json::from_slice(&r.body)?;
         if r.status >= 300 {
             let e = &v["error"];

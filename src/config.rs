@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -206,7 +206,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Auth {
     pub users: Vec<User>,
@@ -216,6 +216,65 @@ pub struct Auth {
     /// `localhost` and names without a dot. Keeps web pages from reaching it through a
     /// domain of their own that points here.
     pub allowed_hosts: Vec<String>,
+    /// How long a login in the web UI lasts.
+    pub session_hours: u32,
+    pub ldap: Option<Ldap>,
+    pub oidc: Option<Oidc>,
+    pub audit: Option<Audit>,
+}
+
+impl Default for Auth {
+    fn default() -> Auth {
+        Auth {
+            users: vec![],
+            allow_anonymous: false,
+            allowed_hosts: vec![],
+            session_hours: 12,
+            ldap: None,
+            oidc: None,
+            audit: None,
+        }
+    }
+}
+
+impl Auth {
+    /// Whether anybody has to say who they are.
+    pub fn is_on(&self) -> bool {
+        !self.users.is_empty() || self.ldap.is_some() || self.oidc.is_some()
+    }
+
+    /// All roles that are named here.
+    pub fn role_names(&self) -> Vec<String> {
+        let mut l: Vec<String> = self.users.iter().flat_map(User::all_roles).collect();
+        if let Some(x) = &self.ldap {
+            l.extend(x.roles.values().flatten().chain(&x.default_roles).cloned());
+        }
+        if let Some(x) = &self.oidc {
+            l.extend(x.roles.values().flatten().chain(&x.default_roles).cloned());
+        }
+        l
+    }
+
+    fn check(&self) -> Result<()> {
+        for (n, u) in self.users.iter().enumerate() {
+            if u.name.is_empty() || u.name.contains(':') {
+                bail!("auth.users: the name [{}] cannot be used", u.name);
+            }
+            if self.users[..n].iter().any(|x| x.name == u.name) {
+                bail!("auth.users: [{}] is there twice", u.name);
+            }
+            if !crate::auth::is_hash(&u.password_hash) {
+                bail!("auth.users: password_hash of [{}] is not from `pudu hash-password`", u.name);
+            }
+        }
+        if self.session_hours == 0 || self.session_hours > 24 * 365 {
+            bail!("auth.session_hours must be between 1 and {}", 24 * 365);
+        }
+        if self.audit.as_ref().is_some_and(|a| a.max_mb == 0 || a.path.as_os_str().is_empty()) {
+            bail!("auth.audit needs a path, and max_mb of at least 1");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -224,18 +283,183 @@ pub struct User {
     pub name: String,
     /// Output of `pudu hash-password`.
     pub password_hash: String,
+    /// `read` if nothing is said.
+    pub role: Option<String>,
     #[serde(default)]
-    pub role: Role,
+    pub roles: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Admin,
-    /// Index documents only: for shippers.
-    Write,
-    #[default]
-    Read,
+impl User {
+    pub fn new(name: &str, password_hash: String, role: &str) -> User {
+        User { name: name.into(), password_hash, role: Some(role.into()), roles: vec![] }
+    }
+
+    pub fn all_roles(&self) -> Vec<String> {
+        let l: Vec<String> = self.role.iter().chain(&self.roles).cloned().collect();
+        if l.is_empty() {
+            return vec!["read".into()];
+        }
+        l
+    }
+}
+
+/// A directory server that knows users and their groups.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ldap {
+    /// `ldaps://host:636`, or `ldap://host:389` with `starttls`.
+    pub url: String,
+    #[serde(default)]
+    pub starttls: bool,
+    /// Send passwords without encryption.
+    #[serde(default)]
+    pub allow_plain: bool,
+    /// The entry of a user, such as `uid={0},ou=people,dc=example,dc=org`.
+    pub user_dn: Option<String>,
+    /// Or where to look for it, as `bind_dn`.
+    pub user_base: Option<String>,
+    #[serde(default = "uid")]
+    pub user_filter: String,
+    pub bind_dn: Option<String>,
+    pub bind_password: Option<String>,
+    /// The groups of a user in their own entry.
+    #[serde(default = "member_of")]
+    pub group_attribute: String,
+    /// Where to look for groups. `{0}` in the filter is the entry of the user, `{1}` their name.
+    pub group_base: Option<String>,
+    #[serde(default = "member")]
+    pub group_filter: String,
+    /// The roles of each group.
+    #[serde(default)]
+    pub roles: BTreeMap<String, Vec<String>>,
+    /// Roles that everybody has.
+    #[serde(default)]
+    pub default_roles: Vec<String>,
+    /// How long an accepted password is not asked about again.
+    #[serde(default = "five")]
+    pub cache_minutes: u64,
+    /// Trust only this authority, instead of the public ones.
+    pub ca: Option<PathBuf>,
+    /// Take any certificate.
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+fn uid() -> String {
+    "(uid={0})".into()
+}
+
+fn member_of() -> String {
+    "memberOf".into()
+}
+
+fn member() -> String {
+    "(|(member={0})(uniqueMember={0})(memberUid={1}))".into()
+}
+
+fn five() -> u64 {
+    5
+}
+
+/// A server where people log in with their browser, and that signs tokens.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Oidc {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    /// The address of this server as browsers see it, with `/_security/oidc/callback`. Without it,
+    /// only tokens are accepted.
+    pub redirect_url: Option<String>,
+    /// What the button says.
+    #[serde(default = "sso")]
+    pub title: String,
+    #[serde(default = "scopes")]
+    pub scopes: Vec<String>,
+    #[serde(default = "preferred_username")]
+    pub name_claim: String,
+    #[serde(default = "groups")]
+    pub groups_claim: String,
+    /// For whom tokens in requests have to be made: `client_id` by default.
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    /// The roles of each group.
+    #[serde(default)]
+    pub roles: BTreeMap<String, Vec<String>>,
+    /// Roles that everybody has.
+    #[serde(default)]
+    pub default_roles: Vec<String>,
+    /// Trust only this authority, instead of the public ones.
+    pub ca: Option<PathBuf>,
+    /// Take any certificate.
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+fn sso() -> String {
+    "single sign-on".into()
+}
+
+fn scopes() -> Vec<String> {
+    ["openid", "profile", "email"].map(Into::into).to_vec()
+}
+
+fn preferred_username() -> String {
+    "preferred_username".into()
+}
+
+fn groups() -> String {
+    "groups".into()
+}
+
+/// A file about who did what.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Audit {
+    /// Within the data directory if it is not absolute.
+    pub path: PathBuf,
+    /// Then another file is begun.
+    pub max_mb: u64,
+    /// How many of the old ones are kept.
+    pub files: u32,
+    pub events: Vec<Watch>,
+}
+
+impl Default for Audit {
+    fn default() -> Audit {
+        let events = vec![Watch::Failed, Watch::Denied, Watch::Login, Watch::Security];
+        Audit { path: "audit.log".into(), max_mb: 100, files: 5, events }
+    }
+}
+
+/// What an audit log is about.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Watch {
+    /// Somebody could not prove who they are.
+    Failed,
+    /// Somebody may not do what they asked for.
+    Denied,
+    /// Somebody began a session in the web UI.
+    Login,
+    /// Users, roles or API keys were changed.
+    Security,
+    /// Every request that changed something.
+    Changes,
+    /// Every request.
+    All,
+}
+
+impl Watch {
+    pub fn name(self) -> &'static str {
+        match self {
+            Watch::Failed => "authentication_failed",
+            Watch::Denied => "access_denied",
+            Watch::Login => "authentication_success",
+            Watch::Security => "security_config_change",
+            Watch::Changes | Watch::All => "access_granted",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -312,6 +536,7 @@ impl Config {
                 && (self.tls.cert.is_some() || self.tls.client_ca.is_none()),
             "tls.cert and tls.key belong together, and tls.client_ca needs both"
         );
+        self.auth.check()?;
         if let Some(c) = &self.cluster {
             anyhow::ensure!(c.secret.len() >= 16, "cluster.secret must be at least 16 characters long");
             anyhow::ensure!(

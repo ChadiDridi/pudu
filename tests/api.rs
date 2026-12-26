@@ -7,7 +7,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use common::*;
-use pudu::config::{Config, Role, User};
+use pudu::config::{Config, User};
 use pudu::server;
 use serde_json::{json, Value};
 
@@ -403,9 +403,8 @@ fn ingest_pipelines() {
 fn authentication() {
     let d = dir();
     let mut cfg = config(&d);
-    let user =
-        |n: &str, role| User { name: n.into(), password_hash: pudu::auth::hash("password").unwrap(), role };
-    cfg.auth.users = vec![user("root", Role::Admin), user("ship", Role::Write), user("eye", Role::Read)];
+    let user = |n: &str, role| User::new(n, pudu::auth::hash("password").unwrap(), role);
+    cfg.auth.users = vec![user("root", "admin"), user("ship", "write"), user("eye", "read")];
     let mut t = T::with(cfg, d);
     let login = |t: &mut T, b: &str| t.auth = Some(format!("Basic {b}"));
     assert_eq!(t.req("GET", "/", Value::Null).0, 401);
@@ -427,10 +426,10 @@ fn authentication() {
         ("PUT", "/_index_template/_search"),
         ("POST", "/_pudu/saved/dashboard/_search"),
         ("POST", "/a/_update/_count"),
-        ("POST", "/_reindex"),
     ] {
         assert_eq!(t.req(m, p, json!({"n": 1})).0, 403, "{m} {p}");
     }
+    assert_eq!(t.req("POST", "/_reindex", json!({"source": {"index": "a"}, "dest": {"index": "b"}})).0, 403);
     login(&mut t, "c2hpcDpwYXNzd29yZA=="); // ship:password
     assert_eq!(t.req("PUT", "/_index_template/_doc", json!({"index_patterns": "x"})).0, 403);
     login(&mut t, "cm9vdDpwYXNzd29yZA=="); // root:password

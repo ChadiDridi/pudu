@@ -27,9 +27,10 @@ use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
 use crate::mapping::{DynamicStrings, Flat, Mapping, Target, SEQ_NO, VERSION};
+use crate::security::rights::{self, Sight};
 use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
-use crate::{dates, entry, error::EsError};
+use crate::{dates, entry, error::EsError, security};
 
 pub mod restore;
 
@@ -52,6 +53,16 @@ pub fn analyzer() -> TextAnalyzer {
         .filter(RemoveLongFilter::limit(256))
         .filter(LowerCaser)
         .build()
+}
+
+/// Whether a query could be used on an index, whatever fields that has.
+pub fn check_query(q: &Value) -> Result<()> {
+    let (schema, fields) = schema();
+    let i = Index::create_in_ram(schema);
+    let s = i.reader()?.searcher();
+    let m = Mapping::default();
+    let ctx = crate::query::Ctx::new(fields, &m, &s, &[], dates::now_ms(), Default::default());
+    ctx.parse(q).map(|_| ())
 }
 
 fn schema() -> (Schema, Fields) {
@@ -109,6 +120,8 @@ pub struct Done {
     pub id: String,
     pub outcome: Outcome,
     pub stamp: Stamp,
+    /// The index, if a pipeline chose another one than the request.
+    pub place: Option<Arc<str>>,
 }
 
 /// A document read by id.
@@ -310,13 +323,26 @@ pub fn new_id() -> String {
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    // Hashes of passwords are among this.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)?;
     if let Some(d) = path.parent() {
         std::fs::File::open(d)?.sync_all()?;
     }
+    Ok(())
+}
+
+/// Makes a directory that only its owner can look into.
+pub(crate) fn private_dir(p: &Path) -> Result<()> {
+    std::fs::create_dir_all(p)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     Ok(())
 }
 
@@ -710,7 +736,7 @@ impl Idx {
         if entry::index() > 0 && entry::index() <= w.applied {
             // Seen before a restart. Nobody waits for the answer.
             entry::go_to(entry::place() + ops.len() as u64);
-            let done = |id| Done { id, outcome: Outcome::Noop, stamp: Stamp::default() };
+            let done = |id| Done { id, outcome: Outcome::Noop, stamp: Stamp::default(), place: None };
             return Ok(ops.iter().map(|_| Ok(done(String::new()))).collect());
         }
         w.busy = true;
@@ -757,7 +783,7 @@ impl Idx {
                         }
                         Ok(Change::None) => {
                             let stamp = self.current(w, &id)?.unwrap_or_default();
-                            out.push(Ok(Done { id, outcome: Outcome::Noop, stamp }));
+                            out.push(Ok(Done { id, outcome: Outcome::Noop, stamp, place: None }));
                             continue;
                         }
                         Err(e) => {
@@ -812,7 +838,7 @@ impl Idx {
             w.wal.buffer(if fresh { OP_FRESH } else { OP_INDEX }, &id, stamp, source.as_bytes());
             self.put(w, &id, fresh, &source, stamp, doc)?;
             let outcome = if current.is_some() { Outcome::Updated } else { Outcome::Created };
-            out.push(Ok(Done { id, outcome, stamp }));
+            out.push(Ok(Done { id, outcome, stamp, place: None }));
         }
         entry::go_to(place + n);
         w.wal.mark(entry::index());
@@ -852,7 +878,7 @@ impl Idx {
             w.wal.buffer(OP_DELETE, &id, stamp, b"");
             self.remove(w, &id, stamp)?;
         }
-        Ok(Done { id, outcome, stamp })
+        Ok(Done { id, outcome, stamp, place: None })
     }
 
     /// The last write of a document, `None` if there is none or it was a deletion.
@@ -1497,6 +1523,13 @@ fn guard(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The indices that an expression stands for.
+pub struct Resolved {
+    pub list: Vec<Arc<Idx>>,
+    /// What may be seen of each of them, for `query::limited`. `None` if that is everything.
+    pub sights: Option<Value>,
+}
+
 /// Everything that is not an index: templates, aliases, ingest pipelines, saved UI objects.
 #[derive(Default)]
 pub struct ClusterState {
@@ -1517,6 +1550,8 @@ pub struct Engine {
     exec: Executor,
     /// In a cluster, the state is written once for each entry of the log, when all of it is done.
     changed: AtomicBool,
+    /// Goes up whenever users, roles or API keys change.
+    pub access: AtomicU64,
     /// Directories to delete after that.
     doomed: Mutex<Vec<PathBuf>>,
     cluster: OnceLock<Weak<Cluster>>,
@@ -1654,6 +1689,9 @@ impl Engine {
 
     fn open_with(cfg: Config, exec: Executor) -> Result<Engine> {
         let root = cfg.data.join("indices");
+        if !cfg.data.exists() {
+            private_dir(&cfg.data).with_context(|| format!("cannot create {}", cfg.data.display()))?;
+        }
         std::fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
         let lock = std::fs::File::create(cfg.data.join("lock"))?;
         if lock.try_lock().is_err() {
@@ -1689,6 +1727,7 @@ impl Engine {
             plan: Default::default(),
             exec,
             changed: Default::default(),
+            access: Default::default(),
             doomed: Default::default(),
             cluster: Default::default(),
             me: Default::default(),
@@ -1849,6 +1888,7 @@ impl Engine {
         let state = Self::load_state(&self.cfg)?;
         *self.indices.write() = Self::load_indices(&self.cfg, &state, &self.exec)?;
         *self.state.write() = state;
+        self.access.fetch_add(1, Ordering::Release);
         self.changed.store(false, Ordering::Relaxed);
         self.doomed.lock().clear();
         crate::ingest::forget();
@@ -1872,6 +1912,9 @@ impl Engine {
             Some(v) => sec.insert(name.to_string(), v).is_some(),
             None => sec.remove(name).is_some(),
         };
+        if security::SECTIONS.contains(&section) {
+            self.access.fetch_add(1, Ordering::Release);
+        }
         self.save_state(&s)?;
         Ok(existed)
     }
@@ -1919,15 +1962,32 @@ impl Engine {
 
     /// Wildcards leave out what is hidden, unless they start with a dot or `hidden` is set.
     pub fn resolve_with(&self, expr: &str, ignore_missing: bool, hidden: bool) -> Result<Vec<Arc<Idx>>> {
+        Ok(self.look(expr, ignore_missing, hidden, &|_| Some(None))?.list)
+    }
+
+    /// The same for somebody who may not do everything. Wildcards leave out what they may not use,
+    /// other names of that are an error. What is behind an alias or a data stream needs no
+    /// permission of its own.
+    pub fn look(
+        &self,
+        expr: &str,
+        ignore_missing: bool,
+        hidden: bool,
+        may: &dyn Fn(&str) -> Option<Sight>,
+    ) -> Result<Resolved> {
         let map = self.indices.read();
         let shown = |i: &Idx| hidden || !i.hidden();
-        if expr.is_empty() || expr == "_all" || expr == "*" {
+        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
+        if expr == "*" && may("*") == Some(None) {
             // The indices behind a data stream are hidden, the stream is not.
             let behind = self.shown_streams("*", hidden);
-            return Ok(map.values().filter(|i| shown(i) || behind.contains(&i.name)).cloned().collect());
+            let list = map.values().filter(|i| shown(i) || behind.contains(&i.name)).cloned().collect();
+            return Ok(Resolved { list, sights: None });
         }
         let aliases = self.aliases();
-        let mut out: BTreeMap<String, Arc<Idx>> = BTreeMap::new();
+        let streams = self.streams();
+        // An index can be found in several ways. What is seen in one of them is seen.
+        let mut out: BTreeMap<String, (Arc<Idx>, Vec<Sight>)> = BTreeMap::new();
         for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             if let Some(ex) = part.strip_prefix('-') {
                 let behind = self.shown_streams(ex, true);
@@ -1936,29 +1996,59 @@ impl Engine {
             }
             let part = &*date_name(part)?;
             let wild = part.contains('*');
-            let mut hit = wild;
-            for (n, i) in map.iter().filter(|(n, _)| glob(part, n)) {
-                if !wild || part.starts_with('.') || shown(i) {
-                    out.insert(n.clone(), i.clone());
+            let (mut hit, mut denied) = (wild, false);
+            let mut add = |n: &str, sight: Option<Sight>| match (map.get(n), sight) {
+                (Some(i), Some(s)) => {
+                    out.entry(n.to_string()).or_insert_with(|| (i.clone(), vec![])).1.push(s);
                     hit = true;
                 }
+                (Some(_), None) => denied = true,
+                (None, _) => {}
+            };
+            for (n, i) in map.iter().filter(|(n, _)| glob(part, n)) {
+                if !wild || part.starts_with('.') || shown(i) {
+                    let own = streams.iter().filter(|(_, d)| d.0.contains(n)).map(|(s, _)| may(s));
+                    let ways: Vec<Sight> = own.chain([may(n)]).flatten().collect();
+                    add(n, rights::any(ways));
+                }
             }
-            let named = aliases.iter().filter(|(a, _)| glob(part, a)).flat_map(|(_, t)| t);
-            let named = named
-                .filter(|(_, o)| !wild || hidden || part.starts_with('.') || o["is_hidden"] != true)
-                .map(|(n, _)| n.clone())
-                .chain(self.shown_streams(part, hidden || !wild || part.starts_with('.')));
-            for t in named {
-                if let Some(i) = map.get(&t) {
-                    out.insert(t, i.clone());
-                    hit = true;
+            for (a, t) in aliases.iter().filter(|(a, _)| glob(part, a)) {
+                let way = may(a);
+                for (n, o) in t {
+                    if !wild || hidden || part.starts_with('.') || o["is_hidden"] != true {
+                        add(n, way.clone().map(|s| rights::both(s, o.get("filter").cloned())));
+                    }
+                }
+            }
+            for (s, (l, hide)) in streams.iter().filter(|(s, _)| glob(part, s)) {
+                let shown = hidden || !wild || part.starts_with('.') || !hide && !s.starts_with('.');
+                if shown {
+                    let way = may(s);
+                    l.iter().for_each(|n| add(n, way.clone()));
                 }
             }
             if !hit && !ignore_missing {
+                // Nor is it said whether something is there.
+                if denied || may(part).is_none() {
+                    return Err(security::forbidden(part).into());
+                }
                 return Err(EsError::index_not_found(part).into());
             }
         }
-        Ok(out.into_values().collect())
+        let (mut list, mut sights) = (Vec::with_capacity(out.len()), Map::new());
+        for (n, (i, ways)) in out {
+            sights.insert(n, rights::any(ways).flatten().unwrap_or(Value::Null));
+            list.push(i);
+        }
+        let limited = sights.values().any(|s| !s.is_null());
+        Ok(Resolved { list, sights: limited.then(|| sights.into()) })
+    }
+
+    /// The indices behind each data stream, and whether it is hidden.
+    fn streams(&self) -> BTreeMap<String, (Vec<String>, bool)> {
+        let st = self.state.read();
+        let all = st.sections.get("data_stream").into_iter().flatten();
+        all.map(|(n, d)| (n.clone(), (names(&d["indices"]), d["hidden"] == true))).collect()
     }
 
     /// Indices behind the data streams matching a pattern.
@@ -2364,6 +2454,13 @@ impl Engine {
                     for (k, v) in o.as_object().into_iter().flatten() {
                         match k.as_str() {
                             "is_write_index" | "is_hidden" => {
+                                opts.insert(k.clone(), v.clone());
+                            }
+                            "filter" if v.is_null() => {}
+                            "filter" => {
+                                if let Some(i) = self.index(index) {
+                                    crate::search::query_for(&i, &i.snapshot(), v)?;
+                                }
                                 opts.insert(k.clone(), v.clone());
                             }
                             // One shard has no use for these.

@@ -112,7 +112,7 @@ impl Cluster {
                     shards::accept(engine, &b);
                     nothing(200)
                 }
-                Change::Request(r) => Answer::Response(self.perform(&r, Role::Admin)),
+                Change::Request(r) => Answer::Response(self.perform(&r, crate::security::Who::system())),
             }))
         });
         let answer = match r {

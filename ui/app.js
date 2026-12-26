@@ -1,5 +1,6 @@
 import { dataTable, h, hideTip, num, time, timeChart } from './charts.js';
-import { api, big, bytes, enc, fieldsOf, flat, guard, idx, indexNames, ms, patterns, plain, rangeOf, show, stepFor, timeFilter, toast } from './lib.js';
+import { api, big, bytes, enc, fieldsOf, flat, guard, idx, indexNames, may, me, ms, patterns, plain, rangeOf, show, stepFor, timeFilter, toast } from './lib.js';
+import { access, account, comeBack, login } from './access.js';
 import { alerts } from './alerts.js';
 import { backups } from './backups.js';
 import { METRICS, TYPES, VALUED, metricName, panel } from './panels.js';
@@ -57,18 +58,34 @@ function link(path, p) {
 
 const pages = { discover, dashboards, alerts: (p, id, alive) => alerts(id, { alive, route, link, leave: (f) => leave.push(f) }), console: consolePage, manage };
 
+const NEEDS = { alerts: ['alerts'], manage: ['monitor', 'users', 'keys', 'backups'] };
+
+/** Shows only what there is for somebody. */
+function head() {
+  document.getElementById('account').replaceChildren(...account(route));
+  document.querySelector('nav').hidden = me.on && !me.user;
+  document.querySelectorAll('nav a').forEach((a) => { const n = NEEDS[a.getAttribute('href').slice(2)]; a.hidden = !!n && !n.some(may); });
+}
+
 async function route() {
   leave.forEach((f) => f());
   leave = [];
   hideTip();
   document.querySelectorAll('dialog').forEach((d) => d.close());
   const my = ++generation;
+  if (me.on && !me.user) {
+    document.querySelector('nav').hidden = true;
+    head();
+    main.replaceChildren(login(() => { head(); route(); }));
+    return;
+  }
   const { path, p } = parse();
   const page = pages[path[0]] ? path[0] : 'discover';
   document.querySelectorAll('nav a').forEach((a) => {
     if (a.getAttribute('href') === `#/${page}`) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   });
+  main.classList.toggle('no-edits', !may(page === 'alerts' ? 'change_alerts' : 'save'));
   try {
     const el = await pages[page](p, path[1], () => my === generation);
     if (my === generation && el) main.replaceChildren(el);
@@ -343,9 +360,9 @@ async function dashboards(p, id, alive) {
       if (f) report(await api('POST', '/_pudu/import/kibana', await f.text(), 'application/x-ndjson'));
     }) });
     const rows = Object.entries(all).sort((a, b) => a[1].title.localeCompare(b[1].title));
-    return h('div', {}, h('div', { class: 'bar' }, h('h1', { class: 'grow' }, 'Dashboards'), file, h('button', { title: 'A file from Stack Management → Saved Objects → Export', onclick: () => file.click() }, 'Import from Kibana'), h('button', { class: 'primary', onclick: create }, 'New dashboard')),
+    return h('div', {}, h('div', { class: 'bar' }, h('h1', { class: 'grow' }, 'Dashboards'), file, h('button', { class: 'edits', title: 'A file from Stack Management → Saved Objects → Export', onclick: () => file.click() }, 'Import from Kibana'), h('button', { class: 'primary edits', onclick: create }, 'New dashboard')),
       h('div', { class: 'card' }, rows.length ? h('table', {}, h('tbody', {}, rows.map(([k, d]) => h('tr', {}, h('td', {}, h('a', { href: `#/dashboards/${enc(k)}` }, d.title)), h('td', { class: 'muted' }, `${d.panels.length} panels`),
-        h('td', { class: 'num' }, h('button', { class: 'link danger', onclick: guard(async () => { if (confirm(`Delete the dashboard "${d.title}"?`)) { await api('DELETE', `/_pudu/saved/dashboard/${enc(k)}`); route(); } }) }, 'Delete'))))))
+        h('td', { class: 'num' }, h('button', { class: 'link danger edits', onclick: guard(async () => { if (confirm(`Delete the dashboard "${d.title}"?`)) { await api('DELETE', `/_pudu/saved/dashboard/${enc(k)}`); route(); } }) }, 'Delete'))))))
         : h('div', { class: 'empty' }, 'No dashboards yet.')));
   }
   const d = all[id];
@@ -362,9 +379,9 @@ async function dashboards(p, id, alive) {
     const key = `${x.index}/${x.groups ? JSON.stringify(x.groups[1]) : x.split}`;
     if (!colours.has(key)) colours.set(key, new Map());
     return panel(x, p, d, colours.get(key), [
-      i > 0 && h('button', { class: 'link small', 'aria-label': 'Move forward', onclick: guard(async () => { d.panels.splice(i - 1, 0, ...d.panels.splice(i, 1)); await save(); }) }, '←'),
-      h('button', { class: 'link small', onclick: () => editPanel(x, names, async (n) => { d.panels[i] = n; await save(); }) }, 'Edit'),
-      h('button', { class: 'link small danger', onclick: guard(async () => { if (confirm(`Remove "${x.title}"?`)) { d.panels.splice(i, 1); await save(); } }) }, 'Remove'),
+      i > 0 && h('button', { class: 'link small edits', 'aria-label': 'Move forward', onclick: guard(async () => { d.panels.splice(i - 1, 0, ...d.panels.splice(i, 1)); await save(); }) }, '←'),
+      h('button', { class: 'link small edits', onclick: () => editPanel(x, names, async (n) => { d.panels[i] = n; await save(); }) }, 'Edit'),
+      h('button', { class: 'link small danger edits', onclick: guard(async () => { if (confirm(`Remove "${x.title}"?`)) { d.panels.splice(i, 1); await save(); } }) }, 'Remove'),
     ], (a, b) => go({ from: String(a), to: String(b) }));
   });
   const load = () => Promise.all(list.map((x) => x.load()));
@@ -372,7 +389,7 @@ async function dashboards(p, id, alive) {
   load();
   every(p, load);
   return h('div', {},
-    h('div', { class: 'bar' }, h('h1', { class: 'grow' }, d.title), h('button', { onclick: () => editPanel({ type: 'bar', index: patterns(names)[0], metric: 'count', width: 3 }, names, async (n) => { d.panels.push(n); await save(); }) }, 'Add panel')),
+    h('div', { class: 'bar' }, h('h1', { class: 'grow' }, d.title), h('button', { class: 'edits', onclick: () => editPanel({ type: 'bar', index: patterns(names)[0], metric: 'count', width: 3 }, names, async (n) => { d.panels.push(n); await save(); }) }, 'Add panel')),
     h('form', { class: 'bar', onsubmit: (e) => { e.preventDefault(); go({ q: q.value || (d.query ? '' : undefined) }); } }, rangePicker(p, go), refresher(p, go), q),
     d.filter && h('p', { class: 'muted small' }, 'Always filtered by ', h('code', {}, d.filter.map((x) => JSON.stringify(x)).join(' AND '))),
     list.length ? h('div', { class: 'grid' }, list.map((x) => x.el)) : h('div', { class: 'card empty' }, 'Add a first panel.'));
@@ -513,8 +530,10 @@ function groups(c) {
 }
 
 async function manage(p, id, alive) {
-  const [st, list, saved] = await Promise.all([api('GET', '/_pudu/status'), api('GET', '/_cat/indices/*?format=json&bytes=b'),
-    backups({ alive }).catch((e) => h('section', { class: 'card danger' }, `Backups: ${e.message}`))]);
+  const part = (name, f) => f.catch((e) => h('section', { class: 'card danger' }, `${name}: ${e.message}`));
+  const [st, list, saved, who] = await Promise.all([may('monitor') && api('GET', '/_pudu/status'), api('GET', '/_cat/indices/*?format=json&bytes=b'),
+    may('backups') && part('Backups', backups({ alive })), (!me.on || may('users') || may('keys')) && part('Users', access())]);
+  if (!st) return h('div', { class: 'stack' }, h('h1', {}, 'Manage'), saved, who);
   const tile = (l, v) => h('div', { class: 'card tile' }, h('div', { class: 'muted' }, l), h('div', { class: 'v' }, v));
   const up = st.uptime_seconds;
   const act = (n, t, f, cls = '') => h('button', { class: `link ${cls}`, 'aria-label': `${t} ${n}`, onclick: guard(f) }, t);
@@ -528,7 +547,7 @@ async function manage(p, id, alive) {
         h('td', { class: 'num' }, Number(i['docs.count']) ? num(Math.round(i['store.size'] / i['docs.count'])) : '–'),
         h('td', { class: 'num' }, act(i.index, 'Merge', async () => { await api('POST', `/${enc(i.index)}/_forcemerge`); route(); }),
           act(i.index, 'Delete', async () => { if (prompt(`This deletes all documents of ${i.index} for good. Type its name to confirm.`) === i.index) { await api('DELETE', `/${enc(i.index)}`); route(); } }, 'danger')))))))),
-    saved,
+    saved, who,
     h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Pipelines')), st.pipelines.length
       ? dataTable(['Name', 'Received', 'Stored', 'Rejected'], st.pipelines.map((x) => [x.name, x.received, x.stored, x.rejected]))
       : h('p', { class: 'muted' }, 'None. Start Pudu with --pipeline my.conf to run a Logstash-syntax pipeline.')),
@@ -538,4 +557,8 @@ async function manage(p, id, alive) {
 }
 
 addEventListener('hashchange', route);
+addEventListener('logged-out', () => { if (me.user) { me.on = true; me.user = null; route(); } });
+Object.assign(me, await api('GET', '/_pudu/login'));
+comeBack();
+head();
 route();

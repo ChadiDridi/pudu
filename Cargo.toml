@@ -1,6 +1,6 @@
 [package]
 name = "pudu"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A tiny, single-binary alternative to the ELK stack: Elasticsearch-compatible search, Logstash-compatible pipelines and a web UI, without the JVM."
@@ -28,6 +28,7 @@ parking_lot = { version = "0.12", features = ["arc_lock"] }
 regex = "1"
 regex-syntax = "0.8"
 rustc-hash = "2"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }

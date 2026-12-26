@@ -15,23 +15,26 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use tantivy::DocAddress;
 
-use crate::auth::Users;
 use crate::cluster::wire::{PartAnswer, Work};
-use crate::config::Role;
 use crate::docs::Runtime;
 use crate::error::EsError;
 use crate::event::Event;
 use crate::filters::url_decode;
 use crate::outputs::url_encode;
 use crate::search::{self, Request, Snapshot, SourceFilter};
+use crate::security::{self as access, audit, rights, Users, Who};
 use crate::shards;
-use crate::storage::{self, glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome};
-use crate::{ingest, lifecycle, pipeline, ui};
+use crate::storage::{self, glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved};
+use crate::{ingest, lifecycle, pipeline};
 
 mod alert;
 mod cluster;
 mod compat;
+mod door;
+mod security;
 mod snapshot;
+
+use security::{limited, Gate};
 
 /// The Elasticsearch version whose API this follows. Clients refuse to talk to unknown ones.
 pub const ES_VERSION: &str = "8.17.0";
@@ -48,20 +51,30 @@ struct Scroll {
     size: usize,
 }
 
+/// A point in time.
+struct Pit {
+    snap: Arc<Snapshot>,
+    /// What may be seen in it.
+    sights: Option<Value>,
+}
+
 struct Cursor<T> {
     expires: Instant,
     ttl: Duration,
     state: T,
+    /// See `Who::mark`. For others it is not there.
+    owner: String,
 }
 
 pub struct App {
     pub engine: Arc<Engine>,
     pub users: Users,
+    pub audit: Option<audit::Audit>,
     pub pipelines: Mutex<Vec<pipeline::Running>>,
     scrolls: Mutex<HashMap<String, Cursor<Scroll>>>,
-    pits: Mutex<HashMap<String, Cursor<Arc<Snapshot>>>>,
-    /// Results of requests that did not want to wait for them.
-    tasks: Mutex<BTreeMap<u64, (String, Value)>>,
+    pits: Mutex<HashMap<String, Cursor<Pit>>>,
+    /// Results of requests that did not want to wait for them: whose, what, and the result.
+    tasks: Mutex<BTreeMap<u64, (String, String, Value)>>,
     /// Finished asynchronous searches.
     kept: Mutex<HashMap<String, compat::Kept>>,
     /// The last run of each alert rule.
@@ -81,10 +94,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(engine: Arc<Engine>) -> Arc<App> {
+    pub fn new(engine: Arc<Engine>) -> Result<Arc<App>> {
+        let users = Users::new(engine.clone())?;
+        let node = engine.cfg.cluster.as_ref().map_or("pudu", |c| &c.name).to_string();
+        let audit = engine.cfg.auth.audit.clone();
+        let audit = audit.map(|a| audit::Audit::new(a, &engine.cfg.data, node)).transpose()?;
         let bodies_kb = (crate::config::available_memory() / 32).clamp(4 << 20, 256 << 20) as u32 >> 10;
-        Arc::new_cyclic(|me| App {
-            users: Users::new(engine.cfg.auth.clone()),
+        Ok(Arc::new_cyclic(|me| App {
+            users,
+            audit,
             engine,
             pipelines: Mutex::new(vec![]),
             scrolls: Mutex::new(HashMap::new()),
@@ -99,7 +117,7 @@ impl App {
             bodies_kb,
             jobs: Default::default(),
             me: me.clone(),
-        })
+        }))
     }
 
     pub fn me(&self) -> Option<Arc<App>> {
@@ -132,8 +150,8 @@ impl App {
         let method = Method::from_bytes(method.as_bytes())?;
         let (path, query) = uri.split_once('?').map_or((uri, None), |(p, q)| (p, Some(q)));
         let body = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
-        let c = Call::new(&method, path, query, &HeaderMap::new(), &body, usize::MAX / 4)?;
-        let r = c.route(self, Role::Admin)?;
+        let c = Call::new(&method, path, query, &HeaderMap::new(), &body, usize::MAX / 4, Who::system())?;
+        let r = c.route(self)?;
         Ok(serde_json::from_slice(&r.body).unwrap_or(Value::Null))
     }
 
@@ -173,6 +191,8 @@ struct Reply {
     ctype: &'static str,
     body: Vec<u8>,
     csp: bool,
+    /// Other headers.
+    more: Vec<(&'static str, String)>,
 }
 
 fn ok(v: Value) -> Result<Reply> {
@@ -184,7 +204,7 @@ fn with(status: u16, v: Value) -> Result<Reply> {
 }
 
 fn raw(status: u16, s: String) -> Result<Reply> {
-    Ok(Reply { status, ctype: "application/json", body: s.into_bytes(), csp: false })
+    Ok(Reply { status, ctype: "application/json", body: s.into_bytes(), csp: false, more: vec![] })
 }
 
 fn error_json(e: &EsError) -> Value {
@@ -245,42 +265,55 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
         }
     }
     let head = parts.method == Method::HEAD;
+    let get = |h| parts.headers.get(h).and_then(|v: &header::HeaderValue| v.to_str().ok());
+    // The user interface has a page to log in, so browsers must not show their own.
+    let quiet = parts.headers.contains_key(door::UI);
+    let tries = parts.headers.contains_key(header::AUTHORIZATION) || parts.uri.path() == "/_pudu/login";
     let limit = app.engine.cfg.storage.max_body_mb << 20;
     let reply = 'r: {
-        let auth = parts.headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).map(str::to_string);
-        let a = app.clone();
-        // Hashing a password takes a while and must not hold up other requests.
-        let role = tokio::task::spawn_blocking(move || a.users.check(auth.as_deref())).await.unwrap_or(None);
-        let Some(role) = role else {
-            let e = EsError::new(401, "security_exception", "missing or wrong user name and password");
-            break 'r failure(&e.into());
-        };
-        let host = parts.headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if app.engine.cfg.auth.users.is_empty() && !known_host(host, &app.engine.cfg.auth.allowed_hosts) {
+        let host = get(header::HOST).unwrap_or("");
+        if !app.users.is_on() && !known_host(host, &app.engine.cfg.auth.allowed_hosts) {
             let m =
                 format!("unknown host name {host:?}: add it to auth.allowed_hosts, or configure auth.users");
             break 'r failure(&EsError::new(403, "security_exception", m).into());
         }
         // A page of another site may send requests from the browser of a user, but cannot set
         // these headers right.
-        if let Some(o) = parts.headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
-            if parts.method != Method::GET && o.split("://").nth(1) != Some(host) {
-                let e = EsError::new(403, "security_exception", "cross-origin requests are not allowed");
-                break 'r failure(&e.into());
+        let changes = parts.method != Method::GET && !head;
+        let origin = get(header::ORIGIN);
+        if changes && origin.is_some_and(|o| o.split("://").nth(1) != Some(host)) {
+            let e = EsError::new(403, "security_exception", "cross-origin requests are not allowed");
+            break 'r failure(&e.into());
+        }
+        let at_the_door = door::is_open(&parts.method, parts.uri.path());
+        let mut who = Who::system();
+        if !at_the_door {
+            let (auth, cookies) = (get(header::AUTHORIZATION), get(header::COOKIE));
+            if changes && auth.is_none() && cookies.is_some() && origin.is_none() && app.users.is_on() {
+                let m = "a request with a session cookie that changes something needs an Origin header";
+                break 'r failure(&EsError::new(403, "security_exception", m).into());
             }
+            let (a, auth, cookies) = (app.clone(), auth.map(str::to_string), cookies.map(str::to_string));
+            // Hashing a password takes a while and must not hold up other requests.
+            let r = tokio::task::spawn_blocking(move || a.users.check(auth.as_deref(), cookies.as_deref()));
+            who = match r.await.unwrap_or_else(|_| Err(Default::default())) {
+                Ok(w) => w,
+                Err(r) => break 'r door::refused(&app, &parts, &r),
+            };
         }
         let reads = ["search", "_count", "_mget", "_pit", "_field_caps"];
-        let writes =
-            parts.method != Method::GET && !head && !reads.iter().any(|r| parts.uri.path().contains(r));
+        let writes = changes && !reads.iter().any(|r| parts.uri.path().contains(r));
         let _write = match app.engine.cfg.cluster {
             Some(_) if writes => Some(app.writes.acquire().await),
             _ => None,
         };
-        let _slot = app.slots.acquire().await;
-        let get = |h| parts.headers.get(h).and_then(|v: &header::HeaderValue| v.to_str().ok());
+        // Those who are not known yet must not keep others from their work.
+        let _slot = if at_the_door { None } else { Some(app.slots.acquire().await) };
         let len = get(header::CONTENT_LENGTH).and_then(|l| l.parse().ok()).unwrap_or(1 << 20);
         // Logs shrink to a tenth when compressed.
         let factor = if get(header::CONTENT_ENCODING).is_some() { 10 } else { 1 };
+        // Whoever is not known yet has little to say.
+        let limit = if at_the_door { limit.min(64 << 10) } else { limit };
         let kb = ((len.min(limit) * factor) >> 10).min(app.bodies_kb as usize) as u32;
         let _room = app.bodies.acquire_many(kb).await;
         let body = match read_body(body, len, limit).await {
@@ -293,6 +326,9 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
         let a = app.clone();
         tokio::task::spawn_blocking(move || {
             let call = || {
+                if at_the_door {
+                    return door::answer(&a, &parts, &body);
+                }
                 let c = Call::new(
                     &parts.method,
                     parts.uri.path(),
@@ -300,17 +336,27 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
                     &parts.headers,
                     &body,
                     limit,
+                    who.clone(),
                 )?;
-                c.shaped(c.route(&a, role)?)
+                c.shaped(c.route(&a)?)
             };
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            access::all_denied();
+            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
                 Ok(r) => r.unwrap_or_else(|e| failure(&e)),
                 Err(_) => failure(&anyhow::anyhow!("a bug made this request fail, see the server log")),
+            };
+            if !at_the_door {
+                door::note(&a, &parts, &who, writes, r.status);
             }
+            r
         })
         .await
         .unwrap_or_else(|_| failure(&anyhow::anyhow!("server is shutting down")))
     };
+    if reply.status == 401 && tries {
+        // Makes it slow to try many passwords, without keeping anything busy.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     let mut r = HttpResponse::builder()
         .status(reply.status)
         .header(header::CONTENT_TYPE, reply.ctype)
@@ -322,10 +368,13 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
             .header(header::CONTENT_SECURITY_POLICY, "default-src 'self'; frame-ancestors 'none'")
             .header(header::CACHE_CONTROL, "no-cache");
     }
-    if reply.status == 401 {
+    if reply.status == 401 && !quiet {
         r = r.header(header::WWW_AUTHENTICATE, "Basic realm=\"pudu\", charset=\"UTF-8\"");
     }
-    r.body(if head { Body::empty() } else { reply.body.into() }).unwrap()
+    for (k, v) in reply.more {
+        r = r.header(k, v);
+    }
+    r.body(if head { Body::empty() } else { reply.body.into() }).unwrap_or_default()
 }
 
 struct Call<'a> {
@@ -333,6 +382,7 @@ struct Call<'a> {
     path: Vec<String>,
     params: BTreeMap<String, String>,
     body: std::borrow::Cow<'a, [u8]>,
+    who: Arc<Who>,
 }
 
 impl<'a> Call<'a> {
@@ -343,6 +393,7 @@ impl<'a> Call<'a> {
         h: &HeaderMap,
         body: &'a [u8],
         limit: usize,
+        who: Arc<Who>,
     ) -> Result<Call<'a>> {
         let dec = |s: &str, plus| {
             url_decode(s, plus)
@@ -370,7 +421,7 @@ impl<'a> Call<'a> {
             }
             out = v.into();
         }
-        Ok(Call { method: m.clone(), path, params, body: out })
+        Ok(Call { method: m.clone(), path, params, body: out, who })
     }
 
     fn param(&self, k: &str) -> Option<&str> {
@@ -394,16 +445,9 @@ impl<'a> Call<'a> {
             .map_err(|_| EsError::parsing("request body is not valid UTF-8").into())
     }
 
+    /// The indices that an expression stands for, for requests that are not about their documents.
     fn indices(&self, app: &App, expr: &str) -> Result<Vec<Arc<Idx>>> {
-        // Without a name, what is not about documents is about the hidden ones too.
-        if expr.is_empty() {
-            return app.engine.resolve_with("*", true, true);
-        }
-        let l = app.engine.resolve_with(expr, self.flag("ignore_unavailable"), self.wants_hidden())?;
-        if l.is_empty() && self.param("allow_no_indices") == Some("false") {
-            return Err(EsError::index_not_found(expr).into());
-        }
-        Ok(l)
+        Ok(self.look(app, expr)?.list)
     }
 
     /// The search body, with the URL parameters that can replace parts of it.
@@ -449,23 +493,49 @@ impl<'a> Call<'a> {
         }
     }
 
-    fn route(&self, app: &App, role: Role) -> Result<Reply> {
+    fn route(&self, app: &App) -> Result<Reply> {
         let p: Vec<&str> = self.path.iter().map(String::as_str).collect();
         // HEAD is answered like GET, the body is dropped later.
         let m = if self.method == Method::HEAD { "GET" } else { self.method.as_str() };
-        self.authorize(role, m, &p)?;
-        if let Some(c) = app.engine.cluster() {
-            if let Some(r) = self.clustered(app, &c, role, m, &p) {
-                return r;
-            }
-        } else if let Some(r) = self.entry_only(app, m, &p) {
+        self.authorize(m, &p)?;
+        let c = app.engine.cluster();
+        if let Some(r) = c.as_ref().and_then(|c| self.elsewhere(c, m, &p)) {
             return r;
         }
-        if let Some(r) = self.compat(app, m, &p).or_else(|| self.snapshots(app, m, &p)) {
+        match self.gate(app, m, &p)? {
+            Gate::Go => {}
+            Gate::Nothing if m == "GET" => return ok(json!({"data_streams": []})),
+            Gate::Nothing => return acknowledged(),
+            Gate::Only(names) => {
+                let mut path = self.path.clone();
+                path.truncate(3);
+                path.resize(path.len().max(2), String::new());
+                path[1] = names;
+                let (method, params) = (self.method.clone(), self.params.clone());
+                let body = std::borrow::Cow::Borrowed(&*self.body);
+                let c = Call { method, path, params, body, who: self.who.clone() };
+                let p: Vec<&str> = c.path.iter().map(String::as_str).collect();
+                return c.carry_out(app, m, &p);
+            }
+        }
+        self.carry_out(app, m, &p)
+    }
+
+    /// Does what a request asks for, after it is clear that it may.
+    fn carry_out(&self, app: &App, m: &str, p: &[&str]) -> Result<Reply> {
+        if let Some(c) = app.engine.cluster() {
+            if let Some(r) = self.everywhere(app, &c, m, p) {
+                return r;
+            }
+        } else if let Some(r) = self.entry_only(app, m, p) {
+            return r;
+        }
+        let r = self.compat(app, m, p).or_else(|| self.snapshots(app, m, p));
+        if let Some(r) = r.or_else(|| self.security(app, m, p)) {
             return r;
         }
         let e = &app.engine;
-        match (m, &p[..]) {
+        match (m, p) {
             ("GET", []) => ok(json!({
                 "name": "pudu", "cluster_name": "pudu", "cluster_uuid": e.cluster_uuid(),
                 "version": {
@@ -476,14 +546,6 @@ impl<'a> Call<'a> {
                 },
                 "tagline": "You Know, for Search"
             })),
-            ("GET", ["_ui", rest @ ..]) => {
-                let (ctype, body) = ui::file(&rest.join("/")).ok_or_else(not_found)?;
-                Ok(Reply { status: 200, ctype, body: body.to_vec(), csp: true })
-            }
-            ("GET", ["favicon.ico"]) => {
-                Ok(Reply { status: 204, ctype: "image/x-icon", body: vec![], csp: false })
-            }
-
             ("POST" | "PUT", ["_bulk"]) => self.bulk(app, None),
             ("POST" | "PUT", [i, "_bulk"]) => self.bulk(app, Some(i)),
             ("GET" | "POST", ["_search"]) => self.search(app, "*"),
@@ -500,16 +562,19 @@ impl<'a> Call<'a> {
                     (_, v) => v.as_str().map(Into::into).into_iter().collect(),
                 };
                 let mut s = app.scrolls.lock();
-                let gone: Vec<_> = ids.iter().filter_map(|i| s.remove(i)).collect();
+                let mine = self.who.mark();
+                let gone = ids.iter().filter(|i| s.get(*i).is_some_and(|c| c.owner == mine)).cloned();
+                let gone: Vec<_> = gone.collect::<Vec<_>>().iter().filter_map(|i| s.remove(i)).collect();
                 drop(s);
                 gone.iter().for_each(|c| c.state.snap.close());
                 ok(json!({"succeeded": true, "num_freed": gone.len()}))
             }
             ("POST", [i, "_pit"]) => {
                 let ttl = self.ttl("keep_alive")?;
-                let mut snap = search::snapshot(e, self.indices(app, i)?)?;
+                let Resolved { list, sights } = self.look(app, i)?;
+                let mut snap = search::snapshot(e, list)?;
                 snap.keep(ttl)?;
-                let (n, snap) = (snap.len(), Arc::new(snap));
+                let (n, state) = (snap.len(), Pit { snap: Arc::new(snap), sights });
                 let id = app.own_id();
                 let mut p = app.pits.lock();
                 if p.len() >= MAX_CURSORS {
@@ -517,12 +582,18 @@ impl<'a> Call<'a> {
                         EsError::new(429, "too_many_pits_exception", "too many open points in time").into()
                     );
                 }
-                p.insert(id.clone(), Cursor { expires: Instant::now() + ttl, ttl, state: snap });
+                let owner = self.who.mark();
+                p.insert(id.clone(), Cursor { expires: Instant::now() + ttl, ttl, state, owner });
                 ok(json!({"id": id, "_shards": {"total": n, "successful": n, "skipped": 0, "failed": 0}}))
             }
             ("DELETE", ["_pit"]) => {
-                let old = app.pits.lock().remove(self.json()?["id"].as_str().unwrap_or(""));
-                old.iter().for_each(|c| c.state.close());
+                let b = self.json()?;
+                let id = b["id"].as_str().unwrap_or("");
+                let mut p = app.pits.lock();
+                let mine = p.get(id).is_some_and(|c| c.owner == self.who.mark());
+                let old = if mine { p.remove(id) } else { None };
+                drop(p);
+                old.iter().for_each(|c| c.state.snap.close());
                 ok(json!({"succeeded": true, "num_freed": old.iter().len()}))
             }
             ("GET" | "POST", ["_count"]) => self.count(app, "*"),
@@ -536,8 +607,11 @@ impl<'a> Call<'a> {
                 };
                 let t = Instant::now();
                 let mut n = 0;
-                for idx in self.indices(app, i)? {
-                    n += idx.delete_by_query(q)?;
+                let Resolved { list, sights } = self.look(app, i)?;
+                let b = json!({ "query": q });
+                let q = limited(&b, sights.as_ref());
+                for idx in list {
+                    n += idx.delete_by_query(&q["query"])?;
                 }
                 let r = json!({"took": t.elapsed().as_millis() as u64, "timed_out": false, "total": n, "deleted": n, "batches": n.div_ceil(1000), "version_conflicts": 0,
                     "noops": 0, "retries": {"bulk": 0, "search": 0}, "throttled_millis": 0, "requests_per_second": -1.0,
@@ -545,7 +619,7 @@ impl<'a> Call<'a> {
                 self.finish(app, "indices:data/write/delete/byquery", r)
             }
             ("POST", [i, "_update_by_query"]) => self.update_by_query(app, i),
-            ("GET", ["_tasks", id]) => Self::task(app, id),
+            ("GET", ["_tasks", id]) => self.task(app, id),
             ("GET", ["_tasks"]) => ok(json!({"nodes": {}})),
 
             ("PUT" | "POST", [i, "_doc", id]) => {
@@ -566,13 +640,14 @@ impl<'a> Call<'a> {
                 self.one(app, i, Op::Delete { id: id.to_string(), check: self.check()? })
             }
             ("GET", [i, "_doc", id]) => {
-                let idx = self.single(app, i)?;
-                let doc = shards::read::get(e, &[(idx.clone(), id)])?.remove(0);
+                let (idx, sights) = self.single(app, i)?;
+                let doc = self.docs(app, &[(idx.clone(), id, sights)])?.remove(0);
                 let d = Self::show_doc(&idx, id, doc, &self.source_param())?;
                 with(if d["found"] == true { 200 } else { 404 }, d)
             }
             ("GET", [i, "_source", id]) => {
-                match shards::read::get(e, &[(self.single(app, i)?, id)])?.remove(0) {
+                let (idx, sights) = self.single(app, i)?;
+                match self.docs(app, &[(idx, id, sights)])?.remove(0) {
                     Some(d) => raw(200, d.source),
                     None => Err(EsError::new(
                         404,
@@ -591,7 +666,7 @@ impl<'a> Call<'a> {
                 app.run_lifecycle();
                 acknowledged()
             }
-            (_, ["_pudu", "alert", rest @ ..]) => self.alert(app, role, m, rest),
+            (_, ["_pudu", "alert", rest @ ..]) => self.alert(app, m, rest),
             ("GET", ["_pudu", "saved", kind]) => ok(json!(e.state_list(&format!("saved_{kind}")))),
             ("PUT", ["_pudu", "saved", kind @ ("dashboard" | "search"), id]) => {
                 e.state_put(&format!("saved_{kind}"), id, Some(self.json()?))?;
@@ -784,67 +859,42 @@ impl<'a> Call<'a> {
         }
     }
 
-    fn authorize(&self, role: Role, m: &str, p: &[&str]) -> Result<()> {
-        // `/_api/...` or `/index/_api/...`. Anything further may be a name chosen by the user.
-        let api = match p {
-            [i, api, ..] if !i.starts_with('_') || *i == "_all" => api,
-            [api, ..] => api,
-            [] => "",
-        };
-        let reads = match m {
-            "GET" => true,
-            "POST" => {
-                matches!(
-                    api,
-                    "_search"
-                        | "_msearch"
-                        | "_count"
-                        | "_mget"
-                        | "_field_caps"
-                        | "_analyze"
-                        | "_pit"
-                        | "_async_search"
-                ) || (api == "_ingest" && p.last() == Some(&"_simulate"))
-            }
-            "DELETE" => matches!(p, ["_search", "scroll", ..] | ["_pit"] | ["_async_search", _]),
-            _ => false,
-        };
-        // Shippers only add data, and check that the server and their templates are there.
-        let writes = matches!(m, "POST" | "PUT") && matches!(api, "_bulk" | "_doc" | "_create");
-        let probes = m == "GET"
-            && (p.is_empty()
-                || matches!(
-                    p[0],
-                    "_license"
-                        | "_xpack"
-                        | "_index_template"
-                        | "_template"
-                        | "_cluster"
-                        | "_ilm"
-                        | "_data_stream"
-                ));
-        let allowed = match role {
-            Role::Admin => true,
-            Role::Read => reads,
-            Role::Write => writes || probes,
-        };
-        if allowed {
-            return Ok(());
-        }
-        let m = format!("this user is not allowed to {} /{}", self.method, p.join("/"));
-        Err(EsError::new(403, "security_exception", m).into())
-    }
-
-    fn single(&self, app: &App, name: &str) -> Result<Arc<Idx>> {
-        let mut l = app.engine.resolve(name, false)?;
-        match l.len() {
-            1 => Ok(l.pop().unwrap()),
+    /// The one index that a name stands for, and what may be seen of it.
+    fn single(&self, app: &App, name: &str) -> Result<(Arc<Idx>, Option<Value>)> {
+        let Resolved { mut list, sights } = app.engine.look(name, false, false, &|n| self.may(n))?;
+        match list.len() {
+            1 => Ok((list.pop().unwrap(), sights)),
             0 => Err(EsError::index_not_found(name).into()),
             _ => {
                 Err(EsError::bad("illegal_argument_exception", format!("[{name}] is more than one index"))
                     .into())
             }
         }
+    }
+
+    /// Reads documents by their ids. Those that may not be seen are not there.
+    #[allow(clippy::type_complexity)]
+    fn docs(
+        &self,
+        app: &App,
+        l: &[(Arc<Idx>, &str, Option<Value>)],
+    ) -> Result<Vec<Option<shards::read::Row>>> {
+        let whole: Vec<(Arc<Idx>, &str)> =
+            l.iter().filter(|x| x.2.is_none()).map(|(i, id, _)| (i.clone(), *id)).collect();
+        let mut whole = shards::read::get(&app.engine, &whole)?.into_iter();
+        let mut out = Vec::with_capacity(l.len());
+        for (i, id, sights) in l {
+            let Some(s) = sights else {
+                out.push(whole.next().flatten());
+                continue;
+            };
+            let q = crate::query::limited(json!({"ids": {"values": [id]}}), s);
+            let snap = self.fixed(app, vec![i.clone()])?;
+            let page = search::Pages::new(&snap, &q, 1).next(1);
+            snap.close();
+            out.push(page?.and_then(|(_, mut l)| l.pop()));
+        }
+        Ok(out)
     }
 
     /// Answers with the result, or with the number of a task that has it.
@@ -858,14 +908,15 @@ impl<'a> Call<'a> {
         if t.len() >= 100 {
             t.pop_first();
         }
-        t.insert(id, (action.to_string(), r));
+        t.insert(id, (self.who.mark(), action.to_string(), r));
         ok(json!({"task": format!("{}:{id}", app.node())}))
     }
 
-    fn task(app: &App, id: &str) -> Result<Reply> {
+    fn task(&self, app: &App, id: &str) -> Result<Reply> {
         let n = id.split_once(':').filter(|(n, _)| *n == app.node()).and_then(|(_, n)| n.parse::<u64>().ok());
         let t = app.tasks.lock();
-        let Some((action, r)) = n.and_then(|n| t.get(&n)) else {
+        let mine = n.and_then(|n| t.get(&n)).filter(|t| t.0 == self.who.mark());
+        let Some((_, action, r)) = mine else {
             let m = format!("task [{id}] isn't running and hasn't stored its results");
             return Err(EsError::new(404, "resource_not_found_exception", m).into());
         };
@@ -912,7 +963,11 @@ impl<'a> Call<'a> {
         let mut left = max.map_or(usize::MAX, |n| n as usize);
         let (mut total, mut updated, mut deleted, mut noops, mut conflicts) = (0, 0, 0, 0, 0);
         let mut failures = vec![];
-        'all: for idx in self.indices(app, index)? {
+        let Resolved { list, sights } = self.look(app, index)?;
+        let seen = json!({ "query": query });
+        let seen = limited(&seen, sights.as_ref());
+        let query = &seen["query"];
+        'all: for idx in list {
             let snap = self.fixed(app, vec![idx.clone()])?;
             let mut pages = search::Pages::new(&snap, query, left);
             while let Some((_, page)) = pages.next(1000)? {
@@ -926,7 +981,13 @@ impl<'a> Call<'a> {
                     }
                 };
                 let ops = page.into_iter().map(op).collect();
-                let (_, l) = ingest::write(&app.engine, &idx.name, self.param("pipeline"), ops, false)?;
+                let b = ingest::Batch {
+                    index: idx.name.clone(),
+                    pipeline: self.param("pipeline").map(Into::into),
+                    ops,
+                    seen: true,
+                };
+                let (_, l) = ingest::write(&app.engine, &self.who, b, false)?;
                 for r in l {
                     match r {
                         Ok(d) => match d.outcome {
@@ -996,12 +1057,17 @@ impl<'a> Call<'a> {
         let create = b["dest"]["op_type"] == "create";
         let max = b["max_docs"].as_u64().map_or(usize::MAX, |n| n as usize);
         let (mut created, mut updated, mut noops, mut conflicts, mut failures) = (0, 0, 0, 0, vec![]);
-        let sources = self.indices(app, &from)?;
+        let Resolved { list: sources, sights } = self.look(app, &from)?;
+        let seen = json!({ "query": query });
+        let seen = limited(&seen, sights.as_ref());
+        let query = &seen["query"];
         if let Some(x) = sources.iter().find(|x| x.name == dest) {
             return Err(
                 bad(format!("reindex cannot write into an index its reading from [{}]", x.name)).into()
             );
         }
+        let any = Op::Index { id: Some("".into()), source: String::new(), create, check: Check::default() };
+        ingest::authorize(&app.engine, &self.who, dest, &any)?;
         let snap = self.fixed(app, sources)?;
         let mut pages = search::Pages::new(&snap, query, max);
         while let Some((_, page)) = pages.next(1000)? {
@@ -1024,7 +1090,13 @@ impl<'a> Call<'a> {
                 }
                 ops.push(Op::Index { id: Some(id), source, create, check: Check::default() });
             }
-            let (_, l) = ingest::write(&app.engine, dest, b["dest"]["pipeline"].as_str(), ops, false)?;
+            let b = ingest::Batch {
+                index: dest.into(),
+                pipeline: b["dest"]["pipeline"].as_str().map(Into::into),
+                ops,
+                seen: false,
+            };
+            let (_, l) = ingest::write(&app.engine, &self.who, b, false)?;
             for r in l {
                 match r {
                     Ok(Done { outcome: Outcome::Created, .. }) => created += 1,
@@ -1076,12 +1148,19 @@ impl<'a> Call<'a> {
     }
 
     fn one(&self, app: &App, index: &str, op: Op) -> Result<Reply> {
-        let (name, mut l) =
-            ingest::write(&app.engine, index, self.param("pipeline"), vec![op], self.refreshes())?;
+        let shows =
+            self.param("_source").is_some_and(|s| s != "false") || self.json()?.get("_source").is_some();
+        if shows && self.who.on(index, rights::index::READ) != Some(None) {
+            return Err(access::forbidden(index).into());
+        }
+        let pipeline = self.param("pipeline").map(Into::into);
+        let b = ingest::Batch { index: index.into(), pipeline, ops: vec![op], seen: false };
+        let (name, mut l) = ingest::write(&app.engine, &self.who, b, self.refreshes())?;
         let r = l.pop().ok_or_else(|| anyhow::anyhow!("no result"))??;
         let mut j = result_json(&name, &r);
-        if self.param("_source").is_some_and(|s| s != "false") || self.json()?.get("_source").is_some() {
-            let idx = app.engine.index(&name).map(|i| (i, r.id.as_str()));
+        let place = r.place.as_deref().unwrap_or(&name);
+        if shows && (place == name || self.who.on(place, rights::index::READ) == Some(None)) {
+            let idx = app.engine.index(place).map(|i| (i, r.id.as_str()));
             if let Some(d) = shards::read::get(&app.engine, idx.as_slice())?.pop().flatten() {
                 j["get"] = json!({"found": true, "_seq_no": d.seq, "_primary_term": 1, "_source": serde_json::from_str::<Value>(&d.source)?});
             }
@@ -1169,9 +1248,9 @@ impl<'a> Call<'a> {
                 list.push(op);
             }
             places.push((index.clone(), place));
-            batches.push(ingest::Batch { index, pipeline, ops: list });
+            batches.push(ingest::Batch { index, pipeline, ops: list, seen: false });
         }
-        let written = ingest::write_all(&app.engine, batches, self.refreshes())?;
+        let written = ingest::write_all(&app.engine, &self.who, batches, self.refreshes())?;
         for ((index, place), w) in places.into_iter().zip(written) {
             let mut fail = |id: &Option<String>, e: &EsError| {
                 errors = true;
@@ -1218,16 +1297,15 @@ impl<'a> Call<'a> {
     }
 
     fn run_search(&self, app: &App, index: &str, b: &Value) -> Result<String> {
-        let req = Request::parse(b)?;
         let show = match (b.get("track_total_hits"), self.flag("rest_total_hits_as_int")) {
             (Some(Value::Bool(false)), _) => search::Total::Hidden,
             (_, true) => search::Total::Number,
             _ => search::Total::Object,
         };
         if let Some(id) = b["pit"]["id"].as_str() {
-            let snap = {
+            let (snap, sights) = {
                 let mut p = app.pits.lock();
-                let Some(c) = p.get_mut(id) else {
+                let Some(c) = p.get_mut(id).filter(|c| c.owner == self.who.mark()) else {
                     return Err(EsError::new(
                         404,
                         "search_context_missing_exception",
@@ -1236,14 +1314,22 @@ impl<'a> Call<'a> {
                     .into());
                 };
                 c.expires = Instant::now() + c.ttl;
-                c.state.clone()
+                (c.state.snap.clone(), c.state.sights.clone())
             };
-            let mut r = search::run(&snap, &req, b)?;
+            let b = &*limited(b, sights.as_ref());
+            let mut r = search::run(&snap, &Request::parse(b)?, b)?;
             self.partial(&r.shards)?;
             r.show = show;
             return Ok(r.to_json(&format!("\"pit_id\":{},", json!(id))));
         }
-        let snap = search::snapshot(&app.engine, self.indices(app, index)?)?;
+        // What is wrong with the request comes first.
+        let mut req = Request::parse(b)?;
+        let Resolved { list, sights } = self.look(app, index)?;
+        let b = &*limited(b, sights.as_ref());
+        if sights.is_some() {
+            req = Request::parse(b)?;
+        }
+        let snap = search::snapshot(&app.engine, list)?;
         let mut r = search::run(&snap, &req, b)?;
         self.partial(&r.shards)?;
         r.show = show;
@@ -1303,8 +1389,10 @@ impl<'a> Call<'a> {
             )
             .into());
         }
+        let Resolved { list, sights } = self.look(app, index)?;
+        let b = limited(&b, sights.as_ref());
         let req = Request::parse(&b)?;
-        let mut snap = search::snapshot(&app.engine, self.indices(app, index)?)?;
+        let mut snap = search::snapshot(&app.engine, list)?;
         snap.keep(ttl)?;
         let addrs = search::all_matches(&snap, &req, &b, MAX_SCROLL)?;
         let id = app.own_id();
@@ -1320,6 +1408,7 @@ impl<'a> Call<'a> {
                 expires: Instant::now() + ttl,
                 ttl,
                 state: Scroll { snap: Arc::new(snap), addrs, pos: 0, size: req.size.max(1) },
+                owner: self.who.mark(),
             },
         );
         drop(s);
@@ -1334,7 +1423,7 @@ impl<'a> Call<'a> {
 
     fn scroll_page(&self, app: &App, id: &str) -> Result<Reply> {
         let mut s = app.scrolls.lock();
-        let Some(c) = s.get_mut(id) else {
+        let Some(c) = s.get_mut(id).filter(|c| c.owner == self.who.mark()) else {
             return Err(EsError::new(
                 404,
                 "search_context_missing_exception",
@@ -1354,9 +1443,11 @@ impl<'a> Call<'a> {
 
     fn count(&self, app: &App, index: &str) -> Result<Reply> {
         let b = self.search_body(app)?;
-        let q = b.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}));
-        let snap = search::snapshot(&app.engine, self.indices(app, index)?)?;
-        let (n, shards) = search::count(&snap, &q, b.get("runtime_mappings"))?;
+        let q = json!({"query": b.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
+        let Resolved { list, sights } = self.look(app, index)?;
+        let q = limited(&q, sights.as_ref());
+        let snap = search::snapshot(&app.engine, list)?;
+        let (n, shards) = search::count(&snap, &q["query"], b.get("runtime_mappings"))?;
         ok(json!({"count": n, "_shards": shards.json()}))
     }
 
@@ -1387,13 +1478,15 @@ impl<'a> Call<'a> {
             (self.single(app, &index), index, crate::event::display(&d["_id"]), source)
         });
         let asked: Vec<_> = asked.collect();
-        let there: Vec<(Arc<Idx>, &str)> =
-            asked.iter().filter_map(|(i, _, id, _)| Some((i.as_ref().ok()?.clone(), id.as_str()))).collect();
-        let mut found = shards::read::get(&app.engine, &there)?.into_iter();
+        let there = asked.iter().filter_map(|(i, _, id, _)| {
+            let (i, sights) = i.as_ref().ok()?;
+            Some((i.clone(), id.as_str(), sights.clone()))
+        });
+        let mut found = self.docs(app, &there.collect::<Vec<_>>())?.into_iter();
         let mut out = Vec::with_capacity(asked.len());
         for (idx, index, id, source) in &asked {
             out.push(match idx {
-                Ok(i) => Self::show_doc(i, id, found.next().flatten(), source)?,
+                Ok((i, _)) => Self::show_doc(i, id, found.next().flatten(), source)?,
                 Err(e) => json!({"_index": index, "_id": id, "error": error_json(&to_es(e))}),
             });
         }
@@ -1540,6 +1633,9 @@ impl<'a> Call<'a> {
                 continue;
             }
             for (i, opts) in t {
+                if !self.shows(&n) && !self.shows(&i) {
+                    continue;
+                }
                 if within.as_ref().is_none_or(|w| w.iter().any(|x| x.name == i)) {
                     missing.retain(|m| *m != n);
                     o.entry(i).or_insert_with(|| json!({"aliases": {}}))["aliases"][n.as_str()] = opts;
@@ -1559,51 +1655,19 @@ impl<'a> Call<'a> {
         let e = &app.engine;
         let b = self.json()?;
         let (mut actions, mut gone) = (Vec::new(), Vec::new());
-        for act in b["actions"].as_array().into_iter().flatten() {
-            let Some((k, v)) = act.as_object().and_then(|o| o.iter().next()) else {
-                continue;
-            };
-            let names = |one: &str, many: &str| -> Vec<String> {
-                match v.get(one).or_else(|| v.get(many)) {
-                    Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(Into::into).collect(),
-                    Some(Value::String(s)) => vec![s.clone()],
-                    _ => vec![],
-                }
-            };
-            let mut opts = v.clone();
+        let mut l = alias_changes(e, &b)?.into_iter();
+        for act in alias_actions(&b) {
+            let mut opts = act.1.clone();
             for k in ["index", "indices", "alias", "aliases", "must_exist"] {
                 opts.as_object_mut().map(|o| o.shift_remove(k));
             }
-            for i in names("index", "indices") {
-                for x in e.resolve(&i, false)? {
-                    if k == "remove_index" {
-                        gone.push(x.name.clone());
-                    }
-                    for a in names("alias", "aliases") {
-                        match k.as_str() {
-                            "add" => actions.push(AliasAction::Add(a, x.name.clone(), opts.clone())),
-                            "remove" => {
-                                let there = e.aliases();
-                                let hits: Vec<&String> = there
-                                    .iter()
-                                    .filter(|(n, t)| glob(&a, n) && t.contains_key(&x.name))
-                                    .map(|(n, _)| n)
-                                    .collect();
-                                if hits.is_empty() && v["must_exist"] != false && !a.contains('*') {
-                                    let m = format!("aliases [{a}] missing");
-                                    return Err(EsError::new(404, "aliases_not_found_exception", m).into());
-                                }
-                                actions.extend(
-                                    hits.into_iter().map(|a| AliasAction::Remove(a.clone(), x.name.clone())),
-                                );
-                            }
-                            "remove_index" => {}
-                            _ => {
-                                let m = format!("alias action [{k}] is not supported");
-                                return Err(EsError::parsing(m).into());
-                            }
-                        }
-                    }
+            // Those that came from this action.
+            for (kind, index, alias) in l.by_ref() {
+                match (kind.as_str(), alias) {
+                    ("add", Some(a)) => actions.push(AliasAction::Add(a, index, opts.clone())),
+                    ("remove", Some(a)) => actions.push(AliasAction::Remove(a, index)),
+                    ("remove_index", _) => gone.push(index),
+                    _ => break,
                 }
             }
         }
@@ -1616,9 +1680,15 @@ impl<'a> Call<'a> {
     fn aliases(&self, app: &App, expr: &str) -> Result<Reply> {
         let l = self.indices(app, expr)?;
         ok(l.iter()
-            .map(|i| (i.name.clone(), json!({"aliases": aliases_of(app, &i.name)})))
+            .map(|i| (i.name.clone(), json!({"aliases": self.aliases_of(app, &i.name)})))
             .collect::<Map<_, _>>()
             .into())
+    }
+
+    /// The aliases of an index that may be known here.
+    fn aliases_of(&self, app: &App, index: &str) -> Value {
+        let l = app.engine.aliases().into_iter().filter(|(a, _)| self.shows(a));
+        l.filter_map(|(a, mut t)| Some((a, t.shift_remove(index)?))).collect::<Map<_, _>>().into()
     }
 
     fn field_caps(&self, app: &App, expr: &str) -> Result<Reply> {
@@ -1629,11 +1699,13 @@ impl<'a> Call<'a> {
             (_, Value::String(s)) => vec![s.clone()],
             _ => vec!["*".into()],
         };
-        let mut l = self.indices(app, expr)?;
+        let Resolved { list: mut l, sights } = self.look(app, expr)?;
         if let Some(q) = b.get("index_filter") {
             // Only what may have something to show.
             let snap = search::snapshot(&app.engine, l.clone())?;
-            let (n, _) = search::count_each(&snap, q, b.get("runtime_mappings"))?;
+            let q = json!({ "query": q });
+            let q = limited(&q, sights.as_ref());
+            let (n, _) = search::count_each(&snap, &q["query"], b.get("runtime_mappings"))?;
             l = l.into_iter().zip(n).filter(|x| x.1 > 0).map(|x| x.0).collect();
         }
         let types: Vec<&str> =
@@ -1750,7 +1822,7 @@ impl<'a> Call<'a> {
             "version": env!("CARGO_PKG_VERSION"), "uptime_seconds": e.started.elapsed().as_secs(),
             "memory": {"resident_bytes": rss, "private_bytes": private},
             "indices": all.len(), "docs": docs, "disk_bytes": bytes, "pipelines": pipes,
-            "auth": !e.cfg.auth.users.is_empty(),
+            "auth": app.users.is_on(),
             "retention": e.cfg.retention.iter().map(|r| json!({"pattern": r.pattern, "max_age": r.max_age, "max_size_mb": r.max_size_mb})).collect::<Vec<_>>(),
         }))
     }
@@ -1818,13 +1890,18 @@ impl<'a> Call<'a> {
                 v
             }
             ["count", x @ ..] => {
-                let s = search::snapshot(e, self.indices(app, x.first().unwrap_or(&"*"))?)?;
-                vec![vec![("count", search::count(&s, &json!({"match_all": {}}), None)?.0.to_string())]]
+                let Resolved { list, sights } = self.look(app, x.first().unwrap_or(&"*"))?;
+                let s = search::snapshot(e, list)?;
+                let q = limited(&Value::Null, sights.as_ref())["query"].clone();
+                let q = if q.is_null() { json!({"match_all": {}}) } else { q };
+                vec![vec![("count", search::count(&s, &q, None)?.0.to_string())]]
             }
             ["aliases", ..] => e
                 .aliases()
                 .into_iter()
-                .flat_map(|(a, t)| t.into_iter().map(move |(i, _)| vec![("alias", a.clone()), ("index", i)]))
+                .flat_map(|(a, t)| t.into_iter().map(move |(i, _)| (a.clone(), i)))
+                .filter(|(a, i)| self.shows(a) || self.shows(i))
+                .map(|(a, i)| vec![("alias", a), ("index", i)])
                 .collect(),
             ["nodes"] => match e.cluster() {
                 None => vec![vec![
@@ -1857,7 +1934,7 @@ impl<'a> Call<'a> {
                 let l =
                     ["aliases", "count", "health", "indices", "nodes", "repositories", "shards", "snapshots"];
                 let body = l.map(|l| format!("/_cat/{l}\n")).concat().into_bytes();
-                return Ok(Reply { status: 200, ctype: "text/plain", body, csp: false });
+                return Ok(Reply { status: 200, ctype: "text/plain", body, csp: false, more: vec![] });
             }
             _ => return Err(not_found().into()),
         };
@@ -1885,7 +1962,13 @@ impl<'a> Call<'a> {
                 l.join(" ").trim_end().to_string() + "\n"
             })
             .collect();
-        Ok(Reply { status: 200, ctype: "text/plain; charset=UTF-8", body: text.into_bytes(), csp: false })
+        Ok(Reply {
+            status: 200,
+            ctype: "text/plain; charset=UTF-8",
+            body: text.into_bytes(),
+            csp: false,
+            more: vec![],
+        })
     }
 
     /// Templates and ingest pipelines: named JSON documents.
@@ -2010,6 +2093,53 @@ impl<'a> Call<'a> {
     }
 }
 
+/// The actions of an `_aliases` request.
+fn alias_actions(b: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    b["actions"].as_array().into_iter().flatten().filter_map(|a| a.as_object()?.iter().next())
+}
+
+/// One change for each index and alias that an `_aliases` request is about: what to do, the index and
+/// the alias. An empty one ends each action.
+fn alias_changes(e: &Engine, b: &Value) -> Result<Vec<(String, String, Option<String>)>> {
+    let mut out = Vec::new();
+    for (k, v) in alias_actions(b) {
+        let names = |one: &str, many: &str| -> Vec<String> {
+            match v.get(one).or_else(|| v.get(many)) {
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(Into::into).collect(),
+                Some(Value::String(s)) => vec![s.clone()],
+                _ => vec![],
+            }
+        };
+        if !matches!(k.as_str(), "add" | "remove" | "remove_index") {
+            return Err(EsError::parsing(format!("alias action [{k}] is not supported")).into());
+        }
+        for i in names("index", "indices") {
+            for x in e.resolve(&i, false)? {
+                if k == "remove_index" {
+                    out.push((k.clone(), x.name.clone(), None));
+                    continue;
+                }
+                for a in names("alias", "aliases") {
+                    if k == "add" {
+                        out.push((k.clone(), x.name.clone(), Some(a)));
+                        continue;
+                    }
+                    let there = e.aliases();
+                    let hits = there.iter().filter(|(n, t)| glob(&a, n) && t.contains_key(&x.name));
+                    let hits: Vec<&String> = hits.map(|(n, _)| n).collect();
+                    if hits.is_empty() && v["must_exist"] != false && !a.contains('*') {
+                        let m = format!("aliases [{a}] missing");
+                        return Err(EsError::new(404, "aliases_not_found_exception", m).into());
+                    }
+                    out.extend(hits.into_iter().map(|h| (k.clone(), x.name.clone(), Some(h.clone()))));
+                }
+            }
+        }
+        out.push(Default::default());
+    }
+    Ok(out)
+}
+
 fn not_found() -> EsError {
     EsError::new(404, "resource_not_found_exception", "not found")
 }
@@ -2028,14 +2158,9 @@ fn status_of(o: Outcome) -> u16 {
 
 fn result_json(index: &str, d: &Done) -> Value {
     json!({
-        "_index": index, "_id": d.id, "_version": d.stamp.version, "result": d.outcome.name(),
+        "_index": d.place.as_deref().unwrap_or(index), "_id": d.id, "_version": d.stamp.version, "result": d.outcome.name(),
         "_shards": {"total": 1, "successful": 1, "failed": 0}, "_seq_no": d.stamp.seq, "_primary_term": 1
     })
-}
-
-fn aliases_of(app: &App, index: &str) -> Value {
-    let l = app.engine.aliases();
-    l.into_iter().filter_map(|(a, mut t)| Some((a, t.shift_remove(index)?))).collect::<Map<_, _>>().into()
 }
 
 fn settings_of(i: &Idx, flat: bool) -> Value {

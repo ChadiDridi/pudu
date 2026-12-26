@@ -101,7 +101,8 @@ fn sync_dir(d: &Path) -> Result<()> {
 impl DiskLog {
     /// `names` are the nodes in the order of their numbers.
     pub fn open(dir: &Path, names: &[String], keep: u64) -> Result<DiskLog> {
-        std::fs::create_dir_all(dir)?;
+        // What changes is in here, users too.
+        crate::storage::private_dir(dir)?;
         let mut vote = Vote::default();
         let p = dir.join("vote.json");
         if p.exists() {

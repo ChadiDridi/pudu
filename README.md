@@ -96,7 +96,7 @@ distinct counts are estimates in both and may differ by a few percent.
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler` |
 | Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
 | Pipeline aggregations | `derivative`, `cumulative_sum`, `serial_diff`, `moving_fn`, `normalize`, `bucket_script`, `bucket_selector`, `bucket_sort`, and `avg_`, `sum_`, `min_`, `max_`, `stats_`, `extended_stats_` and `percentiles_bucket` |
-| Indices | dynamic and explicit mappings, index and component templates, aliases with write indices, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, `_cat`, `_stats` |
+| Indices | dynamic and explicit mappings, index and component templates, aliases with write indices and filters, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, `_cat`, `_stats` |
 | Ingest pipelines | `append`, `bytes`, `convert`, `csv`, `date`, `dissect`, `dot_expander`, `drop`, `fail`, `foreach`, `geoip`, `grok`, `gsub`, `join`, `json`, `kv`, `lowercase`, `pipeline`, `remove`, `rename`, `script`, `set`, `sort`, `split`, `trim`, `uppercase`, `urldecode`, `user_agent`; `if`, `on_failure` and `_simulate` |
 | Scripts | [a subset of Painless](docs/SCRIPTS.md) in searches, aggregations, updates and ingest pipelines; stored scripts |
 | Logstash inputs | `beats`, `file`, `http`, `syslog`, `tcp`, `udp`, `stdin`, `generator`; codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
@@ -105,8 +105,8 @@ distinct counts are estimates in both and may differ by a few percent.
 | Alerts | [rules on searches](docs/ALERTS.md), messages by webhook, Slack and mail |
 | Several nodes | [full copies or divided indices](docs/CLUSTER.md), and others take over when a node fails |
 | Backups | [snapshots](docs/SNAPSHOTS.md) to a directory or S3 (`_snapshot`), by the clock (`_slm`), only what is new is copied |
-| Security | HTTPS, client certificates, TLS for inputs and outputs, users with roles |
-| Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; backups; alert rules |
+| Security | HTTPS, client certificates, TLS for inputs and outputs; [users, roles, permissions for indices and for documents, API keys, LDAP, single sign-on (OpenID Connect), audit log](docs/SECURITY.md) |
+| Web UI | login; search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; backups; alert rules; users, roles and API keys |
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
 
 Unknown options are errors, not silently ignored, so a query never quietly means something else.
@@ -114,6 +114,7 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 ### What is missing
 
 - SQL and ES|QL.
+- Permissions for single fields, SAML and Kerberos.
 - Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
   other suggesters, `percolator`.
 - Aggregations: `matrix_stats`, `string_stats`, `boxplot`, `t_test`, `rate`,
@@ -151,14 +152,15 @@ max_size_mb = 2000
 [[auth.users]]
 name = "filebeat"
 password_hash = "pbkdf2-sha256$..."   # from: pudu hash-password
-role = "write"                 # admin, write or read
+role = "write"                 # admin, write, read or one of your own
 
 [tls]
 cert = "/etc/pudu/server.pem"
 key = "/etc/pudu/server.key"
 ```
 
-Without users, Pudu only listens on this machine. Every write is on disk before it is acknowledged;
+Without users, Pudu only listens on this machine. With one, more can be made in the web interface, see
+[docs/SECURITY.md](docs/SECURITY.md). Every write is on disk before it is acknowledged;
 `storage.durability = "async"` trades that for speed on slow disks such as SD cards.
 
 ### Filebeat
@@ -179,7 +181,7 @@ curl -XPUT localhost:9200/_ilm/policy/filebeat -H 'Content-Type: application/jso
 
 Policies can roll over, delete, merge (`forcemerge`) and make indices read-only. Actions that move
 data between kinds of machines do nothing here. A user whose role is `write` cannot install
-templates and policies. Let an admin run `filebeat setup` once, or use one index per day:
+templates and policies (`manage_index_templates` and `manage_ilm` can). Let an admin run `filebeat setup` once, or use one index per day:
 
 ```yaml
 output.elasticsearch:

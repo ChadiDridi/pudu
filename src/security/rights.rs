@@ -1,0 +1,447 @@
+//! What somebody may do: the privileges of Elasticsearch, as far as there is something to do with them.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+
+use crate::error::EsError;
+use crate::storage::glob;
+
+/// Privileges as bits.
+pub type Set = u32;
+
+/// Privileges on indices.
+pub mod index {
+    use super::Set;
+    pub const READ: Set = 1;
+    /// Write a document, in the place of one with the same id.
+    pub const INDEX: Set = 1 << 1;
+    pub const UPDATE: Set = 1 << 2;
+    /// Write a document that is new.
+    pub const CREATE: Set = 1 << 3;
+    pub const DELETE: Set = 1 << 4;
+    pub const CREATE_INDEX: Set = 1 << 5;
+    pub const DELETE_INDEX: Set = 1 << 6;
+    /// See settings, mappings and aliases.
+    pub const VIEW: Set = 1 << 7;
+    pub const MONITOR: Set = 1 << 8;
+    /// Refresh, flush and merge.
+    pub const MAINTAIN: Set = 1 << 9;
+    /// Change settings, mappings and aliases.
+    pub const MANAGE: Set = 1 << 10;
+    /// Create an index by writing to it.
+    pub const AUTO: Set = 1 << 11;
+    pub const LIFECYCLE: Set = 1 << 12;
+    pub const ALL: Set = (1 << 13) - 1;
+
+    pub const NAMES: [(&str, Set); 20] = [
+        ("all", ALL),
+        ("read", READ),
+        ("read_cross_cluster", READ),
+        ("write", INDEX | UPDATE | CREATE | DELETE),
+        ("index", INDEX | UPDATE | CREATE),
+        ("create", INDEX | CREATE),
+        ("create_doc", CREATE),
+        ("delete", DELETE),
+        ("create_index", CREATE_INDEX | AUTO),
+        ("delete_index", DELETE_INDEX),
+        ("auto_configure", AUTO),
+        ("view_index_metadata", VIEW),
+        ("monitor", MONITOR),
+        ("maintenance", MAINTAIN),
+        ("manage", CREATE_INDEX | DELETE_INDEX | VIEW | MONITOR | MAINTAIN | MANAGE | AUTO | LIFECYCLE),
+        ("manage_ilm", LIFECYCLE),
+        ("manage_data_stream_lifecycle", LIFECYCLE),
+        // There is nothing here that they are about.
+        ("cross_cluster_replication", 0),
+        ("manage_follow_index", 0),
+        ("none", 0),
+    ];
+}
+
+/// Privileges on everything else.
+pub mod cluster {
+    use super::Set;
+    pub const MONITOR: Set = 1;
+    pub const TEMPLATES: Set = 1 << 1;
+    pub const ILM_READ: Set = 1 << 2;
+    pub const ILM: Set = 1 << 3;
+    pub const PIPES_READ: Set = 1 << 4;
+    pub const PIPES: Set = 1 << 5;
+    pub const SLM_READ: Set = 1 << 6;
+    pub const SLM: Set = 1 << 7;
+    pub const SNAPS_READ: Set = 1 << 8;
+    pub const SNAP: Set = 1 << 9;
+    /// Settings, stored scripts, repositories, restoring.
+    pub const MANAGE: Set = 1 << 10;
+    /// Rules see all documents, whoever wrote them.
+    pub const WATCH: Set = 1 << 11;
+    pub const WATCH_READ: Set = 1 << 12;
+    pub const SAVED: Set = 1 << 13;
+    pub const SECURITY: Set = 1 << 14;
+    pub const SECURITY_READ: Set = 1 << 15;
+    pub const KEYS: Set = 1 << 16;
+    pub const OWN_KEYS: Set = 1 << 17;
+    pub const ALL: Set = (1 << 18) - 1;
+
+    const READS: Set = ILM_READ | PIPES_READ | SLM_READ | SNAPS_READ;
+    pub const NAMES: [(&str, Set); 26] = [
+        ("all", ALL),
+        ("monitor", MONITOR),
+        ("manage", MONITOR | TEMPLATES | READS | ILM | PIPES | SLM | SNAP | MANAGE | SAVED),
+        ("manage_index_templates", TEMPLATES),
+        ("manage_ilm", ILM | ILM_READ),
+        ("read_ilm", ILM_READ),
+        ("manage_slm", SLM | SLM_READ),
+        ("read_slm", SLM_READ),
+        ("manage_ingest_pipelines", PIPES | PIPES_READ),
+        ("manage_pipeline", PIPES | PIPES_READ),
+        ("read_pipeline", PIPES_READ),
+        ("create_snapshot", SNAP | SNAPS_READ),
+        ("monitor_snapshot", SNAPS_READ),
+        ("manage_watcher", WATCH | WATCH_READ),
+        ("monitor_watcher", WATCH_READ),
+        ("manage_security", SECURITY | SECURITY_READ | KEYS | OWN_KEYS),
+        ("read_security", SECURITY_READ),
+        ("manage_api_key", KEYS | OWN_KEYS),
+        ("manage_own_api_key", OWN_KEYS),
+        // The name is from here: Elasticsearch leaves dashboards to Kibana.
+        ("manage_dashboards", SAVED),
+        ("none", 0),
+        // Nothing here is about these.
+        ("manage_ml", 0),
+        ("monitor_ml", 0),
+        ("manage_transform", 0),
+        ("monitor_transform", 0),
+        ("transport_client", 0),
+    ];
+}
+
+/// The roles that are always there, as they would be written in a request.
+pub fn builtin(name: &str) -> Option<Value> {
+    let all = |p: &[&str]| json!([{"names": ["*"], "privileges": p}]);
+    Some(match name {
+        "admin" | "superuser" => json!({"cluster": ["all"], "indices": all(&["all"])}),
+        "read" | "viewer" => json!({
+            "cluster": ["monitor", "read_ilm", "read_pipeline", "read_slm", "monitor_snapshot", "monitor_watcher"],
+            "indices": all(&["read", "view_index_metadata", "monitor"]),
+        }),
+        "write" => json!({"cluster": ["monitor", "read_ilm"], "indices": all(&["write", "create_index"])}),
+        "monitoring_user" => json!({
+            "cluster": ["monitor", "read_ilm", "read_slm", "monitor_snapshot"],
+            "indices": all(&["monitor", "view_index_metadata"]),
+        }),
+        "ingest_admin" => json!({"cluster": ["manage_index_templates", "manage_pipeline"], "indices": []}),
+        _ => return None,
+    })
+}
+
+pub const BUILTIN: [&str; 7] =
+    ["admin", "superuser", "read", "viewer", "write", "monitoring_user", "ingest_admin"];
+
+/// What a request may see of an index: everything, or what a query matches.
+pub type Sight = Option<Value>;
+
+#[derive(Debug, Clone, PartialEq)]
+struct Grant {
+    names: Vec<String>,
+    set: Set,
+    sight: Sight,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rights {
+    cluster: Set,
+    grants: Vec<Grant>,
+    /// Those of an API key end where those of its owner end.
+    limit: Option<Box<Rights>>,
+}
+
+/// A document is seen if one of these sees it.
+pub fn any(mut l: Vec<Sight>) -> Option<Sight> {
+    if l.iter().any(Option::is_none) {
+        return Some(None);
+    }
+    l.dedup();
+    match l.len() {
+        0 => None,
+        1 => l.pop(),
+        _ => Some(Some(json!({"bool": {"should": l, "minimum_should_match": 1}}))),
+    }
+}
+
+/// A document is seen if both see it.
+pub fn both(a: Sight, b: Sight) -> Sight {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(json!({"bool": {"filter": [a, b]}})),
+        (a, b) => a.or(b),
+    }
+}
+
+fn bad(m: String) -> EsError {
+    EsError::bad("illegal_argument_exception", m)
+}
+
+/// Privileges from their names.
+fn set(l: &Value, known: &[(&str, Set)], what: &str) -> Result<Set, EsError> {
+    let mut out = 0;
+    for p in texts(l, what)? {
+        match known.iter().find(|(n, _)| *n == p) {
+            Some((_, s)) => out |= s,
+            None => {
+                let l: Vec<&str> = known.iter().map(|k| k.0).collect();
+                return Err(bad(format!("unknown {what} privilege [{p}], known are [{}]", l.join(","))));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn texts(v: &Value, what: &str) -> Result<Vec<String>, EsError> {
+    let one = |v: &Value| v.as_str().map(str::to_string);
+    let l = match v {
+        Value::Null => Some(vec![]),
+        Value::String(s) => Some(vec![s.clone()]),
+        Value::Array(a) => a.iter().map(one).collect(),
+        _ => None,
+    };
+    l.ok_or_else(|| EsError::parsing(format!("[{what}] must be a list of names")))
+}
+
+fn nothing(v: &Value) -> bool {
+    v.is_null() || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(Map::is_empty)
+}
+
+impl Rights {
+    /// Reads the definition of a role. What it asks for and is not done here is an error, because it may
+    /// be meant to keep something secret.
+    pub fn parse(role: &Value) -> Result<Rights, EsError> {
+        let o = match role {
+            Value::Object(o) => o,
+            Value::Null => return Ok(Rights::default()),
+            _ => return Err(EsError::parsing("a role must be an object")),
+        };
+        for (k, v) in o {
+            let known = matches!(k.as_str(), "cluster" | "indices" | "index" | "metadata" | "description")
+                // Kibana asks for these, and does without.
+                || matches!(k.as_str(), "applications" | "transient_metadata" | "enabled" | "_reserved");
+            if !known && !nothing(v) {
+                return Err(bad(format!("role option [{k}] is not supported")));
+            }
+        }
+        let mut grants = Vec::new();
+        for g in [&role["indices"], &role["index"]].into_iter().filter_map(Value::as_array).flatten() {
+            let Some(o) = g.as_object() else {
+                return Err(EsError::parsing("[indices] must be a list of objects"));
+            };
+            for (k, v) in o {
+                let fine = match k.as_str() {
+                    "names" | "privileges" | "query" | "allow_restricted_indices" => true,
+                    "field_security" => nothing(v) || nothing(&v["except"]) && v["grant"] == json!(["*"]),
+                    _ => nothing(v),
+                };
+                if !fine {
+                    return Err(bad(format!(
+                        "[indices.{k}] is not supported, and would not protect anything"
+                    )));
+                }
+            }
+            let names = texts(&g["names"], "names")?;
+            if names.is_empty() {
+                return Err(bad("[indices.names] is missing".into()));
+            }
+            if let Some(n) = names.iter().find(|n| n.starts_with('/') || n.contains('?') || n.is_empty()) {
+                return Err(bad(format!("[{n}]: only [*] is supported in names of indices")));
+            }
+            let sight = match &g["query"] {
+                v if nothing(v) || *v == "" => None,
+                Value::String(s) => Some(
+                    serde_json::from_str(s).map_err(|e| EsError::parsing(format!("[indices.query] {e}")))?,
+                ),
+                v => Some(v.clone()),
+            };
+            if sight.as_ref().is_some_and(|q: &Value| !q.is_object() || q.get("template").is_some()) {
+                return Err(bad("[indices.query] must be a query, templates are not supported".into()));
+            }
+            grants.push(Grant { names, set: set(&g["privileges"], &index::NAMES, "index")?, sight });
+        }
+        Ok(Rights { cluster: set(&role["cluster"], &cluster::NAMES, "cluster")?, grants, limit: None })
+    }
+
+    pub fn add(&mut self, other: Rights) {
+        self.cluster |= other.cluster;
+        self.grants.extend(other.grants);
+    }
+
+    /// Less than this, and less than those.
+    pub fn within(mut self, limit: Rights) -> Rights {
+        self.limit = Some(Box::new(match self.limit.take() {
+            Some(l) => l.within(limit),
+            None => limit,
+        }));
+        self
+    }
+
+    pub fn is_all(&self) -> bool {
+        let everything = |g: &Grant| {
+            g.set & index::ALL == index::ALL && g.sight.is_none() && g.names.iter().any(|n| n == "*")
+        };
+        self.cluster & cluster::ALL == cluster::ALL
+            && self.grants.iter().any(everything)
+            && self.limit.as_ref().is_none_or(|l| l.is_all())
+    }
+
+    /// Whether one of some privileges on the cluster is there.
+    pub fn cluster(&self, need: Set) -> bool {
+        self.cluster & need != 0 && self.limit.as_ref().is_none_or(|l| l.cluster(need))
+    }
+
+    /// Whether all of them are.
+    pub fn has_cluster(&self, need: Set) -> bool {
+        self.cluster & need == need && self.limit.as_ref().is_none_or(|l| l.has_cluster(need))
+    }
+
+    /// What may be seen of something with this name when doing something that needs one of some
+    /// privileges. `None` if that is not allowed.
+    pub fn on(&self, name: &str, need: Set) -> Option<Sight> {
+        let fits = |g: &&Grant| g.set & need != 0 && g.names.iter().any(|n| glob(n, name));
+        let own = any(self.grants.iter().filter(fits).map(|g| g.sight.clone()).collect())?;
+        match &self.limit {
+            Some(l) => Some(both(own, l.on(name, need)?)),
+            None => Some(own),
+        }
+    }
+
+    /// Whether everything is allowed for all names that match a pattern.
+    pub fn covers(&self, pattern: &str, need: Set) -> bool {
+        let fits = |g: &Grant| g.set & need == need && g.names.iter().any(|n| glob(n, pattern));
+        self.grants.iter().any(fits) && self.limit.as_ref().is_none_or(|l| l.covers(pattern, need))
+    }
+}
+
+/// Whether names of privileges are all there, for `_has_privileges`.
+pub fn has(r: &Rights, b: &Value) -> Result<Value, EsError> {
+    let mut all = true;
+    let mut of = |ok: bool| {
+        all &= ok;
+        json!(ok)
+    };
+    let mut clusters = Map::new();
+    for p in texts(&b["cluster"], "cluster")? {
+        let need = set(&json!([p]), &cluster::NAMES, "cluster")?;
+        clusters.insert(p, of(r.has_cluster(need)));
+    }
+    let mut indices: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for i in b["index"].as_array().into_iter().flatten() {
+        for n in texts(&i["names"], "names")? {
+            for p in texts(&i["privileges"], "privileges")? {
+                let need = set(&json!([p]), &index::NAMES, "index")?;
+                indices.entry(n.clone()).or_default().insert(p, of(r.covers(&n, need)));
+            }
+        }
+    }
+    // Applications such as Kibana keep their own privileges. Those who may do everything have them.
+    let mut apps = Map::new();
+    for a in b["application"].as_array().into_iter().flatten() {
+        let mut o = Map::new();
+        for x in texts(&a["resources"], "resources")? {
+            let l = texts(&a["privileges"], "privileges")?;
+            o.insert(x, l.into_iter().map(|p| (p, of(r.is_all()))).collect::<Map<_, _>>().into());
+        }
+        apps.insert(a["application"].as_str().unwrap_or_default().into(), o.into());
+    }
+    Ok(json!({"has_all_requested": all, "cluster": clusters, "index": indices, "application": apps}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rights(v: Value) -> Rights {
+        Rights::parse(&v).unwrap()
+    }
+
+    #[test]
+    fn grants() {
+        let r = rights(json!({"cluster": ["monitor"], "indices": [
+            {"names": ["logs-*", "x"], "privileges": ["read"]},
+            {"names": "logs-a*", "privileges": ["create_doc", "view_index_metadata"]},
+        ]}));
+        assert!(r.cluster(cluster::MONITOR) && !r.cluster(cluster::ILM_READ) && !r.is_all());
+        assert_eq!(r.on("logs-b", index::READ), Some(None));
+        assert_eq!(r.on("logs-b", index::CREATE), None);
+        assert_eq!(r.on("logs-a1", index::CREATE), Some(None));
+        assert_eq!(r.on("logs-a1", index::INDEX), None);
+        assert_eq!(r.on("xy", index::READ), None);
+        assert!(
+            r.covers("logs-a*", index::READ)
+                && !r.covers("logs*", index::READ)
+                && !r.covers("*", index::READ)
+        );
+        for n in BUILTIN {
+            assert_eq!(rights(builtin(n).unwrap()).is_all(), matches!(n, "admin" | "superuser"), "{n}");
+        }
+    }
+
+    #[test]
+    fn sights_add_up_and_limits_cut() {
+        let q = |n: i64| json!({"term": {"n": n}});
+        let of = |l: Vec<Value>| {
+            let l: Vec<Value> =
+                l.into_iter().map(|q| json!({"names": ["a"], "privileges": ["read"], "query": q})).collect();
+            rights(json!({"cluster": ["all"], "indices": l}))
+        };
+        assert_eq!(of(vec![q(1)]).on("a", index::READ), Some(Some(q(1))));
+        let two = json!({"bool": {"should": [q(1), q(2)], "minimum_should_match": 1}});
+        assert_eq!(of(vec![q(1), json!(q(2).to_string())]).on("a", index::READ), Some(Some(two)));
+        assert_eq!(of(vec![q(1), Value::Null]).on("a", index::READ), Some(None));
+        let key = of(vec![q(1)]).within(of(vec![q(2)]));
+        assert_eq!(key.on("a", index::READ), Some(Some(json!({"bool": {"filter": [q(1), q(2)]}}))));
+        let all = || rights(builtin("admin").unwrap());
+        assert_eq!(all().within(of(vec![Value::Null])).on("b", index::READ), None);
+        assert_eq!(of(vec![Value::Null]).within(all()).on("b", index::READ), None);
+        assert!(!all().within(rights(builtin("read").unwrap())).cluster(cluster::SECURITY));
+        assert!(all().within(all()).is_all());
+        // A limit within a limit counts as well.
+        let deep = all().within(all()).within(rights(Value::Null));
+        assert!(!deep.is_all() && deep.on("a", index::READ).is_none() && !deep.cluster(cluster::MONITOR));
+    }
+
+    #[test]
+    fn nothing_is_ignored() {
+        for v in [
+            json!({"cluster": ["everything"]}),
+            json!({"run_as": ["bob"]}),
+            json!({"indices": [{"names": ["a"], "privileges": ["reed"]}]}),
+            json!({"indices": [{"privileges": ["read"]}]}),
+            json!({"indices": [{"names": ["/a.*/"], "privileges": ["read"]}]}),
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["b"]}}]}),
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["*"], "except": ["b"]}}]}),
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": {"template": {"source": "{}"}}}]}),
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": "{"}]}),
+            json!([]),
+        ] {
+            assert!(Rights::parse(&v).is_err(), "{v}");
+        }
+        rights(
+            json!({"run_as": [], "indices": [{"names": ["a"], "privileges": ["all"], "field_security": {"grant": ["*"]}}]}),
+        );
+    }
+
+    #[test]
+    fn has_privileges() {
+        let r =
+            rights(json!({"cluster": ["monitor"], "indices": [{"names": ["a*"], "privileges": ["read"]}]}));
+        let v = has(
+            &r,
+            &json!({"cluster": ["monitor"], "index": [{"names": ["ab", "b"], "privileges": ["read", "write"]}]}),
+        );
+        let v = v.unwrap();
+        assert_eq!(v["has_all_requested"], false);
+        assert_eq!(
+            v["index"],
+            json!({"ab": {"read": true, "write": false}, "b": {"read": false, "write": false}})
+        );
+        assert_eq!(has(&r, &json!({"cluster": ["monitor"]})).unwrap()["has_all_requested"], true);
+    }
+}

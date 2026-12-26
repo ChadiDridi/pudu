@@ -9,9 +9,9 @@ use serde_json::{json, Map, Value};
 
 use super::{acknowledged, not_found, ok, with, App, Call, Reply};
 use crate::cluster::Cluster;
-use crate::config::Role;
 use crate::dates::{format_ms, now_ms};
 use crate::error::EsError;
+use crate::security::{Who, KEYS, ROLES, USERS};
 use crate::snapshots::jobs::Job;
 use crate::snapshots::make::{create, flag, help, Spec};
 use crate::snapshots::slm::{self, POLICIES, STATES};
@@ -42,11 +42,11 @@ fn bad(m: impl Into<String>) -> EsError {
 
 impl Call<'_> {
     /// Asks the leader, and then again and again if it takes a while.
-    pub(super) fn led(&self, c: &Cluster, role: Role) -> Option<Result<Reply>> {
+    pub(super) fn led(&self, c: &Cluster) -> Option<Result<Reply>> {
         let mut r = self.request();
         r.params.insert(JOB.into(), String::new());
         let end = std::time::Instant::now() + Duration::from_secs(10);
-        let mut a = match c.ask_leader(&r, role, end) {
+        let mut a = match c.ask_leader(&r, &self.who, end) {
             Ok(None) => return None,
             Ok(Some(r)) => super::cluster::reply(r),
             Err(e) => return Some(Err(e)),
@@ -76,7 +76,7 @@ impl Call<'_> {
                     .collect(),
                 body: vec![],
             };
-            a = match c.ask(node, &r, Role::Admin) {
+            a = match c.ask(node, &r, &Who::system()) {
                 Ok(r) => super::cluster::reply(r),
                 Err(e) => {
                     return Some(Err(e.context(format!("the leader is gone, see what became of {id}"))))
@@ -443,7 +443,10 @@ impl Call<'_> {
             ("POST", ["_part"]) => ok(help(app, &self.json()?)?),
             ("POST", ["_verify"]) => ok(snapshots::check_here(app, &self.json()?)?),
             ("PUT" | "DELETE", ["_state", section, name]) => {
-                if !matches!((*section, *name), (REPOSITORIES | POLICIES | STATES, _) | ("setting", "slm")) {
+                if !matches!(
+                    (*section, *name),
+                    (REPOSITORIES | POLICIES | STATES | USERS | ROLES | KEYS, _) | ("setting", "slm")
+                ) {
                     return Err(not_found().into());
                 }
                 let v = if m == "PUT" { Some(self.json()?) } else { None };

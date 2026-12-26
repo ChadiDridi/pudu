@@ -36,10 +36,17 @@ pub struct Env {
 }
 
 #[derive(Clone, Default)]
-pub struct Failure(Arc<Mutex<Option<String>>>);
+pub struct Failure(Arc<Mutex<Option<String>>>, bool);
 
 impl Failure {
+    /// One that does not say what is wrong if `quiet`: it may be about documents that the one who
+    /// asks cannot see.
+    pub fn new(quiet: bool) -> Failure {
+        Failure(Default::default(), quiet)
+    }
+
     pub fn set(&self, e: String) {
+        let e = if self.1 { "a script failed".to_string() } else { e };
         self.0.lock().get_or_insert(e);
     }
 

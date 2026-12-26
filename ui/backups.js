@@ -1,27 +1,11 @@
 // Snapshots: where they are kept, what is there, going back to one, and making them by the clock.
 
 import { h, num, time } from './charts.js';
-import { api, bytes, enc, guard, toast } from './lib.js';
+import { api, ask, bytes, enc, guard, text, toast } from './lib.js';
 
 const STATES = { SUCCESS: ['✓', 'Complete', ''], PARTIAL: ['▲', 'Parts are missing', 'danger'], IN_PROGRESS: ['◔', 'Being made', 'muted'] };
 const at = (t) => (t ? time(+new Date(t)) : '–');
-const text = (v, o = {}) => h('input', { value: v ?? '', spellcheck: 'false', ...o });
 const slug = (d) => d.toISOString().slice(0, 16).replaceAll(':', '-').toLowerCase();
-
-/** A dialog with a form. `rows` are pairs of a title and a field. */
-function ask(title, rows, action, done, hint) {
-  const dlg = h('dialog', { 'aria-label': title, onclose: () => dlg.remove() }, h('form', { method: 'dialog', onsubmit: guard(async (e) => {
-    e.preventDefault();
-    go.disabled = true;
-    try { await done(); dlg.close(); } finally { go.disabled = false; }
-  }) }, h('h2', {}, title), hint && h('p', { class: 'muted' }, hint),
-  h('div', { class: 'form' }, rows.map(([t, e], i) => { e.id = `b-${i}`; return [h('label', { for: e.id }, t), e]; })),
-  h('div', { class: 'right' }, h('button', { type: 'button', onclick: () => dlg.close() }, 'Cancel'), h('button', { class: 'primary', id: 'b-go' }, action))));
-  const go = dlg.querySelector('#b-go');
-  document.body.append(dlg);
-  dlg.showModal();
-  return dlg;
-}
 
 function addRepository(o, route) {
   const type = h('select', {}, h('option', { value: 'fs' }, 'Directory'), h('option', { value: 's3' }, 'S3'));

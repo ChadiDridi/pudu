@@ -52,7 +52,7 @@ export async function alerts(id, page) {
     const [{ alerts: l }, rows] = await Promise.all([api('GET', '/_pudu/alert'), history()]);
     const order = Object.keys(STATES);
     l.sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || (a.rule.name || a.id).localeCompare(b.rule.name || b.id));
-    const act = (a, t, f, cls = '') => h('button', { class: `link ${cls}`, 'aria-label': `${t} ${a.rule.name || a.id}`, onclick: guard(async () => { await f(); await load(); }) }, t);
+    const act = (a, t, f, cls = '') => h('button', { class: `link edits ${cls}`, 'aria-label': `${t} ${a.rule.name || a.id}`, onclick: guard(async () => { await f(); await load(); }) }, t);
     const url = (a) => `/_pudu/alert/${enc(a.id)}`;
     table.replaceChildren(l.length ? h('div', { class: 'scroll' }, h('table', {},
       h('thead', {}, h('tr', {}, ['', 'Rule', 'Alerts when', 'Now', 'Last run', ''].map((t, i) => h('th', { class: i === 3 ? 'num' : '' }, t)))),
@@ -80,7 +80,7 @@ export async function alerts(id, page) {
   }, 5000);
   leave(() => clearInterval(timer));
   return h('div', { class: 'stack' },
-    h('div', { class: 'bar' }, h('h1', { class: 'grow' }, 'Alerts'), h('button', { class: 'primary', onclick: () => { location.hash = '#/alerts/new'; } }, 'New rule')),
+    h('div', { class: 'bar' }, h('h1', { class: 'grow' }, 'Alerts'), h('button', { class: 'primary edits', onclick: () => { location.hash = '#/alerts/new'; } }, 'New rule')),
     table, h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Messages')), past));
 }
 

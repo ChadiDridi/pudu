@@ -20,9 +20,10 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use crate::api::App;
-use crate::config::{self, Role};
+use crate::config;
 use crate::error::EsError;
 use crate::net::{never_sent, ClientTls, Http};
+use crate::security::Who;
 use crate::shards::Shards;
 use crate::storage::{write_atomic, Engine};
 
@@ -636,41 +637,47 @@ impl Cluster {
     }
 
     /// Lets one node answer a request as if it had come to it.
-    pub fn ask(&self, node: Id, r: &Request, role: Role) -> Result<Response> {
+    pub fn ask(&self, node: Id, r: &Request, who: &Arc<Who>) -> Result<Response> {
         if node == self.me {
-            return Ok(self.perform(r, role));
+            return Ok(self.perform(r, who.clone()));
         }
-        let role = match role {
-            Role::Admin => "admin",
-            Role::Write => "write",
-            Role::Read => "read",
-        };
         let gone = || unavailable(format!("node {} does not answer", self.names[node]));
-        let a = self
-            .post(&self.lines.slow, node, "ask", &[(http::ROLE, role)], &r.encode())
-            .map_err(|_| gone())?;
+        let old = |role: &str| {
+            self.post(&self.lines.slow, node, "ask", &[(http::ROLE, role)], &r.encode()).map_err(|_| gone())
+        };
+        let a = if who.is_system() {
+            old("admin")?
+        } else {
+            let b = http::signed(who, r);
+            let a = self.post(&self.lines.slow, node, "ask-as", &[], &b).map_err(|_| gone())?;
+            // Version 0.4 does not know who is who, only what the builtin roles are.
+            match who.simple() {
+                Some(role) if a.status == 404 => old(role)?,
+                _ => a,
+            }
+        };
         match (a.status, Answer::decode(&a.body)) {
             (200, Ok(Answer::Response(r))) => Ok(r),
             _ => Err(gone()),
         }
     }
 
-    fn perform(&self, r: &Request, role: Role) -> Response {
+    fn perform(&self, r: &Request, who: Arc<Who>) -> Response {
         match &self.app {
-            Some(a) => a.perform(r, role),
+            Some(a) => a.perform(r, who),
             None => Response { status: 404, json: true, body: b"{}".to_vec() },
         }
     }
 
     /// Lets the leader answer. `None` if that is this node. When the old one is gone, this waits
     /// for the next.
-    pub fn ask_leader(&self, r: &Request, role: Role, end: Instant) -> Result<Option<Response>> {
+    pub fn ask_leader(&self, r: &Request, who: &Arc<Who>, end: Instant) -> Result<Option<Response>> {
         loop {
             let leader = self.leader(end)?;
             if leader == self.me {
                 return Ok(None);
             }
-            match self.ask(leader, r, role) {
+            match self.ask(leader, r, who) {
                 Ok(r) => return Ok(Some(r)),
                 Err(e) if Instant::now() > end => return Err(e),
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
@@ -780,7 +787,7 @@ impl Cluster {
                 path: vec!["_pudu".into(), "cluster".into()],
                 ..http::here()
             };
-            if let Ok(r) = self.ask(l, &r, Role::Admin) {
+            if let Ok(r) = self.ask(l, &r, &Who::system()) {
                 if let Ok(mut v) = serde_json::from_slice::<Value>(&r.body) {
                     v["asked"] = json!(self.name());
                     return v;

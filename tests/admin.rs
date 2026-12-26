@@ -61,7 +61,7 @@ fn alias_options() {
     assert_eq!(t.req("POST", "/_aliases", two).0, 404);
     assert_eq!(t.ok("GET", "/_alias/l", Value::Null).as_object().unwrap().len(), 2);
     let f = json!({"actions": [{"add": {"index": "l-000001", "alias": "f", "filter": {"term": {"n": 1}}}}]});
-    assert_eq!(t.req("POST", "/_aliases", f).0, 400);
+    t.ok("POST", "/_aliases", f);
     // An alias takes the place of an index in one step.
     let swap = json!({"actions": [{"remove_index": {"index": "l-000001"}}, {"add": {"index": "l-000002", "alias": "l-000001"}}]});
     t.ok("POST", "/_aliases", swap);

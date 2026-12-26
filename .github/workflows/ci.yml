@@ -19,6 +19,9 @@ jobs:
       PUDU_TEST_SMTP: 127.0.0.1:11025
       PUDU_TEST_MAILPIT: http://127.0.0.1:18025
       PUDU_TEST_S3: http://pudutest:pudutest-secret@127.0.0.1:19000/snaps
+      PUDU_TEST_LDAP: 127.0.0.1:19389
+      PUDU_TEST_LDAPS: 127.0.0.1:19636
+      PUDU_TEST_KEYCLOAK: 127.0.0.1:19080
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -26,9 +29,11 @@ jobs:
       - name: Start other servers to test with
         run: |
           for i in redis:7-alpine axllent/mailpit redpandadata/redpanda:v24.2.7 \
-              ghcr.io/versity/versitygw:latest; do
-            docker pull -q $i || { sleep 15; docker pull -q $i; }
+              ghcr.io/versity/versitygw:latest osixia/openldap:1.5.0 \
+              quay.io/keycloak/keycloak:26.3.3; do
+            { docker pull -q $i || { sleep 15; docker pull -q $i; }; } &
           done
+          wait
           docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
           docker run -d -p 127.0.0.1:11025:1025 -p 127.0.0.1:18025:8025 axllent/mailpit
           docker run -d -p 127.0.0.1:19093:19093 -p 127.0.0.1:18082:18082 redpandadata/redpanda:v24.2.7 \
@@ -39,6 +44,18 @@ jobs:
           docker run -d -p 127.0.0.1:19000:7070 -e ROOT_ACCESS_KEY=pudutest \
             -e ROOT_SECRET_KEY=pudutest-secret --entrypoint sh ghcr.io/versity/versitygw:latest \
             -c 'mkdir -p /tmp/s3/snaps && versitygw --port :7070 posix /tmp/s3'
+          docker run -d -p 127.0.0.1:19080:8080 -e KC_BOOTSTRAP_ADMIN_USERNAME=admin \
+            -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin quay.io/keycloak/keycloak:26.3.3 start-dev
+          docker run -d --name ldap -p 127.0.0.1:19389:389 -p 127.0.0.1:19636:636 \
+            -e LDAP_DOMAIN=example.org -e LDAP_ADMIN_PASSWORD=admin-password \
+            -e LDAP_TLS_VERIFY_CLIENT=never osixia/openldap:1.5.0
+          for n in $(seq 60); do
+            docker exec -i ldap ldapadd -x -H ldap://localhost -D cn=admin,dc=example,dc=org \
+              -w admin-password < tests/data/people.ldif && break
+            sleep 1
+          done
+          curl -s -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors --fail \
+            http://127.0.0.1:19080/realms/master/.well-known/openid-configuration
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

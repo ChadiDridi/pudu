@@ -74,6 +74,14 @@ impl Cluster {
         HttpResponse::builder().status(status).body(body.into()).unwrap_or_default()
     }
 
+    /// Handles a request that came to another node.
+    async fn asked_by(self: Arc<Self>, who: Arc<Who>, request: &[u8]) -> Result<Vec<u8>, (u16, String)> {
+        let mut r = Request::decode(request).map_err(|e| (400, e.to_string()))?;
+        r.params.insert(HERE.into(), String::new());
+        let r = tokio::task::spawn_blocking(move || self.perform(&r, who)).await;
+        Ok(Answer::Response(r.map_err(|e| (500, e.to_string()))?).encode())
+    }
+
     async fn answer_to(self: Arc<Self>, parts: &Parts, body: Body) -> Result<Vec<u8>, (u16, String)> {
         let get = |h: &str| parts.headers.get(h).and_then(|v| v.to_str().ok()).unwrap_or("");
         if !same(get(SECRET), &self.cfg.secret) {
@@ -148,16 +156,16 @@ impl Cluster {
                 }
             }
             "ask" => {
-                let role = match get(ROLE) {
-                    "admin" => Role::Admin,
-                    "write" => Role::Write,
-                    _ => Role::Read,
+                let who = match get(ROLE) {
+                    "admin" => Who::system(),
+                    r @ ("write" | "read") => Arc::new(Who::builtin("", "", r)),
+                    _ => return Err((400, "unknown role".into())),
                 };
-                let mut r = Request::decode(&body).map_err(|e| (400, e.to_string()))?;
-                r.params.insert(HERE.into(), String::new());
-                let me = self.clone();
-                let r = tokio::task::spawn_blocking(move || me.perform(&r, role)).await;
-                Ok(Answer::Response(r.map_err(|e| bug(e.to_string()))?).encode())
+                self.asked_by(who, &body).await
+            }
+            "ask-as" => {
+                let (who, request) = unsigned(&body).map_err(|e| (400, format!("{e:#}")))?;
+                self.asked_by(Arc::new(who), request).await
             }
             "copy" => {
                 // Which copy, which file of it, and where to begin.
@@ -175,6 +183,18 @@ impl Cluster {
             _ => Err((404, "is of another version".into())),
         }
     }
+}
+
+/// A request, and who sends it.
+pub(super) fn signed(who: &Who, r: &Request) -> Vec<u8> {
+    let w = who.encode();
+    [&(w.len() as u32).to_be_bytes()[..], &w, &r.encode()].concat()
+}
+
+fn unsigned(b: &[u8]) -> Result<(Who, &[u8])> {
+    let (n, rest) = b.split_first_chunk::<4>().context("too short")?;
+    let (who, request) = rest.split_at_checked(u32::from_be_bytes(*n) as usize).context("too short")?;
+    Ok((Who::decode(who)?, request))
 }
 
 /// Every file below a directory, with its size.

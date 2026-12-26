@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use common::{config, dir, free_port, wait, T};
-use pudu::config::{Role, Tls, User};
+use pudu::config::{Tls, User};
 use pudu::net::{ClientTls, Conn, Http};
 use serde_json::{json, Value};
 
@@ -132,12 +132,8 @@ fn to_another_server() {
     let d = dir();
     let mut cfg = config(&d);
     cfg.tls = Tls { cert: Some(pem("server.pem")), key: Some(pem("server.key")), client_ca: None };
-    let user = |name: &str, role| User {
-        name: name.into(),
-        password_hash: pudu::auth::hash("s3cret:x").unwrap(),
-        role,
-    };
-    cfg.auth.users = vec![user("shipper", Role::Write), user("reader", Role::Read)];
+    let user = |name: &str, role| User::new(name, pudu::auth::hash("s3cret:x").unwrap(), role);
+    cfg.auth.users = vec![user("shipper", "write"), user("reader", "read")];
     let far = T::with(cfg, d);
     let port = far.addr.port();
     let near = piped(&format!(
