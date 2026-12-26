@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.4). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.5). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start

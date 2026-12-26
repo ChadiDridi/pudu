@@ -97,7 +97,7 @@ impl Host for EventHost<'_> {
             }
             ("", "new_event") => {
                 let m = match args.first() {
-                    Some(m @ V::Map(_)) => m.json(),
+                    Some(m @ V::Map(_)) => m.whole()?,
                     None | Some(V::Null) => Value::Object(Json::new()),
                     _ => return Err("an event is made from a hash".into()),
                 };
@@ -270,7 +270,7 @@ pub fn ingest(s: &Script, e: &mut Event, params: &Value) -> Result<(), String> {
     m.extend(e.data.iter().chain(&e.meta).map(|(k, v)| (k.clone(), V::from(v))));
     let host = Ctx { ctx: V::map(m), params: params.into() };
     s.run(&host)?;
-    let Value::Object(mut out) = host.ctx.json() else { return Err("ctx is gone".into()) };
+    let Value::Object(mut out) = host.ctx.whole()? else { return Err("ctx is gone".into()) };
     e.meta.clear();
     for n in names {
         if let Some(v) = out.shift_remove(&n) {
@@ -333,7 +333,7 @@ pub fn change(script: &Value, meta: Json<String, Value>, source: &Value) -> Resu
     m.insert("_source".into(), source.into());
     let host = Ctx { ctx: V::map(m), params: (&g.params).into() };
     s.run(&host)?;
-    let mut out = host.ctx.json();
+    let mut out = host.ctx.whole()?;
     let text = |out: &Value, k: &str| out[k].as_str().map(str::to_string);
     let op = match out["op"].as_str() {
         Some("index" | "create") => "index",

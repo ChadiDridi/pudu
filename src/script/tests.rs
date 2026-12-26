@@ -211,8 +211,6 @@ fn limits() {
             (&("[".repeat(5000)), "too many brackets"),
         ],
     );
-    // A list inside itself does not hang the conversion.
-    painless("def l = []; l.add(l); return l").unwrap();
 }
 
 #[test]
@@ -331,4 +329,72 @@ fn method_list_is_complete() {
     let missing: Vec<_> = code.iter().filter(|n| !methods::is_known(n) && *n != "JSON").collect();
     assert!(missing.is_empty(), "add to methods.txt: {missing:?}");
     assert!(code.len() > 250);
+}
+
+/// Each of these once ended the whole server, or kept it busy for ever.
+#[test]
+fn no_script_takes_the_server_down() {
+    let long = |a: &str, n: usize, b: &str| format!("{a}{}", b.repeat(n));
+    let deep = "too long|too deeply|too many brackets";
+    let shared = "for(int i=0;i<40;i++){l=[l,l]}";
+    for (s, want) in [
+        (long("1", 20_000, "+1"), deep),
+        (long("def a=[1]; return a", 20_000, "[0]"), deep),
+        (long("return ''", 9_000, ".trim()"), deep),
+        (long("def a=1; return a", 9_000, "==1||a"), deep),
+        (format!("def f(def n) {{ return {} + f(n) }} f(1)", long("1", 900, "+1")), "too deeply"),
+        ("def l=[]; l.add(l)".into(), "into itself"),
+        ("def l=[], m=[l]; l.add(m)".into(), "into itself"),
+        ("def l=[]; l.addAll([1, [l]])".into(), "into itself"),
+        ("def l=[1]; l[0]=[l]".into(), "into itself"),
+        ("def m=[:]; m.a=[m]".into(), "into itself"),
+        ("def m=[:]; m.putAll(['x': [m]])".into(), "into itself"),
+        ("def m=[:]; m.computeIfAbsent('a', k -> [m])".into(), "into itself"),
+        (format!("def l=[1]; {shared} return l.toString().length()"), "too"),
+        (format!("def l=[1]; {shared} return l"), "too large|too long"),
+        (format!("def l=[1]; {shared} return l.flatten().size()"), "too"),
+        (format!("def l=[1]; {shared} def a=l; l=[1]; {shared} return a==l"), "too long"),
+        (
+            format!("def l=[1]; {shared} def a=l; l=[1]; {shared} return [[a, l]].contains([l, a])"),
+            "too long",
+        ),
+        (
+            "def s='x'; for(int i=0;i<24;i++){s+=s} def l=[]; for(int i=0;i<9999;i++){l.add(s)} return l"
+                .into(),
+            "too large|too long",
+        ),
+    ] {
+        let Err(e) = painless(&s) else { panic!("{}", &s[..s.len().min(80)]) };
+        assert!(want.split('|').any(|w| e.contains(w)), "{e}: {}", &s[..s.len().min(80)]);
+    }
+    for (s, want) in [
+        (long("1", 20_000, " + 1"), deep),
+        (long("2", 20_000, "**2"), deep),
+        (long("", 9_000, "not ") + "1", deep),
+        (long("x = 1", 9_000, " if 1"), deep),
+        (long("1", 9_000, " and 1"), deep),
+        ("l = []; l << l".into(), "into itself"),
+        ("l = []; l << [1, {'a' => l}]".into(), "into itself"),
+        ("l = [1]; l.map! { |x| l }".into(), "into itself"),
+        ("l = [1]; l.unshift(l)".into(), "into itself"),
+        ("l = [1]; 40.times { l = [l, l] }; l.to_s".into(), "too"),
+    ] {
+        let Err(e) = ruby(&s) else { panic!("{}", &s[..s.len().min(80)]) };
+        assert!(want.split('|').any(|w| e.contains(w)), "{e}: {}", &s[..s.len().min(80)]);
+    }
+    // Lists in lists in lists are fine as long as nobody needs all of it.
+    assert_eq!(painless("def l=[]; for(int i=0;i<200000;i++){l=[l]} return 1"), Ok(json!(1)));
+    assert_eq!(
+        painless("def l=[]; for(int i=0;i<200000;i++){l=Collections.singletonList(l)} return l.size()"),
+        Ok(json!(1))
+    );
+    // Long lists are no long expressions.
+    let l = format!("[{}].size()", vec!["1+1"; 3000].join(","));
+    assert_eq!(painless(&l), Ok(json!(3000)));
+    assert_eq!(ruby(&l), Ok(json!(3000)));
+    let s = "def x=1; x=x+1;".to_string() + &"x=x+1;".repeat(3000) + "return x";
+    assert_eq!(painless(&s), Ok(json!(3002)));
+    // Much more of the stack is needed without optimization.
+    let n = if cfg!(debug_assertions) { 50 } else { 900 };
+    assert_eq!(painless(&(long("1", n, "+1"))), Ok(json!(n + 1)));
 }

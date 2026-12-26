@@ -82,6 +82,14 @@ fn refusals(engine: &Engine, who: &Who, index: &str, ops: &[Op]) -> Vec<Option<E
     ops.iter().map(one).collect()
 }
 
+/// Whether somebody may change documents but not read them. Mistakes in scripts and values would tell them
+/// what is in there.
+fn is_blind(engine: &Engine, who: &Who, index: &str) -> bool {
+    let Ok(name) = date_name(index) else { return true };
+    let stream = engine.stream_of(&name);
+    who.on(&name, rights::READ).or_else(|| who.on(stream.as_deref()?, rights::READ)).is_none()
+}
+
 /// Refuses at once to do what would be refused for each document.
 pub fn authorize(engine: &Engine, who: &Who, index: &str, op: &Op) -> Result<(), EsError> {
     match refusals(engine, who, index, std::slice::from_ref(op)).pop().flatten() {
@@ -100,22 +108,33 @@ pub fn write_all(engine: &Engine, who: &Who, batches: Vec<Batch>, refresh: bool)
     let mut fine = Vec::with_capacity(batches.len());
     for mut b in batches {
         let l = if b.seen { vec![None; b.ops.len()] } else { refusals(engine, who, &b.index, &b.ops) };
+        let blind = !b.seen && is_blind(engine, who, &b.index);
+        let quiet: Vec<bool> = b.ops.iter().map(|o| blind && matches!(o, Op::Update { .. })).collect();
         let mut no = l.iter().map(Option::is_some);
         b.ops.retain(|_| !no.next().unwrap_or(true));
         // An index must not come into being because of nothing.
         let some = !b.ops.is_empty() || l.is_empty();
-        refused.push((b.index.clone(), l, some));
+        refused.push((b.index.clone(), l, quiet, some));
         if some {
             fine.push(b);
         }
     }
     let mut done = write_batches(engine, who, fine, refresh)?.into_iter();
-    let merge = |(index, l, some): (String, Vec<Option<EsError>>, bool)| {
+    let merge = |(index, l, quiet, some): (String, Vec<Option<EsError>>, Vec<bool>, bool)| {
         let (name, r) =
             if some { done.next().unwrap_or_else(|| Ok((index, vec![])))? } else { (index, vec![]) };
         let mut r = r.into_iter();
         let mut next = || r.next().unwrap_or_else(|| Err(EsError::new(500, "exception", "no result")));
-        Ok((name, l.into_iter().map(|e| e.map_or_else(&mut next, Err)).collect()))
+        let hush = |r: Result<Done, EsError>| {
+            r.map_err(|mut e| {
+                if e.status == 400 {
+                    e.reason = "the update failed, only those who may read this index are told why".into();
+                }
+                e
+            })
+        };
+        let all = l.into_iter().map(|e| e.map_or_else(&mut next, Err)).zip(quiet);
+        Ok((name, all.map(|(r, q)| if q { hush(r) } else { r }).collect()))
     };
     Ok(refused.into_iter().map(merge).collect())
 }

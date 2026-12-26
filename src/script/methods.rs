@@ -1,10 +1,8 @@
 //! Methods of values, under their Java and Ruby names.
 
-use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
 
-use super::{full, groups, index_of, key, statics, Block, Map, Op, Res, Run, Ty, V};
+use super::{full, groups, index_of, key, statics, Block, Map, Op, Res, Run, Shared, Ty, V};
 
 /// Everything [`Run::method`] knows, so that a misspelt name is found before a script runs.
 /// A test compares this with the code.
@@ -207,7 +205,7 @@ impl Run<'_> {
                         Some(V::Float(d))
                     }
                     n => {
-                        let l = Rc::new(RefCell::new(l.to_vec()));
+                        let l = Shared::new(l.to_vec());
                         self.list_method(&l, n, &args, b)?
                     }
                 }
@@ -775,13 +773,14 @@ impl Run<'_> {
 
     fn list_method(
         &mut self,
-        l: &Rc<RefCell<Vec<V>>>,
+        l: &Shared<Vec<V>>,
         name: &str,
         args: &[V],
         b: Option<&Block>,
     ) -> Res<Option<V>> {
         let this = || V::List(l.clone());
         let len = l.borrow().len();
+        super::work(len / 16);
         Ok(Some(match (name, args) {
             ("size" | "length" | "getLength", []) => V::Int(len as i64),
             ("isEmpty" | "empty?" | "empty", []) => V::Bool(len == 0),
@@ -799,6 +798,7 @@ impl Run<'_> {
             ("collect", [_]) => this(),
             ("add" | "push" | "append", [v]) => {
                 self.grow(24)?;
+                self.apart(l.id(), [v])?;
                 l.borrow_mut().push(v.clone());
                 if self.ruby() {
                     this()
@@ -808,6 +808,7 @@ impl Run<'_> {
             }
             ("push" | "append", vs) => {
                 self.grow(24 * vs.len())?;
+                self.apart(l.id(), vs)?;
                 l.borrow_mut().extend_from_slice(vs);
                 this()
             }
@@ -818,17 +819,20 @@ impl Run<'_> {
                 if i < 0 || i as usize > len {
                     return Err(format!("index {i} out of bounds for length {len}").into());
                 }
+                self.apart(l.id(), [v])?;
                 l.borrow_mut().insert(i as usize, v.clone());
                 this()
             }
             ("unshift" | "prepend", vs) => {
                 self.grow(24 * vs.len())?;
+                self.apart(l.id(), vs)?;
                 l.borrow_mut().splice(0..0, vs.iter().cloned());
                 this()
             }
             ("addAll" | "concat", [v]) => {
                 let v = self.items(v)?;
                 self.grow(24 * v.len())?;
+                self.apart(l.id(), &v)?;
                 l.borrow_mut().extend(v);
                 if self.ruby() {
                     this()
@@ -978,16 +982,21 @@ impl Run<'_> {
                 V::list(l.borrow().iter().filter(|v| !matches!(v, V::Null)).cloned().collect())
             }
             ("flatten", _) => {
-                fn flat(l: &[V], out: &mut Vec<V>, depth: usize) {
+                fn flat(l: &[V], out: &mut Vec<V>, left: &mut usize, depth: usize) {
                     for v in l {
+                        // Of lists that hold each other several times, all come out.
+                        if *left == 0 {
+                            return super::give_up();
+                        }
+                        *left -= 1;
                         match v {
-                            V::List(l) if depth < super::DEPTH => flat(&l.borrow(), out, depth + 1),
+                            V::List(l) if depth < super::DEPTH => flat(&l.borrow(), out, left, depth + 1),
                             v => out.push(v.clone()),
                         }
                     }
                 }
                 let mut out = Vec::new();
-                flat(&l.borrow(), &mut out, 0);
+                flat(&l.borrow(), &mut out, &mut (self.memory / 24), 0);
                 self.list(out)?
             }
             ("sort", _) => {
@@ -1077,7 +1086,7 @@ impl Run<'_> {
         }))
     }
 
-    fn filter(&mut self, l: &Rc<RefCell<Vec<V>>>, b: &Block, keep: bool) -> Res<Vec<V>> {
+    fn filter(&mut self, l: &Shared<Vec<V>>, b: &Block, keep: bool) -> Res<Vec<V>> {
         let mut out = Vec::new();
         for x in l.borrow().clone() {
             let r = self.yields(b, vec![x.clone()])?;
@@ -1300,15 +1309,12 @@ impl Run<'_> {
         }))
     }
 
-    fn map_method(
-        &mut self,
-        m: &Rc<RefCell<Map>>,
-        name: &str,
-        args: &[V],
-        b: Option<&Block>,
-    ) -> Res<Option<V>> {
+    fn map_method(&mut self, m: &Shared<Map>, name: &str, args: &[V], b: Option<&Block>) -> Res<Option<V>> {
         let this = || V::Map(m.clone());
         let ruby = self.ruby();
+        if !matches!(name, "get" | "put" | "containsKey" | "key?" | "getOrDefault" | "fetch" | "size") {
+            super::work(m.borrow().len() / 16);
+        }
         let get = |k: &V| m.borrow().get(&key(k)).cloned();
         let entry = |(k, v): (&String, &V)| {
             V::map(
@@ -1384,6 +1390,7 @@ impl Run<'_> {
                     new.extend(o);
                     return Ok(Some(V::map(new)));
                 }
+                self.apart(m.id(), o.values())?;
                 m.borrow_mut().extend(o);
                 this()
             }
@@ -1491,7 +1498,7 @@ impl Run<'_> {
                 // A list of pairs from here on.
                 let items = if ruby { self.items(&this())? } else { m.borrow().iter().map(entry).collect() };
                 if matches!(name, "to_a" | "sort" | "first" | "zip" | "to_h" | "sum" | "min" | "max") {
-                    let l = Rc::new(RefCell::new(items));
+                    let l = Shared::new(items);
                     return self.list_method(&l, name, args, b);
                 }
                 return self.walk(items, name, args, b, this());

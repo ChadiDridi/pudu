@@ -133,7 +133,8 @@ fn need(m: &str, p: &[&str]) -> Need {
         ("GET", ["_security", "_authenticate"]) => Nobody,
         (_, ["_security", "user", "_has_privileges" | "_password"]) => Nobody,
         ("GET", ["_security", "user", "_privileges"]) => Nobody,
-        (_, ["_security", "api_key"]) => Cluster(c::KEYS | c::OWN_KEYS | c::SECURITY_READ),
+        ("GET", ["_security", "api_key"]) => Cluster(c::KEYS | c::OWN_KEYS | c::SECURITY_READ),
+        (_, ["_security", "api_key"]) => Cluster(c::KEYS | c::OWN_KEYS),
         ("GET", ["_security", ..]) => Cluster(c::SECURITY_READ),
         (_, ["_security", ..]) => Cluster(c::SECURITY),
         _ => Everything,
@@ -259,6 +260,13 @@ impl Call<'_> {
             ("POST", [t, "_rollover", new @ ..]) => {
                 must(t, need)?;
                 new.iter().try_for_each(|n| must(n, need))?;
+                let aliases = self.json()?["aliases"].clone();
+                let aliases = aliases.as_object().into_iter().flatten().map(|a| a.0);
+                for a in aliases {
+                    must(a, index::MANAGE)?;
+                    // The new index is one more behind the target.
+                    self.no_way_around(a, new.first().unwrap_or(t))?;
+                }
                 Ok(Gate::Go)
             }
             ("PUT", ["_data_stream", n]) => must(n, need).map(|_| Gate::Go),
@@ -482,6 +490,16 @@ impl Call<'_> {
         let there = app.engine.state_get(section, name).is_some();
         if there {
             app.keep(section, name, &Value::Null)?;
+        }
+        if there && section == USERS {
+            // Or they would be good again for the next one of that name.
+            let theirs =
+                |k: &Value| k["username"] == name && k["realm"] == "native" && k["invalidated"] != true;
+            for (id, mut k) in app.engine.state_list(KEYS).into_iter().filter(|(_, k)| theirs(k)) {
+                k["invalidated"] = json!(true);
+                k["invalidation"] = json!(now_ms());
+                app.keep(KEYS, &id, &k)?;
+            }
         }
         super::with(if there { 200 } else { 404 }, json!({ "found": there }))
     }

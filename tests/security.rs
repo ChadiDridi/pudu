@@ -922,3 +922,140 @@ fn several_nodes() {
     );
     assert_eq!(r["deleted"], 10);
 }
+
+/// What somebody found who looked for ways around all this.
+#[test]
+fn found_in_a_review() {
+    let t = server(|_| {});
+    people(&t);
+    let root = of(&t, "root");
+    let a = json!({"term": {"team": "a"}});
+
+    // Whoever sees only the names of fields is not told what documents say.
+    add(&t, "mona", can(&["people"], &["view_index_metadata"]));
+    add(
+        &t,
+        "both",
+        json!({"indices": [
+            {"names": ["people"], "privileges": ["view_index_metadata"]},
+            {"names": ["people"], "privileges": ["read"], "query": a}
+        ]}),
+    );
+    let caps = |who: &str, n: i64| {
+        let b = json!({"index_filter": {"term": {"n": n}}});
+        let r = of(&t, who).ok("POST", "/people/_field_caps?fields=n", b);
+        r["indices"].as_array().unwrap().len()
+    };
+    of(&t, "mona").no("GET", "/people/_search", Value::Null);
+    assert_eq!([caps("mona", 1), caps("mona", 2), caps("mona", 99)], [1, 1, 1]);
+    assert_eq!([caps("both", 1), caps("both", 2), caps("both", 99)], [1, 0, 0]);
+    assert_eq!([caps("root", 1), caps("root", 2), caps("root", 99)], [1, 1, 0]);
+
+    // A runtime field in the mapping does not replace the one that decides who sees a document.
+    add(&t, "max", json!({"indices": [{"names": ["people"], "privileges": ["read", "manage"], "query": a}]}));
+    let max = of(&t, "max");
+    let all = json!({"size": 50});
+    let before = max.find("people", all.clone());
+    assert!(before.len() < 10);
+    let b = json!({"runtime": {"team": {"type": "keyword", "script": "emit('a')"}}});
+    max.ok("PUT", "/people/_mapping", b);
+    assert_eq!(max.find("people", all.clone()), before);
+    assert_eq!(of(&t, "ann").find("people", all.clone()), before);
+    // Everywhere else it does.
+    let q = json!({"size": 50, "query": a});
+    assert_eq!(root.find("people", q).len(), 10);
+
+    // A new index does not take the names of others with it.
+    add(&t, "eva", can(&["eva*"], &["all"]));
+    let eva = of(&t, "eva");
+    root.ok("PUT", "/orders-1", json!({"aliases": {"orders": {"is_write_index": true}}}));
+    eva.ok("PUT", "/eva-000001", json!({"aliases": {"eva": {"is_write_index": true}}}));
+    let b = json!({"aliases": {"orders": {"is_write_index": true}}});
+    eva.no("POST", "/eva/_rollover", b.clone());
+    eva.no("POST", "/eva/_rollover/eva-7", b);
+    let r = eva.ok("POST", "/eva/_rollover", json!({"aliases": {"eva-too": {}}}));
+    assert_eq!((&r["rolled_over"], &r["new_index"]), (&json!(true), &json!("eva-000002")));
+    assert_eq!(keys(&root.ok("GET", "/_alias/orders", Value::Null)), ["orders-1"]);
+
+    // Who only writes is not told what is there by the mistakes of a script.
+    add(&t, "will", can(&["people"], &["write"]));
+    let will = of(&t, "will");
+    let b = json!({"script": "throw new Exception(ctx._source.toString())"});
+    let line = format!("{{\"update\":{{\"_id\":\"2\"}}}}\n{b}\n");
+    for (who, told) in [("will", false), ("root", true)] {
+        let (st, one) = of(&t, who).req("POST", "/people/_update/2", b.clone());
+        assert_eq!(st, 400);
+        let many = of(&t, who).ok("POST", "/people/_bulk", json!(line));
+        assert_eq!(many["items"][0]["update"]["status"], 400);
+        for v in [one, many] {
+            assert_eq!(v.to_string().contains("team"), told, "{who}: {v}");
+        }
+    }
+    will.ok("POST", "/people/_update/2", json!({"script": "ctx._source.x = 1"}));
+
+    // Keys end with their owner, also if there is another one of that name later.
+    let role = json!({"cluster": ["manage_own_api_key"], "indices": [{"names": ["people"], "privileges": ["read"]}]});
+    add(&t, "kim", role.clone());
+    let k = of(&t, "kim").ok("POST", "/_security/api_key", json!({"name": "k"}));
+    let key = As(&t, format!("ApiKey {}", k["encoded"].as_str().unwrap()));
+    key.ok("GET", "/people/_count", Value::Null);
+    root.ok("DELETE", "/_security/user/kim", Value::Null);
+    assert_eq!(key.req("GET", "/people/_count", Value::Null).0, 401);
+    add(&t, "kim", role);
+    assert_eq!(key.req("GET", "/people/_count", Value::Null).0, 401);
+
+    // Seeing how things are set up is not making keys.
+    add(&t, "rita", json!({"cluster": ["read_security"]}));
+    let rita = of(&t, "rita");
+    rita.no("POST", "/_security/api_key", json!({"name": "x"}));
+    rita.no("DELETE", "/_security/api_key", json!({"owner": true}));
+    assert_eq!(rita.ok("GET", "/_security/api_key", Value::Null)["api_keys"].as_array().unwrap().len(), 1);
+}
+
+/// Those who are not known cannot keep others from their work by saying nothing.
+#[test]
+fn silent_strangers() {
+    use std::io::{Read, Write};
+    let t = server(|_| {});
+    let mut l = Vec::new();
+    for _ in 0..600 {
+        let mut s = std::net::TcpStream::connect(t.addr).unwrap();
+        write!(
+            s,
+            "POST /_pudu/login HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\nContent-Length: 65536\r\n\r\n"
+        )
+        .unwrap();
+        l.push(s);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let begin = std::time::Instant::now();
+    let b = json!({"index": {"_index": "x"}}).to_string() + "\n{\"n\":1}\n";
+    of(&t, "root").ok("POST", "/_bulk", json!(b));
+    assert!(begin.elapsed() < Duration::from_secs(2), "{:?}", begin.elapsed());
+    // They are sent away.
+    let mut a = [0; 12];
+    l[0].set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    l[0].read_exact(&mut a).unwrap();
+    assert_eq!(&a, b"HTTP/1.1 408");
+}
+
+/// A script cannot end the server.
+#[test]
+fn scripts_that_never_end_well() {
+    let t = server(|_| {});
+    of(&t, "root").ok("PUT", "/one/_doc/1?refresh=true", json!({"n": 1}));
+    add(&t, "sam", can(&["one"], &["read"]));
+    let sam = of(&t, "sam");
+    let long = format!("1{} == 1", "+1".repeat(20_000));
+    for s in [
+        long.as_str(),
+        "def l=[1]; for(int i=0;i<40;i++){l=[l,l]} return l.toString() == ''",
+        "def l=[]; for(int i=0;i<200000;i++){l=[l]} return l.toString() == ''",
+    ] {
+        let b = json!({"query": {"script": {"script": s}}});
+        assert_eq!(sam.req("POST", "/one/_search", b).0, 400, "{}", &s[..40]);
+        let b = json!({"script_fields": {"x": {"script": s}}});
+        sam.req("POST", "/one/_search", b);
+    }
+    sam.ok("GET", "/one/_search", Value::Null);
+}

@@ -49,6 +49,8 @@ pub struct Ctx<'a> {
     pub inner: Rc<RefCell<Vec<Inner>>>,
     /// What of each index may be seen, see `limited`.
     pub only: Option<&'a Value>,
+    /// Look only at fields as they were stored.
+    stored: bool,
 }
 
 /// The only key of a query that says which documents of which index may be seen.
@@ -311,6 +313,7 @@ impl<'a> Ctx<'a> {
             path: None,
             inner: Rc::default(),
             only: None,
+            stored: false,
         }
     }
 
@@ -318,8 +321,10 @@ impl<'a> Ctx<'a> {
     fn sight(&self) -> Result<Option<Q>> {
         let Some(only) = self.only else { return Ok(None) };
         let ctx = Ctx {
-            // A field that the request makes up must not take the place of a real one here.
+            // Neither a field that the request makes up nor one that somebody added to the mapping may take
+            // the place of a real one here.
             runtime: &[],
+            stored: true,
             env: OnceCell::new(),
             zone: Zone::UTC,
             path: None,
@@ -360,6 +365,9 @@ impl<'a> Ctx<'a> {
     pub fn env(&self) -> Arc<Env> {
         let new = || {
             let mut m = self.mapping.clone();
+            if self.stored {
+                m.runtime.clear();
+            }
             for r in self.runtime {
                 m.runtime.insert(r.name.clone(), r.clone());
             }
@@ -375,7 +383,7 @@ impl<'a> Ctx<'a> {
 
     pub fn resolve(&self, name: &str) -> Target {
         let own = self.runtime.iter().find(|r| r.name == name);
-        match own.or_else(|| self.mapping.runtime.get(name)) {
+        match own.or_else(|| self.mapping.runtime.get(name).filter(|_| !self.stored)) {
             Some(r) => Target::Runtime(Arc::new(docs::Bound::runtime(r, self.env()))),
             None => self.mapping.resolve(name),
         }

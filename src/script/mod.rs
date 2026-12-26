@@ -10,7 +10,8 @@ pub mod painless;
 pub mod ruby;
 mod statics;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -25,6 +26,133 @@ const FUEL: u64 = 5_000_000;
 const MEMORY: usize = 64 << 20;
 /// How deep functions may call each other, and brackets nest.
 const DEPTH: usize = 60;
+/// How many operators and calls may follow each other in one expression.
+const LINKS: usize = 1000;
+/// How much of the stack a script may use. Threads have twice as much.
+const STACK: usize = 1 << 20;
+/// How deep lists and maps may nest where all of a value is needed, which is more than JSON may.
+const NEST: usize = 200;
+
+thread_local! {
+    /// The steps that comparing and printing have taken, until they are counted.
+    static WORK: Cell<u64> = const { Cell::new(0) };
+}
+
+fn work(n: usize) {
+    WORK.set(WORK.get().saturating_add(n as u64));
+}
+
+/// Ends the script at its next step, because what it does would never end or fit into memory.
+fn give_up() {
+    WORK.set(FUEL);
+}
+
+/// A list or map, which several others and variables can hold.
+#[derive(Debug, Default)]
+pub struct Shared<T: Parts>(Rc<RefCell<T>>);
+
+/// Something that has values in it.
+pub trait Parts {
+    /// Takes out what has values in it as well.
+    fn take_apart(&mut self, to: &mut Vec<V>);
+}
+
+impl Parts for Vec<V> {
+    fn take_apart(&mut self, to: &mut Vec<V>) {
+        to.extend(self.drain(..).filter(V::holds));
+    }
+}
+
+impl Parts for Map {
+    fn take_apart(&mut self, to: &mut Vec<V>) {
+        to.extend(self.drain(..).map(|(_, v)| v).filter(V::holds));
+    }
+}
+
+impl<T: Parts> Shared<T> {
+    pub fn new(v: T) -> Shared<T> {
+        Shared(Rc::new(RefCell::new(v)))
+    }
+
+    pub fn is(&self, o: &Shared<T>) -> bool {
+        Rc::ptr_eq(&self.0, &o.0)
+    }
+
+    fn id(&self) -> *const () {
+        Rc::as_ptr(&self.0).cast()
+    }
+
+    /// Whether others hold it too.
+    fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
+    }
+
+    /// If this is the last one to hold it, nothing is left in it.
+    fn empty(&mut self, to: &mut Vec<V>) {
+        if let Some(c) = Rc::get_mut(&mut self.0) {
+            c.get_mut().take_apart(to);
+        }
+    }
+}
+
+impl<T: Parts> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Shared(self.0.clone())
+    }
+}
+
+impl<T: Parts> std::ops::Deref for Shared<T> {
+    type Target = RefCell<T>;
+
+    fn deref(&self) -> &RefCell<T> {
+        &self.0
+    }
+}
+
+/// One after the other. Lists in lists in lists would need more stack than there is if each of them dropped
+/// what is in it.
+impl<T: Parts> Drop for Shared<T> {
+    fn drop(&mut self) {
+        let mut todo = Vec::new();
+        self.empty(&mut todo);
+        while let Some(v) = todo.pop() {
+            match v {
+                V::List(mut l) => l.empty(&mut todo),
+                V::Map(mut m) => m.empty(&mut todo),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Goes through all of a value. A few lists that hold each other several times can stand for more than fits
+/// into any memory, so what comes again has a limit.
+struct Walk {
+    seen: HashSet<*const ()>,
+    /// Bytes.
+    left: usize,
+    cut: bool,
+}
+
+impl Walk {
+    fn new() -> Walk {
+        Walk { seen: HashSet::new(), left: MEMORY, cut: false }
+    }
+
+    /// Whether to go on with a list or map, and whether it is inside of one that came before.
+    fn enter<T: Parts>(&mut self, s: &Shared<T>, len: usize, again: bool) -> (bool, bool) {
+        let again = again || s.is_shared() && !self.seen.insert(s.id());
+        (!again || self.pay(32 + 32 * len), again)
+    }
+
+    fn pay(&mut self, n: usize) -> bool {
+        match self.left.checked_sub(n) {
+            Some(l) => self.left = l,
+            None => self.cut = true,
+        }
+        !self.cut
+    }
+}
 
 pub type Map = IndexMap<String, V>;
 
@@ -36,8 +164,8 @@ pub enum V {
     Int(i64),
     Float(f64),
     Str(Arc<str>),
-    List(Rc<RefCell<Vec<V>>>),
-    Map(Rc<RefCell<Map>>),
+    List(Shared<Vec<V>>),
+    Map(Shared<Map>),
     /// `StringBuilder`.
     Buf(Rc<RefCell<String>>),
     Time(i64, Zone),
@@ -79,20 +207,68 @@ impl From<&Value> for V {
 
 impl V {
     pub fn list(v: Vec<V>) -> V {
-        V::List(Rc::new(RefCell::new(v)))
+        V::List(Shared::new(v))
     }
 
     pub fn map(m: Map) -> V {
-        V::Map(Rc::new(RefCell::new(m)))
+        V::Map(Shared::new(m))
     }
 
-    /// The JSON for a value. Containers inside themselves are cut off.
+    fn holds(&self) -> bool {
+        matches!(self, V::List(_) | V::Map(_))
+    }
+
+    /// The JSON for a value. What is too much is left out.
     pub fn json(&self) -> Value {
-        self.to_json(0)
+        let mut w = Walk::new();
+        let v = self.to_json(0, false, &mut w);
+        if w.cut {
+            give_up();
+        }
+        v
     }
 
-    fn to_json(&self, depth: usize) -> Value {
-        if depth > DEPTH {
+    /// The JSON for a value, or a mistake if that is too much.
+    pub fn whole(&self) -> Result<Value, String> {
+        self.fits()?;
+        Ok(self.json())
+    }
+
+    /// Makes sure that `json` can show all of it.
+    fn fits(&self) -> Result<(), String> {
+        fn look(v: &V, depth: usize, again: bool, w: &mut Walk) {
+            w.cut |= depth > NEST;
+            match v {
+                _ if w.cut => {}
+                V::Str(s) if s.len() > 64 && Arc::strong_count(s) > 1 => drop(w.pay(s.len())),
+                V::List(l) => {
+                    let v = l.borrow();
+                    if let (true, again) = w.enter(l, v.len(), again) {
+                        v.iter().for_each(|v| look(v, depth + 1, again, w));
+                    }
+                }
+                V::Map(m) => {
+                    let v = m.borrow();
+                    if let (true, again) = w.enter(m, v.len(), again) {
+                        v.values().for_each(|v| look(v, depth + 1, again, w));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut w = Walk::new();
+        look(self, 0, false, &mut w);
+        if w.cut {
+            return Err("the result of the script is too large, or nested too deeply".into());
+        }
+        Ok(())
+    }
+
+    fn to_json(&self, depth: usize, again: bool, w: &mut Walk) -> Value {
+        if depth > NEST {
+            w.cut = true;
+        }
+        if w.cut {
             return Value::Null;
         }
         match self {
@@ -101,12 +277,31 @@ impl V {
             V::Bool(b) => (*b).into(),
             V::Int(i) => (*i).into(),
             V::Float(f) => (*f).into(),
-            V::Str(s) => (**s).into(),
-            V::List(l) => l.borrow().iter().map(|v| v.to_json(depth + 1)).collect(),
-            V::Field(_, l) => l.iter().map(|v| v.to_json(depth + 1)).collect(),
+            V::Str(s) => {
+                // It may be in there many times.
+                if s.len() > 64 && Arc::strong_count(s) > 1 && !w.pay(s.len()) {
+                    return Value::Null;
+                }
+                (**s).into()
+            }
+            V::List(l) => {
+                let v = l.borrow();
+                work(v.len() / 8);
+                match w.enter(l, v.len(), again) {
+                    (true, again) => v.iter().map(|v| v.to_json(depth + 1, again, w)).collect(),
+                    _ => Value::Null,
+                }
+            }
+            V::Field(_, l) => l.iter().map(|v| v.to_json(depth + 1, again, w)).collect(),
             V::Map(m) => {
-                let m = m.borrow();
-                Value::Object(m.iter().map(|(k, v)| (k.clone(), v.to_json(depth + 1))).collect())
+                let v = m.borrow();
+                work(v.len() / 8);
+                match w.enter(m, v.len(), again) {
+                    (true, again) => Value::Object(
+                        v.iter().map(|(k, v)| (k.clone(), v.to_json(depth + 1, again, w))).collect(),
+                    ),
+                    _ => Value::Null,
+                }
             }
             v => v.text().into(),
         }
@@ -128,20 +323,42 @@ impl V {
             V::Match(g, _) => g.first().cloned().flatten().unwrap_or_default(),
             V::Obj(k, n) => statics::enum_name(k, *n).unwrap_or_else(|| (*k).into()),
             V::Class(c) => c.to_string(),
-            v => {
-                // As Java prints collections.
-                let list = |l: &[V]| format!("[{}]", l.iter().map(V::text).collect::<Vec<_>>().join(", "));
-                match v {
-                    V::List(l) => list(&l.borrow()),
-                    V::Field(_, l) => list(l),
-                    V::Map(m) => {
-                        let m = m.borrow();
-                        let l: Vec<String> = m.iter().map(|(k, v)| format!("{k}={}", v.text())).collect();
-                        format!("{{{}}}", l.join(", "))
-                    }
-                    _ => unreachable!(),
-                }
+            V::List(_) | V::Map(_) | V::Field(..) => {
+                let mut out = String::new();
+                self.print(&mut out, 0);
+                work(out.len() / 16);
+                out
             }
+        }
+    }
+
+    /// Lists and maps as Java prints them.
+    fn print(&self, out: &mut String, depth: usize) {
+        if depth > NEST || out.len() > MEMORY {
+            return give_up();
+        }
+        let mut list = |l: &[V]| {
+            out.push('[');
+            for (i, v) in l.iter().enumerate() {
+                out.push_str(if i > 0 { ", " } else { "" });
+                v.print(out, depth + 1);
+            }
+            out.push(']');
+        };
+        match self {
+            V::List(l) => list(&l.borrow()),
+            V::Field(_, l) => list(l),
+            V::Map(m) => {
+                out.push('{');
+                for (i, (k, v)) in m.borrow().iter().enumerate() {
+                    out.push_str(if i > 0 { ", " } else { "" });
+                    out.push_str(k);
+                    out.push('=');
+                    v.print(out, depth + 1);
+                }
+                out.push('}');
+            }
+            v => out.push_str(&v.text()),
         }
     }
 
@@ -173,6 +390,26 @@ impl V {
     }
 
     fn same(&self, o: &V) -> bool {
+        if !self.holds() {
+            return self.same_in(o, 0, &mut 0);
+        }
+        let mut steps = 0;
+        let same = self.same_in(o, 0, &mut steps);
+        work(steps / 4);
+        same
+    }
+
+    /// Whether comparing lists or maps has to end.
+    fn too_much(depth: usize, steps: &mut usize) -> bool {
+        *steps += 1;
+        let end = depth > NEST || *steps > FUEL as usize;
+        if end {
+            give_up();
+        }
+        end
+    }
+
+    fn same_in(&self, o: &V, depth: usize, steps: &mut usize) -> bool {
         match (self, o) {
             (V::Null, V::Null) => true,
             (V::Bool(a), V::Bool(b)) => a == b,
@@ -182,17 +419,18 @@ impl V {
             (V::Regex(a), V::Regex(b)) => a.as_str() == b.as_str(),
             (V::Class(a), V::Class(b)) => a == b,
             (V::Obj(a, i), V::Obj(b, j)) => a == b && i == j,
+            (V::List(a), V::List(b)) if a.is(b) => true,
+            (V::Map(a), V::Map(b)) if a.is(b) => true,
+            (V::List(_), V::List(_)) | (V::Map(_), V::Map(_)) if V::too_much(depth, steps) => false,
             (V::List(a), V::List(b)) => {
-                Rc::ptr_eq(a, b) || {
-                    let (a, b) = (a.borrow(), b.borrow());
-                    a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.same(b))
-                }
+                let (a, b) = (a.borrow(), b.borrow());
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.same_in(b, depth + 1, steps))
             }
             (V::Map(a), V::Map(b)) => {
-                Rc::ptr_eq(a, b) || {
-                    let (a, b) = (a.borrow(), b.borrow());
-                    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.same(w)))
-                }
+                let (a, b) = (a.borrow(), b.borrow());
+                let mut same =
+                    |(k, v): (&String, &V)| b.get(k).is_some_and(|w| v.same_in(w, depth + 1, steps));
+                a.len() == b.len() && a.iter().all(&mut same)
             }
             (V::Buf(a), b) => matches!(b, V::Buf(b) if Rc::ptr_eq(a, b)),
             _ => match (self.num(), o.num()) {
@@ -203,15 +441,26 @@ impl V {
     }
 
     fn order(&self, o: &V) -> Option<std::cmp::Ordering> {
+        if !self.holds() {
+            return self.order_in(o, 0, &mut 0);
+        }
+        let mut steps = 0;
+        let order = self.order_in(o, 0, &mut steps);
+        work(steps / 4);
+        order
+    }
+
+    fn order_in(&self, o: &V, depth: usize, steps: &mut usize) -> Option<std::cmp::Ordering> {
         match (self, o) {
             (V::Int(a), V::Int(b)) => Some(a.cmp(b)),
             (V::Str(a), V::Str(b)) => Some(a.cmp(b)),
             (V::Bool(a), V::Bool(b)) => Some(a.cmp(b)),
             (V::Time(a, _), V::Time(b, _)) => Some(a.cmp(b)),
+            (V::List(_), V::List(_)) if V::too_much(depth, steps) => None,
             (V::List(a), V::List(b)) => {
                 let (a, b) = (a.borrow(), b.borrow());
                 for (x, y) in a.iter().zip(b.iter()) {
-                    let o = x.order(y)?;
+                    let o = x.order_in(y, depth + 1, steps)?;
                     if o.is_ne() {
                         return Some(o);
                     }
@@ -415,13 +664,23 @@ struct Run<'a> {
     depth: usize,
     fuel: u64,
     memory: usize,
+    /// Where the stack was when this began.
+    stack: usize,
     /// `$1` and so on.
     groups: Vec<Option<String>>,
+}
+
+/// About where the stack is now.
+#[inline(always)]
+fn here() -> usize {
+    let x = 0u8;
+    std::ptr::from_ref(std::hint::black_box(&x)) as usize
 }
 
 impl Script {
     /// Runs the script. The value is the one returned, or that of the last statement.
     pub fn run(&self, host: &dyn Host) -> Result<V, String> {
+        WORK.set(0);
         let mut r = Run {
             s: self,
             host,
@@ -430,9 +689,19 @@ impl Script {
             depth: 0,
             fuel: FUEL,
             memory: MEMORY,
+            stack: here(),
             groups: vec![],
         };
-        match r.block(&self.body) {
+        let v = r.block(&self.body);
+        // What the last statement did counts as well.
+        if v.is_ok() || matches!(v, Err(Stop::Return(_) | Stop::Next(_))) {
+            if let Err(Stop::Error(e)) = r.tick() {
+                return Err(e);
+            }
+        }
+        match v {
+            // Whoever wants to know the result can have all of it.
+            Ok(v) | Err(Stop::Return(v) | Stop::Next(v)) if v.holds() => v.fits().map(|()| v),
             Ok(v) | Err(Stop::Return(v) | Stop::Next(v)) => Ok(v),
             Err(Stop::Break) => Ok(V::Null),
             Err(Stop::Error(e)) => Err(e),
@@ -459,10 +728,48 @@ impl Run<'_> {
     }
 
     fn tick(&mut self) -> Res<()> {
-        if self.fuel == 0 {
+        let more = WORK.take();
+        if self.fuel <= more {
+            self.fuel = 0;
             return Err("the script runs for too long".into());
         }
-        self.fuel -= 1;
+        self.fuel -= 1 + more;
+        // A stack that is full ends the whole server.
+        if self.stack.abs_diff(here()) > STACK {
+            return Err("the script is nested too deeply".into());
+        }
+        Ok(())
+    }
+
+    /// Makes sure that nothing comes to be inside itself, because it would never be freed.
+    fn apart<'v>(&mut self, own: *const (), new: impl IntoIterator<Item = &'v V>) -> Res<()> {
+        let mut todo: Vec<V> = new.into_iter().filter(|v| v.holds()).cloned().collect();
+        let mut seen = HashSet::new();
+        while let Some(v) = todo.pop() {
+            self.tick()?;
+            let id = match &v {
+                V::List(l) => l.id(),
+                V::Map(m) => m.id(),
+                _ => continue,
+            };
+            if id == own {
+                return Err("a list or map cannot be put into itself".into());
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            match &v {
+                V::List(l) => {
+                    work(l.borrow().len() / 8);
+                    todo.extend(l.borrow().iter().filter(|v| v.holds()).cloned());
+                }
+                V::Map(m) => {
+                    work(m.borrow().len() / 8);
+                    todo.extend(m.borrow().values().filter(|v| v.holds()).cloned());
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -793,12 +1100,14 @@ impl Run<'_> {
                         let v = self.method(r.clone(), n, args, b.as_deref())?;
                         let same = v.same(&r);
                         match (&r, &v) {
-                            (V::List(old), V::List(new)) if !Rc::ptr_eq(old, new) => {
+                            (V::List(old), V::List(new)) if !old.is(new) => {
                                 let new = new.borrow().clone();
+                                self.apart(old.id(), &new)?;
                                 *old.borrow_mut() = new;
                             }
-                            (V::Map(old), V::Map(new)) if !Rc::ptr_eq(old, new) => {
+                            (V::Map(old), V::Map(new)) if !old.is(new) => {
                                 let new = new.borrow().clone();
+                                self.apart(old.id(), new.values())?;
                                 *old.borrow_mut() = new;
                             }
                             (V::Str(_), _) if matches!(**a, Ex::Var(_) | Ex::Index(..) | Ex::Global(_)) => {
@@ -949,9 +1258,11 @@ impl Run<'_> {
         self.grow(80)?;
         match (a, i) {
             (V::Map(m), i) => {
+                self.apart(m.id(), [&v])?;
                 m.borrow_mut().insert(key(i), v);
             }
             (V::List(l), V::Int(i)) => {
+                self.apart(l.id(), [&v])?;
                 let mut l = l.borrow_mut();
                 let n = l.len();
                 match index_of(*i, n) {
@@ -1113,6 +1424,7 @@ impl Run<'_> {
             }
             (Shl, V::List(l), _) => {
                 self.grow(24)?;
+                self.apart(l.id(), [&b])?;
                 l.borrow_mut().push(b);
                 a
             }

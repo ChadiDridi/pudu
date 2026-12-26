@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{methods, pattern, statics, Block, Ex, Func, Lang, Lit, Op, Scope, Script, St, DEPTH};
+use super::{methods, pattern, statics, Block, Ex, Func, Lang, Lit, Op, Scope, Script, St, DEPTH, LINKS};
 
 #[derive(Debug, Clone, PartialEq)]
 enum T {
@@ -412,6 +412,7 @@ struct Parser {
     funcs: Vec<(String, Option<Func>)>,
     globals: HashSet<String>,
     depth: usize,
+    links: usize,
     /// Inside the head of `while x do`, where `do` does not start a block.
     no_do: bool,
 }
@@ -428,7 +429,7 @@ pub fn parse(s: &str, globals: &[&str]) -> Res<Script> {
         }
     }
     let globals = globals.iter().map(|s| s.to_string()).collect();
-    let mut p = Parser { t, i: 0, scope: Scope::default(), funcs, globals, depth: 0, no_do: false };
+    let mut p = Parser { t, i: 0, scope: Scope::default(), funcs, globals, depth: 0, links: 0, no_do: false };
     let body = p.body(&[])?;
     if p.peek() != &T::End {
         return p.unexpected();
@@ -456,6 +457,30 @@ impl Parser {
 
     fn fail<X>(&self, m: impl std::fmt::Display) -> Res<X> {
         Err(format!("line {}: {m}", self.t[self.i].line))
+    }
+
+    /// Counts what makes the tree higher without a bracket: `a + b + c`, `a.b.c`.
+    fn link(&mut self) -> Res<()> {
+        self.links += 1;
+        if self.links > LINKS {
+            return self.fail("this expression is too long");
+        }
+        Ok(())
+    }
+
+    /// The expression has ended instead.
+    fn unlink<T>(&mut self, t: T) -> Res<T> {
+        self.links -= 1;
+        Ok(t)
+    }
+
+    /// Of things beside each other, only the highest counts, which is kept in `high`.
+    fn beside<T>(&mut self, high: &mut usize, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let before = self.links;
+        let r = f(self);
+        *high = (*high).max(self.links);
+        self.links = before;
+        r
     }
 
     fn unexpected<X>(&self) -> Res<X> {
@@ -515,13 +540,15 @@ impl Parser {
             return self.fail("too many blocks inside each other");
         }
         let mut out = Vec::new();
+        let mut high = self.links;
         loop {
             self.lines();
             if ends.iter().any(|e| self.is(e)) || self.peek() == &T::End {
                 self.depth -= 1;
+                self.links = high;
                 return Ok(out);
             }
-            out.push(self.stmt()?);
+            out.push(self.beside(&mut high, Self::stmt)?);
             if !matches!(self.peek(), T::Newline | T::End)
                 && !self.is(";")
                 && !ends.iter().any(|e| self.is(e))
@@ -534,6 +561,7 @@ impl Parser {
     fn stmt(&mut self) -> Res<St> {
         let mut s = self.simple()?;
         loop {
+            self.link()?;
             if self.eat("if") {
                 s = St::If(self.low()?, vec![s], vec![]);
             } else if self.eat("unless") {
@@ -545,7 +573,7 @@ impl Parser {
             } else if self.eat("rescue") {
                 s = St::Try(vec![s], None, vec![St::Ex(self.low()?)], vec![]);
             } else {
-                return Ok(s);
+                return self.unlink(s);
             }
         }
     }
@@ -725,6 +753,7 @@ impl Parser {
     fn low(&mut self) -> Res<Ex> {
         let mut l = self.low_not()?;
         loop {
+            self.link()?;
             if self.eat("and") {
                 self.newlines();
                 l = Ex::And(Box::new((l, self.low_not()?)));
@@ -732,16 +761,19 @@ impl Parser {
                 self.newlines();
                 l = Ex::Or(Box::new((l, self.low_not()?)));
             } else {
-                return Ok(l);
+                return self.unlink(l);
             }
         }
     }
 
     fn low_not(&mut self) -> Res<Ex> {
-        if self.eat("not") {
-            return Ok(Ex::Not(Box::new(self.low_not()?)));
+        let mut n = 0;
+        while self.eat("not") {
+            self.link()?;
+            n += 1;
         }
-        self.expr()
+        let e = self.expr()?;
+        Ok((0..n).fold(e, |e, _| Ex::Not(Box::new(e))))
     }
 
     fn list_of_values(&mut self) -> Res<Ex> {
@@ -899,7 +931,8 @@ impl Parser {
     fn binary(&mut self, min: u8) -> Res<Ex> {
         let mut l = self.unary()?;
         loop {
-            let T::Op(o) = self.peek() else { return Ok(l) };
+            self.link()?;
+            let T::Op(o) = self.peek() else { return self.unlink(l) };
             let (p, op) = match *o {
                 "||" => (1, None),
                 "&&" => (2, None),
@@ -924,15 +957,25 @@ impl Parser {
                 "/" => (10, Some(Op::Div)),
                 "%" => (10, Some(Op::Mod)),
                 "**" => (12, Some(Op::Pow)),
-                _ => return Ok(l),
+                _ => return self.unlink(l),
             };
             if p < min {
-                return Ok(l);
+                return self.unlink(l);
             }
             self.next();
             self.newlines();
             // `**` goes from right to left, and `a && !b` takes everything after it.
-            let r = if p == 12 { self.binary(12)? } else { self.binary(p + 1)? };
+            let r = if p == 12 {
+                self.depth += 1;
+                if self.depth > DEPTH * 2 {
+                    return self.fail("this expression is too long");
+                }
+                let r = self.binary(12)?;
+                self.depth -= 1;
+                r
+            } else {
+                self.binary(p + 1)?
+            };
             // `x << y` changes x: text has to be put back into the variable.
             let place = matches!(l, Ex::Var(_) | Ex::Index(..) | Ex::Global(_));
             let ab = Box::new((l, r));
@@ -1042,6 +1085,7 @@ impl Parser {
         let close = if brackets { ")" } else { "" };
         let old = self.no_do;
         self.no_do = old && !brackets;
+        let mut high = self.links;
         loop {
             if brackets {
                 self.newlines();
@@ -1053,7 +1097,7 @@ impl Parser {
                 T::Label(n) => {
                     self.next();
                     self.newlines();
-                    named.push((Ex::Lit(Lit::Str(n.into())), self.expr()?));
+                    named.push((Ex::Lit(Lit::Str(n.into())), self.beside(&mut high, Self::expr)?));
                 }
                 // `map(&:to_s)`
                 T::Op("&") => {
@@ -1069,10 +1113,10 @@ impl Parser {
                 }
                 T::Op("*" | "**") => return self.fail("splat arguments are not supported"),
                 _ => {
-                    let e = self.expr()?;
+                    let e = self.beside(&mut high, Self::expr)?;
                     if self.eat("=>") {
                         self.newlines();
-                        named.push((e, self.expr()?));
+                        named.push((e, self.beside(&mut high, Self::expr)?));
                     } else {
                         args.push(e);
                     }
@@ -1088,6 +1132,7 @@ impl Parser {
             self.newlines();
         }
         self.no_do = old;
+        self.links = high;
         if !named.is_empty() {
             args.push(Ex::Map(named));
         }
@@ -1204,22 +1249,25 @@ impl Parser {
             }
             T::Op("[") => {
                 let mut l = Vec::new();
+                let mut high = self.links;
                 loop {
                     self.newlines();
                     if self.eat("]") {
                         break;
                     }
-                    l.push(self.expr()?);
+                    l.push(self.beside(&mut high, Self::expr)?);
                     self.newlines();
                     if !self.eat(",") {
                         self.need("]")?;
                         break;
                     }
                 }
+                self.links = high;
                 Ex::List(l)
             }
             T::Op("{") => {
                 let mut m = Vec::new();
+                let mut high = self.links;
                 loop {
                     self.newlines();
                     if self.eat("}") {
@@ -1228,13 +1276,13 @@ impl Parser {
                     if let T::Label(n) = self.peek().clone() {
                         self.next();
                         self.newlines();
-                        m.push((Ex::Lit(Lit::Str(n.into())), self.expr()?));
+                        m.push((Ex::Lit(Lit::Str(n.into())), self.beside(&mut high, Self::expr)?));
                     } else {
-                        let k = self.expr()?;
+                        let k = self.beside(&mut high, Self::expr)?;
                         self.newlines();
                         self.need("=>")?;
                         self.newlines();
-                        m.push((k, self.expr()?));
+                        m.push((k, self.beside(&mut high, Self::expr)?));
                     }
                     self.newlines();
                     if !self.eat(",") {
@@ -1242,6 +1290,7 @@ impl Parser {
                         break;
                     }
                 }
+                self.links = high;
                 Ex::Map(m)
             }
             T::Op("->") => return self.fail("lambdas are not supported"),
@@ -1391,6 +1440,7 @@ impl Parser {
 
     fn postfix(&mut self, mut e: Ex) -> Res<Ex> {
         loop {
+            self.link()?;
             if self.is(".") || self.is("&.") {
                 let safe = self.next() == T::Op("&.");
                 self.newlines();
@@ -1450,7 +1500,7 @@ impl Parser {
                 let T::Const(n) = self.next() else { return self.fail("expected a name after ::") };
                 e = Ex::Call(Box::new(e), Arc::from(n.as_str()), vec![], None, false);
             } else {
-                return Ok(e);
+                return self.unlink(e);
             }
         }
     }

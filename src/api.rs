@@ -88,6 +88,8 @@ pub struct App {
     /// Kilobytes of request bodies that may be in memory at once.
     bodies: tokio::sync::Semaphore,
     bodies_kb: u32,
+    /// The same for those who are not known yet.
+    lobby: tokio::sync::Semaphore,
     pub jobs: crate::snapshots::jobs::Jobs,
     /// For threads that go on after the request that started them.
     me: Weak<App>,
@@ -115,6 +117,7 @@ impl App {
             writes: tokio::sync::Semaphore::new(12),
             bodies: tokio::sync::Semaphore::new(bodies_kb as usize),
             bodies_kb,
+            lobby: tokio::sync::Semaphore::new(4 << 10),
             jobs: Default::default(),
             me: me.clone(),
         }))
@@ -314,9 +317,22 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
         let factor = if get(header::CONTENT_ENCODING).is_some() { 10 } else { 1 };
         // Whoever is not known yet has little to say.
         let limit = if at_the_door { limit.min(64 << 10) } else { limit };
-        let kb = ((len.min(limit) * factor) >> 10).min(app.bodies_kb as usize) as u32;
-        let _room = app.bodies.acquire_many(kb).await;
-        let body = match read_body(body, len, limit).await {
+        let _room;
+        let read = if at_the_door {
+            // They wait for each other, and only for those who say quickly what they want.
+            _room = app.lobby.acquire_many((len.min(limit) >> 10).max(1) as u32).await;
+            let Ok(r) = tokio::time::timeout(Duration::from_secs(5), read_body(body, len, limit)).await
+            else {
+                let m = "the request body did not come in time";
+                break 'r failure(&EsError::new(408, "timeout_exception", m).into());
+            };
+            r
+        } else {
+            let kb = ((len.min(limit) * factor) >> 10).min(app.bodies_kb as usize) as u32;
+            _room = app.bodies.acquire_many(kb).await;
+            read_body(body, len, limit).await
+        };
+        let body = match read {
             Some(b) => b,
             None => {
                 let m = format!("the request body is larger than {} MB (storage.max_body_mb)", limit >> 20);
@@ -1699,14 +1715,20 @@ impl<'a> Call<'a> {
             (_, Value::String(s)) => vec![s.clone()],
             _ => vec!["*".into()],
         };
-        let Resolved { list: mut l, sights } = self.look(app, expr)?;
+        let mut l = self.look(app, expr)?.list;
         if let Some(q) = b.get("index_filter") {
-            // Only what may have something to show.
-            let snap = search::snapshot(&app.engine, l.clone())?;
+            // Only what may have something to show. Whoever may see the names of fields but no documents is
+            // not told which of them match, so those indices stay.
+            let read = |n: &str| self.who.on(n, rights::index::READ);
+            let Resolved { list: ask, sights } = app.engine.look(expr, true, true, &read)?;
+            let ask: Vec<_> = ask.into_iter().filter(|a| l.iter().any(|i| i.name == a.name)).collect();
+            let snap = search::snapshot(&app.engine, ask.clone())?;
             let q = json!({ "query": q });
             let q = limited(&q, sights.as_ref());
             let (n, _) = search::count_each(&snap, &q["query"], b.get("runtime_mappings"))?;
-            l = l.into_iter().zip(n).filter(|x| x.1 > 0).map(|x| x.0).collect();
+            let none: Vec<&str> =
+                ask.iter().zip(&n).filter(|x| *x.1 == 0).map(|x| x.0.name.as_str()).collect();
+            l.retain(|i| !none.contains(&i.name.as_str()));
         }
         let types: Vec<&str> =
             self.param("types").into_iter().flat_map(|t| t.split(',')).filter(|t| !t.is_empty()).collect();

@@ -59,7 +59,8 @@ curl -u admin -XPUT localhost:9200/_security/user/ann -H 'Content-Type: applicat
 | `create_snapshot`, `monitor_snapshot` | make snapshots; see them |
 | `manage_watcher`, `monitor_watcher` | change alert rules; see them |
 | `manage_dashboards` | change dashboards. Everybody who is logged in sees them, but only the data they may see |
-| `manage_security`, `read_security` | users, roles and all API keys |
+| `manage_security` | users, roles and all API keys. Who has this can give themselves everything else |
+| `read_security` | see users, roles and all API keys (not their secrets) |
 | `manage_own_api_key`, `manage_api_key` | make keys for oneself; end those of others |
 
 Names of indices can contain `*`, and are also those of aliases and data streams: who may read an alias
@@ -70,6 +71,9 @@ request that names something else is refused.
 
 - Who may change alert rules (`manage_watcher`) can read everything with them, because rules see all
   documents. Who may change pipelines or templates can change what others write.
+- Who may update documents (`write`, `index`) but not read them is not told why an update failed. They can
+  still learn something: a script can change a document only if it contains a certain word, and the answer
+  says whether it did. Give programs that only send data `create_doc`.
 - Restoring snapshots needs `all`. Snapshots contain neither users nor roles nor keys: keep a copy
   of `pudu.toml`, and make others again after a disaster.
 - Permissions for single fields (`field_security`) are not supported. A role that has them is refused
@@ -79,8 +83,8 @@ request that names something else is refused.
 
 With a `query`, those who have the role only see documents that match it: in searches, counts,
 aggregations, highlights, scripts, single documents and copies. If one of their roles shows all documents
-of an index, they see all. The query is about the fields as they were stored. A runtime field of the same name
-in a request does not change that.
+of an index, they see all. The query is about the fields as they were stored. A runtime field of the same name,
+in a request or in the mapping, does not change that.
 
 To keep this so, a few things are refused for them: updating documents (the old one would show),
 `significant_terms` (it compares with all documents) and `knn` within `nested`. How many
@@ -104,7 +108,10 @@ curl -u ann -XPOST localhost:9200/_security/api_key -H 'Content-Type: applicatio
 The answer has the key in two forms, and it is the only time that it is shown: `encoded` for the header
 `Authorization: ApiKey ...`, and `id` and `api_key`, which Beats and Logstash want as `api_key: "id:api_key"`. A
 key ends when it expires, when it is ended (`DELETE /_security/api_key`), or when its owner in
-Pudu is deleted or disabled.
+Pudu is deleted. It does not work while its owner is disabled.
+
+**A key keeps the rights that its maker had when it was made**, as in Elasticsearch. If you take a role from
+somebody, end their keys too: `DELETE /_security/api_key` with `{"username": "ann"}`.
 
 ## LDAP and Active Directory
 

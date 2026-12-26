@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{methods, pattern, statics, Block, Ex, Func, Lang, Lit, Op, Scope, Script, St, Ty, DEPTH};
+use super::{methods, pattern, statics, Block, Ex, Func, Lang, Lit, Op, Scope, Script, St, Ty, DEPTH, LINKS};
 
 #[derive(Debug, Clone, PartialEq)]
 enum T {
@@ -181,13 +181,15 @@ struct Parser<'a> {
     host: &'a [&'a str],
     funcs: Vec<(String, Option<Func>)>,
     depth: usize,
+    links: usize,
 }
 
 type Res<T> = Result<T, String>;
 
 /// Reads a script. `globals` and `host` are the names that mean something where it runs.
 pub fn parse(s: &str, globals: &[&str], host: &[&str]) -> Res<Script> {
-    let mut p = Parser { t: lex(s)?, i: 0, scope: Scope::default(), globals, host, funcs: vec![], depth: 0 };
+    let scope = Scope::default();
+    let mut p = Parser { t: lex(s)?, i: 0, scope, globals, host, funcs: vec![], depth: 0, links: 0 };
     // Functions may be used before they are defined.
     for w in p.t.windows(3) {
         if let [(T::Id(t), _), (T::Id(n), _), (T::Op("("), _)] = w {
@@ -198,6 +200,7 @@ pub fn parse(s: &str, globals: &[&str], host: &[&str]) -> Res<Script> {
     }
     let mut body = Vec::new();
     while p.peek() != &T::End {
+        p.links = 0;
         if !p.function()? {
             body.push(p.stmt()?);
         }
@@ -229,6 +232,30 @@ impl Parser<'_> {
 
     fn is(&self, o: &str) -> bool {
         matches!(self.peek(), T::Op(p) if *p == o)
+    }
+
+    /// Counts what makes the tree higher without a bracket: `a + b + c`, `a.b.c`.
+    fn link(&mut self) -> Res<()> {
+        self.links += 1;
+        if self.links > LINKS {
+            return self.fail("this expression is too long");
+        }
+        Ok(())
+    }
+
+    /// The expression has ended instead.
+    fn unlink<T>(&mut self, t: T) -> Res<T> {
+        self.links -= 1;
+        Ok(t)
+    }
+
+    /// Of things beside each other, only the highest counts, which is kept in `high`.
+    fn beside<T>(&mut self, high: &mut usize, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let before = self.links;
+        let r = f(self);
+        *high = (*high).max(self.links);
+        self.links = before;
+        r
     }
 
     fn word(&self, w: &str) -> bool {
@@ -323,12 +350,14 @@ impl Parser<'_> {
         self.scope.names.push(vec![]);
         let mut out = Vec::new();
         if self.eat("{") {
+            let mut high = self.links;
             while !self.eat("}") {
                 if self.peek() == &T::End {
                     return self.fail("a '}' is missing");
                 }
-                out.push(self.stmt()?);
+                out.push(self.beside(&mut high, Self::stmt)?);
             }
+            self.links = high;
         } else {
             out.push(self.stmt()?);
         }
@@ -555,9 +584,10 @@ impl Parser<'_> {
     fn binary(&mut self, min: u8) -> Res<Ex> {
         let mut l = self.unary()?;
         loop {
+            self.link()?;
             if self.word("instanceof") {
                 if min > 7 {
-                    return Ok(l);
+                    return self.unlink(l);
                 }
                 self.next();
                 let n = self.id()?;
@@ -574,7 +604,7 @@ impl Parser<'_> {
                 l = Ex::Is(Box::new(l), t);
                 continue;
             }
-            let T::Op(o) = self.peek() else { return Ok(l) };
+            let T::Op(o) = self.peek() else { return self.unlink(l) };
             let (p, op) = match *o {
                 "||" => (1, None),
                 "&&" => (2, None),
@@ -597,10 +627,10 @@ impl Parser<'_> {
                 "%" => (10, Some(Op::Mod)),
                 "=~" => (11, Some(Op::Find)),
                 "==~" => (11, Some(Op::Match)),
-                _ => return Ok(l),
+                _ => return self.unlink(l),
             };
             if p < min.max(1) {
-                return Ok(l);
+                return self.unlink(l);
             }
             self.next();
             let r = self.binary(p + 1)?;
@@ -674,16 +704,18 @@ impl Parser<'_> {
     fn args(&mut self) -> Res<(Vec<Ex>, Option<Box<Block>>)> {
         let (mut args, mut block) = (Vec::new(), None);
         self.need("(")?;
+        let mut high = self.links;
         while !self.eat(")") {
-            match self.lambda()? {
+            match self.beside(&mut high, Self::lambda)? {
                 Some(b) if block.is_none() => block = Some(Box::new(b)),
                 Some(_) => return self.fail("only one function can be passed here"),
-                None => args.push(self.expr()?),
+                None => args.push(self.beside(&mut high, Self::expr)?),
             }
             if !self.is(")") {
                 self.need(",")?;
             }
         }
+        self.links = high;
         Ok((args, block))
     }
 
@@ -793,22 +825,26 @@ impl Parser<'_> {
                 if self.eat("]") {
                     return Ok(Ex::List(vec![]));
                 }
-                let first = self.expr()?;
+                let mut high = self.links;
+                let mut item = |p: &mut Self| p.beside(&mut high, Self::expr);
+                let first = item(self)?;
                 if self.eat(":") {
-                    let mut m = vec![(first, self.expr()?)];
+                    let mut m = vec![(first, item(self)?)];
                     while self.eat(",") {
-                        let k = self.expr()?;
+                        let k = item(self)?;
                         self.need(":")?;
-                        m.push((k, self.expr()?));
+                        m.push((k, item(self)?));
                     }
                     self.need("]")?;
+                    self.links = high;
                     return Ok(Ex::Map(m));
                 }
                 let mut l = vec![first];
                 while self.eat(",") {
-                    l.push(self.expr()?);
+                    l.push(item(self)?);
                 }
                 self.need("]")?;
+                self.links = high;
                 Ex::List(l)
             }
             T::Id(n) => match n.as_str() {
@@ -821,10 +857,12 @@ impl Parser<'_> {
                         self.need("]")?;
                         if self.eat("{") {
                             let mut l = Vec::new();
+                            let mut high = self.links;
                             while !self.eat("}") {
-                                l.push(self.expr()?);
+                                l.push(self.beside(&mut high, Self::expr)?);
                                 self.eat(",");
                             }
+                            self.links = high;
                             return Ok(Ex::List(l));
                         }
                         let Some(size) = size else { return self.fail("an array needs a size") };
@@ -873,6 +911,7 @@ impl Parser<'_> {
 
     fn postfix(&mut self, mut e: Ex) -> Res<Ex> {
         loop {
+            self.link()?;
             if self.is(".") || self.is("?.") {
                 let safe = self.next() == T::Op("?.");
                 let name = match self.next() {
@@ -910,7 +949,7 @@ impl Parser<'_> {
                 self.need("]")?;
                 e = Ex::Index(Box::new((e, i)), false);
             } else {
-                return Ok(e);
+                return self.unlink(e);
             }
         }
     }

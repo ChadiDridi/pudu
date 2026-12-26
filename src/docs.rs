@@ -423,7 +423,7 @@ impl DocHost {
             return Err(format!("{what} takes a vector and the name of a field"));
         };
         let same = |a: &V| match (a, q) {
-            (V::List(a), V::List(b)) => Rc::ptr_eq(a, b),
+            (V::List(a), V::List(b)) => a.is(b),
             _ => false,
         };
         let known = self.query.borrow().as_ref().filter(|(v, _)| same(v)).map(|(_, q)| q.clone());
@@ -652,7 +652,7 @@ impl Calc {
         if self.host.script.is_none() {
             // Without a script the value is the one in the source.
             self.host.doc.set(d);
-            let mut v = self.host.source().json();
+            let mut v = self.host.source().whole().unwrap_or_default();
             let direct = v.as_object_mut().and_then(|o| o.remove(&self.name));
             let v = direct.unwrap_or_else(|| self.name.split('.').fold(v, |mut v, k| v[k].take()));
             take(V::from(&v));
