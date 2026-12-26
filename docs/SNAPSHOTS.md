@@ -126,4 +126,4 @@ the rest of the machine responsive.
 [tests/snapshots.rs](../tests/snapshots.rs) compares every document before and after, on single servers and
 in clusters. [bench/snapshot_crash.py](../bench/snapshot_crash.py) kills the server while it makes, deletes and
 restores snapshots: in 68 kills, every snapshot that was reported as complete came back whole. S3 was tested
-with MinIO only. Not tested: indices larger than a few hundred megabytes, and S3 at Amazon itself.
+with MinIO and the Versity gateway. Not tested: indices larger than a few hundred megabytes, and S3 at Amazon itself.

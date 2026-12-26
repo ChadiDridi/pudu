@@ -26,7 +26,7 @@ jobs:
       - name: Start other servers to test with
         run: |
           for i in redis:7-alpine axllent/mailpit redpandadata/redpanda:v24.2.7 \
-              minio/minio:latest; do
+              ghcr.io/versity/versitygw:latest; do
             docker pull -q $i || { sleep 15; docker pull -q $i; }
           done
           docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
@@ -36,9 +36,9 @@ jobs:
             --kafka-addr 0.0.0.0:19093 --advertise-kafka-addr 127.0.0.1:19093 \
             --pandaproxy-addr 0.0.0.0:18082 --advertise-pandaproxy-addr 127.0.0.1:18082
           # A directory is a bucket.
-          docker run -d -p 127.0.0.1:19000:9000 -e MINIO_ROOT_USER=pudutest \
-            -e MINIO_ROOT_PASSWORD=pudutest-secret --entrypoint sh minio/minio:latest \
-            -c 'mkdir -p /data/snaps && minio server /data'
+          docker run -d -p 127.0.0.1:19000:7070 -e ROOT_ACCESS_KEY=pudutest \
+            -e ROOT_SECRET_KEY=pudutest-secret --entrypoint sh ghcr.io/versity/versitygw:latest \
+            -c 'mkdir -p /tmp/s3/snaps && versitygw --port :7070 posix /tmp/s3'
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
