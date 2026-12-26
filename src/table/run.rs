@@ -202,7 +202,7 @@ impl Code {
                 // Those that an index has to answer are never computed.
                 let Some(fun) = funcs::find(f) else { return Ok(Code::Lit(Val::Null)) };
                 let prep = prepare(f, args, tys, cx).map_err(Cow::into_owned)?;
-                if let Prep::Among(..) = prep {
+                if let Prep::Among(..) | Prep::Spans(_) = prep {
                     l.truncate(1);
                 }
                 Code::Fun { f: fun, args: l, ty: *ty, tys: tys.clone(), prep, at: *at }
@@ -413,6 +413,10 @@ fn prepare(f: &str, args: &[Ex], tys: &[Ty], cx: &Cx) -> Result<Prep, Cow<'stati
             }
             None => Prep::None,
         },
+        "is during" => {
+            let int = |i: usize| lit(i).and_then(Val::as_int).unwrap_or_default();
+            Prep::Spans((1..args.len()).step_by(2).map(|i| (int(i), int(i + 1))).collect())
+        }
         "in" if args.len() > 9 && args[1..].iter().all(Ex::is_lit) => {
             let l = (1..args.len()).filter_map(lit);
             Prep::Among(l.cloned().collect(), (1..args.len()).any(|i| lit(i).is_none()))

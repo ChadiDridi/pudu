@@ -84,7 +84,7 @@ Elasticsearch needed. The numbers for each query, the method and its limits are 
 [bench/diff_types.py](bench/diff_types.py) send 620 searches and aggregations to both and compare
 totals, documents, order and every bucket. All 620 agree with Elasticsearch 8.17. Percentiles and large
 distinct counts are estimates in both and may differ by a few percent. For ES|QL and SQL,
-[bench/diff_table.py](bench/diff_table.py) does the same with 972 queries: 957 agree, and the other 15 are
+[bench/diff_table.py](bench/diff_table.py) does the same with 1,417 queries: 1,383 agree, and the other 34 are
 [explained](docs/SQL.md#what-works).
 
 ## What works

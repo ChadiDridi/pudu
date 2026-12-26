@@ -21,6 +21,8 @@ type Res<T> = Result<T, EsError>;
 pub const MOST: usize = 10_000;
 const DEFAULT: usize = 1000;
 const COLUMNS: usize = 10_000;
+/// How many levels an expression has, with those of what its names stand for.
+const DEEP: usize = 400;
 
 /// A field of some indices, with the names of the indices for each type it has.
 #[derive(Clone, Debug, Default)]
@@ -83,12 +85,14 @@ struct Binder<'a> {
     /// See `Column::label`.
     labels: BTreeMap<Slot, String>,
     /// See `Cmd::Known`.
-    aliases: Vec<Named>,
+    aliases: FxHashMap<String, Option<Node>>,
     /// Those of them that are computed already.
     bound: BTreeMap<String, (Ex, Ty)>,
     tables: Vec<String>,
     /// The numbers of the places in the plan.
     at: FxHashMap<(usize, usize), u32>,
+    /// How many expressions are being looked at, each a part of the one before.
+    deep: usize,
 }
 
 pub fn bind(q: &Query, world: &dyn World, cx: &Cx, zone: &str, warnings: &mut Vec<String>) -> Res<Plan> {
@@ -107,10 +111,11 @@ pub fn bind(q: &Query, world: &dyn World, cx: &Cx, zone: &str, warnings: &mut Ve
         warnings,
         fresh: true,
         labels: BTreeMap::new(),
-        aliases: vec![],
+        aliases: FxHashMap::default(),
         bound: BTreeMap::new(),
         tables: vec![],
         at: FxHashMap::default(),
+        deep: 0,
     };
     for c in &q.cmds {
         b.command(c)?;
@@ -388,7 +393,10 @@ impl Binder<'_> {
                 self.join(vec![on.slot], other, true);
             }
             Cmd::Known { aliases, tables } => {
-                self.aliases = aliases.clone();
+                self.aliases.clear();
+                for a in aliases {
+                    self.aliases.entry(a.name.clone()).or_insert_with(|| Some(a.node.clone()));
+                }
                 self.bound.clear();
                 self.tables = tables.clone();
             }
@@ -630,7 +638,19 @@ impl Binder<'_> {
         Ok(out)
     }
 
+    /// Each expression goes through here, and so does what a name stands for. The parser cannot tell how
+    /// deep that is.
     fn expr(&mut self, n: &Node) -> Res<(Ex, Ty)> {
+        if self.deep >= DEEP {
+            return self.fail(n.at, "the query is nested too deeply");
+        }
+        self.deep += 1;
+        let r = self.resolved(n);
+        self.deep -= 1;
+        r
+    }
+
+    fn resolved(&mut self, n: &Node) -> Res<(Ex, Ty)> {
         if let Some(g) = &self.groups {
             if let Some((_, s, ty)) = g.by.iter().find(|(b, ..)| same(&b.node, n)) {
                 return Ok((Ex::Col(*s), *ty));
@@ -663,20 +683,19 @@ impl Binder<'_> {
                     if let Some(r) = self.bound.get(name) {
                         return Ok(r.clone());
                     }
-                    if let Some(i) = self.aliases.iter().position(|a| a.name == *name) {
-                        // It is not made of itself.
-                        let a = self.aliases.remove(i);
-                        let r = self.expr(&a.node);
+                    // While it is looked at, it is not there: it is not made of itself.
+                    if let Some(a) = self.aliases.get_mut(name).and_then(Option::take) {
+                        let r = self.expr(&a);
                         // Computed once, however often it is used.
                         let r = r.map(|(e, ty)| match e {
                             Ex::Lit(_) => (e, ty),
                             e => {
                                 let slot = self.keep(e);
-                                self.label(&a.node, slot);
+                                self.label(&a, slot);
                                 (Ex::Col(slot), ty)
                             }
                         });
-                        self.aliases.insert(i, a);
+                        self.aliases.insert(name.clone(), Some(a));
                         self.bound.insert(name.clone(), r.clone()?);
                         return r;
                     }
@@ -846,6 +865,9 @@ impl Binder<'_> {
         if SEARCHES.contains(&f) {
             return self.search(f, args, n);
         }
+        if f == "is during" {
+            return self.during(args, n);
+        }
         let text = self.q.text(n.at).to_string();
         let (mut l, mut tys) = self.all(args)?;
         let at = self.at(n.at);
@@ -1002,6 +1024,41 @@ impl Binder<'_> {
             }
         };
         self.fold(Ex::Call { f: f.into(), args: l, ty, tys, at }, ty)
+    }
+
+    /// Whether a date is within one of several days, hours and so on, which are written as texts. For
+    /// anything else it is the same as `IN`.
+    fn during(&mut self, args: &[Node], n: &Node) -> Res<(Ex, Ty)> {
+        let (x, ty) = self.expr(&args[0])?;
+        let mut l = Vec::new();
+        for a in &args[1..] {
+            let span = match self.expr(a)? {
+                _ if ty != Ty::Date => None,
+                (Ex::Lit(Val::Null), _) => continue,
+                (Ex::Lit(Val::Int(i)), Ty::Date) => Some((i, i)),
+                (Ex::Lit(Val::Str(s)), _) => {
+                    let to = |up| dates::parse_math_in(&s, self.cx.now, up, self.cx.zone);
+                    to(false).zip(to(true))
+                }
+                _ => None,
+            };
+            match span {
+                Some(s) => l.push(s),
+                None => return self.call("in", args, n),
+            }
+        }
+        l.sort_unstable();
+        l.dedup_by(|b, a| {
+            let more = b.0 <= a.1;
+            if more {
+                a.1 = a.1.max(b.1);
+            }
+            more
+        });
+        let ends = l.into_iter().flat_map(|(a, b)| [Ex::Lit(Val::Int(a)), Ex::Lit(Val::Int(b))]);
+        let args: Vec<Ex> = std::iter::once(x).chain(ends).collect();
+        let (tys, at) = (vec![Ty::Date; args.len()], self.at(n.at));
+        self.fold(Ex::Call { f: "is during".into(), args, ty: Ty::Bool, tys, at }, Ty::Bool)
     }
 
     fn search(&mut self, f: &str, args: &[Node], n: &Node) -> Res<(Ex, Ty)> {

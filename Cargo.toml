@@ -1,6 +1,6 @@
 [package]
 name = "pudu"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 rust-version = "1.89"
 description = "A tiny, single-binary alternative to the ELK stack: Elasticsearch-compatible search, Logstash-compatible pipelines and a web UI, without the JVM."

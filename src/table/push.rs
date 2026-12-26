@@ -17,6 +17,9 @@ pub struct Pushed {
     pub exact: Option<Vec<Slot>>,
 }
 
+/// How many ends of time spans are asked for with one query.
+const SPANS: usize = 64;
+
 /// The name of the field that a column is, and its type in this query.
 pub type Fields<'a> = &'a dyn Fn(Slot) -> Option<(&'a str, Ty)>;
 
@@ -174,6 +177,14 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
             exact(json!({"terms": {format!("{name}.keyword"): l?}}), slot)
         }
         "==" => exact(one(lits[0])?, slot),
+        // Each of these reads the whole column.
+        "in" | "is during" if matches!(target, Target::Date(_)) && lits.len() > SPANS => None,
+        "is during" => {
+            let ends = lits.chunks(2).map(|c| Some((value(c[0], &target)?, value(c.get(1)?, &target)?)));
+            let span = |(a, b)| json!({"range": {name: {"gte": a, "lte": b, "format": "epoch_millis"}}});
+            let l: Vec<Value> = ends.map(|e| e.map(span)).collect::<Option<_>>()?;
+            exact(json!({"bool": {"should": l}}), slot)
+        }
         "in" if !turned => {
             let l: Vec<Value> = lits.iter().map(|v| one(v)).collect::<Option<_>>()?;
             exact(json!({"bool": {"should": l}}), slot)

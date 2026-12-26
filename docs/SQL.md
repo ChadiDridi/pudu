@@ -27,9 +27,9 @@ and roles that show only some documents do so here too.
 
 `SHOW FUNCTIONS` lists the functions of SQL.
 
-**Are the answers the same?** [bench/diff_table.py](../bench/diff_table.py) sends 972 queries to
+**Are the answers the same?** [bench/diff_table.py](../bench/diff_table.py) sends 1,417 queries to
 Elasticsearch 8.17.4 and to Pudu, and compares names and types of the columns, all rows, warnings, and
-which queries are refused. 957 agree. The other 15 are meant to be different:
+which queries are refused. 1,383 agree. The other 34 are meant to be different:
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
@@ -41,6 +41,8 @@ which queries are refused. 957 agree. The other 15 are meant to be different:
 | Calculations with a `float` | keep 32 bits at times | always have 64 bits |
 | `status::VARCHAR` without a name | is called `status` | is called `status::VARCHAR` |
 | `note > 'b'` on a full text | compares its single words | compares all of it |
+| `EVAL r = x NOT IN (1, null)` | null for every row | false where `x` is 1, and null elsewhere |
+| `many + 0 IN (0.5, 1.5)` in SQL | cuts the decimals of the list off | compares them |
 | `nums + 1 = 4` on a list of numbers | true if any of them fits | about the first one |
 | Fields within `nested` in SQL | can be used | cannot be used |
 | Scores | weigh the length of texts | do not, as in searches |
@@ -51,7 +53,9 @@ which queries are refused. 957 agree. The other 15 are meant to be different:
 - `ENRICH`, and commands that came after 8.17, such as `INLINE STATS`, `CHANGE_POINT`, `FORK` and `SAMPLE`.
 - In SQL: the type `TIME`, shapes other than points, `_sql/translate`, `runtime_mappings` in a request
   (those in the mapping work), `PIVOT`, and `IN` with a query, which Elasticsearch does not have either.
-- The answer formats `yaml`, `cbor`, `smile` and `arrow`.
+- The answer formats `yaml`, `cbor`, `smile` and `arrow`. Whoever asks for them with the parameter `format`
+  gets an error, and with the header `Accept` gets JSON.
+- A request in the URL (`?source=…`). It has to be in the body, also with `GET`.
 
 ## Limits
 
@@ -70,7 +74,8 @@ default, after each page.
 `LOOKUP JOIN` reads the other index into memory, so that has to be a small one.
 
 A query can have up to 1,000,000 bytes, 10,000 columns, 100 levels of parentheses and 300 operators in a
-row; `AND` and `OR` do not count for the latter.
+row; `AND` and `OR` do not count for the latter. An expression has at most 400 levels, together with those
+of what its names stand for.
 
 ## Speed
 

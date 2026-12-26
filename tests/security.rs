@@ -1143,6 +1143,17 @@ fn tables_show_what_may_be_read() {
     };
     assert_eq!(names(&ann), ["bosses", "logs-1", "logs-2"]);
     assert!(names(&root).contains(&"secret".to_string()));
+    let told = |q: &str| ann.raw("POST", "/_sql", esql(q)).1;
+    assert!(told("DESCRIBE \"*\"").contains("\"boss\"") && told("DESCRIBE \"*\"").contains("\"word\""));
+    for q in [
+        "DESCRIBE \"sec*\"",
+        "SHOW COLUMNS FROM \"sec*\"",
+        "SHOW COLUMNS FROM \"hid*\"",
+        "SHOW TABLES LIKE 'sec%'",
+    ] {
+        let v = told(q);
+        assert!(!["\"word\"", "\"boss\"", "\"secret\""].iter().any(|w| v.contains(w)), "{q}: {v}");
+    }
     // Neither those who only write nor those who only look at settings read rows.
     for (who, u) in [("nobody", &nobody), ("writer", &writer), ("looker", &looker)] {
         for q in ["FROM logs-1", "FROM secret | STATS COUNT(*)", "FROM logs-1 | KEEP n | LIMIT 0"] {

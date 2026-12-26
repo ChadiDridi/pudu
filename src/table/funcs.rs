@@ -34,6 +34,8 @@ pub enum Prep {
     Format(String),
     Step(Step),
     Shape(geo::Shape),
+    /// Spans of time in their order, with both ends.
+    Spans(Vec<(i64, i64)>),
     /// A long list, and whether there is a null in it.
     Among(FxHashSet<Val>, bool),
 }
@@ -556,7 +558,7 @@ pub fn cast(v: &Val, from: Ty, to: Ty, cx: &Cx) -> Res {
             Val::Str(s) => {
                 let ms = match cx.sql {
                     true => dates::parse_math_in(s, cx.now, false, cx.zone),
-                    false => dates::parse_iso(s),
+                    false => dates::parse_iso(s).or_else(|| dates::short(s)),
                 };
                 ms.map(Val::Int).ok_or_else(|| {
                     format!("failed to parse date field [{s}] with format [strict_date_optional_time]").into()
@@ -747,19 +749,20 @@ fn parse_date(o: &On, s: &Val, f: Option<&Val>) -> Res {
     let s = text(s);
     let own;
     let zoned = f.and_then(|f| ["VV", "zzz", "z"].iter().find_map(|z| text(f).strip_suffix(z)));
+    let year = (!o.cx.sql).then_some(1970);
     if let Some(p) = zoned {
         // The name of a zone comes last.
-        let ms = s
-            .rsplit_once(' ')
-            .and_then(|(s, z)| dates::parse_with(s, &dates::joda_to_chrono(p.trim_end()), Zone::parse(z)?));
+        let ms = s.rsplit_once(' ').and_then(|(s, z)| {
+            dates::parse_with_year(s, &dates::joda_to_chrono(p.trim_end()), Zone::parse(z)?, year)
+        });
         return ms.map(Val::Int).ok_or_else(|| format!("Text '{s}' could not be parsed").into());
     }
     let ms = match (f, o.prep) {
-        (None, _) => dates::parse_iso(s),
-        (Some(_), Prep::Format(f)) => dates::parse_with(s, f, o.cx.zone),
+        (None, _) => dates::parse_iso(s).or_else(|| dates::short(s)),
+        (Some(_), Prep::Format(f)) => dates::parse_with_year(s, f, o.cx.zone, year),
         (Some(f), _) => {
             own = dates::joda_to_chrono(text(f));
-            dates::parse_with(s, &own, o.cx.zone)
+            dates::parse_with_year(s, &own, o.cx.zone, year)
         }
     };
     ms.map(Val::Int).ok_or_else(|| format!("Text '{s}' could not be parsed").into())
@@ -853,6 +856,12 @@ pub static ALL: &[Fun] = &[
             })
         }
     ),
+    // Of SQL. What is after the first argument is in `Prep`.
+    f!("is during", 1, MANY, |_| Ok(Ty::Bool), |o, a| {
+        let (Prep::Spans(l), Val::Int(i)) = (o.prep, &a[0]) else { return Ok(Val::Bool(false)) };
+        let after = l.partition_point(|s| s.0 <= *i);
+        Ok(Val::Bool(after > 0 && l[after - 1].1 >= *i))
+    }),
     // Of SQL: two nulls are the same.
     w!("<=>", 2, 2, compared, |_, a| Ok(Val::Bool(a[0] == a[1]))),
     f!("not", 1, 1, |t| want(t, 0, |t| t == Ty::Bool, "boolean").map(|()| Ty::Bool), |_, a| Ok(Val::Bool(

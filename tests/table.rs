@@ -389,6 +389,17 @@ fn queries_that_ask_for_too_much() {
         ("_query", "FROM logs | STATS COUNT(*) BY BUCKET(@timestamp, 1 millisecond)".into()),
         ("_query", format!("FROM logs | WHERE n == 1{}", " OR n + 1 == 2".repeat(290))),
     ];
+    // Names that stand for something with a name, and so on. No single one of them is deep.
+    for one in ["ABS(#)", "-#", "CASE WHEN # = 1 THEN # ELSE 2 END", "ABS(ABS(ABS(ABS(ABS(ABS(#))))))"] {
+        for n in [350, 5_000] {
+            let l: Vec<String> =
+                (1..n).map(|i| format!("{} AS a{i}", one.replace('#', &format!("a{}", i - 1)))).collect();
+            let (l, last) = (l.join(", "), format!("a{}", n - 1));
+            for rest in ["LIMIT 1", "WHERE # > 0", "ORDER BY #", "GROUP BY #", "GROUP BY n HAVING # > 0"] {
+                queries.push(("_sql", format!("SELECT n AS a0, {l} FROM logs {}", rest.replace('#', &last))));
+            }
+        }
+    }
     // The same thing within itself again and again: as deep as it may be, and much deeper.
     for n in [15, 45, 90, 30_000] {
         for (a, x, b) in [

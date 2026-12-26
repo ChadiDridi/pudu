@@ -1,5 +1,6 @@
 //! Date parsing and Elasticsearch-style date math. Timestamps are epoch milliseconds (UTC).
 
+use chrono::format::{Parsed, StrftimeItems};
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
 pub fn now_ms() -> i64 {
@@ -147,7 +148,7 @@ pub fn parse_date(s: &str) -> Option<i64> {
 }
 
 /// `2024`, `2024-01` and `2024-01-02T10`.
-fn short(s: &str) -> Option<i64> {
+pub fn short(s: &str) -> Option<i64> {
     let full = match s.len() {
         4 => format!("{s}-01-01"),
         7 => format!("{s}-01"),
@@ -443,33 +444,71 @@ pub fn joda_to_chrono(p: &str) -> String {
     out
 }
 
-/// Parses `s` with a chrono format. Dates with no year get the most recent matching one,
-/// dates with no offset are in `zone`.
+/// Parses `s` with a chrono format. Dates with no year get the most recent matching one, dates with no
+/// offset are in `zone`, and of everything else that is not said it is the first.
 pub fn parse_with(s: &str, fmt: &str, zone: Zone) -> Option<i64> {
-    if fmt.contains("%z") || fmt.contains("%:z") {
-        if let Ok(d) = DateTime::parse_from_str(s, fmt) {
-            return Some(d.timestamp_millis());
-        }
-        // chrono's %z rejects a literal Z.
-        let z = s.strip_suffix('Z')?;
-        return DateTime::parse_from_str(&format!("{z}+0000"), fmt).ok().map(|d| d.timestamp_millis());
+    let p = parts(s, fmt)?;
+    let now = to_utc(now_ms());
+    let ms = in_year(&p, zone, Some(now.year()));
+    if has_year(&p) {
+        return ms;
     }
-    let local = if fmt.contains("%Y") || fmt.contains("%y") {
-        NaiveDateTime::parse_from_str(s, fmt)
-            .ok()
-            .or_else(|| NaiveDate::parse_from_str(s, fmt).ok()?.and_hms_opt(0, 0, 0))?
-    } else {
-        let now = to_utc(now_ms());
-        let with_year =
-            |y: i32| NaiveDateTime::parse_from_str(&format!("{y} {s}"), &format!("%Y {fmt}")).ok();
-        match with_year(now.year()) {
-            // A December line read in January belongs to last year.
-            Some(d) if d.and_utc() > now + Duration::days(2) => with_year(now.year() - 1)?,
-            Some(d) => d,
-            None => with_year(now.year() - 1)?,
-        }
+    // A December line read in January belongs to last year.
+    let late = (now + Duration::days(2)).timestamp_millis();
+    ms.filter(|ms| *ms <= late).or_else(|| in_year(&p, zone, Some(now.year() - 1)))
+}
+
+/// The same, but a date with no year is in `year`, or not a date.
+pub fn parse_with_year(s: &str, fmt: &str, zone: Zone, year: Option<i32>) -> Option<i64> {
+    in_year(&parts(s, fmt)?, zone, year)
+}
+
+fn parts(s: &str, fmt: &str) -> Option<Parsed> {
+    let read = |s: &str| {
+        let mut p = Parsed::new();
+        chrono::format::parse(&mut p, s, StrftimeItems::new(fmt)).ok().map(|()| p)
     };
-    Some(zone.from_local(local.and_utc().timestamp_millis()))
+    let zoned = fmt.contains("%z") || fmt.contains("%:z");
+    // chrono's %z rejects a literal Z.
+    read(s).or_else(|| read(&format!("{}+0000", s.strip_suffix('Z').filter(|_| zoned)?)))
+}
+
+fn has_year(p: &Parsed) -> bool {
+    p.year().or(p.year_mod_100()).or(p.isoyear()).or(p.isoyear_mod_100()).is_some() || p.timestamp().is_some()
+}
+
+fn in_year(p: &Parsed, zone: Zone, year: Option<i32>) -> Option<i64> {
+    let mut p = p.clone();
+    if p.timestamp().is_none() {
+        if !has_year(&p) {
+            p.set_year(year?.into()).ok()?;
+        }
+        if p.isoweek().is_some() {
+            if p.weekday().is_none() {
+                p.set_weekday(chrono::Weekday::Mon).ok()?;
+            }
+        } else if p.ordinal().is_none() {
+            if p.month().is_none() {
+                p.set_month(1).ok()?;
+            }
+            if p.day().is_none() {
+                p.set_day(1).ok()?;
+            }
+        }
+        if p.hour_mod_12().is_none() {
+            p.set_hour(0).ok()?;
+        } else if p.hour_div_12().is_none() {
+            p.set_ampm(false).ok()?;
+        }
+        if p.minute().is_none() {
+            p.set_minute(0).ok()?;
+        }
+    }
+    let ms = p.to_naive_datetime_with_offset(0).ok()?.and_utc().timestamp_millis();
+    Some(match p.offset() {
+        Some(o) => ms - i64::from(o) * 1000,
+        None => zone.from_local(ms),
+    })
 }
 
 #[cfg(test)]
@@ -484,6 +523,31 @@ mod tests {
         assert_eq!(parse_iso("1970-01-01 00:00:01,500"), Some(1500));
         assert_eq!(parse_iso("not a date"), None);
         assert_eq!(format_ms(1500), "1970-01-01T00:00:01.500Z");
+    }
+
+    #[test]
+    fn incomplete() {
+        let p = |s, f| parse_with(s, &joda_to_chrono(f), Zone::UTC).map(format_ms);
+        for (s, f, want) in [
+            ("2024", "yyyy", "2024-01-01T00:00"),
+            ("24", "yy", "2024-01-01T00:00"),
+            ("202405", "yyyyMM", "2024-05-01T00:00"),
+            ("2024-05-06 07", "yyyy-MM-dd HH", "2024-05-06T07:00"),
+            ("2024-05-06 07:08", "yyyy-MM-dd HH:mm", "2024-05-06T07:08"),
+            ("2024-05-06 07 PM", "yyyy-MM-dd hh a", "2024-05-06T19:00"),
+            ("2024-100", "yyyy-DDD", "2024-04-09T00:00"),
+            ("2024-05-06 07 +0200", "yyyy-MM-dd HH Z", "2024-05-06T05:00"),
+            ("2024-05-06T07:08Z", "yyyy-MM-dd'T'HH:mmZ", "2024-05-06T07:08"),
+        ] {
+            assert_eq!(p(s, f), Some(format!("{want}:00.000Z")), "{s} {f}");
+        }
+        for (s, f) in [("2024-13", "yyyy-MM"), ("2024-02-30", "yyyy-MM-dd"), ("2024 x", "yyyy"), ("", "yyyy")]
+        {
+            assert_eq!(p(s, f), None, "{s} {f}");
+        }
+        let y = |s, f, y| parse_with_year(s, &joda_to_chrono(f), Zone::UTC, y).map(format_ms);
+        assert_eq!(y("10:20", "HH:mm", Some(1970)).as_deref(), Some("1970-01-01T10:20:00.000Z"));
+        assert_eq!(y("10:20", "HH:mm", None), None);
     }
 
     #[test]

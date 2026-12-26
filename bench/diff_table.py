@@ -263,13 +263,42 @@ def compare(q):
         va, vb = order(va), order(vb)
     d = close(a["columns"], b["columns"], 0, "columns") or close(va, vb, 1e-7 if "ST_" in q else 1e-9, "values")
     # An index does not tell about each row with several values.
-    if q.startswith(SQL) or re.search(r"WHERE.*(nums|tags|note) *(IN|[=!<>])", q):
+    if q.startswith(SQL) or re.search(r"(WHERE|EVAL).*(nums|tags|note|note.raw) *(NOT )?(IN|[=!<>])", q):
         return d
     # Of some problems, Java's own words are not repeated.
     short = lambda l: sorted({re.sub(r"^(Line \d+:\d+: )(java|org)\.\S+: .*", r"\1", x) for x in l})
     return d or close(short(wa), short(wb), 0, "warnings")
 
 
+# Long lists are looked up in another way than short ones.
+seq = lambda l, q: ", ".join(q + str(x) + q for x in l)
+for d in ["2024", "2024-12", "2024-12-02", "2024-12-02T01", "2024-12-02T01:01", "2024-12-02T01:01:07", "2024-12-02T01:01:07.001Z", "2025"]:
+    queries += [f"SELECT COUNT(*), SUM(many) FROM tab WHERE {c}" for c in (f"{TS} = '{d}'", f"'{d}' = {TS}", f"{TS} <> '{d}'", f"NOT {TS} = '{d}'", f"{TS} IN ('{d}', '2024-12-09')", f"{TS} NOT IN ('2024-12-09', '{d}', NULL)", f"level = '{d}'", f"many = '{d}'", f"{TS} <= '{d}'", f"{TS} < '{d}'")]
+    queries += [f"ROW a = TO_DATETIME(\"{d}\")", f"ROW b = \"{d}\"::datetime", f"FROM tab | WHERE @timestamp > \"{d}\" | STATS COUNT(*)", f"FROM tab | WHERE @timestamp == \"{d}\" | STATS COUNT(*)", f"SELECT COUNT(*) FROM tab WHERE {TS} = CAST('{d}' AS DATETIME)"]
+for f, d in [("yyyy", "2024"), ("yyyy-MM", "2024-05"), ("HH:mm", "10:20"), ("MM-dd", "05-06"), ("yyyy-MM-dd HH", "2024-05-06 07"), ("yyyy-DDD", "2024-100"), ("yy", "24"), ("yyyyMM", "202405"), ("H", "7"), ("yyyy-MM-dd hh:mm a", "2024-05-06 07:08 PM"), ("yyyy-MM-dd'T'HH:mm:ssXXX", "2024-05-06T07:08:09+02:00"), ("dd/MMM/yyyy", "05/May/2024"), ("yyyy-MM", "2024-13")]:
+    queries += [f"ROW a = DATE_PARSE(\"{f}\", \"{d}\")", "SELECT DATETIME_PARSE('{}', '{}')".format(d, f.replace("'", "''"))]
+for x, l, q in [
+    ("many", range(0, 60, 5), 0), ("many", [f"{n}.0" for n in range(12)], 0), ("many", [f"{n}.5" for n in range(12)], 0), ("took", range(100), 0), ("score", [n / 4 for n in range(12)], 0), ("score", range(12), 0),
+    ("level", ["info", "warn", *"abcdefghij"], 1), ("note", [f"Note {n}" for n in range(12)], 1), ("note.raw", [f"Note {n}" for n in range(12)], 1), ("auto", [f"value {n}" for n in range(3, 14)], 1),
+    ("host.ip", [f"10.{n % 3}.{n}.{n % 9}" for n in range(20)] + ["2001:db8::1"], 1), ("@timestamp", [f"2024-12-{n:02}T01:01:07.001Z" for n in range(1, 13)] + ["2024-12-02T02:58:46.057+01:00"], 1),
+    ("@timestamp", [f"2024-12-{n:02}" for n in range(1, 13)], 1), ("release", [f"{n % 3}.{n}.{n % 5}" for n in range(12)], 1), ("nums", range(3, 14), 0), ("nums", range(20, 32), 0), ("tags", ["blue", "one", *"abcdefghij"], 1),
+    ("ok", ["true"] * 11, 0), ("small", [n * 1000 for n in range(12)], 0), ("many", [2**33 + n for n in range(11)] + [7], 0), ("many", [str(n) for n in range(12)], 1),
+]:
+    for null in ("", ", NULL"):
+        for no in ("", "NOT "):
+            if x != "auto" or not null:
+                name = f'"{x}"' if x[0] == "@" else x
+                queries += [f"SELECT COUNT(*), SUM(many) FROM tab WHERE {name} {no}IN ({seq(l, q * chr(39))}{null})"]
+                queries += [f"FROM tab | WHERE {x} {no}IN ({seq(l, q * chr(34))}{null.lower()}) | STATS COUNT(*), SUM(many)"]
+                queries += [f"FROM tab | EVAL r = {x} {no}IN ({seq(l, q * chr(34))}{null.lower()}) | STATS COUNT(*), SUM(many) BY r"]
+    e = {"many": "many + 0", "took": "took + 0", "score": "score * 1", "level": "TRIM(level)", "note": "CONCAT(note, '')", "host.ip": "host.ip", "small": "small * 10", "nums": "nums + 0"}.get(x)
+    if e:
+        queries += [f"SELECT COUNT(*), SUM(many) FROM tab WHERE {e} IN ({seq(l, q * chr(39))})", f"SELECT COUNT(*), SUM(many) FROM tab WHERE {e} NOT IN ({seq(l, q * chr(39))})"]
+        e = e.replace("'", '"')
+        queries += [f"FROM tab | WHERE {e} IN ({seq(l, q * chr(34))}) | STATS COUNT(*), SUM(many)", f"FROM tab | WHERE NOT {e} IN ({seq(l, q * chr(34))}) | STATS COUNT(*), SUM(many)"]
+# A value in the list is not outside of it, whatever else there is; but there, all of that is null.
+KNOWN |= {q: "null for each row there" for q in queries if re.search(r"EVAL r = \S+ NOT IN .*null\)", q)}
+KNOWN |= {q: "cuts decimals off there" for q in queries if re.search(r"WHERE many \+ 0 (NOT )?IN \(0.5", q) and q.startswith("SELECT")}
 queries = list(dict.fromkeys(q for q in queries if not part or part in q))
 bad, known, lenient = 0, 0, []
 with ThreadPoolExecutor(1 if part else 6) as pool:

@@ -101,10 +101,28 @@ fn found(n: Node, not: bool) -> Node {
     // One column and constants.
     let simple = l.iter().filter(|n| is_name(n)).count() == 1 && l.iter().all(|n| is_name(n) || fixed(n));
     let same = |f: &str, l| Node::call(at, f, l);
+    // `= '2024-12-20'` finds all of that day. Whether it is about a date is known later.
+    let day = |n: &Node| {
+        let Kind::Lit(Val::Str(s), _) = &n.kind else { return false };
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        digits == 4 && matches!(s.as_bytes().get(4), None | Some(b'-'))
+    };
     let opposite = |f: &str| {
         let l = [("==", "!="), ("<", ">="), (">", "<="), ("is_null", "is_not_null")];
         l.iter().find_map(|(a, b)| (*a == f).then_some(*b).or((*b == f).then_some(*a)))
     };
+    let (f, mut l) = (f, l);
+    if simple
+        && matches!(f.as_str(), "==" | "!=" | "in")
+        && l.iter().any(day)
+        && (f != "in" || is_name(&l[0]))
+    {
+        if !is_name(&l[0]) {
+            l.swap(0, 1);
+        }
+        let e = same("is during", l);
+        return if (f == "!=") != not { same("not true", vec![e]) } else { e };
+    }
     match f.as_str() {
         "not" => match l.into_iter().next() {
             Some(n) => found(n, !not),

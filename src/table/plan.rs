@@ -290,10 +290,10 @@ impl Plan {
                     at -= 1;
                 }
                 // Those that were written first are asked first.
-                while matches!(l.get(at), Some(Step::Filter(_))) {
-                    at += 1;
+                match l.get_mut(at) {
+                    Some(Step::Filter(l)) => l.push(c),
+                    _ => l.insert(at, Step::Filter(vec![c])),
                 }
-                l.insert(at, Step::Filter(vec![c]));
             }
         }
         self.steps = l;
