@@ -5,9 +5,11 @@
 //! so nesting costs no allocation per bucket. Segments produce [`Partial`] results with keys that
 //! mean the same everywhere, which are merged and finally rendered.
 
+mod category;
 mod pipes;
 mod render;
 mod run;
+mod sums;
 
 use std::sync::Arc;
 
@@ -17,10 +19,13 @@ use serde_json::{json, Map, Value};
 use crate::dates::{self, Zone};
 use crate::docs::{Program, Type};
 use crate::error::EsError;
+use crate::formats::{DateFormat, Format};
 use crate::geo;
 use crate::search::Request;
 
 use pipes::Pipe;
+use sums::Compared;
+
 pub use render::{finish, Info, More};
 pub use run::{merge, plan, Key, Partial, Plan, Run};
 
@@ -59,7 +64,7 @@ struct Input {
     script: Option<(Program, Type)>,
     /// What documents without a value count as.
     missing: Option<Value>,
-    format: Option<String>,
+    format: Option<Format>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,7 +140,8 @@ enum Metric {
     Min,
     Max,
     Stats,
-    Extended,
+    /// With by how many deviations the bounds are away from the average.
+    Extended(f64),
     Count,
 }
 
@@ -200,6 +206,17 @@ struct Part {
 enum Grid {
     Hash,
     Tile,
+    Hex,
+}
+
+/// What a document with several values counts as.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Mode {
+    Avg,
+    Sum,
+    Min,
+    Max,
+    Median,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -210,6 +227,36 @@ enum Pick {
     Rare(u64),
     /// Those more frequent here than elsewhere.
     Significant,
+}
+
+/// How much more frequent a term is, as one number.
+#[derive(Clone)]
+enum Rise {
+    Jlh,
+    /// These count terms that are rarer here only if told to. The background has the documents
+    /// here in it, unless told otherwise.
+    Mutual(bool, bool),
+    ChiSquare(bool, bool),
+    Gnd(bool),
+    Percentage,
+    Script(Program),
+}
+
+/// What makes a term significant.
+#[derive(Clone)]
+struct Versus {
+    rise: Rise,
+    /// What the documents here are compared with, if not with all.
+    others: Option<Value>,
+}
+
+/// Terms from the words of a text.
+#[derive(Clone)]
+struct Words {
+    /// Where the text is, if not in the field itself.
+    from: Vec<String>,
+    /// Leaves out what is copied from one text to the next.
+    new: bool,
 }
 
 #[derive(Clone)]
@@ -223,6 +270,10 @@ enum Kind {
         include: Option<Filter>,
         exclude: Option<Filter>,
         pick: Pick,
+        versus: Option<Box<Versus>>,
+        words: Option<Words>,
+        /// Each bucket says how far its count may be off.
+        errors: bool,
     },
     /// `after` is only used by `composite`, which goes through all buckets in order.
     Tuples {
@@ -232,15 +283,18 @@ enum Kind {
         composite: bool,
         order: Vec<(String, bool)>,
         min_doc_count: u64,
+        errors: bool,
     },
     DateHistogram {
         field: String,
         rounding: Rounding,
         min_doc_count: u64,
-        bounds: Option<(Value, Value)>,
+        /// There are buckets from here to there, also without documents.
+        bounds: Limits<i64>,
         /// Buckets beyond these are left out.
-        hard: Option<(Value, Value)>,
+        hard: Limits<i64>,
         keyed: bool,
+        order: Vec<(String, bool)>,
     },
     /// About as many buckets as asked for, in the unit that fits.
     AutoDate {
@@ -255,9 +309,10 @@ enum Kind {
         interval: f64,
         offset: f64,
         min_doc_count: u64,
-        bounds: Option<(f64, f64)>,
-        hard: Option<(f64, f64)>,
+        bounds: Limits<f64>,
+        hard: Limits<f64>,
         keyed: bool,
+        order: Vec<(String, bool)>,
     },
     Range {
         field: String,
@@ -267,6 +322,7 @@ enum Kind {
         keyed: bool,
         /// Ranges of the distance from a point, in a unit of so many metres.
         from: Option<(geo::Point, f64)>,
+        zone: Zone,
     },
     IpRange {
         field: String,
@@ -286,6 +342,8 @@ enum Kind {
         queries: Vec<(Option<String>, Value)>,
         /// Name of the bucket for documents that no filter matches.
         other: Option<String>,
+        /// Otherwise those with names are in a list too.
+        keyed: bool,
     },
     Filter {
         query: Value,
@@ -305,8 +363,45 @@ enum Kind {
     },
     /// All documents, whatever the query. Runs on its own, see `search::run`.
     Global,
-    /// Every document that comes: what samplers do here.
-    All,
+    /// A `random_sampler`. It takes every document, so what it says is exact.
+    Chance {
+        seed: Value,
+        probability: f64,
+    },
+    /// The documents with the best scores in each part of an index, and with not too many for any
+    /// value of a field.
+    Best {
+        field: String,
+        size: usize,
+        per: usize,
+    },
+    /// Networks of some size.
+    Prefix {
+        field: String,
+        v6: bool,
+        bits: u32,
+        append: bool,
+        keyed: bool,
+        min_doc_count: u64,
+    },
+    /// Not more than so many buckets of numbers that are close to each other.
+    Clusters {
+        field: String,
+        buckets: usize,
+        /// How many a segment keeps.
+        fine: usize,
+        /// From how many values it finds the first ones.
+        first: usize,
+    },
+    /// Texts that say the same about different things.
+    Categories {
+        field: String,
+        size: usize,
+        min_doc_count: u64,
+        threshold: f64,
+        /// What to take out of the texts.
+        without: Vec<regex::Regex>,
+    },
     Missing {
         field: String,
     },
@@ -341,6 +436,44 @@ enum Kind {
     Centroid {
         field: String,
     },
+    /// Lengths and characters of texts, with how frequent each one is if wanted.
+    Text {
+        field: String,
+        spread: bool,
+    },
+    /// What a box plot shows.
+    Boxes {
+        field: String,
+    },
+    /// How some numbers vary, each of them and any two together.
+    Together {
+        parts: Vec<Part>,
+        mode: Mode,
+    },
+    /// How likely it is that two groups differ by chance.
+    Test {
+        a: Box<Part>,
+        b: Box<Part>,
+        /// Who is in the groups.
+        filters: [Option<Value>; 2],
+        how: Compared,
+    },
+    /// How many documents there are in a unit of time, or how much of a field.
+    Rate {
+        field: String,
+        values: bool,
+        /// Counts values instead of adding them.
+        count: bool,
+        unit: Option<Step>,
+    },
+    /// The way through some points.
+    Line {
+        point: Box<Part>,
+        sort: Box<Part>,
+        size: usize,
+        desc: bool,
+        with_sort: bool,
+    },
     TopHits(Arc<Request>),
     TopMetrics {
         request: Arc<Request>,
@@ -374,18 +507,12 @@ impl Agg {
         matches!(self.kind, Kind::Global)
     }
 
-    /// Whether the result says something about documents that do not match the query.
-    pub fn compares_with_all(&self) -> bool {
-        matches!(self.kind, Kind::Terms { pick: Pick::Significant, .. })
-            || self.subs.iter().any(Agg::compares_with_all)
-    }
-
     /// Whether the scores of documents are looked at.
     pub fn needs_scores(&self) -> bool {
         let own = match &self.kind {
-            Kind::TopHits(r) => r.sorts_by_score(),
+            Kind::TopHits(r) => r.wants_scores(),
             Kind::TopMetrics { request, .. } => request.sorts_by_score(),
-            Kind::Scripted(_) => true,
+            Kind::Scripted(_) | Kind::Best { .. } => true,
             _ => false,
         };
         own || self.subs.iter().any(Agg::needs_scores)
@@ -393,7 +520,40 @@ impl Agg {
 }
 
 pub fn parse(v: &Value, now: i64) -> Result<Vec<Agg>> {
-    Ok(parse_level(v, now, 0)?.0)
+    let l = parse_level(v, now, 0)?.0;
+    rates(&l, None)?;
+    Ok(l)
+}
+
+/// Checks that each `rate` is in buckets of time, and that it has a unit that fits them.
+fn rates(l: &[Agg], around: Option<Step>) -> Result<()> {
+    let bad = |m: String| Err(EsError::bad("illegal_argument_exception", m).into());
+    for a in l {
+        let step = match &a.kind {
+            Kind::DateHistogram { rounding, .. } => Some(rounding.step),
+            Kind::Tuples { parts, composite: true, .. } => {
+                let mut dates = parts.iter().filter_map(|p| match p.cut {
+                    Cut::Date(r) => Some(r.step),
+                    _ => None,
+                });
+                dates.next().filter(|_| dates.next().is_none()).or(around)
+            }
+            _ => around,
+        };
+        if let Kind::Rate { unit, .. } = &a.kind {
+            let months = |s: Step| matches!(s, Step::Calendar('M' | 'q' | 'y'));
+            match (step, unit) {
+                (None, _) => return bad("The rate aggregation can only be used inside a date histogram aggregation or composite aggregation with one date histogram value source".into()),
+                // A day is not always the same part of a month, but a month is no number of days.
+                (Some(s), Some(u)) if months(*u) && !months(s) => {
+                    return bad(format!("[{}] cannot use a unit of months in buckets that are not made of months", a.name))
+                }
+                _ => {}
+            }
+        }
+        rates(&a.subs, step)?;
+    }
+    Ok(())
 }
 
 fn parse_level(v: &Value, now: i64, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>)> {
@@ -437,10 +597,21 @@ fn parse_level(v: &Value, now: i64, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>
                 "Aggregator [{name}] of type [global] can only be defined as a top level aggregation"
             ));
         }
+        if depth > 0 && matches!(kind, Kind::Chance { .. }) {
+            return perr(format!("[random_sampler] aggregation [{name}] cannot have a parent aggregation"));
+        }
         let (subs, sub_pipes) = match children {
             Some(c) => parse_level(c, now, depth + 1)?,
             None => (vec![], vec![]),
         };
+        if let Some(order) = kind.order() {
+            for (path, _) in order {
+                if !["_key", "_count"].contains(&path.as_str()) && !sorts(&subs, path) {
+                    let m = format!("Invalid aggregation order path [{path}]. The provided aggregation [{path}] either does not exist, or is a pipeline aggregation, or has no single value to sort the buckets by.");
+                    return Err(EsError::bad("invalid_path", m).into());
+                }
+            }
+        }
         if kind.is_metric() && !(subs.is_empty() && sub_pipes.is_empty()) {
             return perr(format!("Aggregator [{name}] of type [{ty}] cannot accept sub-aggregations"));
         }
@@ -463,7 +634,7 @@ fn parse_level(v: &Value, now: i64, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>
         // Sibling pipelines at the top level hang off a hidden root; see `finish`.
         aggs.push(Agg {
             name: String::new(),
-            kind: Kind::Filters { queries: vec![], other: None },
+            kind: Kind::Filters { queries: vec![], other: None, keyed: true },
             input: Input::default(),
             subs: vec![],
             pipes: std::mem::take(&mut pipes),
@@ -476,43 +647,161 @@ fn parse_level(v: &Value, now: i64, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>
 /// Fails on options that would change the result if they were ignored.
 fn known(name: &str, ty: &str, b: &Value, keys: &[&str]) -> Result<()> {
     // Hints about how to do it, and how to write numbers.
-    const HARMLESS: [&str; 12] = [
+    const HARMLESS: [&str; 10] = [
         "execution_hint",
         "collect_mode",
         "shard_size",
         "shard_min_doc_count",
-        "show_term_doc_count_error",
         "value_type",
-        "format",
         "precision_threshold",
         "tdigest",
         "hdr",
         "rewrite",
         "track_total_hits",
     ];
+    const FORMATTED: [&str; 38] = [
+        "avg",
+        "sum",
+        "min",
+        "max",
+        "stats",
+        "extended_stats",
+        "value_count",
+        "percentiles",
+        "percentile_ranks",
+        "boxplot",
+        "median_absolute_deviation",
+        "weighted_avg",
+        "rate",
+        "terms",
+        "rare_terms",
+        "significant_terms",
+        "histogram",
+        "date_histogram",
+        "auto_date_histogram",
+        "variable_width_histogram",
+        "range",
+        "date_range",
+        "missing",
+        "string_stats",
+        "matrix_stats",
+        "t_test",
+        "derivative",
+        "cumulative_sum",
+        "serial_diff",
+        "moving_fn",
+        "normalize",
+        "bucket_script",
+        "avg_bucket",
+        "max_bucket",
+        "min_bucket",
+        "sum_bucket",
+        "stats_bucket",
+        "extended_stats_bucket",
+    ];
+    let formatted = FORMATTED.contains(&ty) || ty == "percentiles_bucket";
     for k in b.as_object().into_iter().flat_map(Map::keys) {
-        if !keys.contains(&k.as_str()) && !HARMLESS.contains(&k.as_str()) {
+        if !(keys.contains(&k.as_str()) || HARMLESS.contains(&k.as_str()) || k == "format" && formatted) {
             return perr(format!("[{name}] of type [{ty}] does not support [{k}]"));
         }
     }
     Ok(())
 }
 
-fn parse_order(b: &Value, default: &str) -> Vec<(String, bool)> {
-    let mut order = Vec::new();
-    let parts: Vec<&Value> = match b.get("order") {
-        Some(Value::Array(a)) => a.iter().collect(),
-        Some(o) => vec![o],
-        None => vec![],
+/// By what buckets are sorted, and whether upwards.
+fn parse_order(name: &str, b: &Value, default: (&str, bool)) -> Result<Vec<(String, bool)>> {
+    let list = match b.get("order") {
+        None | Some(Value::Null) => return Ok(vec![(default.0.into(), default.1)]),
+        Some(Value::Array(a)) => &a[..],
+        Some(o) => std::slice::from_ref(o),
     };
-    for (k, v) in parts.into_iter().filter_map(Value::as_object).flatten() {
-        let k = if k == "_term" { "_key" } else { k };
-        order.push((k.to_string(), plain(v).eq_ignore_ascii_case("asc")));
+    let mut order = Vec::new();
+    for o in list {
+        let Some(o) = o.as_object() else {
+            return perr(format!("[order] of [{name}] must be an object or a list of them, and not {o}"));
+        };
+        // Of several in one object the last one counts, as in Elasticsearch.
+        let Some((k, v)) = o.iter().next_back() else { continue };
+        let up = match plain(v).to_ascii_lowercase().as_str() {
+            "asc" => true,
+            "desc" => false,
+            d => return perr(format!("Unknown order direction [{d}] in [{name}]")),
+        };
+        order.push((if k == "_term" || k == "_time" { "_key".into() } else { k.clone() }, up));
     }
     if order.is_empty() {
-        order.push((default.into(), false));
+        return perr(format!("Must specify at least one field for [order] in [{name}]"));
     }
-    order
+    if order.len() > 100 {
+        return perr(format!("[order] of [{name}] can have 100 parts and no more, not {}", order.len()));
+    }
+    Ok(order)
+}
+
+/// The aggregation that the last part of a path is about, and which of its numbers. Names may have
+/// dots in them.
+fn metric<'a>(aggs: &[Agg], path: &'a str) -> Option<(usize, &'a str)> {
+    let fits = |(i, a): (usize, &Agg)| {
+        let rest = path.strip_prefix(a.name.as_str())?;
+        let part = match rest.strip_prefix('.') {
+            Some(p) => p,
+            None if rest.is_empty() => rest,
+            None => rest.strip_prefix('[')?.strip_suffix(']')?,
+        };
+        Some((i, part))
+    };
+    aggs.iter().enumerate().filter_map(fits).min_by_key(|x| x.1.len())
+}
+
+/// Whether buckets can be sorted by what is behind a path.
+fn sorts(aggs: &[Agg], path: &str) -> bool {
+    let single = |k: &Kind| {
+        matches!(
+            k,
+            Kind::Filter { .. }
+                | Kind::Nested { .. }
+                | Kind::Reverse { .. }
+                | Kind::Global
+                | Kind::Chance { .. }
+                | Kind::Best { .. }
+                | Kind::Missing { .. }
+        )
+    };
+    if let Some((outer, rest)) = path.split_once('>') {
+        let a = aggs.iter().find(|a| a.name == outer.trim() && single(&a.kind));
+        return a.is_some_and(|a| rest == "_count" || sorts(&a.subs, rest));
+    }
+    let Some((i, part)) = metric(aggs, path) else { return false };
+    let one_of = |l: &[f64]| part.parse().is_ok_and(|p| l.contains(&p));
+    match &aggs[i].kind {
+        Kind::Metric { op: op @ (Metric::Stats | Metric::Extended(_)), .. } => {
+            ["count", "sum", "min", "max", "avg"].contains(&part)
+                || *op != Metric::Stats
+                    && [
+                        "sum_of_squares",
+                        "variance",
+                        "variance_population",
+                        "variance_sampling",
+                        "std_deviation",
+                        "std_deviation_population",
+                        "std_deviation_sampling",
+                        "std_upper",
+                        "std_lower",
+                    ]
+                    .contains(&part)
+        }
+        Kind::Metric { .. }
+        | Kind::Cardinality { .. }
+        | Kind::Deviation { .. }
+        | Kind::Weighted { .. }
+        | Kind::Test { .. }
+        | Kind::Rate { .. } => ["", "value"].contains(&part),
+        Kind::Percentiles { percents, .. } => one_of(percents),
+        Kind::Ranks { values, .. } => one_of(values),
+        Kind::Boxes { .. } => render::BOXES.contains(&part),
+        Kind::TopMetrics { fields, .. } => fields.iter().any(|f| f == part),
+        k => single(k) && ["", "doc_count", "_count"].contains(&part),
+    }
 }
 
 fn parse_rounding(name: &str, b: &Value) -> Result<Rounding> {
@@ -579,8 +868,8 @@ fn parse_input(name: &str, b: &Value, ty: Type) -> Result<(String, Input)> {
     if field.is_none() && script.is_none() {
         return perr(format!("Required one of fields [field, script], but none were specified in [{name}]"));
     }
-    let format = b.get("format").and_then(Value::as_str).map(str::to_string);
-    let input = Input { script, missing: b.get("missing").filter(|m| !m.is_null()).cloned(), format };
+    let input =
+        Input { script, missing: b.get("missing").filter(|m| !m.is_null()).cloned(), format: format(b) };
     Ok((field.unwrap_or_default().to_string(), input))
 }
 
@@ -603,47 +892,176 @@ fn parse_part(name: &str, b: &Value, cut: Cut, ty: Type) -> Result<Part> {
     })
 }
 
+fn format(b: &Value) -> Option<Format> {
+    b.get("format").and_then(Value::as_str).map(Format::parse)
+}
+
+/// Which percentiles to find.
+fn percents(name: &str, b: &Value) -> Result<Vec<f64>> {
+    let l = match b.get("percents") {
+        None => return Ok(vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0]),
+        Some(Value::Array(a)) => a.iter().map(number).collect(),
+        Some(v) => number(v).map(|v| vec![v]),
+    };
+    match l {
+        Some(l) if l.is_empty() => perr(format!("[percents] of [{name}] must not be empty")),
+        Some(l) if l.iter().all(|p| (0.0..=100.0).contains(p)) => Ok(l),
+        _ => perr(format!("[percents] of [{name}] must be numbers from 0 to 100")),
+    }
+}
+
+/// From where to where there are buckets. Either end can be missing.
+pub type Limits<T> = (Option<T>, Option<T>);
+
+/// How the dates in an aggregation itself are written.
+fn dates_in(b: &Value) -> Result<DateFormat> {
+    match b.get("format").and_then(Value::as_str) {
+        Some(f) => Ok(DateFormat::parse(f).map_err(|m| EsError::bad("illegal_argument_exception", m))?),
+        None => Ok(DateFormat::default()),
+    }
+}
+
+/// `extended_bounds` and `hard_bounds` of a histogram.
+fn limits<T: Copy + PartialOrd + std::fmt::Debug>(
+    name: &str,
+    b: &Value,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Result<(Limits<T>, Limits<T>)> {
+    let of = |key: &str| -> Result<Limits<T>> {
+        let Some(v) = b.get(key) else { return Ok((None, None)) };
+        let Some(o) = v.as_object() else {
+            return perr(format!("[{key}] of [{name}] must be an object with [min] and [max]"));
+        };
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "min" | "max")) {
+            return perr(format!("[{key}] of [{name}] has an unknown field [{k}]"));
+        }
+        let end = |k: &str| match o.get(k).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => match read(v) {
+                Some(v) => Ok(Some(v)),
+                None => perr(format!("failed to parse [{key}.{k}] of [{name}]: [{}]", plain(v))),
+            },
+        };
+        match (end("min")?, end("max")?) {
+            (Some(lo), Some(hi)) if lo > hi => perr(format!(
+                "[{key}.min][{lo:?}] cannot be greater than [{key}.max][{hi:?}] for histogram aggregation [{name}]"
+            )),
+            both => Ok(both),
+        }
+    };
+    let (more, hard) = (of("extended_bounds")?, of("hard_bounds")?);
+    let out = |a: Option<T>, b: Option<T>| a.zip(b).is_some_and(|(a, b)| a < b);
+    if out(more.0, hard.0) || out(hard.1, more.1) {
+        return perr(format!("[extended_bounds] of [{name}] have to be inside its [hard_bounds]"));
+    }
+    Ok((more, hard))
+}
+
+/// How exact percentiles are to be. They are more exact than that, but nonsense is an error.
+fn exactness(name: &str, ty: &str, b: &Value) -> Result<()> {
+    let (digest, hdr) = (b.get("tdigest"), b.get("hdr"));
+    if digest.is_some() && hdr.is_some() {
+        return perr(format!("[{name}] can have [tdigest] or [hdr], and not both"));
+    }
+    for v in [b.get("compression"), digest.and_then(|d| d.get("compression"))].into_iter().flatten() {
+        let least = if ty == "median_absolute_deviation" { f64::MIN_POSITIVE } else { 0.0 };
+        if number(v).is_none_or(|v| v < least) {
+            return perr(format!("[compression] of [{name}] is too small: [{v}]"));
+        }
+    }
+    match hdr.and_then(|h| h.get("number_of_significant_value_digits")).map(number) {
+        Some(n) if !n.is_some_and(|n| (0.0..=5.0).contains(&n)) => {
+            perr(format!("[numberOfSignificantValueDigits] of [{name}] must be between 0 and 5"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sigma(name: &str, b: &Value) -> Result<f64> {
+    match b.get("sigma").map(number) {
+        None => Ok(2.0),
+        Some(Some(s)) if s >= 0.0 => Ok(s),
+        Some(Some(s)) => {
+            perr(format!("[sigma] must be greater than or equal to 0. Found [{s:?}] in [{name}]"))
+        }
+        Some(None) => perr(format!("[sigma] of [{name}] must be a number")),
+    }
+}
+
+/// An option that is a whole number, also in quotes, and at least `least`.
+fn whole(name: &str, b: &Value, key: &str, default: u64, least: u64) -> Result<u64> {
+    let Some(v) = b.get(key) else { return Ok(default) };
+    // What comes after the point does not count.
+    let n = v.as_i64().or_else(|| v.as_f64().filter(|f| f.abs() < 1e15).map(|f| f as i64));
+    match n.or_else(|| v.as_str()?.parse().ok()) {
+        Some(n) if n > i64::from(i32::MAX) && !key.ends_with("min_doc_count") => {
+            perr(format!("[{key}] of [{name}] is out of range of int: {n} is more than 2147483647"))
+        }
+        Some(n) if n >= least as i64 => Ok(n as u64),
+        Some(n) => perr(match least {
+            0 => format!("[{key}] must be greater than or equal to 0. Found [{n}] in [{name}]"),
+            _ => format!("[{key}] must be greater than {}. Found [{n}] in [{name}]", least - 1),
+        }),
+        None => perr(format!("[{key}] of [{name}] must be a whole number and not {v}")),
+    }
+}
+
 fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)> {
     const SOURCE: [&str; 3] = ["field", "script", "missing"];
     let with = |keys: &[&'static str]| known(name, ty, b, &[&SOURCE[..], keys].concat());
     let input = |ty: Type| parse_input(name, b, ty);
-    let min_doc_count = |d| b.get("min_doc_count").and_then(Value::as_u64).unwrap_or(d);
+    let whole = |k: &str, default: u64, least: u64| whole(name, b, k, default, least);
+    let min_doc_count = |d| whole("min_doc_count", d, 0);
     let keyed = |d| b.get("keyed").and_then(Value::as_bool).unwrap_or(d);
-    let limits = |k: &str| b.get(k).map(|x| (x["min"].clone(), x["max"].clone()));
-    let numbers = |k: &str| limits(k).and_then(|(a, b)| Some((number(&a)?, number(&b)?)));
-    let size =
-        |d: u64| b.get("size").and_then(Value::as_u64).unwrap_or(d).clamp(1, MAX_BUCKETS as u64) as usize;
-    let none = Input::default();
+    let size = |d: u64| whole("size", d, 1).map(|n| n.min(MAX_BUCKETS as u64) as usize);
+    whole("shard_size", 1, 1)?;
+    whole("shard_min_doc_count", 0, 0)?;
+    exactness(name, ty, b)?;
+    let none = Input { format: format(b), ..Input::default() };
+    let errors = b.get("show_term_doc_count_error") == Some(&json!(true));
     Ok(match ty {
-        "terms" | "rare_terms" | "significant_terms" => {
-            with(&[
-                "size",
-                "order",
-                "min_doc_count",
-                "include",
-                "exclude",
-                "max_doc_count",
-                "precision",
-                "jlh",
-            ])?;
+        "terms" | "rare_terms" | "significant_terms" | "significant_text" => {
+            let significant = ty.starts_with("significant");
+            let mut keys = vec!["size", "min_doc_count", "include", "exclude"];
+            keys.extend(match ty {
+                "terms" => &["order", "show_term_doc_count_error"][..],
+                "rare_terms" => &["max_doc_count", "precision"],
+                _ => &["background_filter"],
+            });
+            if ty == "significant_text" {
+                keys.extend(["source_fields", "filter_duplicate_text"]);
+            }
+            let rise = Rise::parse(name, b)?;
+            if let Some((k, _)) = rise.as_ref().filter(|_| significant) {
+                keys.push(k);
+            }
+            with(&keys)?;
             let (field, input) = input(Type::Text)?;
             let pick = match ty {
-                "rare_terms" => Pick::Rare(b.get("max_doc_count").and_then(Value::as_u64).unwrap_or(1)),
-                "significant_terms" => Pick::Significant,
-                _ => Pick::Common,
+                "rare_terms" => Pick::Rare(whole("max_doc_count", 1, 1)?),
+                "terms" => Pick::Common,
+                _ => Pick::Significant,
             };
-            let mut order = parse_order(b, "_count");
-            if pick != Pick::Common {
-                order = vec![("_count".into(), matches!(pick, Pick::Rare(_)))];
-            }
+            let versus = significant.then(|| {
+                let others = b.get("background_filter").filter(|f| !f.is_null()).cloned();
+                Box::new(Versus { rise: rise.map_or(Rise::Jlh, |r| r.1), others })
+            });
+            let words = (ty == "significant_text").then(|| Words {
+                from: strings(b.get("source_fields")),
+                new: b.get("filter_duplicate_text") == Some(&json!(true)),
+            });
+            let order = parse_order(name, b, ("_count", matches!(pick, Pick::Rare(_))))?;
             let kind = Kind::Terms {
                 field,
-                size: if matches!(pick, Pick::Rare(_)) { MAX_BUCKETS } else { size(10) },
+                size: if matches!(pick, Pick::Rare(_)) { MAX_BUCKETS } else { size(10)? },
                 order,
-                min_doc_count: min_doc_count(if pick == Pick::Significant { 3 } else { 1 }).max(1),
+                min_doc_count: min_doc_count(if pick == Pick::Significant { 3 } else { 1 })?.max(1),
                 include: b.get("include").map(Filter::parse).transpose()?,
                 exclude: b.get("exclude").map(Filter::parse).transpose()?,
                 pick,
+                versus,
+                words,
+                errors,
             };
             (kind, input)
         }
@@ -657,6 +1075,16 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 let Some((ty, d)) = def.as_object().and_then(|o| o.iter().next()) else {
                     return perr(format!("[composite] source [{n}] must have a type"));
                 };
+                let own: &[&str] = match ty.as_str() {
+                    "date_histogram" => {
+                        &["interval", "fixed_interval", "calendar_interval", "time_zone", "offset", "format"]
+                    }
+                    "histogram" => &["interval"],
+                    "geotile_grid" => &["precision"],
+                    _ => &[],
+                };
+                let keys = &["field", "script", "order", "missing_bucket", "missing_order"][..];
+                known(n, "composite", d, &[keys, own].concat())?;
                 let (cut, script) = match ty.as_str() {
                     "terms" => (Cut::Value, Type::Text),
                     "date_histogram" => (Cut::Date(parse_rounding(n, d)?), Type::Date),
@@ -681,18 +1109,20 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             }
             let kind = Kind::Tuples {
                 parts,
-                size: size(10),
+                size: size(10)?,
                 after,
                 composite: true,
                 order: vec![],
                 min_doc_count: 1,
+                errors: false,
             };
             (kind, none)
         }
         "multi_terms" => {
-            known(name, ty, b, &["terms", "size", "order", "min_doc_count"])?;
+            known(name, ty, b, &["terms", "size", "order", "min_doc_count", "show_term_doc_count_error"])?;
             let mut parts = Vec::new();
             for (i, t) in b.get("terms").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                known(&format!("{name}.terms"), ty, t, &[&SOURCE[..], &["format"]].concat())?;
                 parts.push(parse_part(&i.to_string(), t, Cut::Value, Type::Text)?);
             }
             if parts.len() < 2 {
@@ -702,11 +1132,12 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             }
             let kind = Kind::Tuples {
                 parts,
-                size: size(10),
+                size: size(10)?,
                 after: None,
                 composite: false,
-                order: parse_order(b, "_count"),
-                min_doc_count: min_doc_count(1).max(1),
+                order: parse_order(name, b, ("_count", false))?,
+                min_doc_count: min_doc_count(1)?.max(1),
+                errors,
             };
             (kind, none)
         }
@@ -724,13 +1155,21 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 "order",
             ])?;
             let (field, input) = input(Type::Date)?;
+            let rounding = parse_rounding(name, b)?;
+            let written = dates_in(b)?;
+            let time = |v: &Value| match v {
+                Value::Number(n) => n.as_i64(),
+                v => written.math(v.as_str()?, now, false, rounding.zone),
+            };
+            let (bounds, hard) = limits(name, b, time)?;
             let kind = Kind::DateHistogram {
                 field,
-                rounding: parse_rounding(name, b)?,
-                min_doc_count: min_doc_count(0),
-                bounds: limits("extended_bounds"),
-                hard: limits("hard_bounds"),
+                min_doc_count: min_doc_count(0)?,
+                bounds,
+                hard,
+                rounding,
                 keyed: keyed(false),
+                order: parse_order(name, b, ("_key", true))?,
             };
             (kind, input)
         }
@@ -748,7 +1187,7 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             };
             let zone = b.get("time_zone").map_or(Some(Zone::UTC), |z| Zone::parse(&plain(z)));
             let Some(zone) = zone else { return perr("unknown [time_zone]") };
-            let target = b.get("buckets").and_then(Value::as_u64).unwrap_or(10).clamp(1, 13_107) as usize;
+            let target = whole("buckets", 10, 1)?.min(13_107) as usize;
             (Kind::AutoDate { field, target, least, zone }, input)
         }
         "histogram" => {
@@ -766,14 +1205,16 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 return perr("[interval] must be >0 for histogram aggregation");
             }
             let (field, input) = input(Type::Double)?;
+            let (bounds, hard) = limits(name, b, number)?;
             let kind = Kind::Histogram {
                 field,
                 interval,
                 offset: b.get("offset").and_then(number).unwrap_or(0.0),
-                min_doc_count: min_doc_count(0),
-                bounds: numbers("extended_bounds"),
-                hard: numbers("hard_bounds"),
+                min_doc_count: min_doc_count(0)?,
+                bounds,
+                hard,
                 keyed: keyed(false),
+                order: parse_order(name, b, ("_key", true))?,
             };
             (kind, input)
         }
@@ -781,17 +1222,33 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             let date = ty == "date_range";
             with(match ty {
                 "geo_distance" => &["ranges", "keyed", "origin", "unit", "distance_type"][..],
-                _ => &["ranges", "keyed", "time_zone"],
+                "date_range" => &["ranges", "keyed", "time_zone"],
+                _ => &["ranges", "keyed"],
             })?;
+            let zone = match b.get("time_zone").map(plain) {
+                None => Zone::UTC,
+                Some(z) => match Zone::parse(&z) {
+                    Some(z) => z,
+                    None => return perr(format!("unknown time_zone [{z}]")),
+                },
+            };
+            let written = if date { dates_in(b)? } else { DateFormat::default() };
             let val = |v: Option<&Value>| -> Result<Option<f64>> {
                 let Some(v) = v.filter(|v| !v.is_null()) else {
                     return Ok(None);
                 };
-                let math = || dates::parse_math(&plain(v), now, false).map(|x| x as f64);
-                // A plain `range` can be about dates as well.
-                let n = if date { math() } else { number(v).or_else(|| (ty == "range").then(math)?) };
+                let math = |s: &str| written.math(s, now, false, zone).map(|x| x as f64);
+                let n = match v {
+                    // Also a number is what the format makes of it: a year, or seconds.
+                    Value::Number(n) if date => math(&(n.as_f64().unwrap_or(0.0) as i64).to_string()),
+                    Value::Number(n) => n.as_f64(),
+                    _ if date => math(&plain(v)),
+                    // A plain `range` can be about dates as well.
+                    v => number(v).or_else(|| (ty == "range").then(|| math(&plain(v)))?),
+                };
                 match n {
                     Some(n) => Ok(Some(n)),
+                    None if date => perr(format!("failed to parse date field [{}] in [{name}]", plain(v))),
                     None => perr(format!("[{name}]: bad range bound {v}")),
                 }
             };
@@ -827,7 +1284,7 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 None
             };
             let (field, input) = input(if date { Type::Date } else { Type::Double })?;
-            (Kind::Range { field, ranges, date, keyed: keyed(false), from }, input)
+            (Kind::Range { field, ranges, date, keyed: keyed(false), from, zone }, input)
         }
         "ip_range" => {
             with(&["ranges", "keyed"])?;
@@ -865,10 +1322,13 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             let (field, input) = input(Type::Text)?;
             (Kind::IpRange { field, ranges, shown, keyed: keyed(false) }, input)
         }
-        "geohash_grid" | "geotile_grid" => {
+        "geohash_grid" | "geotile_grid" | "geohex_grid" => {
             with(&["precision", "size", "bounds"])?;
-            let grid = if ty == "geohash_grid" { Grid::Hash } else { Grid::Tile };
-            let (d, max) = if grid == Grid::Hash { (5, 12) } else { (7, 29) };
+            let (grid, d, max) = match ty {
+                "geohash_grid" => (Grid::Hash, 5, 12),
+                "geotile_grid" => (Grid::Tile, 7, 29),
+                _ => (Grid::Hex, 6, 15),
+            };
             let precision = match b.get("precision") {
                 None => d,
                 // `1km`: the longest hash whose cells are not smaller.
@@ -884,7 +1344,10 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             }
             let (field, input) = input(Type::Geo)?;
             let bounds = b.get("bounds").map(geo::Shape::bounds).transpose()?;
-            (Kind::Cells { field, grid, precision, size: size(10_000), bounds }, input)
+            (Kind::Cells { field, grid, precision, size: size(10_000)?, bounds }, input)
+        }
+        "filter" if b.as_object().is_none_or(Map::is_empty) => {
+            return perr(format!("query malformed, empty clause found in [{name}]"))
         }
         "filter" => (Kind::Filter { query: b.clone() }, none),
         "filters" => {
@@ -900,6 +1363,7 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                     (_, Some(Value::Bool(true))) => Some("_other_".into()),
                     _ => None,
                 },
+                keyed: keyed(true),
             };
             (kind, none)
         }
@@ -920,25 +1384,129 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
         "reverse_nested" => {
             (Kind::Reverse { path: b.get("path").and_then(Value::as_str).map(str::to_string) }, none)
         }
-        "global" => (Kind::Global, none),
-        "sampler" | "random_sampler" => (Kind::All, none),
+        "global" => {
+            known(name, ty, b, &[])?;
+            (Kind::Global, none)
+        }
+        "random_sampler" => {
+            known(name, ty, b, &["probability", "seed"])?;
+            let Some(probability) = b.get("probability").and_then(number) else {
+                return perr(format!("[random_sampler] aggregation [{name}] must have [probability] set"));
+            };
+            if !(probability > 0.0 && probability <= 0.5 || probability == 1.0) {
+                return perr("[probability] must be between 0.0 and 0.5 or exactly 1.0");
+            }
+            (Kind::Chance { seed: b.get("seed").cloned().unwrap_or(json!(0)), probability }, none)
+        }
+        "sampler" | "diversified_sampler" => {
+            let size = whole("shard_size", 100, 1)?.min(MAX_BUCKETS as u64);
+            if ty == "sampler" {
+                known(name, ty, b, &[])?;
+                return Ok((Kind::Best { field: String::new(), size: size as usize, per: usize::MAX }, none));
+            }
+            known(name, ty, b, &["field", "script", "max_docs_per_value"])?;
+            let (field, input) = input(Type::Text)?;
+            let per = whole("max_docs_per_value", 1, 0)? as usize;
+            (Kind::Best { field, size: size as usize, per }, input)
+        }
+        "ip_prefix" => {
+            with(&["prefix_length", "is_ipv6", "append_prefix_length", "keyed", "min_doc_count"])?;
+            let flag = |k: &str| b.get(k) == Some(&json!(true));
+            let v6 = flag("is_ipv6");
+            let max = if v6 { 128 } else { 32 };
+            if b.get("prefix_length").is_none() {
+                return perr(format!("Required [prefix_length] of [ip_prefix] in [{name}]"));
+            }
+            let bits = whole("prefix_length", 0, 0)?;
+            if bits > max {
+                return perr(format!("[prefix_length] must be in range [0, {max}] while value is [{bits}]"));
+            }
+            let (field, input) = input(Type::Text)?;
+            let kind = Kind::Prefix {
+                field,
+                v6,
+                bits: bits as u32,
+                append: flag("append_prefix_length"),
+                keyed: keyed(false),
+                min_doc_count: min_doc_count(1)?.max(1),
+            };
+            (kind, input)
+        }
+        "variable_width_histogram" => {
+            with(&["buckets", "initial_buffer"])?;
+            let buckets = whole("buckets", 10, 1)?;
+            if buckets > 10_000 {
+                return perr(format!("[buckets] must be between 1 and 10000 for [{name}]"));
+            }
+            let fine = whole("shard_size", buckets * 50, 2)?;
+            if fine * 3 / 4 < buckets {
+                let few = fine * 3 / 4;
+                return perr(format!(
+                    "3/4 of shard_size must be at least buckets but was [{few}<{buckets}] for [{name}]"
+                ));
+            }
+            let first = whole("initial_buffer", (fine * 10).min(50_000), 1)?;
+            if first < buckets {
+                return perr(format!(
+                    "initial_buffer must be at least buckets but was [{first}<{buckets}] for [{name}]"
+                ));
+            }
+            let fine = fine.min(100_000);
+            let first = first.clamp(fine, 1_000_000);
+            let (field, input) = input(Type::Double)?;
+            let kind = Kind::Clusters {
+                field,
+                buckets: buckets as usize,
+                fine: fine as usize,
+                first: first as usize,
+            };
+            (kind, input)
+        }
+        "categorize_text" => {
+            const KEYS: [&str; 6] = [
+                "size",
+                "min_doc_count",
+                "similarity_threshold",
+                "categorization_filters",
+                "max_unique_tokens",
+                "max_matched_tokens",
+            ];
+            known(name, ty, b, &[&["field"], &KEYS[..]].concat())?;
+            let threshold = b.get("similarity_threshold").map_or(Some(70.0), number).unwrap_or(0.0);
+            if !(1.0..=100.0).contains(&threshold) {
+                return perr("[similarity_threshold] must be in the range [1, 100]");
+            }
+            let mut without = Vec::new();
+            for f in strings(b.get("categorization_filters")) {
+                match regex::Regex::new(&f) {
+                    Ok(r) => without.push(r),
+                    Err(e) => return perr(format!("bad expression in [categorization_filters]: {e}")),
+                }
+            }
+            let (field, input) = input(Type::Text)?;
+            let kind = Kind::Categories {
+                field,
+                size: size(10)?,
+                min_doc_count: min_doc_count(1)?.max(1),
+                threshold: threshold / 100.0,
+                without,
+            };
+            (kind, input)
+        }
         "missing" => {
             with(&[])?;
             let (field, input) = input(Type::Text)?;
             (Kind::Missing { field }, input)
         }
         "avg" | "sum" | "min" | "max" | "stats" | "extended_stats" | "value_count" => {
-            with(&["sigma"])?;
-            if b.get("sigma").is_some_and(|s| s.as_f64() != Some(2.0)) {
-                return perr("[sigma] can only be 2");
-            }
+            with(if ty == "extended_stats" { &["sigma"] } else { &[] })?;
             let op = match ty {
                 "avg" => Metric::Avg,
                 "sum" => Metric::Sum,
                 "min" => Metric::Min,
                 "max" => Metric::Max,
                 "stats" => Metric::Stats,
-                "extended_stats" => Metric::Extended,
+                "extended_stats" => Metric::Extended(sigma(name, b)?),
                 _ => Metric::Count,
             };
             let (field, input) = input(if op == Metric::Count { Type::Text } else { Type::Double })?;
@@ -952,23 +1520,14 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
         "percentiles" => {
             with(&["percents", "keyed"])?;
             let (field, input) = input(Type::Double)?;
-            let kind = Kind::Percentiles {
-                field,
-                percents: b.get("percents").and_then(Value::as_array).map_or_else(
-                    || vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0],
-                    |a| a.iter().filter_map(number).collect(),
-                ),
-                keyed: keyed(true),
-            };
-            (kind, input)
+            (Kind::Percentiles { field, percents: percents(name, b)?, keyed: keyed(true) }, input)
         }
         "percentile_ranks" => {
             with(&["values", "keyed"])?;
-            let values: Vec<f64> =
-                b.get("values").and_then(Value::as_array).into_iter().flatten().filter_map(number).collect();
-            if values.is_empty() {
-                return perr(format!("[values] must not be empty: [{name}]"));
-            }
+            let values = b.get("values").and_then(Value::as_array).into_iter().flatten().map(number);
+            let Some(values) = values.collect::<Option<Vec<f64>>>().filter(|l| !l.is_empty()) else {
+                return perr(format!("[values] of [{name}] must be numbers, and at least one"));
+            };
             let (field, input) = input(Type::Double)?;
             (Kind::Ranks { field, values, keyed: keyed(true) }, input)
         }
@@ -980,7 +1539,10 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
         "weighted_avg" => {
             known(name, ty, b, &["value", "weight"])?;
             let part = |k: &str| match b.get(k) {
-                Some(p) => parse_part(k, p, Cut::Value, Type::Double).map(Box::new),
+                Some(p) => {
+                    known(&format!("{name}.{k}"), "part", p, &SOURCE)?;
+                    parse_part(k, p, Cut::Value, Type::Double).map(Box::new)
+                }
                 None => perr(format!("[{name}] requires [{k}]")),
             };
             (Kind::Weighted { value: part("value")?, weight: part("weight")? }, none)
@@ -995,8 +1557,118 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             let (field, input) = input(Type::Geo)?;
             (Kind::Centroid { field }, input)
         }
+        "string_stats" => {
+            with(&["show_distribution"])?;
+            let (field, input) = input(Type::Text)?;
+            (Kind::Text { field, spread: b.get("show_distribution") == Some(&json!(true)) }, input)
+        }
+        "boxplot" => {
+            with(&["compression", "execution_hint"])?;
+            let (field, input) = input(Type::Double)?;
+            (Kind::Boxes { field }, input)
+        }
+        "matrix_stats" => {
+            known(name, ty, b, &["fields", "missing", "mode"])?;
+            let mode = match b.get("mode").map(|m| plain(m).to_lowercase()).as_deref() {
+                None | Some("avg") => Mode::Avg,
+                Some("sum") => Mode::Sum,
+                Some("min") => Mode::Min,
+                Some("max") => Mode::Max,
+                Some("median") => Mode::Median,
+                Some(m) => return perr(format!("Unknown mode [{m}] of [{name}]")),
+            };
+            let mut parts = Vec::new();
+            for f in strings(b.get("fields")) {
+                let one = json!({"field": f, "missing": b.get("missing").and_then(|m| m.get(&f))});
+                parts.push(parse_part(&f, &one, Cut::Value, Type::Double)?);
+            }
+            if parts.is_empty() || parts.len() > 100 {
+                return perr(format!("[{name}] needs between 1 and 100 [fields]"));
+            }
+            (Kind::Together { parts, mode }, none)
+        }
+        "t_test" => {
+            known(name, ty, b, &["a", "b", "type"])?;
+            let how = match b.get("type").map(plain).as_deref() {
+                None | Some("heteroscedastic") => Compared::Welch,
+                Some("homoscedastic") => Compared::Alike,
+                Some("paired") => Compared::Paired,
+                Some(t) => return perr(format!("[t_test] failed to parse field [type]: unknown [{t}]")),
+            };
+            let part = |k: &str| match b.get(k) {
+                Some(p) => {
+                    known(&format!("{name}.{k}"), "part", p, &[&SOURCE[..], &["filter"]].concat())?;
+                    parse_part(k, p, Cut::Value, Type::Double).map(Box::new)
+                }
+                None => perr(format!("[{name}] requires [{k}]")),
+            };
+            let (one, two) = (part("a")?, part("b")?);
+            let filters = ["a", "b"].map(|k| b[k].get("filter").filter(|f| !f.is_null()).cloned());
+            let filtered = filters.iter().any(Option::is_some);
+            if how == Compared::Paired && filtered {
+                return perr("Paired t-test doesn't support filters");
+            }
+            if !filtered && b["a"].get("script").is_none() && b["a"] == b["b"] {
+                return perr(format!(
+                    "The same field [{}] is used for both population but no filters are specified.",
+                    one.field
+                ));
+            }
+            (Kind::Test { a: one, b: two, filters, how }, none)
+        }
+        "rate" => {
+            with(&["unit", "mode"])?;
+            let values = b.get("field").is_some() || b.get("script").is_some();
+            let count = match b.get("mode").map(plain).as_deref() {
+                Some(_) if !values => {
+                    return perr("The mode parameter is only supported with field or script")
+                }
+                None | Some("sum") => false,
+                Some("value_count") => true,
+                Some(m) => return perr(format!("Unsupported mode [{m}] of [{name}]")),
+            };
+            const DAY: i64 = 86_400_000;
+            let unit = match b.get("unit").map(plain).as_deref() {
+                None => None,
+                Some("second" | "1s") => Some(Step::Fixed(1000)),
+                Some("minute" | "1m") => Some(Step::Fixed(60_000)),
+                Some("hour" | "1h") => Some(Step::Fixed(3_600_000)),
+                Some("day" | "1d") => Some(Step::Fixed(DAY)),
+                Some("week" | "1w") => Some(Step::Fixed(7 * DAY)),
+                Some("month" | "1M") => Some(Step::Calendar('M')),
+                Some("quarter" | "1q") => Some(Step::Calendar('q')),
+                Some("year" | "1y") => Some(Step::Calendar('y')),
+                Some(u) => return perr(format!("[rate] failed to parse field [unit]: unknown [{u}]")),
+            };
+            let (field, input) = if values { input(Type::Double)? } else { (String::new(), none) };
+            (Kind::Rate { field, values, count, unit }, input)
+        }
+        "geo_line" => {
+            known(name, ty, b, &["point", "sort", "size", "sort_order", "include_sort"])?;
+            let part = |k: &str, ty: Type| match b.get(k) {
+                Some(p) => parse_part(k, p, Cut::Value, ty).map(Box::new),
+                None => perr(format!("Required [{k}] of [geo_line] in [{name}]")),
+            };
+            let desc = match b.get("sort_order").map(|o| plain(o).to_ascii_lowercase()).as_deref() {
+                None | Some("asc") => false,
+                Some("desc") => true,
+                Some(o) => return perr(format!("unknown [sort_order] [{o}] of [geo_line] in [{name}]")),
+            };
+            let size = whole("size", 10_000, 1)?;
+            if size > 10_000 {
+                return perr(format!("invalid [size] value [{size}], must be a positive integer <= 10000"));
+            }
+            let kind = Kind::Line {
+                point: part("point", Type::Geo)?,
+                sort: part("sort", Type::Double)?,
+                size: size as usize,
+                desc,
+                with_sort: b.get("include_sort") == Some(&json!(true)),
+            };
+            (kind, none)
+        }
         "top_hits" => {
-            const KEYS: [&str; 12] = [
+            const KEYS: [&str; 13] = [
                 "from",
                 "size",
                 "sort",
@@ -1009,6 +1681,7 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 "seq_no_primary_term",
                 "stored_fields",
                 "explain",
+                "track_scores",
             ];
             known(name, ty, b, &KEYS)?;
             let mut b = b.as_object().cloned().unwrap_or_default();
@@ -1051,6 +1724,40 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
     })
 }
 
+/// One text or a list of them.
+fn strings(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(a)) => a.iter().map(plain).collect(),
+        Some(Value::Null) | None => vec![],
+        Some(v) => vec![plain(v)],
+    }
+}
+
+impl Rise {
+    /// The way to compare that a body asks for, with its name.
+    fn parse(name: &str, b: &Value) -> Result<Option<(&'static str, Rise)>> {
+        let mut found = None;
+        for k in ["jlh", "mutual_information", "chi_square", "gnd", "percentage", "script_heuristic"] {
+            let Some(v) = b.get(k) else { continue };
+            if found.is_some() {
+                return perr(format!("[{name}] can only have one way to compare terms"));
+            }
+            let flag = |f: &str, d: bool| v.get(f).and_then(Value::as_bool).unwrap_or(d);
+            let superset = flag("background_is_superset", true);
+            let rise = match k {
+                "jlh" => Rise::Jlh,
+                "mutual_information" => Rise::Mutual(flag("include_negatives", false), superset),
+                "chi_square" => Rise::ChiSquare(flag("include_negatives", false), superset),
+                "gnd" => Rise::Gnd(superset),
+                "percentage" => Rise::Percentage,
+                _ => Rise::Script(Program::new(v.get("script").unwrap_or(&Value::Null))?),
+            };
+            found = Some((k, rise));
+        }
+        Ok(found)
+    }
+}
+
 impl Kind {
     fn is_metric(&self) -> bool {
         matches!(
@@ -1066,7 +1773,24 @@ impl Kind {
                 | Kind::TopHits(_)
                 | Kind::TopMetrics { .. }
                 | Kind::Scripted(_)
+                | Kind::Text { .. }
+                | Kind::Boxes { .. }
+                | Kind::Together { .. }
+                | Kind::Test { .. }
+                | Kind::Rate { .. }
+                | Kind::Line { .. }
         )
+    }
+
+    /// What the buckets are sorted by, if a request can say that.
+    fn order(&self) -> Option<&[(String, bool)]> {
+        match self {
+            Kind::Terms { order, .. }
+            | Kind::Tuples { order, .. }
+            | Kind::Histogram { order, .. }
+            | Kind::DateHistogram { order, .. } => Some(order),
+            _ => None,
+        }
     }
 
     fn field(&self) -> Option<&str> {
@@ -1085,8 +1809,30 @@ impl Kind {
             | Kind::Ranks { field, .. }
             | Kind::Deviation { field }
             | Kind::Bounds { field, .. }
-            | Kind::Centroid { field } => Some(field),
-            _ => None,
+            | Kind::Centroid { field }
+            | Kind::Text { field, .. }
+            | Kind::Boxes { field }
+            | Kind::Rate { field, .. }
+            | Kind::Best { field, .. }
+            | Kind::Prefix { field, .. }
+            | Kind::Clusters { field, .. }
+            | Kind::Categories { field, .. } => Some(field),
+            // All of them by name, so that a new one is not forgotten here.
+            Kind::Tuples { .. }
+            | Kind::Filters { .. }
+            | Kind::Filter { .. }
+            | Kind::Matrix { .. }
+            | Kind::Nested { .. }
+            | Kind::Reverse { .. }
+            | Kind::Global
+            | Kind::Chance { .. }
+            | Kind::Weighted { .. }
+            | Kind::Together { .. }
+            | Kind::Test { .. }
+            | Kind::Line { .. }
+            | Kind::TopHits(_)
+            | Kind::TopMetrics { .. }
+            | Kind::Scripted(_) => None,
         }
     }
 }

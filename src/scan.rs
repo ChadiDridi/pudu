@@ -9,7 +9,11 @@ use tantivy::query::{EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{BitSet, DocId, DocSet, Score, SegmentReader, Term, TERMINATED};
 
+use crate::halt::{self, Halt};
 use crate::mapping::{child_of, CHILD};
+
+/// After how many documents to look whether somebody still waits.
+const TURNS: u32 = 8;
 
 /// Gives the score of a document, or `None` if it does not match.
 pub type Check = Box<dyn FnMut(DocId) -> Option<Score>>;
@@ -31,20 +35,26 @@ impl std::fmt::Debug for Scan {
 
 impl Query for Scan {
     fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(self.clone()))
+        Ok(Box::new(ScanWeight { scan: self.clone(), halt: halt::own() }))
     }
 }
 
-impl Weight for Scan {
+struct ScanWeight {
+    scan: Scan,
+    halt: Arc<Halt>,
+}
+
+impl Weight for ScanWeight {
     fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let check = SendWrapper::new((self.open)(r)?);
-        let mut s = Scanner { check, doc: 0, max: r.max_doc(), score: 0.0, boost };
+        let check = SendWrapper::new((self.scan.open)(r)?);
+        let halt = self.halt.clone();
+        let mut s = Scanner { check, doc: 0, max: r.max_doc(), score: 0.0, boost, halt };
         s.find(0);
         Ok(Box::new(s))
     }
 
     fn explain(&self, _: &SegmentReader, _: DocId) -> tantivy::Result<Explanation> {
-        Ok(Explanation::new(self.name, 1.0))
+        Ok(Explanation::new(self.scan.name, 1.0))
     }
 }
 
@@ -55,11 +65,17 @@ struct Scanner {
     max: DocId,
     score: Score,
     boost: Score,
+    halt: Arc<Halt>,
 }
 
 impl Scanner {
+    /// Ends early if nobody waits any longer. Collectors take nothing after that, so it does not matter that
+    /// others may see a document that this would have kept out.
     fn find(&mut self, from: DocId) -> DocId {
         for d in from..self.max {
+            if d % TURNS == 0 && self.halt.is_over() {
+                break;
+            }
             if let Some(s) = (self.check)(d) {
                 (self.doc, self.score) = (d, s);
                 return d;
@@ -152,6 +168,7 @@ impl Query for Rescore {
             judge: self.judge.clone(),
             picks: self.picks,
             on,
+            halt: halt::own(),
         }))
     }
 
@@ -165,6 +182,7 @@ struct RescoreWeight {
     judge: OpenJudge,
     picks: Picks,
     on: bool,
+    halt: Arc<Halt>,
 }
 
 impl Weight for RescoreWeight {
@@ -174,7 +192,9 @@ impl Weight for RescoreWeight {
             return Ok(inner);
         }
         let judge = SendWrapper::new((self.judge)(r)?);
-        let mut s = Rescorer { inner, judge, picks: self.picks, on: self.on, boost, score: None };
+        let halt = self.halt.clone();
+        let mut s =
+            Rescorer { inner, judge, picks: self.picks, on: self.on, boost, score: None, halt, refused: 0 };
         s.settle();
         Ok(Box::new(s))
     }
@@ -191,6 +211,8 @@ struct Rescorer {
     on: bool,
     boost: Score,
     score: Option<Score>,
+    halt: Arc<Halt>,
+    refused: u32,
 }
 
 impl Rescorer {
@@ -207,7 +229,12 @@ impl Rescorer {
             if self.score.is_some() {
                 return d;
             }
-            self.inner.advance();
+            self.refused += 1;
+            if self.refused.is_multiple_of(TURNS) && self.halt.is_over() {
+                self.inner.seek(TERMINATED);
+            } else {
+                self.inner.advance();
+            }
         }
     }
 }

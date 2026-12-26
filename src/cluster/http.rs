@@ -136,6 +136,12 @@ impl Cluster {
                 let r = tokio::task::spawn_blocking(move || s.answer(&body)).await;
                 r.map_err(|e| bug(e.to_string()))?.map_err(|m| (503, m))
             }
+            "halt" => {
+                if let Some(s) = self.shards() {
+                    s.halt(&String::from_utf8_lossy(&body));
+                }
+                Ok(vec![])
+            }
             "told" => match self.told() {
                 Some(n) => Ok(n.to_string().into_bytes()),
                 None => Err((421, "does not lead".into())),

@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.6). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.8). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -80,12 +80,16 @@ Single searches took between the same time (phrases) and a tenth (rare words) of
 Elasticsearch needed. The numbers for each query, the method and its limits are in
 [bench/RESULTS.md](bench/RESULTS.md); run it yourself with the scripts next to it.
 
-**Are the answers the same?** [bench/diff.py](bench/diff.py) and
-[bench/diff_types.py](bench/diff_types.py) send 620 searches and aggregations to both and compare
-totals, documents, order and every bucket. All 620 agree with Elasticsearch 8.17. Percentiles and large
-distinct counts are estimates in both and may differ by a few percent. For ES|QL and SQL,
-[bench/diff_table.py](bench/diff_table.py) does the same with 1,417 queries: 1,383 agree, and the other 34 are
-[explained](docs/SQL.md#what-works).
+**Are the answers the same?** The scripts in [bench](bench) send the same requests to both and compare
+totals, documents, order and every bucket with Elasticsearch 8.17:
+
+| | Requests | The same | Different |
+| --- | ---: | ---: | --- |
+| Searches, geo, nested, vectors, scripts ([diff.py](bench/diff.py), [diff_types.py](bench/diff_types.py)) | 956 | all | |
+| Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,707 | 244, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
+| ES\|QL and SQL ([diff_table.py](bench/diff_table.py)) | 1,417 | 1,383 | 34, [explained](docs/SQL.md#what-works) |
+
+Percentiles of many values and large distinct counts are estimates in both and may differ by a few percent.
 
 ## What works
 
@@ -94,10 +98,10 @@ distinct counts are estimates in both and may differ by a few percent. For ES|QL
 | Documents | `_doc`, `_create`, `_update`, `_bulk`, `_mget`, `_delete_by_query`, `_update_by_query`, `_reindex`; versions and optimistic concurrency (`if_seq_no`) |
 | Search | `_search`, `_msearch`, `_count`, scroll, point in time, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, `collapse`, `post_filter`, `knn`, runtime fields |
 | Field types | text, `keyword`, numbers, dates, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias` |
-| Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
+| Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_grid`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
 | ES\|QL and SQL | [`_query` and `_sql`](docs/SQL.md) as of 8.17, with `LOOKUP JOIN`, parameters, cursors, and tables as text or CSV |
-| Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler` |
-| Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
+| Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `significant_text`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `geohex_grid`, `ip_prefix`, `variable_width_histogram`, `categorize_text`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler`, `diversified_sampler`, `random_sampler`; [details](docs/AGGREGATIONS.md) |
+| Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `boxplot`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `geo_line`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
 | Pipeline aggregations | `derivative`, `cumulative_sum`, `serial_diff`, `moving_fn`, `normalize`, `bucket_script`, `bucket_selector`, `bucket_sort`, and `avg_`, `sum_`, `min_`, `max_`, `stats_`, `extended_stats_` and `percentiles_bucket` |
 | Indices | dynamic and explicit mappings, index and component templates, aliases with write indices and filters, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, `_cat`, `_stats` |
 | Ingest pipelines | `append`, `bytes`, `convert`, `csv`, `date`, `dissect`, `dot_expander`, `drop`, `fail`, `foreach`, `geoip`, `grok`, `gsub`, `join`, `json`, `kv`, `lowercase`, `pipeline`, `remove`, `rename`, `script`, `set`, `sort`, `split`, `trim`, `uppercase`, `urldecode`, `user_agent`; `if`, `on_failure` and `_simulate` |
@@ -112,7 +116,8 @@ distinct counts are estimates in both and may differ by a few percent. For ES|QL
 | Web UI | login; search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; backups; alert rules; users, roles and API keys |
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
 
-Unknown options are errors, not silently ignored, so a query never quietly means something else.
+Unknown options in searches are errors, not silently ignored, so a query never quietly means something else. For
+mappings that is not so yet, see below.
 
 ### What is missing
 
@@ -124,9 +129,13 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 - Permissions for single fields, SAML and Kerberos.
 - Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
   other suggesters, `percolator`.
-- Aggregations: `matrix_stats`, `string_stats`, `boxplot`, `t_test`, `rate`,
-  `variable_width_histogram`, `significant_text`, `categorize_text`, `diversified_sampler`,
-  `geohex_grid`, `geo_line`, `ip_prefix`.
+- Text analysis: all full text is split the same way, see below. An `analyzer`, `search_analyzer` or
+  `settings.analysis` in a mapping is stored and shown, but **not applied**, so there is no stemming (`fox`
+  does not find `foxes`), no synonyms and no stop words. Of `normalizer`, only lowercasing works.
+- The `format` of a date field in a mapping is **not applied** either: dates have to be ISO 8601 or milliseconds,
+  others are stored but cannot be searched. A `date` processor or filter can turn them into such ones.
+- Aggregations: `frequent_item_sets`, `time_series`, `children`, `parent`, and a few options, see
+  [there](docs/AGGREGATIONS.md#what-is-missing).
 
 ### Small differences
 
@@ -140,6 +149,7 @@ Unknown options are errors, not silently ignored, so a query never quietly means
   again with the exact ones.
 - Scores do not take the length of a text into account. Sorted by score, documents that match equally well
   may come in another order.
+- A search ends when its client hangs up. Elasticsearch does the same. Writes are always done to the end.
 - Decimals are kept in 64 bits, totals are always exact, and a value that does not fit the type of
   its field is stored but not indexed instead of rejecting the document.
 

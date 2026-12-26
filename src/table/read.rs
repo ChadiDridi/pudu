@@ -25,6 +25,7 @@ use crate::dates::Zone;
 use crate::docs::Failure;
 use crate::error::EsError;
 use crate::geo;
+use crate::halt;
 use crate::mapping::{Mapping, Target};
 use crate::query::{self, Ctx};
 use crate::search::{Place, Snapshot};
@@ -656,8 +657,10 @@ pub fn find(snap: &Snapshot, plan: &Plan, base: &Value) -> Result<Part> {
         };
         let mut order: Vec<usize> = (0..job.ranks.len()).collect();
         order.sort_by_key(|n| job.ranks[*n]);
-        let run = |n: usize| Ok::<_, tantivy::TantivyError>(job.segment(n, &done));
+        let halt = budget.halt();
+        let run = |n: usize| Ok::<_, tantivy::TantivyError>(halt::during(halt, || job.segment(n, &done)));
         let found = p.searcher.index().search_executor().map(run, order.into_iter())?;
+        halt.check()?;
         failure.check()?;
         let mut l = Vec::with_capacity(found.len());
         for f in found {
@@ -933,6 +936,7 @@ impl<'p> Job<'_, 'p> {
         }
         let (spot, rank) = (self.place.at as u32, self.ranks[n]);
         let mut block = |docs: &mut Vec<DocId>, scores: &mut Vec<Score>| -> Result<bool> {
+            self.budget.halt().check()?;
             let mut b = Batch::new(docs.len());
             for (i, d) in self.before.iter().enumerate() {
                 let how = if matches!(d, Do::Filter(_)) { How::Fast } else { How::Same };

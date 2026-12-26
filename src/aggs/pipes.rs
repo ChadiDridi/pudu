@@ -3,11 +3,14 @@
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 
+use super::render::{percentiles, write_stats};
 use super::run::Stats;
 use super::{known, perr, plain};
 use crate::dates;
 use crate::docs::Program;
 use crate::error::EsError;
+use crate::formats::Decimal;
+use crate::halt;
 use crate::script::V;
 
 #[derive(Clone)]
@@ -18,6 +21,8 @@ pub struct Pipe {
     paths: Vec<(String, Vec<String>)>,
     /// Count a missing value as 0, instead of leaving it out.
     zeros: bool,
+    /// How numbers are written, besides as numbers.
+    format: Option<Decimal>,
     meta: Option<Value>,
 }
 
@@ -41,11 +46,34 @@ enum Kind {
         size: usize,
     },
     /// One result from all buckets of a neighbour.
-    Sibling(String, Vec<f64>),
+    Sibling {
+        ty: String,
+        percents: Vec<f64>,
+        /// By how many deviations the bounds are away from the average.
+        sigma: f64,
+        keyed: bool,
+    },
 }
 
 fn split(p: &str) -> Vec<String> {
     p.split('>').map(|s| s.trim().to_string()).collect()
+}
+
+/// The usual length of a unit of time in milliseconds.
+fn unit(s: &str) -> Option<i64> {
+    // A year has 365.2425 days, and a month is a twelfth of that.
+    const YEAR: i64 = 31_556_952_000;
+    match s {
+        "second" => Some(1000),
+        "minute" => Some(60_000),
+        "hour" => Some(3_600_000),
+        "day" => Some(86_400_000),
+        "week" => Some(7 * 86_400_000),
+        "month" | "1M" => Some(YEAR / 12),
+        "quarter" | "1q" => Some(YEAR / 4),
+        "year" | "1y" => Some(YEAR),
+        s => dates::parse_duration(s).filter(|n| *n > 0),
+    }
 }
 
 impl Pipe {
@@ -55,7 +83,14 @@ impl Pipe {
         let script = || Program::new(b.get("script").unwrap_or(&Value::Null));
         let (kind, extra): (Kind, &[&str]) = match ty {
             "derivative" => {
-                (Kind::Derivative(b.get("unit").and_then(|u| dates::parse_duration(&plain(u)))), &["unit"])
+                let unit = match b.get("unit").map(plain) {
+                    Some(u) => match unit(&u) {
+                        Some(ms) => Some(ms),
+                        None => return perr(format!("[derivative] cannot have [{u}] as its [unit]")),
+                    },
+                    None => None,
+                };
+                (Kind::Derivative(unit), &["unit"])
             }
             "cumulative_sum" => (Kind::CumulativeSum, &[]),
             "serial_diff" => (Kind::SerialDiff(n("lag").unwrap_or(1).max(1) as usize), &["lag"]),
@@ -116,11 +151,15 @@ impl Pipe {
             | "stats_bucket"
             | "extended_stats_bucket"
             | "percentiles_bucket" => {
-                let p = b.get("percents").and_then(Value::as_array);
-                let p = p.map_or(vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0], |a| {
-                    a.iter().filter_map(Value::as_f64).collect()
-                });
-                (Kind::Sibling(ty.into(), p), &["percents", "sigma", "keyed"])
+                let none = b.get("percents").and_then(Value::as_array).is_some_and(Vec::is_empty);
+                let p = if none { vec![] } else { super::percents(name, b)? };
+                let own: &[&str] = match ty {
+                    "percentiles_bucket" => &["percents", "keyed"],
+                    "extended_stats_bucket" => &["sigma"],
+                    _ => &[],
+                };
+                let keyed = b.get("keyed") != Some(&json!(false));
+                (Kind::Sibling { ty: ty.into(), percents: p, sigma: super::sigma(name, b)?, keyed }, own)
             }
             _ => return Ok(None),
         };
@@ -136,12 +175,17 @@ impl Pipe {
             _ if matches!(kind, Kind::Sort { .. }) => vec![],
             _ => return perr(format!("[{name}] requires [buckets_path]")),
         };
-        Ok(Some(Pipe { name: name.into(), kind, paths, zeros, meta }))
+        let format = match b.get("format").and_then(Value::as_str).map(Decimal::parse) {
+            None => None,
+            Some(Ok(f)) => Some(f),
+            Some(Err(m)) => return Err(EsError::bad("illegal_argument_exception", m).into()),
+        };
+        Ok(Some(Pipe { name: name.into(), kind, paths, zeros, format, meta }))
     }
 
     /// Whether it looks at a neighbour from outside, instead of at the buckets it is defined in.
     pub fn is_sibling(&self) -> bool {
-        matches!(self.kind, Kind::Sibling(..))
+        matches!(self.kind, Kind::Sibling { .. })
     }
 
     /// Fails if what it is about does not exist. `ordered` says whether the buckets it is in come
@@ -176,6 +220,11 @@ impl Pipe {
         };
         let mut all = self.paths.iter().map(|p| &p.1).chain(sorts.iter().map(|s| &s.0));
         all.any(|p| p.first().is_some_and(|f| f == other || f.split_once('.').is_some_and(|f| f.0 == other)))
+    }
+
+    /// How a number is written, if that was asked for.
+    fn text(&self, v: f64) -> Option<Value> {
+        self.format.as_ref().filter(|_| v.is_finite()).map(|f| json!(f.write(v)))
     }
 
     fn value(&self, b: &Value, path: &[String]) -> Option<f64> {
@@ -216,7 +265,11 @@ pub fn parents(pipes: &[Pipe], buckets: &mut Vec<Value>) -> Result<()> {
         let path = p.paths.first().map(|p| &p.1[..]).unwrap_or_default();
         let vals: Vec<Option<f64>> = buckets.iter().map(|b| p.value(b, path)).collect();
         let put = |b: &mut Value, v: Value| {
+            let text = v.as_f64().and_then(|v| p.text(v));
             let mut o = json!({ "value": v });
+            if let Some(t) = text {
+                o["value_as_string"] = t;
+            }
             if let Some(m) = &p.meta {
                 o["meta"] = m.clone();
             }
@@ -228,10 +281,19 @@ pub fn parents(pipes: &[Pipe], buckets: &mut Vec<Value>) -> Result<()> {
                     let d = vals[i].zip(vals[i - 1]).map(|(v, p)| v - p);
                     let span =
                         buckets[i]["key"].as_f64().zip(buckets[i - 1]["key"].as_f64()).map(|(a, b)| a - b);
-                    let Some(d) = d else { continue };
-                    put(&mut buckets[i], number(d));
+                    // Another one that has nothing to say about the first bucket either.
+                    let first = path.first().map_or("", |p| p.split(['.', '[']).next().unwrap_or(p));
+                    if d.is_none() && first != "_count" && buckets[i - 1].get(first).is_none() {
+                        continue;
+                    }
+                    put(&mut buckets[i], d.map_or(Value::Null, number));
                     if let (Some(u), Some(s)) = (unit, span) {
-                        buckets[i][&p.name]["normalized_value"] = number(d / (s / *u as f64));
+                        let v = d.map_or(Value::Null, |d| number(d / (s / *u as f64)));
+                        let text = v.as_f64().and_then(|v| p.text(v));
+                        buckets[i][&p.name]["normalized_value"] = v;
+                        if let Some(t) = text {
+                            buckets[i][&p.name]["normalized_value_as_string"] = t;
+                        }
                     }
                 }
             }
@@ -250,11 +312,15 @@ pub fn parents(pipes: &[Pipe], buckets: &mut Vec<Value>) -> Result<()> {
                 }
             }
             Kind::Moving { window, shift, script } => {
-                for (i, b) in buckets.iter_mut().enumerate() {
+                // A bucket without a value is as if it was not there.
+                let with = buckets.iter_mut().zip(&vals).filter(|(_, v)| v.is_some());
+                let vals: Vec<f64> = vals.iter().copied().flatten().collect();
+                for (i, (b, _)) in with.enumerate() {
+                    halt::check()?;
                     let at = |n: i64| n.clamp(0, vals.len() as i64) as usize;
                     let end = i as i64 + shift;
                     let (lo, hi) = (at(end - *window as i64), at(end));
-                    let own = vals[lo..hi].iter().flatten().map(|v| V::Float(*v)).collect();
+                    let own = vals[lo..hi].iter().map(|v| V::Float(*v)).collect();
                     let r = script
                         .eval(vec![], vec![("values", V::list(own))])
                         .map_err(|e| failed(&p.name, e))?;
@@ -270,7 +336,10 @@ pub fn parents(pipes: &[Pipe], buckets: &mut Vec<Value>) -> Result<()> {
                 let dev = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
                 let exp: f64 = v.iter().map(|x| x.exp()).sum();
                 for (b, x) in buckets.iter_mut().zip(vals) {
-                    let Some(x) = x else { continue };
+                    let Some(x) = x else {
+                        put(b, Value::Null);
+                        continue;
+                    };
                     let r = match m.as_str() {
                         "rescale_0_1" => (x - min) / (max - min),
                         "rescale_0_100" => 100.0 * (x - min) / (max - min),
@@ -285,6 +354,7 @@ pub fn parents(pipes: &[Pipe], buckets: &mut Vec<Value>) -> Result<()> {
             Kind::Script(script) | Kind::Selector(script) => {
                 let mut keep = Vec::new();
                 for b in buckets.iter_mut() {
+                    halt::check()?;
                     let vals: Vec<(String, Option<f64>)> =
                         p.paths.iter().map(|(n, path)| (n.clone(), p.value(b, path))).collect();
                     let selects = matches!(p.kind, Kind::Selector(_));
@@ -331,7 +401,7 @@ pub fn parents(pipes: &[Pipe], buckets: &mut Vec<Value>) -> Result<()> {
                 });
                 *buckets = l.into_iter().map(|(_, b)| b).skip(*from).take(*size).collect();
             }
-            Kind::Sibling(..) => {}
+            Kind::Sibling { .. } => {}
         }
     }
     Ok(())
@@ -378,6 +448,9 @@ pub fn follow(b: &Value, path: &[String]) -> Option<f64> {
     if let Some(top) = m.get("top") {
         return top.get(0)?["metrics"].get(part).and_then(num);
     }
+    if let Some(side) = part.strip_prefix("std_") {
+        return m.get("std_deviation_bounds")?.get(side).and_then(num);
+    }
     let vals = m.get("values");
     let of = |k: &str| m.get(k).or_else(|| vals?.get(k)).and_then(num);
     of(part).or_else(|| of(&format!("{part}.0")))
@@ -386,7 +459,7 @@ pub fn follow(b: &Value, path: &[String]) -> Option<f64> {
 /// Runs those that make one result out of the buckets of a neighbour.
 pub fn siblings(pipes: &[Pipe], level: &mut Map<String, Value>) {
     for p in in_order(pipes, true) {
-        let Kind::Sibling(kind, percents) = &p.kind else { continue };
+        let Kind::Sibling { ty: kind, percents, sigma, keyed } = &p.kind else { continue };
         let Some((first, rest)) = p.paths.first().and_then(|p| p.1.split_first()) else { continue };
         let named: Vec<Value>;
         let buckets = match level.get(first).map(|a| &a["buckets"]) {
@@ -406,7 +479,8 @@ pub fn siblings(pipes: &[Pipe], level: &mut Map<String, Value>) {
         };
         let vals: Vec<(f64, &Value)> = buckets.iter().filter_map(|b| Some((p.value(b, rest)?, b))).collect();
         let mut nums: Vec<f64> = vals.iter().map(|v| v.0).collect();
-        let (n, sum) = (nums.len() as f64, nums.iter().sum::<f64>());
+        // Of no numbers, the sum in Rust would be -0.0.
+        let (n, sum) = (nums.len() as f64, nums.iter().sum::<f64>() + 0.0);
         let min = nums.iter().copied().reduce(f64::min);
         let max = nums.iter().copied().reduce(f64::max);
         let best = |v: Option<f64>| {
@@ -429,17 +503,21 @@ pub fn siblings(pipes: &[Pipe], level: &mut Map<String, Value>) {
                     let i = (p / 100.0 * (n - 1.0) + 0.5).floor();
                     nums.get(i.max(0.0) as usize).copied()
                 };
-                let v: Map<String, Value> =
-                    percents.iter().map(|p| (format!("{p:?}"), json!(at(*p)))).collect();
-                json!({ "values": v })
+                let vals: Vec<Option<f64>> = percents.iter().map(|p| at(*p)).collect();
+                percentiles(percents, &vals, *keyed, |v| p.text(v))
             }
             k => {
                 let squares = nums.iter().map(|x| x * x).sum();
                 let (min, max) = (min.unwrap_or(f64::INFINITY), max.unwrap_or(f64::NEG_INFINITY));
                 let s = Stats { count: nums.len() as u64, sum, squares, min, max };
-                s.json(k == "extended_stats_bucket")
+                let mut o = s.json((k == "extended_stats_bucket").then_some(*sigma));
+                write_stats(&mut o, |v| p.text(v));
+                o
             }
         };
+        if let Some(t) = r.get("value").and_then(Value::as_f64).and_then(|v| p.text(v)) {
+            r["value_as_string"] = t;
+        }
         if let Some(m) = &p.meta {
             r["meta"] = m.clone();
         }

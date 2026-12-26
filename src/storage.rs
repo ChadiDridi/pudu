@@ -1538,6 +1538,8 @@ pub struct ClusterState {
 
 pub struct Engine {
     pub cfg: Arc<Config>,
+    /// What it works on, and whether it should go on.
+    pub server: Arc<crate::halt::Server>,
     pub started: Instant,
     indices: RwLock<BTreeMap<String, Arc<Idx>>>,
     /// Serializes creating and deleting indices.
@@ -1719,6 +1721,7 @@ impl Engine {
         }
         let e = Engine {
             cfg,
+            server: Default::default(),
             started: Instant::now(),
             indices: RwLock::new(indices),
             admin: Mutex::new(()),

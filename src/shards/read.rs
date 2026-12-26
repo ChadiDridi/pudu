@@ -16,6 +16,7 @@ use crate::aggs::Key;
 use crate::cluster::wire::{known, pack, unpack};
 use crate::cluster::{Cluster, Fresh};
 use crate::error::EsError;
+use crate::halt::{self, Halt};
 use crate::search::{self, Fruit, Hit, Near, Request, Snapshot};
 use crate::storage::{part_of, Doc, Engine, Idx};
 use crate::table::plan::Plan;
@@ -47,6 +48,8 @@ pub struct Question {
     what: What,
     /// Answer even if there is no leader that knows whether something newer was written.
     alone: bool,
+    /// What it is asked for, see [`halt`].
+    name: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,7 +82,8 @@ enum What {
         hits: Vec<Hit>,
     },
     /// In how many documents these terms are.
-    Terms(String, Vec<Key>),
+    /// In how many documents each term of a field is, of those that match a query if there is one.
+    Terms(String, Vec<Key>, Option<String>, i64),
     /// Matches of a query, with runtime fields.
     Count(String, String, i64),
     /// Where all matches are.
@@ -435,9 +439,10 @@ impl Visit<'_> {
     }
 
     /// In how many documents each of these terms is.
-    pub fn terms(&mut self, field: &str, keys: &[Key]) -> Result<Vec<u64>> {
+    pub fn terms(&mut self, field: &str, keys: &[Key], among: Option<&Value>, now: i64) -> Result<Vec<u64>> {
         let mut out = vec![0; keys.len()];
-        for (_, f) in self.all(|| What::Terms(field.into(), keys.to_vec()), true)? {
+        let among = among.map(Value::to_string);
+        for (_, f) in self.all(|| What::Terms(field.into(), keys.to_vec(), among.clone(), now), true)? {
             if let Found::Counts(l) = f {
                 out.iter_mut().zip(l).for_each(|(a, b)| *a += b);
             }
@@ -445,10 +450,16 @@ impl Visit<'_> {
         Ok(out)
     }
 
-    /// How many documents match, in each part.
-    pub fn count(&mut self, q: &Value, runtime: Option<&Value>, now: i64) -> Result<Vec<(usize, u64)>> {
+    /// How many documents match, in each part. `again` says whether more will be asked after this.
+    pub fn count(
+        &mut self,
+        q: &Value,
+        runtime: Option<&Value>,
+        now: i64,
+        again: bool,
+    ) -> Result<Vec<(usize, u64)>> {
         let (q, runtime) = (q.to_string(), runtime.unwrap_or(&Value::Null).to_string());
-        let l = self.all(|| What::Count(q.clone(), runtime.clone(), now), false)?;
+        let l = self.all(|| What::Count(q.clone(), runtime.clone(), now), again)?;
         Ok(l.into_iter().flat_map(|(_, f)| if let Found::Matches(l) = f { l } else { vec![] }).collect())
     }
 
@@ -503,12 +514,17 @@ impl Shards {
     /// Asks one of the nodes that have the data of a group. Returns which one it was.
     fn ask(&self, group: u32, node: Option<&str>, on: On, what: What) -> Result<(String, Answer), EsError> {
         let hub = self.hub.upgrade().ok_or_else(|| unavailable("this node is shutting down"))?;
-        let mut q = Question { group, on, what, alone: false };
+        let name = halt::own().name().to_string();
+        let mut q = Question { group, on, what, alone: false, name };
         if let Some(n) = node {
             return self.ask_all(&hub, vec![n.to_string()], &q);
         }
         let begin = Instant::now();
+        let halt = halt::own();
         loop {
+            if halt.is_gone() {
+                return Err(unavailable("nobody waits for the answer"));
+            }
             let nodes = self.copies_of(&hub, group);
             let r = self.ask_all(&hub, nodes, &q);
             if r.is_ok() {
@@ -547,6 +563,12 @@ impl Shards {
                 continue;
             }
             let bytes = bytes.get_or_insert_with(|| pack(postcard::to_stdvec(q).unwrap_or_default()));
+            let (to, name, node) = (self.hub.clone(), q.name.clone(), n.clone());
+            halt::own().with(&n, move || {
+                if let Some(h) = to.upgrade() {
+                    h.tell(&node, "halt", name.as_bytes());
+                }
+            });
             match hub.ask_group(0, &n, "read", bytes) {
                 Ok((200, b)) => {
                     self.seen.lock().insert(n.clone(), Ok(Instant::now()));
@@ -599,8 +621,21 @@ impl Shards {
         let q: Question = unpack(b)
             .and_then(|b| Ok(postcard::from_bytes(&b)?))
             .map_err(|_| "it does not understand the question, is it of another version?".to_string())?;
-        let a = self.serve(&hub, &q)?;
-        Ok(pack(postcard::to_stdvec(&a).map_err(|e| e.to_string())?))
+        let halt = Halt::new(&self.engine.server);
+        self.running.lock().entry(q.name.clone()).or_default().push(halt.clone());
+        let a = halt.work(|| self.serve(&hub, &q));
+        if let std::collections::hash_map::Entry::Occupied(mut l) = self.running.lock().entry(q.name) {
+            l.get_mut().retain(|h| !Arc::ptr_eq(h, &halt));
+            if l.get().is_empty() {
+                l.remove();
+            }
+        }
+        Ok(pack(postcard::to_stdvec(&a?).map_err(|e| e.to_string())?))
+    }
+
+    /// Another node does not need what it asked for under this name.
+    pub fn halt(&self, name: &str) {
+        self.running.lock().get(name).into_iter().flatten().for_each(|h| h.stop());
     }
 
     /// Answers a question. An error means that another node should.
@@ -689,7 +724,10 @@ fn find(snap: &Snapshot, what: &What) -> Result<Found> {
         What::Show { body, now, top, hits } => {
             Found::Texts(search::show(snap, &parse(body, *now)?, *top, hits.clone())?)
         }
-        What::Terms(field, keys) => Found::Counts(search::frequencies(snap, field, keys)),
+        What::Terms(field, keys, among, now) => {
+            let among = among.as_deref().map(serde_json::from_str).transpose()?;
+            Found::Counts(search::frequencies(snap, field, keys, among.as_ref(), *now)?)
+        }
         What::Count(q, runtime, now) => {
             let runtime: Value = serde_json::from_str(runtime)?;
             let runtime = Some(&runtime).filter(|r| !r.is_null());

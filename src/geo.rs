@@ -145,6 +145,28 @@ pub fn tile((lat, lon): Point, zoom: u32) -> (u32, u32) {
     (x, y.floor().clamp(0.0, f64::from(max)) as u32)
 }
 
+/// The cell of the hexagonal grid H3 that a point is in.
+pub fn hexagon((lat, lon): Point, precision: u32) -> u64 {
+    let at = h3o::LatLng::new(lat, lon).ok();
+    let size = h3o::Resolution::try_from(precision as u8).ok();
+    at.zip(size).map_or(0, |(p, r)| p.to_cell(r).into())
+}
+
+pub fn hexagon_text(cell: u64) -> String {
+    format!("{cell:x}")
+}
+
+/// A box around a cell. `None` for those that go around a pole or over the date line.
+pub fn around_hexagon(cell: u64) -> Option<(Point, Point)> {
+    let l = h3o::CellIndex::try_from(cell).ok()?.boundary();
+    let of = |f: fn(&h3o::LatLng) -> f64| {
+        let l = l.iter().map(f);
+        l.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)))
+    };
+    let (lat, lon) = (of(|p| p.lat()), of(|p| p.lng()));
+    (lon.1 - lon.0 < 180.0).then_some(((lat.0, lon.0), (lat.1, lon.1)))
+}
+
 /// `1km`, `200m`, `3 mi`, or a number of metres.
 pub fn length(v: &Value) -> Option<f64> {
     if let Some(n) = v.as_f64() {
@@ -177,6 +199,10 @@ pub enum Shape {
     Circle(Point, f64),
     /// Two opposite corners: the lower left and the upper right one.
     Box(Point, Point),
+    /// A cell of a grid: its length or precision, and its bits.
+    Hash(u32, u64),
+    Tile(u32, (u32, u32)),
+    Hexagon(u32, u64),
     /// Each polygon is its outline and its holes.
     Polygons(Vec<Vec<Vec<Point>>>),
     Any(Vec<Shape>),
@@ -199,6 +225,9 @@ impl Shape {
             Shape::Polygons(l) => l.iter().any(|rings| {
                 rings.first().is_some_and(|r| inside(r, p)) && !rings[1..].iter().any(|h| inside(h, p))
             }),
+            Shape::Hash(len, cell) => hash_cell(pack(p), *len) == *cell,
+            Shape::Tile(zoom, at) => tile(p, *zoom) == *at,
+            Shape::Hexagon(size, cell) => hexagon(p, *size) == *cell,
             Shape::Any(l) => l.iter().any(|s| s.contains(p)),
         }
     }
@@ -243,6 +272,36 @@ impl Shape {
         // Points are rounded down when they are stored, and the box has to be as well.
         let (lo, hi) = (unpack(pack((bottom, left))), unpack(pack((top, right))));
         Ok(Shape::Box(lo, hi))
+    }
+
+    /// One cell of a grid, by the key that it has as a bucket.
+    pub fn cell(grid: &str, key: &str) -> Result<Shape> {
+        let no = |m: String| Err(EsError::new(400, "illegal_argument_exception", m).into());
+        match grid {
+            "geohash" if key.is_empty() => no("empty geohash".into()),
+            "geohash" => match key.bytes().map(|b| BASE32.iter().position(|x| *x == b)).collect::<Option<Vec<_>>>() {
+                Some(l) if l.len() <= 12 => {
+                    Ok(Shape::Hash(l.len() as u32, l.iter().fold(0, |c, v| c << 5 | *v as u64)))
+                }
+                Some(_) => no(format!("geohash [{key}] is longer than 12 characters")),
+                None => no(format!("unsupported symbol in geohash [{key}]")),
+            },
+            "geotile" => match key.split('/').map(|s| s.parse().ok()).collect::<Option<Vec<u32>>>().as_deref() {
+                Some([zoom, ..]) if *zoom > 29 => {
+                    no(format!("Invalid geotile_grid precision of {zoom}. Must be between 0 and 29."))
+                }
+                Some([zoom, x, y]) if x.max(y) >> zoom == 0 => Ok(Shape::Tile(*zoom, (*x, *y))),
+                Some([_, _, _]) => no(format!("Zoom/X/Y combination is not valid: {key}")),
+                _ => no(format!(
+                    "Invalid geotile_grid hash string of {key}. Must be three integers in a form \"zoom/x/y\"."
+                )),
+            },
+            "geohex" => match u64::from_str_radix(key, 16).ok().and_then(|c| h3o::CellIndex::try_from(c).ok()) {
+                Some(c) => Ok(Shape::Hexagon(u32::from(u8::from(c.resolution())), c.into())),
+                None => no(format!("Invalid h3 address [{key}]")),
+            },
+            _ => Err(EsError::parsing(format!("failed to parse [geo_grid] query. Invalid grid name [{grid}]")).into()),
+        }
     }
 
     pub fn polygon(v: &Value) -> Result<Shape> {

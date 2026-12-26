@@ -14,17 +14,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::columnar::StrColumn;
-use tantivy::query::{AllQuery, BooleanQuery, EnableScoring, Query};
+use tantivy::query::{AllQuery, BooleanQuery, EnableScoring, Query, TermQuery};
+use tantivy::schema::IndexRecordOption;
 use tantivy::{BitSet, DocAddress, DocId, Score, Searcher, SegmentOrdinal, SegmentReader, TERMINATED};
 
 use crate::aggs::{self, Key, Partial, Plan, Run};
 use crate::columns::{self, Col};
-use crate::dates;
+use crate::dates::{self, Zone};
 use crate::docs::{self, Bound, DocHost, Failure, Program, Runtime, Type};
 use crate::error::EsError;
+use crate::formats::Format;
 use crate::geo;
+use crate::halt::{self, Halt};
 use crate::mapping::{FieldType, Mapping, Span, Target};
-use crate::query::{self, keyword_term, term_word, Ctx, Inner, KNN};
+use crate::query::{self, term_word, Ctx, Inner, KNN};
 use crate::scan::{self, Level};
 use crate::shards::read::{Far, Row, Visit};
 use crate::storage::{analyzer, glob, stored, Engine, Idx};
@@ -138,8 +141,9 @@ impl Snapshot {
         let here = || table::read::find(self, plan, q);
         let Some(far) = &self.far else { return Ok(vec![here()?]) };
         let mut v = far.visit();
+        let halt = halt::own();
         let (here, far) = std::thread::scope(|s| {
-            let far = s.spawn(|| v.table(plan, q));
+            let far = s.spawn(|| halt::during(&halt, || v.table(plan, q)));
             (here(), far.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
         });
         let mut l = vec![here?];
@@ -177,7 +181,7 @@ struct Sort {
     missing: Option<SortVal>,
     /// Of several values, what counts. Otherwise it is the one that sorts first.
     mode: Option<Mode>,
-    format: Option<String>,
+    format: Option<Format>,
     nested: Option<Value>,
     script: Option<(Program, Type)>,
 }
@@ -245,9 +249,13 @@ impl SortVal {
     }
 
     /// A date in a text becomes the number the column has.
-    fn dated(self, t: &Target) -> Result<SortVal> {
-        match (&self, t) {
-            (SortVal::S(s), Target::Date(_)) => match dates::parse_date(s) {
+    fn dated(self, p: &SortPlan) -> Result<SortVal> {
+        let read = |s: &str| match &p.sort.format {
+            Some(Format { date: Ok(f), .. }) => f.read(s, false, Zone::UTC),
+            _ => dates::parse_date(s),
+        };
+        match (&self, &p.target) {
+            (SortVal::S(s), Target::Date(_)) => match read(s) {
                 Some(ms) => Ok(SortVal::I(ms)),
                 None => perr(format!("failed to parse date field [{s}] in search_after")),
             },
@@ -325,8 +333,12 @@ pub struct Request {
     post_filter: Option<Value>,
     collapse: Option<String>,
     min_score: Option<f32>,
+    /// How long to look. What was found until then is the answer.
+    timeout: Option<Duration>,
     /// Show `_version`, and `_seq_no` with `_primary_term`.
     version: bool,
+    /// Hits have a score even if they are sorted by something else.
+    track_scores: bool,
     seq_no: bool,
     now: i64,
 }
@@ -334,7 +346,7 @@ pub struct Request {
 /// A field to show, or a pattern for several.
 struct Wanted {
     name: String,
-    format: Option<String>,
+    format: Option<Format>,
     unmapped: bool,
     column: bool,
 }
@@ -361,9 +373,9 @@ impl Request {
                 k.as_str(),
                 "query" | "from" | "size" | "sort" | "search_after" | "aggs" | "aggregations" | "_source" | "highlight"
                     | "fields" | "docvalue_fields" | "min_score" | "pit" | "script_fields" | "runtime_mappings"
-                    | "knn" | "post_filter" | "collapse"
+                    | "knn" | "post_filter" | "collapse" | "timeout" | "version" | "track_scores"
                     // These change nothing here: totals are always exact.
-                    | "track_total_hits" | "track_scores" | "timeout" | "terminate_after" | "version"
+                    | "track_total_hits" | "terminate_after"
                     | "seq_no_primary_term" | "stored_fields" | "explain" | "profile" | "stats"
             );
             let blank = v.as_object().is_some_and(Map::is_empty)
@@ -375,7 +387,12 @@ impl Request {
         }
         let num = |k: &str, d: usize| match o.get(k) {
             None | Some(Value::Null) => Ok(d),
-            Some(v) => match v.as_u64().or_else(|| v.as_str()?.parse().ok()) {
+            // What comes after the point does not count.
+            Some(v) => match v
+                .as_u64()
+                .or_else(|| v.as_f64().filter(|f| (0.0..1e15).contains(f)).map(|f| f as u64))
+                .or_else(|| v.as_str()?.parse().ok())
+            {
                 Some(n) => Ok(n as usize),
                 None => perr(format!("[{k}] must be a positive integer")),
             },
@@ -409,7 +426,7 @@ impl Request {
                 match f.as_str().or_else(|| f.get("field")?.as_str()) {
                     Some(name) => fields.push(Wanted {
                         name: name.into(),
-                        format: f.get("format").and_then(Value::as_str).map(str::to_string),
+                        format: f.get("format").and_then(Value::as_str).map(Format::parse),
                         unmapped: f.get("include_unmapped") == Some(&json!(true)),
                         column: k == "docvalue_fields",
                     }),
@@ -452,10 +469,6 @@ impl Request {
         };
         let query = query_in(o);
         let (only, query) = query::limits(&query);
-        if only.is_some() && aggs.iter().chain(&globals).any(aggs::Agg::compares_with_all) {
-            let m = "[significant_terms] compares with all documents, but only some of them can be seen here";
-            return Err(EsError::bad("illegal_argument_exception", m).into());
-        }
         Ok(Request {
             query: query.clone(),
             only: only.cloned(),
@@ -475,7 +488,19 @@ impl Request {
             post_filter: o.get("post_filter").filter(|q| !q.is_null()).cloned(),
             collapse,
             min_score: o.get("min_score").and_then(Value::as_f64).map(|s| s as f32),
+            timeout: match o.get("timeout").filter(|t| !t.is_null()) {
+                None => None,
+                Some(t) => match t.as_str().map(|s| (s, dates::parse_duration(s))) {
+                    Some((_, Some(n))) => Some(Duration::from_millis(n as u64)),
+                    Some(("-1", _)) => None,
+                    _ => {
+                        let m = format!("failed to parse setting [timeout] with value [{}] as a time value: unit is missing or unrecognized", t.as_str().map_or_else(|| t.to_string(), str::to_string));
+                        return Err(EsError::bad("illegal_argument_exception", m).into());
+                    }
+                },
+            },
             version: o.get("version") == Some(&json!(true)),
+            track_scores: o.get("track_scores") == Some(&json!(true)),
             seq_no: o.get("seq_no_primary_term") == Some(&json!(true)),
             now,
         })
@@ -506,6 +531,11 @@ fn ctx_of<'a>(
 }
 
 impl Request {
+    /// Whether hits have a score, also if they are not sorted by it.
+    pub fn wants_scores(&self) -> bool {
+        self.track_scores || self.sorts_by_score()
+    }
+
     pub fn sorts_by_score(&self) -> bool {
         self.sort.iter().any(|s| s.by == SortBy::Score)
     }
@@ -538,7 +568,9 @@ impl Request {
     /// The values a hit was sorted by.
     pub fn shown_sort(&self, h: &Hit) -> Value {
         let vals = h.sort.iter().zip(&self.sort).map(|(v, s)| match (v, &s.format) {
-            (SortVal::I(ms), Some(f)) if matches!(s.by, SortBy::Field(_)) => dates::format_as(*ms, f),
+            (SortVal::I(ms), Some(Format { date: Ok(f), .. })) if matches!(s.by, SortBy::Field(_)) => {
+                json!(f.write(*ms, Zone::UTC))
+            }
             _ => v.json(),
         });
         vals.collect()
@@ -626,7 +658,7 @@ fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
                         Some("median") => Some(Mode::Median),
                         Some(m) => return perr(format!("Unknown SortMode [{m}]")),
                     };
-                    s.format = get("format").map(str::to_string);
+                    s.format = get("format").map(Format::parse);
                     s.nested = d.get("nested").cloned();
                     out.push(s);
                 }
@@ -642,6 +674,14 @@ fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
 
 /// Values are mapped to integers whose order is the requested one, best first.
 pub type RankKey = [u64; MAX_SORT];
+
+/// A hit in the making: what it is sorted by, and the bits of its score.
+pub type Ranked = (RankKey, DocId, u32);
+
+/// The bits of the score at a place, if scores were asked for.
+pub fn bits(scores: &[Score], i: usize) -> u32 {
+    scores.get(i).map_or(0, |s| s.to_bits())
+}
 
 const LAST: u64 = u64::MAX;
 
@@ -782,6 +822,8 @@ struct Main {
     /// Hits have to be in here, but documents that are not still count for aggregations.
     post: Option<Sets>,
     collapse: Option<Target>,
+    halt: Arc<Halt>,
+    track_scores: bool,
 }
 
 pub struct SortPlan {
@@ -795,15 +837,21 @@ pub struct SortPlan {
 }
 
 /// For each value that hits are collapsed on, the best one.
-type Groups = FxHashMap<Option<u64>, (RankKey, DocId)>;
+type Groups = FxHashMap<Option<u64>, Ranked>;
 
 struct SegMain {
+    halt: Arc<Halt>,
+    /// Whether some were left out because there was no time.
+    late: bool,
     at: At,
     count: u64,
     top: usize,
     sort: Vec<SortColumn>,
     after: Option<RankKey>,
-    heap: BinaryHeap<(RankKey, DocId)>,
+    heap: BinaryHeap<Ranked>,
+    /// The best score of all, if they are to have one whatever they are sorted by.
+    best: Option<f32>,
+    track_scores: bool,
     aggs: Run,
     min_score: Option<f32>,
     post: Option<BitSet>,
@@ -818,13 +866,19 @@ struct SegMain {
 pub struct Fruit {
     count: u64,
     pub hits: Vec<Hit>,
+    /// The best score of all that match, if it was asked for.
+    best: Option<f32>,
     aggs: Vec<Partial>,
     globals: Vec<Partial>,
+    /// Whether the time was not enough to look at everything.
+    late: bool,
 }
 
 impl Fruit {
     fn add(&mut self, f: Fruit) {
         self.count += f.count;
+        self.late |= f.late;
+        self.best = self.best.into_iter().chain(f.best).reduce(f32::max);
         self.hits.extend(f.hits);
         aggs::merge(&mut self.aggs, f.aggs);
         aggs::merge(&mut self.globals, f.globals);
@@ -1011,12 +1065,16 @@ impl Collector for Main {
             None => None,
         };
         Ok(SegMain {
+            halt: self.halt.clone(),
+            late: false,
             at,
             count: 0,
             top: self.top,
             sort,
             after,
             heap: BinaryHeap::new(),
+            best: None,
+            track_scores: self.track_scores,
             aggs: Run::open(self.aggs.clone(), r, at)?,
             min_score: self.min_score,
             post: self.post.as_ref().map(|f| f(r)).transpose()?,
@@ -1033,7 +1091,7 @@ impl Collector for Main {
     fn requires_scoring(&self) -> bool {
         self.min_score.is_some()
             || self.aggs.iter().any(Plan::needs_scores)
-            || (self.top > 0 && self.sort.iter().any(|p| p.sort.by == SortBy::Score))
+            || (self.top > 0 && (self.track_scores || self.sort.iter().any(|p| p.sort.by == SortBy::Score)))
     }
 
     fn merge_fruits(&self, f: Vec<tantivy::Result<Fruit>>) -> tantivy::Result<Fruit> {
@@ -1047,6 +1105,10 @@ impl Collector for Main {
 
 impl SegMain {
     fn block(&mut self, docs: &[DocId], scores: &[Score]) {
+        if self.halt.is_over() {
+            self.late = true;
+            return;
+        }
         if !self.aggs.is_empty() {
             self.aggs.collect(docs, scores);
         }
@@ -1065,25 +1127,29 @@ impl SegMain {
         if self.top == 0 {
             return;
         }
+        if self.track_scores {
+            self.best = scores.iter().copied().chain(self.best).reduce(f32::max);
+        }
         let keys = &mut self.keys;
         rank(&self.sort, docs, scores, keys);
         if let Some((col, groups)) = &mut self.groups {
             let mut of = [None; 64];
             col.each(docs, |i, raw| of[i] = of[i].or(Some(raw)));
-            for ((k, &d), g) in keys.iter().zip(docs).zip(of) {
+            for (i, ((k, &d), g)) in keys.iter().zip(docs).zip(of).enumerate() {
                 if self.after.is_some_and(|a| *k <= a) {
                     continue;
                 }
-                let best = groups.entry(g).or_insert((*k, d));
-                *best = (*best).min((*k, d));
+                let e = (*k, d, bits(scores, i));
+                let best = groups.entry(g).or_insert(e);
+                *best = (*best).min(e);
             }
             return;
         }
-        for (k, &d) in keys.iter().zip(docs) {
+        for (i, (k, &d)) in keys.iter().zip(docs).enumerate() {
             if self.after.is_some_and(|a| *k <= a) {
                 continue;
             }
-            let e = (*k, d);
+            let e = (*k, d, bits(scores, i));
             if self.heap.len() < self.top {
                 self.heap.push(e);
             } else if let Some(mut worst) = self.heap.peek_mut() {
@@ -1142,7 +1208,7 @@ impl SegmentCollector for SegMain {
             found = g.values().copied().collect();
             found.sort_unstable();
             found.truncate(self.top);
-            for (raw, (_, d)) in g.iter() {
+            for (raw, (_, d, _)) in g.iter() {
                 let v = match raw {
                     None => SortVal::Null,
                     Some(r) if col.is_text() => SortVal::S(col.string(*r)),
@@ -1154,8 +1220,9 @@ impl SegmentCollector for SegMain {
         }
         let hits = found
             .into_iter()
-            .map(|(k, d)| {
+            .map(|(k, d, s)| {
                 let (sort, score) = sort_values(&self.sort, k);
+                let score = score.or(self.track_scores.then(|| f32::from_bits(s)));
                 Hit {
                     index: self.at.index,
                     rank: self.at.rank,
@@ -1167,13 +1234,17 @@ impl SegmentCollector for SegMain {
                 }
             })
             .collect();
-        Ok(Fruit { count: self.count, hits, aggs: self.aggs.finish()?, globals: vec![] })
+        let aggs = halt::during(&self.halt, || self.aggs.finish())?;
+        let late = self.late || self.halt.is_over();
+        Ok(Fruit { count: self.count, hits, best: self.best, aggs, globals: vec![], late })
     }
 }
 
 pub struct Response {
     took: u128,
     pub total: u64,
+    /// Whether some documents were not looked at because the time was over.
+    pub late: bool,
     pub shards: Shards,
     /// How to show the total.
     pub show: Total,
@@ -1236,8 +1307,8 @@ impl Response {
             Total::Hidden => String::new(),
         };
         let mut s = format!(
-            "{{{extra}\"took\":{},\"timed_out\":false,\"_shards\":{},\"hits\":{{{total}\"max_score\":{max},\"hits\":[{}]}}",
-            self.took, self.shards.json(), self.hits.join(",")
+            "{{{extra}\"took\":{},\"timed_out\":{},\"_shards\":{},\"hits\":{{{total}\"max_score\":{max},\"hits\":[{}]}}",
+            self.took, self.late, self.shards.json(), self.hits.join(",")
         );
         if let Some(a) = &self.aggs {
             let _ = write!(s, ",\"aggregations\":{a}");
@@ -1267,6 +1338,7 @@ pub fn counts(snap: &Snapshot, q: &Value, runtime: Option<&Value>, now: i64) -> 
             ctx.visible(ctx.parse(q)?)?
         };
         out.push((p.at, q.count(&p.searcher)? as u64));
+        halt::check()?;
         failure.check()?;
     }
     Ok(out)
@@ -1278,7 +1350,7 @@ pub fn count_each(snap: &Snapshot, q: &Value, runtime: Option<&Value>) -> Result
     let mut l = counts(snap, q, runtime, now)?;
     let mut visit = snap.far.as_ref().map(Far::visit);
     if let Some(v) = &mut visit {
-        l.extend(v.count(q, runtime, now)?);
+        l.extend(v.count(q, runtime, now, false)?);
     }
     let mut out = vec![0; snap.names.len()];
     l.into_iter().for_each(|(at, n)| out[snap.index_of(at)] += n);
@@ -1306,19 +1378,63 @@ pub fn documents(snap: &Snapshot) -> Result<u64> {
     Ok(n)
 }
 
-/// In how many documents on this node each of some terms is.
-pub fn frequencies(snap: &Snapshot, field: &str, keys: &[Key]) -> Vec<u64> {
+/// In how many documents on this node each of some terms is, or in how many of those that match a query.
+pub fn frequencies(
+    snap: &Snapshot,
+    field: &str,
+    keys: &[Key],
+    among: Option<&Value>,
+    now: i64,
+) -> Result<Vec<u64>> {
     let mut out = vec![0; keys.len()];
     for p in &snap.here {
-        let target = p.idx.mapping.read().resolve(field);
+        let s = &p.searcher;
+        let (target, within) = {
+            let failure = Failure::new(among.is_some_and(|q| query::limits(q).0.is_some()));
+            let m = p.idx.mapping.read();
+            let mut ctx = Ctx::new(p.idx.fields, &m, s, &[], now, failure.clone());
+            let within = match among {
+                Some(q) => {
+                    let (only, q) = query::limits(q);
+                    ctx.only = only;
+                    let q = ctx.visible(ctx.parse(q)?)?;
+                    let w = q.weight(EnableScoring::disabled_from_searcher(s))?;
+                    let l = s.segment_readers().iter().map(|r| scan::bitset(&*w, r));
+                    Some(l.collect::<tantivy::Result<Vec<_>>>()?)
+                }
+                None => None,
+            };
+            failure.check()?;
+            (m.resolve(field), within)
+        };
         for (n, k) in out.iter_mut().zip(keys) {
-            let Key::S(word) = k else { continue };
-            if let Some(t) = keyword_term(p.idx.fields.keyword, &target, word) {
-                *n += p.searcher.doc_freq(&t).unwrap_or(0);
+            let word = if let Key::S(w) = k { w.as_str() } else { "" };
+            let q: Box<dyn Query> = match query::word_term(&p.idx.fields, &target, word) {
+                Some(t) if within.is_none() => {
+                    *n += s.doc_freq(&t)?;
+                    continue;
+                }
+                Some(t) => Box::new(TermQuery::new(t, IndexRecordOption::Basic)),
+                None => {
+                    let m = p.idx.mapping.read();
+                    let ctx = Ctx::new(p.idx.fields, &m, s, &[], now, Failure::default());
+                    ctx.parse(&json!({"term": {field: k.json()}}))?
+                }
+            };
+            let Some(within) = &within else {
+                *n += q.count(s)? as u64;
+                continue;
+            };
+            let w = q.weight(EnableScoring::disabled_from_searcher(s))?;
+            for (r, set) in s.segment_readers().iter().zip(within) {
+                let alive = |d: DocId| r.alive_bitset().is_none_or(|a| a.is_alive(d));
+                w.for_each_no_score(r, &mut |docs| {
+                    *n += docs.iter().filter(|d| set.contains(**d) && alive(**d)).count() as u64;
+                })?;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// A query for one index, and where to look for the errors of its scripts after it ran.
@@ -1440,6 +1556,17 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         (_, Some(f)) => ctx.resolve(f),
         _ => Target::Unmapped,
     };
+    if let (Some(f), SortBy::Field(name)) = (&s.format, &s.by) {
+        let wrong = match (&target, &f.date) {
+            (Target::Date(_), Err(m)) => Some(m.clone()),
+            (Target::Date(_) | Target::Unmapped, _) => None,
+            (Target::Runtime(b), Ok(_)) if b.ty == Type::Date => None,
+            _ => Some(format!("Field [{name}] does not support custom formats, only dates do")),
+        };
+        if let Some(m) = wrong {
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
+    }
     match (&s.by, &target) {
         (SortBy::Distance(..), Target::Geo(_) | Target::Unmapped) => {}
         (SortBy::Distance(f, ..), _) => {
@@ -1533,7 +1660,7 @@ fn query_of(ctx: &Ctx<'_>, req: &Request) -> Result<(Box<dyn Query>, Vec<Inner>)
 fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Failure) -> Result<Look<'a>> {
     let mut out = Fruit::default();
     let mut shown = BTreeMap::new();
-    let mut info = aggs::Info { now: req.now, ..Default::default() };
+    let mut info = aggs::Info { now: req.now, only: req.only.clone(), ..Default::default() };
     for Place { at, idx, searcher: s, part } in &snap.here {
         let (main, q) = {
             let m = idx.mapping.read();
@@ -1558,12 +1685,9 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                 sort.push(plan_sort(&ctx, s, idx.fields.names)?);
             }
             let after = match &req.after {
-                Some(a) => Some(
-                    a.iter()
-                        .zip(&sort)
-                        .map(|(v, p)| v.clone().dated(&p.target))
-                        .collect::<Result<Vec<_>>>()?,
-                ),
+                Some(a) => {
+                    Some(a.iter().zip(&sort).map(|(v, p)| v.clone().dated(p)).collect::<Result<Vec<_>>>()?)
+                }
                 None => None,
             };
             let plans = aggs::plan(&req.aggs, &ctx, &mut info)?;
@@ -1579,11 +1703,14 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                     min_score: None,
                     post: None,
                     collapse: None,
+                    halt: halt::own(),
+                    track_scores: false,
                 };
-                aggs::merge(
-                    &mut out.globals,
-                    s.search(&ctx.visible(ctx.whole(Box::new(AllQuery)))?, &all)?.aggs,
-                );
+                let f = s.search(&ctx.visible(ctx.whole(Box::new(AllQuery)))?, &all);
+                halt::check()?;
+                let f = f?;
+                out.late |= f.late;
+                aggs::merge(&mut out.globals, f.aggs);
             }
             let main = Main {
                 index: *at,
@@ -1603,16 +1730,25 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                     },
                     None => None,
                 },
+                halt: halt::own(),
+                track_scores: req.track_scores,
             };
             shown.insert(*at, Shown::new(&ctx, (idx, s), req, q.box_clone(), inner)?);
             (main, ctx.visible(q)?)
         };
         if req.size == 0 && req.aggs.is_empty() && req.min_score.is_none() && main.post.is_none() {
-            out.count += q.count(s)? as u64;
+            let n = q.count(s)? as u64;
+            match halt::own().is_over() {
+                true => out.late = true,
+                false => out.count += n,
+            }
             continue;
         }
-        out.add(s.search(&q, &main)?);
+        let f = s.search(&q, &main);
+        halt::check()?;
+        out.add(f?);
     }
+    halt::check()?;
     failure.check()?;
     Ok(Look { fruit: out, shown, info })
 }
@@ -1626,7 +1762,8 @@ pub fn run_part(
     show: bool,
 ) -> Result<(Fruit, Vec<String>)> {
     let failure = Failure::new(req.only.is_some());
-    let Look { mut fruit, shown, .. } = look(snap, req, near, &failure)?;
+    let halt = halt::own().within(req.timeout);
+    let Look { mut fruit, shown, .. } = halt::during(&halt, || look(snap, req, near, &failure))?;
     fruit.sort(req);
     fruit.hits.truncate(req.top());
     let mut texts = Vec::new();
@@ -1661,6 +1798,12 @@ pub fn show(snap: &Snapshot, req: &Request, top: Option<usize>, hits: Vec<Hit>) 
 
 /// Runs a request, whose body has to be given again for other nodes.
 pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
+    let halt = halt::own().within(req.timeout);
+    halt::during(&halt, || run_now(snap, req, body))
+}
+
+fn run_now(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
+    let halt = halt::own();
     let t0 = Instant::now();
     let failure = Failure::new(req.only.is_some());
     let mut near = if req.knn.is_empty() { vec![] } else { nearest(snap, req)? };
@@ -1692,7 +1835,7 @@ pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
                 l = go(&mut v)?;
             } else {
                 let both = std::thread::scope(|s| {
-                    let others = s.spawn(|| go(&mut v));
+                    let others = s.spawn(|| halt::during(&halt, || go(&mut v)));
                     let here = look(snap, req, &near, &failure);
                     (here, others.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                 });
@@ -1703,7 +1846,7 @@ pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
         }
     }
     out.sort(req);
-    let max_score = out.hits.iter().filter_map(|h| h.score).reduce(f32::max);
+    let max_score = out.best.or_else(|| out.hits.iter().filter_map(|h| h.score).reduce(f32::max));
     let page: Vec<Hit> = out.hits.into_iter().skip(req.from).take(req.size).collect();
     let mut hits = Vec::with_capacity(page.len());
     let mut far = vec![];
@@ -1733,6 +1876,7 @@ pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
         show: Total::default(),
         took: t0.elapsed().as_millis(),
         total: out.count,
+        late: out.late,
         shards: Shards::new(snap, visit.as_ref())?,
         max_score,
         hits,
@@ -1875,6 +2019,7 @@ impl<'a> Shown<'a> {
         query: Box<dyn Query>,
         inner: Vec<Inner>,
     ) -> Result<Shown<'a>> {
+        check_formats(ctx, &req.fields)?;
         let names = ctx.mapping.runtime.values().chain(&req.runtime);
         let wanted = names.filter(|r| req.fields.iter().any(|w| glob(&w.name, &r.name)));
         let computed: BTreeMap<_, _> = wanted
@@ -1996,6 +2141,15 @@ impl<'a> Shown<'a> {
                     | FieldType::Disabled
             )
         );
+        let date = |w: &Wanted, ms| match &w.format {
+            Some(Format { date: Ok(f), .. }) => f.write(ms, Zone::UTC),
+            _ => dates::format_ms(ms),
+        };
+        // Only columns are written in the pattern of a number.
+        let number = |w: &Wanted, v: Value| match (&w.format, v.as_f64()) {
+            (Some(Format { number: Ok(f), .. }), Some(n)) if w.column => json!(f.write(n)),
+            _ => v,
+        };
         match v {
             Value::Null => {}
             Value::Object(o) if !whole => {
@@ -2046,28 +2200,17 @@ impl<'a> Shown<'a> {
                                 }
                                 v => v.as_str().and_then(dates::parse_date),
                             };
-                            ms.map_or_else(
-                                || v.clone(),
-                                |ms| {
-                                    dates::format_as(
-                                        ms,
-                                        w.format.as_deref().unwrap_or("strict_date_optional_time"),
-                                    )
-                                },
-                            )
+                            ms.map_or_else(|| v.clone(), |ms| json!(date(w, ms)))
                         }
                         Some(FieldType::Range(Span::Date)) if v.is_object() => {
-                            let f = w.format.as_deref().unwrap_or("strict_date_optional_time");
                             let end = |v: &Value| match v {
                                 Value::Number(n) => n.as_i64(),
                                 v => v.as_str().and_then(dates::parse_date),
                             };
                             let ends = v.as_object().into_iter().flatten();
-                            ends.map(|(k, v)| {
-                                (k.clone(), end(v).map_or(v.clone(), |ms| dates::format_as(ms, f)))
-                            })
-                            .collect::<Map<_, _>>()
-                            .into()
+                            ends.map(|(k, v)| (k.clone(), end(v).map_or(v.clone(), |ms| json!(date(w, ms)))))
+                                .collect::<Map<_, _>>()
+                                .into()
                         }
                         Some(FieldType::Vector(_)) if v.is_array() => {
                             out.extend(v.as_array().into_iter().flatten().map(|x| (name.clone(), x.clone())));
@@ -2090,11 +2233,11 @@ impl<'a> Shown<'a> {
                         }
                         Some(FieldType::Long) => {
                             let n = v.as_str().and_then(|s| s.trim().parse::<i64>().ok());
-                            n.map_or_else(|| v.clone(), |n| json!(n))
+                            number(w, n.map_or_else(|| v.clone(), |n| json!(n)))
                         }
                         Some(FieldType::Double) => {
                             let n = v.as_str().and_then(|s| s.trim().parse::<f64>().ok());
-                            n.map_or_else(|| v.clone(), |n| json!(n))
+                            number(w, n.map_or_else(|| v.clone(), |n| json!(n)))
                         }
                         _ => v.clone(),
                     };
@@ -2126,9 +2269,9 @@ impl<'a> Shown<'a> {
         for ((name, b), c) in self.computed.iter().zip(cols) {
             let mut l = Vec::new();
             c.each_number(&[h.addr.doc_id], |_, raw| {
-                let f = wanted.iter().find(|w| glob(&w.name, name)).and_then(|w| w.format.as_deref());
+                let f = wanted.iter().find(|w| glob(&w.name, name)).and_then(|w| w.format.as_ref());
                 l.push(match (b.ty, f) {
-                    (Type::Date, Some(f)) => dates::format_as(raw as i64, f),
+                    (Type::Date, Some(Format { date: Ok(f), .. })) => json!(f.write(raw as i64, Zone::UTC)),
                     _ => docs::show(b.ty, raw, c),
                 });
             });
@@ -2210,14 +2353,15 @@ impl<'a> Shown<'a> {
             let (mut found, mut keys) = (vec![], vec![]);
             for (docs, scores) in docs.chunks(64).zip(scores.chunks(64)) {
                 rank(&sort, docs, scores, &mut keys);
-                found.extend(keys.iter().copied().zip(docs.iter().copied()));
+                found.extend(keys.iter().enumerate().map(|(i, k)| (*k, docs[i], bits(scores, i))));
             }
             found.sort_unstable();
             let max = scores.iter().copied().reduce(f32::max);
-            let max = max.filter(|_| i.request.sorts_by_score() && i.request.size > 0);
+            let max = max.filter(|_| i.request.wants_scores() && i.request.size > 0);
             let mut hits = Vec::new();
-            for (k, d) in found.iter().skip(i.request.from).take(i.request.size) {
+            for (k, d, s) in found.iter().skip(i.request.from).take(i.request.size) {
                 let (sort, score) = sort_values(&sort, *k);
+                let score = score.or(i.request.track_scores.then(|| f32::from_bits(*s)));
                 let addr = DocAddress::new(h.addr.segment_ord, *d);
                 let h = Hit { index: h.index, rank: h.rank, addr, score, sort, group: None, extra: vec![] };
                 let mut v = i.shown.object_hit(&i.request, &h, &i.path, whole)?;
@@ -2231,6 +2375,26 @@ impl<'a> Shown<'a> {
         }
         Ok(Value::Object(out))
     }
+}
+
+/// Fails if a field cannot be shown in the format that is asked for.
+fn check_formats(ctx: &Ctx<'_>, wanted: &[Wanted]) -> Result<()> {
+    let bad = |m: String| Err(EsError::bad("illegal_argument_exception", m).into());
+    for w in wanted {
+        let Some(f) = &w.format else { continue };
+        for (name, ty) in ctx.mapping.fields.iter().filter(|(n, _)| glob(&w.name, n)) {
+            let many = w.name.contains('*');
+            match (ty, &f.date, &f.number) {
+                (FieldType::Date | FieldType::Range(Span::Date), Err(m), _) => return bad(m.clone()),
+                (FieldType::Long | FieldType::Double, _, Err(m)) if w.column => return bad(m.clone()),
+                (FieldType::Date | FieldType::Range(Span::Date), ..) => {}
+                (FieldType::Long | FieldType::Double, ..) if w.column => {}
+                _ if many => {}
+                _ => return bad(format!("Field [{name}] does not support formats here")),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The nth object at a path, counting those in lists of lists.
@@ -2275,8 +2439,12 @@ pub fn all_hits(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<Hit>
             min_score: None,
             post: None,
             collapse: None,
+            halt: halt::own(),
+            track_scores: false,
         };
-        hits.extend(p.searcher.search(&q, &c)?.hits);
+        let f = p.searcher.search(&q, &c);
+        halt::check()?;
+        hits.extend(f?.hits);
         few(hits.len(), limit)?;
     }
     failure.check()?;
@@ -2320,6 +2488,7 @@ pub fn fetch(snap: &Snapshot, addrs: &[(usize, DocAddress)], total: u64) -> Resu
         show: Total::default(),
         took: t0.elapsed().as_millis(),
         total,
+        late: false,
         hits: hits.collect(),
         shards: Shards::new(snap, None)?,
         max_score: None,
@@ -2401,7 +2570,7 @@ fn prune(v: &Value, path: &str, inc: &[String], exc: &[String], kept: bool) -> O
 }
 
 /// Visits all values of a document with their dotted path.
-fn flat(v: &Value, path: &str, f: &mut impl FnMut(&str, &Value)) {
+pub fn flat(v: &Value, path: &str, f: &mut impl FnMut(&str, &Value)) {
     match v {
         Value::Object(o) => {
             for (k, v) in o {

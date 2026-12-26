@@ -86,10 +86,11 @@ aggregations, highlights, scripts, single documents and copies. If one of their 
 of an index, they see all. The query is about the fields as they were stored. A runtime field of the same name,
 in a request or in the mapping, does not change that.
 
-To keep this so, a few things are refused for them: updating documents (the old one would show),
-`significant_terms` (it compares with all documents) and `knn` within `nested`. How many
-documents an index has can still be seen with `monitor`, the names of fields with
-`view_index_metadata` or `read`, and scores depend a little on how frequent words are in all documents.
+To keep this so, a few things are refused for them: updating documents (the old one would show) and `knn`
+within `nested`. `significant_terms` and `significant_text` compare with the documents they may see, not
+with all of them. How many documents an index has can still be seen with `monitor`, the names of fields
+with `view_index_metadata` or `read`, and scores depend a little on how frequent words are in all
+documents.
 
 Aliases can have a `filter` as well. That is for convenience: who may read the index itself is not held
 back by it.

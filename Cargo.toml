@@ -1,6 +1,6 @@
 [package]
 name = "pudu"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A tiny, single-binary alternative to the ELK stack: Elasticsearch-compatible search, Logstash-compatible pipelines and a web UI, without the JVM."
@@ -25,6 +25,7 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["extended
 indexmap = "2"
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 parking_lot = { version = "0.12", features = ["arc_lock"] }
+h3o = { version = "0.12", default-features = false }
 regex = "1"
 regex-syntax = "0.8"
 rustc-hash = "2"

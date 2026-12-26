@@ -21,6 +21,7 @@ use crate::columns::Col;
 use crate::dates::{self, Zone};
 use crate::docs::{self, Calc, Decay, DocHost, Env, Failure, Program, Runtime, Type};
 use crate::error::EsError;
+use crate::formats::DateFormat;
 use crate::geo;
 use crate::mapping::{Mapping, Span, Target, CHILD};
 use crate::qstring::{self, Ast, Leaf};
@@ -160,10 +161,11 @@ fn str_term(f: Field, path: &str, v: &str) -> Term {
     t
 }
 
-/// The term for a word of a keyword field.
-pub fn keyword_term(f: Field, t: &Target, word: &str) -> Option<Term> {
+/// The term for a word of a text, or for all of a keyword.
+pub fn word_term(f: &Fields, t: &Target, word: &str) -> Option<Term> {
     match t {
-        Target::Keyword(p) | Target::Ip(p) => Some(str_term(f, p, word)),
+        Target::Keyword(p) | Target::Ip(p) => Some(str_term(f.keyword, p, word)),
+        Target::Text(p) => Some(str_term(f.text, p, word)),
         _ => None,
     }
 }
@@ -493,7 +495,12 @@ impl<'a> Ctx<'a> {
                     (_, Some(v)) if !v.is_null() => Some((text(v), false)),
                     _ => None,
                 };
-                let secs = m.get("format").and_then(Value::as_str) == Some("epoch_second");
+                let format = match m.get("format").and_then(Value::as_str).map(DateFormat::parse) {
+                    None => None,
+                    Some(Ok(f)) => Some(f),
+                    Some(Err(m)) => return Err(EsError::bad("illegal_argument_exception", m).into()),
+                };
+                let format = format.as_ref();
                 let tz = match m.get("time_zone").and_then(Value::as_str) {
                     None => Zone::UTC,
                     Some(z) => match Zone::parse(z) {
@@ -504,9 +511,9 @@ impl<'a> Ctx<'a> {
                 let (lo, hi) = (get("gte", "gt").or(get("from", "")), get("lte", "lt").or(get("to", "")));
                 if let Target::Range(p, s) = self.resolve(f) {
                     let how = m.get("relation").map_or("INTERSECTS".into(), text).to_uppercase();
-                    return self.ranges(&p, s, (lo, hi), &how, secs, tz);
+                    return self.ranges(&p, s, (lo, hi), &how, format, tz);
                 }
-                self.range(f, lo, hi, secs, tz)
+                self.range(f, lo, hi, format, tz)
             }
             "exists" => match b.get("field").and_then(Value::as_str) {
                 Some(f) => self.exists(f),
@@ -768,6 +775,17 @@ impl<'a> Ctx<'a> {
             "geo_bounding_box" => {
                 let (f, v) = self.geo_field(name, b, &["type", "validation_method", "ignore_unmapped"])?;
                 self.within(f, geo::Shape::bounds(v)?, is_true(b.get("ignore_unmapped")))
+            }
+            "geo_grid" => {
+                let (f, v) = self.geo_field(name, b, &["ignore_unmapped"])?;
+                match v.as_object().map(|o| o.iter().collect::<Vec<_>>()).as_deref() {
+                    Some([(grid, key)]) => {
+                        self.within(f, geo::Shape::cell(grid, &text(key))?, is_true(b.get("ignore_unmapped")))
+                    }
+                    _ => perr(
+                        "failed to parse [geo_grid] query. It needs one of [geohash], [geotile], [geohex]",
+                    ),
+                }
             }
             "geo_polygon" => {
                 let (f, v) = self.geo_field(name, b, &["validation_method", "ignore_unmapped"])?;
@@ -1448,13 +1466,12 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn date(&self, s: &str, round_up: bool, secs: bool, tz: Zone) -> Result<i64> {
-        if secs {
-            if let Ok(n) = s.parse::<i64>() {
-                return Ok(n * 1000);
-            }
-        }
-        match dates::parse_math_in(s, self.now, round_up, tz) {
+    fn date(&self, s: &str, round_up: bool, format: Option<&DateFormat>, tz: Zone) -> Result<i64> {
+        let ms = match format {
+            Some(f) => f.math(s, self.now, round_up, tz),
+            None => dates::parse_math_in(s, self.now, round_up, tz),
+        };
+        match ms {
             Some(ms) => Ok(ms),
             None => perr(format!("failed to parse date field [{s}]")),
         }
@@ -1492,7 +1509,7 @@ impl<'a> Ctx<'a> {
             }
             Target::Date(_) => {
                 let b = Some((v.to_string(), true));
-                return self.range(f, b.clone(), b, false, Zone::UTC);
+                return self.range(f, b.clone(), b, None, Zone::UTC);
             }
             Target::Ip(p) => {
                 if let Some((net, bits)) = v.split_once('/') {
@@ -1520,7 +1537,7 @@ impl<'a> Ctx<'a> {
                 Type::Geo => return perr(format!("[term] cannot be used on the geo field [{f}]")),
                 _ => {
                     let b = Some((v.to_string(), true));
-                    return self.range(f, b.clone(), b, false, Zone::UTC);
+                    return self.range(f, b.clone(), b, None, Zone::UTC);
                 }
             },
             Target::Geo(_) => {
@@ -1532,7 +1549,7 @@ impl<'a> Ctx<'a> {
             }
             Target::Range(p, s) => {
                 let b = Some((v.to_string(), true));
-                return self.ranges(&p, s, (b.clone(), b), "INTERSECTS", false, Zone::UTC);
+                return self.ranges(&p, s, (b.clone(), b), "INTERSECTS", None, Zone::UTC);
             }
             Target::Vector(..) => {
                 return perr(format!("Field [{f}] of type [dense_vector] doesn't support term queries"))
@@ -1569,7 +1586,7 @@ impl<'a> Ctx<'a> {
         Ok(any(vals.iter().map(|v| self.term(f, &text(v))).collect::<Result<_>>()?))
     }
 
-    fn range(&self, f: &str, lo: End, hi: End, secs: bool, tz: Zone) -> Result<Q> {
+    fn range(&self, f: &str, lo: End, hi: End, format: Option<&DateFormat>, tz: Zone) -> Result<Q> {
         if lo.is_none() && hi.is_none() {
             return self.exists(f);
         }
@@ -1588,13 +1605,13 @@ impl<'a> Ctx<'a> {
                 let i = |ms| num_term(fs.number, &p, &Num::I(ms));
                 let lo = match lo {
                     None => Bound::Unbounded,
-                    Some((v, true)) => Bound::Included(i(self.date(&v, false, secs, tz)?)),
-                    Some((v, false)) => Bound::Excluded(i(self.date(&v, true, secs, tz)?)),
+                    Some((v, true)) => Bound::Included(i(self.date(&v, false, format, tz)?)),
+                    Some((v, false)) => Bound::Excluded(i(self.date(&v, true, format, tz)?)),
                 };
                 let hi = match hi {
                     None => Bound::Unbounded,
-                    Some((v, true)) => Bound::Included(i(self.date(&v, true, secs, tz)?)),
-                    Some((v, false)) => Bound::Excluded(i(self.date(&v, false, secs, tz)?)),
+                    Some((v, true)) => Bound::Included(i(self.date(&v, true, format, tz)?)),
+                    Some((v, false)) => Bound::Excluded(i(self.date(&v, false, format, tz)?)),
                 };
                 (lo, hi)
             }
@@ -1643,7 +1660,7 @@ impl<'a> Ctx<'a> {
                 let n = |v: End, upper: bool| match v {
                     None => Ok(None),
                     Some((s, incl)) if date => {
-                        Ok(Some((self.date(&s, upper == incl, secs, tz)? as f64, incl)))
+                        Ok(Some((self.date(&s, upper == incl, format, tz)? as f64, incl)))
                     }
                     Some((s, incl)) => match s.parse::<f64>() {
                         Ok(x) => Ok(Some((x, incl))),
@@ -1657,7 +1674,7 @@ impl<'a> Ctx<'a> {
                         && hi.is_none_or(|(b, incl)| v < b || (incl && v == b))
                 }));
             }
-            Target::Range(p, s) => return self.ranges(&p, s, (lo, hi), "INTERSECTS", secs, tz),
+            Target::Range(p, s) => return self.ranges(&p, s, (lo, hi), "INTERSECTS", format, tz),
             Target::Text(_) | Target::Bool(_) | Target::Runtime(_) | Target::Geo(_) | Target::Vector(..) => {
                 return perr(format!("[range] queries are not supported on the type of field [{f}]"))
             }
@@ -1672,7 +1689,7 @@ impl<'a> Ctx<'a> {
         span: Span,
         (lo, hi): (End, End),
         how: &str,
-        secs: bool,
+        format: Option<&DateFormat>,
         tz: Zone,
     ) -> Result<Q> {
         if span == Span::Ip {
@@ -1704,7 +1721,7 @@ impl<'a> Ctx<'a> {
                 (None, Span::Double) => f64::MAX * -f64::from(step),
                 (None, _) => (if upper { i64::MAX } else { i64::MIN }) as f64,
                 (Some((s, incl)), Span::Date) => {
-                    let ms = self.date(&s, upper == incl, secs, tz)?;
+                    let ms = self.date(&s, upper == incl, format, tz)?;
                     (if incl { ms } else { ms + i64::from(step) }) as f64
                 }
                 (Some((s, incl)), _) => {
@@ -1937,7 +1954,7 @@ impl<'a> Ctx<'a> {
             Leaf::Wildcard(p) => self.wildcard(f, p, false),
             Leaf::Regex(p) => self.regexp(f, p, false),
             Leaf::Fuzzy(s, d) => self.fuzzy(f, s, *d),
-            Leaf::Range(lo, hi) => self.range(f, lo.clone(), hi.clone(), false, self.zone),
+            Leaf::Range(lo, hi) => self.range(f, lo.clone(), hi.clone(), None, self.zone),
             Leaf::Exists => self.exists(f),
         }
     }

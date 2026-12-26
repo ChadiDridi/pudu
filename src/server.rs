@@ -147,6 +147,8 @@ impl Server {
         }
         // Idle keep-alive connections would hold this up forever.
         let _ = tokio::time::timeout(Duration::from_secs(3), &mut self.task).await;
+        // Neither would searches that take very long.
+        self.app.engine.server.stops.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
         let (app, threads) = (self.app.clone(), std::mem::take(&mut self.threads));
         let cluster = self.cluster.clone();

@@ -17,6 +17,7 @@ use super::val::{Ty, Val};
 use crate::error::EsError;
 use crate::geo;
 use crate::grok::Grok;
+use crate::halt::{self, Halt};
 
 /// What the rows and groups of one query may take, in bytes.
 const MOST: usize = 128 << 20;
@@ -26,11 +27,23 @@ pub const BLOCK: usize = 1024;
 const WARNINGS: usize = 20;
 
 /// The memory that a query uses for what it has to remember.
-#[derive(Default)]
-pub struct Budget(AtomicUsize);
+pub struct Budget(AtomicUsize, Arc<Halt>);
+
+impl Default for Budget {
+    /// For what the current thread works for.
+    fn default() -> Budget {
+        Budget(AtomicUsize::new(0), halt::own())
+    }
+}
 
 impl Budget {
+    /// What it is for.
+    pub fn halt(&self) -> &Arc<Halt> {
+        &self.1
+    }
+
     pub fn take(&self, bytes: usize) -> Result<()> {
+        self.1.check()?;
         if bytes == 0 || self.0.fetch_add(bytes, Relaxed) + bytes <= MOST {
             return Ok(());
         }

@@ -630,6 +630,13 @@ impl Cluster {
         (a.status == 200).then_some(a.body)
     }
 
+    /// Lets a node know something. It does not matter much if it does not hear it.
+    pub fn tell(&self, node: &str, what: &str, body: &[u8]) {
+        if let Some(to) = self.id(node) {
+            let _ = self.post_to(0, &self.lines.fast, to, what, &[], body);
+        }
+    }
+
     /// Whether a node answers at all, and soon.
     pub fn is_there(&self, node: &str) -> bool {
         let Some(to) = self.id(node) else { return false };

@@ -272,6 +272,46 @@ fn root_of(r: &SegmentReader, f: &Fields, store: &StoreReader, d: DocId) -> Opti
     })
 }
 
+/// The texts in some fields of a document, read from the document itself.
+pub struct Lines {
+    env: Arc<Env>,
+    reader: SegmentReader,
+    store: StoreReader,
+    paths: Vec<String>,
+    last: Option<(DocId, Rc<Vec<String>>)>,
+}
+
+impl Lines {
+    /// Fields that are filled from others are read there.
+    pub fn new(env: Arc<Env>, r: &SegmentReader, fields: &[String]) -> tantivy::Result<Lines> {
+        let m = &env.mapping;
+        let mut paths = Vec::new();
+        for f in fields {
+            let f = m.real(f);
+            let from = m.fields.keys().filter(|x| m.copies(x).any(|c| c == f)).cloned();
+            paths.extend(from.chain([f.to_string()]));
+        }
+        Ok(Lines { store: r.get_store_reader(4)?, env, reader: r.clone(), paths, last: None })
+    }
+
+    pub fn of(&mut self, d: DocId) -> Rc<Vec<String>> {
+        if let Some((_, l)) = self.last.as_ref().filter(|l| l.0 == d) {
+            return l.clone();
+        }
+        let mut out = Vec::new();
+        if let Some(v) = root_of(&self.reader, &self.env.fields, &self.store, d) {
+            crate::search::flat(&v, "", &mut |p, v| {
+                if self.paths.iter().any(|x| x == p) {
+                    out.push(v.as_str().map_or_else(|| v.to_string(), str::to_string));
+                }
+            });
+        }
+        let out = Rc::new(out);
+        self.last = Some((d, out.clone()));
+        out
+    }
+}
+
 impl DocHost {
     pub fn new(env: Arc<Env>, r: &SegmentReader, p: Option<&Program>) -> DocHost {
         DocHost {

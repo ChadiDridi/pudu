@@ -92,7 +92,10 @@ pub fn to_utc(ms: i64) -> DateTime<Utc> {
 }
 
 pub fn format_ms(ms: i64) -> String {
-    to_utc(ms).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    match Utc.timestamp_millis_opt(ms).single() {
+        Some(t) => t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        None => crate::formats::iso(ms),
+    }
 }
 
 /// Parses ISO-8601 dates, from `2024-01-02` up to nanoseconds and an offset.
@@ -171,25 +174,6 @@ fn precision(s: &str) -> Option<char> {
     }
 }
 
-/// A date in one of the named formats, or a pattern of Java's.
-pub fn format_as(ms: i64, format: &str) -> serde_json::Value {
-    match format.split("||").next().unwrap_or(format) {
-        "epoch_millis" => ms.to_string().into(),
-        "epoch_second" => (ms / 1000).to_string().into(),
-        "strict_date_time"
-        | "date_time"
-        | "date_optional_time"
-        | "strict_date_optional_time"
-        | "strict_date_optional_time_nanos"
-        | "iso8601" => format_ms(ms).into(),
-        "date" | "strict_date" | "basic_date" | "year_month_day" => to_utc(ms)
-            .format(if format.starts_with("basic") { "%Y%m%d" } else { "%Y-%m-%d" })
-            .to_string()
-            .into(),
-        f => to_utc(ms).format(&joda_to_chrono(f)).to_string().into(),
-    }
-}
-
 /// A pattern of Java's for `write_as`. Fractions of seconds that `chrono` cannot write are marked.
 pub fn to_write(p: &str) -> String {
     let mut out = String::new();
@@ -239,25 +223,36 @@ pub fn parse_math(s: &str, now: i64, round_up: bool) -> Option<i64> {
 /// Like [`parse_math`], with days that start at midnight in `zone`. Dates that carry no
 /// offset of their own are in that zone too.
 pub fn parse_math_in(s: &str, now: i64, round_up: bool, zone: Zone) -> Option<i64> {
-    let base = |d: &str| {
-        let ms = parse_date(d)?;
-        let own = d.ends_with('Z') || d.get(10..).is_some_and(|t| t.contains(['+', '-']));
-        let iso = parse_iso(d).is_some() || short(d).is_some();
-        Some(if own || !iso { ms } else { zone.from_local(ms) })
+    math(s, now, round_up, zone, &|d, up| read_iso(d, up, zone).or_else(|| d.parse().ok()))
+}
+
+/// A date of ISO 8601, in `zone` if it has no offset. With `up`, the time it leaves out is the last
+/// there is: a bare day used as an inclusive upper bound covers the whole day.
+pub fn read_iso(d: &str, up: bool, zone: Zone) -> Option<i64> {
+    let own = d.ends_with('Z') || d.get(10..).is_some_and(|t| t.contains(['+', '-']));
+    let ms = parse_iso(d).or_else(|| short(d))?;
+    let ms = match precision(d).filter(|_| up) {
+        Some(u) => add(to_utc(ms), 1, u)?.timestamp_millis() - 1,
+        None => ms,
     };
+    Some(if own { ms } else { zone.from_local(ms) })
+}
+
+/// Date math on dates that `base` can read, which rounds up as well if it is told to.
+pub fn math(
+    s: &str,
+    now: i64,
+    round_up: bool,
+    zone: Zone,
+    base: &dyn Fn(&str, bool) -> Option<i64>,
+) -> Option<i64> {
     let s = s.trim();
     let (mut t, ops) = if let Some(rest) = s.strip_prefix("now") {
         (to_utc(now), rest)
     } else if let Some((date, ops)) = s.split_once("||") {
-        (to_utc(base(date)?), ops)
+        (to_utc(base(date, false)?), ops)
     } else {
-        let ms = base(s)?;
-        // A bare day used as an inclusive upper bound covers the whole day.
-        let unit = precision(s).filter(|_| round_up && (parse_iso(s).is_some() || short(s).is_some()));
-        return Some(match unit {
-            Some(u) => add(to_utc(ms), 1, u)?.timestamp_millis() - 1,
-            None => ms,
-        });
+        return base(s, round_up);
     };
     let b = ops.as_bytes();
     let mut i = 0;

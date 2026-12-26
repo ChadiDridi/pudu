@@ -302,10 +302,13 @@ impl Call<'_> {
         let e = &app.engine;
         let mut nodes = Map::new();
         let mut all = 1;
+        // This request does not count.
+        let busy = e.server.busy().saturating_sub(1);
         match e.cluster() {
             None => {
                 let mut n = node("pudu", &e.cfg.listen);
                 n["process"] = json!({"mem": {"resident_in_bytes": memory().0}});
+                n["indices"] = json!({"search": {"query_current": busy}});
                 nodes.insert(e.cluster_uuid(), n);
             }
             Some(c) => {
@@ -315,7 +318,12 @@ impl Call<'_> {
                 for n in l.iter().filter(|n| n["up"] != false) {
                     let s = |k: &str| n[k].as_str().unwrap_or_default();
                     let addr = s("url").split("://").last().unwrap_or_default();
-                    nodes.insert(s("name").to_string(), node(s("name"), addr));
+                    let mut o = node(s("name"), addr);
+                    // The others know that of themselves.
+                    if s("name") == c.name() {
+                        o["indices"] = json!({"search": {"query_current": busy}});
+                    }
+                    nodes.insert(s("name").to_string(), o);
                 }
             }
         }

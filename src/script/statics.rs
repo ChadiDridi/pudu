@@ -830,7 +830,7 @@ fn moving(name: &str, l: &[f64], args: &[f64], multiply: bool) -> Res<f64> {
         }
         "linearWeightedAvg" => {
             let all: f64 = l.iter().zip(1..).map(|(v, i)| v * f64::from(i)).sum();
-            all / (1.0 + n * (n + 1.0) / 2.0)
+            all / (n * (n + 1.0) / 2.0)
         }
         "ewma" => {
             let a = arg(0)?;

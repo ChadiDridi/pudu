@@ -129,6 +129,7 @@ queries = [
     {"geo_bounding_box": {"at": {"top_left": {"lat": 40, "lon": 150}, "bottom_right": {"lat": -40, "lon": -150}}}},
     {"geo_bounding_box": {"at": {"wkt": "BBOX (-10, 20, 60, 30)"}}}, {"geo_bounding_box": {"at": {"top_right": "49,3", "bottom_left": "48,2"}}},
     {"geo_shape": {"at": {"shape": {"type": "Polygon", "coordinates": [[[2, 48], [3, 48.5], [2.5, 49.5], [1.5, 49], [2, 48]]]}, "relation": "intersects"}}},
+    {"geo_grid": {"at": {"geohash": "u0"}, "boost": 2}}, {"geo_grid": {"nix": {"geohash": "u0"}, "ignore_unmapped": True}},
     {"geo_shape": {"at": {"shape": {"type": "envelope", "coordinates": [[1, 50], [3, 48]]}}}}, {"exists": {"field": "at"}},
     {"script": {"script": S("doc['qty'].size() > 0 && doc['qty'].value * 2 > params.n", n=30)}}, {"script": {"script": S("doc['kind'].contains('bar') && doc['kind'].length > 1")}},
     {"script": {"script": S("doc['when'].value.getHour() == 5")}}, {"script": {"script": S("doc['at'].size() != 0 && doc['at'].arcDistance(params.lat, params.lon) < 20000", **PARIS)}},
@@ -278,11 +279,25 @@ for name, a in siblings.items():
 
 errors = [
     {"query": {"nested": {"path": "nope", "query": ALL}}}, {"query": {"script": {"script": "doc['nope'].value > 1"}}}, {"query": {"script": {"script": "1 +"}}}, {"query": {"script": {"script": "doc['near'].value > 1"}}},
+    {"query": {"geo_grid": {"kind": {"geohash": "u0"}}}}, {"query": {"geo_grid": {"at": {"geohash": "a"}}}}, {"query": {"geo_grid": {"at": {"geotile": "3/9/1"}}}}, {"query": {"geo_grid": {"at": {"geohex": "zz"}}}}, {"query": {"geo_grid": {"at": {}}}},
     {"query": {"geo_distance": {"distance": "10km", "kind": PARIS}}}, {"query": {"knn": {"field": "near", "query_vector": [1, 2]}}}, {"aggs": {"r": {"avg": {"field": "kind"}}}}, {"aggs": {"r": {"composite": {"sources": []}}}}, {"aggs": {"r": P("derivative", "x")}},
     {"query": {"script_score": {"query": ALL, "script": "-1"}}}, {"aggs": {"r": {"reverse_nested": {}}}}, {"query": {"term": {"at": "1,2"}}}, {"aggs": {"r": {"terms": {"field": "at"}}}}, {"sort": [{"name": "asc"}]}, {"query": {"function_score": {"functions": [{"nope": {}}]}}},
 ]
 for b in errors:
     compare(f"bad request {json.dumps(b)}", "/types/_search", b, lambda r: None)
+
+# The cells of grids. The basic licence of Elasticsearch has no geohex_grid, but it does find the documents of
+# a cell, and so tells whether the ones that Pudu counted are in it.
+GRIDS = [("geohash", range(1, 13)), ("geotile", range(0, 30, 3)), ("geohex", range(0, 16))]
+for grid, sizes in GRIDS:
+    for n in sizes:
+        b = {"size": 0, "aggs": {"g": {grid + "_grid": {"field": "at", "precision": n, "size": 3 if n > 2 else 50}}}}
+        for c in call(pudu, "POST", "/types/_search", b)[1]["aggregations"]["g"]["buckets"]:
+            q = {"query": {"geo_grid": {"at": {grid: c["key"]}}}}
+            found = []
+            compare(f"{grid} {c['key']}", "/types/_count", q, lambda r: found.append(r["count"]) or r["count"])
+            if set(found) != {c["doc_count"]}:
+                compare.fail(f"{grid} {c['key']}: found {found}, {c['doc_count']} in the bucket")
 
 # Elasticsearch has histograms of ranges, Pudu does not.
 caps = lambda r: {k: {t: {x: y for x, y in v.items() if x in ("type", "searchable", "aggregatable", "metadata_field")} for t, v in c.items()} for k, c in r["fields"].items() if k[0] != "_" and k not in ("span", "valid", "fee", "net")}

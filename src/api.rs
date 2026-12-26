@@ -20,6 +20,7 @@ use crate::docs::Runtime;
 use crate::error::EsError;
 use crate::event::Event;
 use crate::filters::url_decode;
+use crate::halt::Waits;
 use crate::outputs::url_encode;
 use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
@@ -309,9 +310,7 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
                 Err(r) => break 'r door::refused(&app, &parts, &r),
             };
         }
-        let reads = ["search", "_count", "_mget", "_pit", "_field_caps"];
-        let asks = ["/_query", "/_sql"].iter().any(|r| parts.uri.path().starts_with(r));
-        let writes = changes && !asks && !reads.iter().any(|r| parts.uri.path().contains(r));
+        let writes = changes && !only_reads(parts.uri.path());
         let _write = match app.engine.cfg.cluster {
             Some(_) if writes => Some(app.writes.acquire().await),
             _ => None,
@@ -346,7 +345,11 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
             }
         };
         let a = app.clone();
-        tokio::task::spawn_blocking(move || {
+        // If a client hangs up, this whole function ends at the next `await`. What a request changes is
+        // done to the end nevertheless.
+        let mut waits = Waits::new(&app.engine.server);
+        let halt = if writes { Default::default() } else { waits.halt.clone() };
+        let r = tokio::task::spawn_blocking(move || {
             let call = || {
                 if at_the_door {
                     return door::answer(&a, &parts, &body);
@@ -363,7 +366,8 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
                 c.shaped(c.route(&a)?)
             };
             access::all_denied();
-            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            let call = std::panic::AssertUnwindSafe(|| halt.work(call));
+            let r = match std::panic::catch_unwind(call) {
                 Ok(r) => r.unwrap_or_else(|e| failure(&e)),
                 Err(_) => failure(&anyhow::anyhow!("a bug made this request fail, see the server log")),
             };
@@ -372,8 +376,9 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
             }
             r
         })
-        .await
-        .unwrap_or_else(|_| failure(&anyhow::anyhow!("server is shutting down")))
+        .await;
+        waits.done = true;
+        r.unwrap_or_else(|_| failure(&anyhow::anyhow!("server is shutting down")))
     };
     if reply.status == 401 && tries {
         // Makes it slow to try many passwords, without keeping anything busy.
@@ -397,6 +402,25 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
         r = r.header(k, v);
     }
     r.body(if head { Body::empty() } else { reply.body.into() }).unwrap_or_default()
+}
+
+/// Whether something that is not a GET only looks, going by its path.
+fn only_reads(path: &str) -> bool {
+    path.starts_with("/_query")
+        || path.starts_with("/_sql")
+        || path.split('/').any(|p| {
+            matches!(
+                p,
+                "_search"
+                    | "_msearch"
+                    | "_async_search"
+                    | "_knn_search"
+                    | "_count"
+                    | "_mget"
+                    | "_pit"
+                    | "_field_caps"
+            )
+        })
 }
 
 struct Call<'a> {
@@ -498,7 +522,7 @@ impl<'a> Call<'a> {
             }
             o.insert("query".into(), json!({ "query_string": qs }));
         }
-        for k in ["size", "from"] {
+        for k in ["size", "from", "timeout"] {
             if let Some(v) = self.param(k) {
                 o.insert(k.into(), json!(v));
             }

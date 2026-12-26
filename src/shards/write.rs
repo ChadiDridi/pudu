@@ -12,6 +12,7 @@ use super::Shards;
 use crate::cluster::wire::{Answer, Change, Docs, Learn, PartAnswer, PartWork, Work, Written};
 use crate::cluster::{Cluster, PATIENCE};
 use crate::error::EsError;
+use crate::halt;
 use crate::storage::{is_whole, part_of, Done, Idx, Op};
 
 /// How often documents are sent again because their index had to learn about new fields. After
@@ -69,8 +70,9 @@ fn is_free(o: &Op) -> bool {
 pub fn parallel<T: Send, R: Send>(l: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
     let mut l = l.into_iter();
     let Some(first) = l.next() else { return vec![] };
+    let halt = halt::own();
     std::thread::scope(|s| {
-        let others: Vec<_> = l.map(|x| s.spawn(|| f(x))).collect();
+        let others: Vec<_> = l.map(|x| s.spawn(|| halt::during(&halt, || f(x)))).collect();
         let mut out = vec![f(first)];
         for t in others {
             match t.join() {

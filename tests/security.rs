@@ -399,9 +399,64 @@ fn hidden_documents() {
     );
     // The nearest of all is hidden, and does not take the place of the one that is not.
     assert_eq!(ns(&ann.ok("POST", "/people/_search", json!({"knn": near(3)}))).len(), 3);
-    // What compares with all documents would tell something about them.
-    let b = json!({"size": 0, "query": {"term": {"team": "a"}}, "aggs": {"s": {"significant_terms": {"field": "word"}}}});
-    assert_eq!(ann.req("POST", "/people/_search", b).0, 400);
+    // What compares with all documents compares with those that may be seen.
+    let few = json!({"range": {"n": {"lte": 4}}});
+    let odd = |kind: &str, field: &str, more: Value| {
+        let mut a = json!({"field": field, "min_doc_count": 1, "size": 50, "percentage": {}});
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"size": 0, "query": few, "aggs": {"s": {kind: a}}})
+    };
+    for (kind, field, more) in [
+        ("significant_terms", "word", json!({})),
+        ("significant_terms", "team", json!({})),
+        ("significant_terms", "n", json!({})),
+        ("significant_text", "msg", json!({})),
+        ("significant_terms", "team", json!({"background_filter": {"range": {"n": {"gte": 1}}}})),
+        ("significant_text", "msg", json!({"background_filter": {"match_all": {}}})),
+    ] {
+        let b = odd(kind, field, more);
+        let r = hides(&b.to_string(), ann.raw("POST", "/people/_search", b.clone()));
+        assert_eq!(r.0, 200, "{b}: {}", r.1);
+        let r: Value = serde_json::from_str(&r.1).unwrap();
+        let s = &r["aggregations"]["s"];
+        assert_eq!((&s["doc_count"], &s["bg_count"]), (&json!(2), &json!(5)), "{b}: {s}");
+        for one in s["buckets"].as_array().unwrap() {
+            assert!(one["bg_count"].as_i64().unwrap() <= 5, "{b}: {one}");
+        }
+        // Whoever sees all of them gets the numbers of all of them.
+        let s = &of(&t, "root").ok("POST", "/people/_search", b.clone())["aggregations"]["s"];
+        assert_eq!((&s["doc_count"], &s["bg_count"]), (&json!(4), &json!(10)), "{b}: {s}");
+    }
+    // Neither do filters within aggregations, and what takes texts from the documents, see more.
+    let every = json!({"match_all": {}});
+    let b = json!({"size": 0, "aggs": {
+        "t": {"t_test": {"type": "heteroscedastic", "a": {"field": "n", "filter": every}, "b": {"field": "n", "filter": {"term": {"team": "b"}}}}},
+        "c": {"categorize_text": {"field": "msg", "similarity_threshold": 1}},
+        "s": {"sampler": {"shard_size": 100}, "aggs": {"w": {"terms": {"field": "word", "size": 50}}, "h": {"top_hits": {"size": 50}}}},
+        "g": {"global": {}, "aggs": {"l": {"sampler": {"shard_size": 100}, "aggs": {"w": {"terms": {"field": "word", "size": 50}}}}}},
+        "r": {"random_sampler": {"probability": 0.5}, "aggs": {"w": {"terms": {"field": "word", "size": 50}}}},
+        "x": {"geohex_grid": {"field": "place", "precision": 5}},
+        "l": {"geo_line": {"point": {"field": "place"}, "sort": {"field": "n"}}},
+        "v": {"variable_width_histogram": {"field": "n", "buckets": 10}},
+        "e": {"string_stats": {"field": "word", "show_distribution": true}},
+        "m": {"matrix_stats": {"fields": ["n"]}}
+    }});
+    let r = hides("many", ann.raw("POST", "/people/_search", b));
+    assert_eq!(r.0, 200, "{}", r.1);
+    let r = &serde_json::from_str::<Value>(&r.1).unwrap()["aggregations"];
+    let count = |v: &Value| {
+        v["buckets"].as_array().unwrap().iter().map(|b| b["doc_count"].as_i64().unwrap()).sum::<i64>()
+    };
+    assert_eq!((count(&r["c"]), count(&r["x"]), count(&r["v"])), (5, 5, 5), "{r}");
+    assert_eq!(
+        (&r["s"]["doc_count"], &r["g"]["l"]["doc_count"], &r["e"]["count"]),
+        (&json!(5), &json!(5), &json!(5))
+    );
+    assert_eq!(
+        (r["l"]["geometry"]["coordinates"].as_array().unwrap().len(), &r["m"]["doc_count"]),
+        (5, &json!(5))
+    );
+    assert_eq!(r["t"]["value"], Value::Null, "{r}");
     // A script that fails for one that is hidden would tell what is in it.
     let trap = "if (doc['word'].value.startsWith('hidden')) { throw new Exception('found ' + doc['word'].value) } return true";
     let r = hides("trap", ann.raw("POST", "/people/_search", json!({"query": {"script": {"script": trap}}})));

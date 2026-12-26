@@ -52,8 +52,11 @@ class Compare:
         if not d and sa == 200:
             d = close(pick(a), pick(b), tol)
         if d:
-            self.bad += 1
-            print(f"DIFFERENT {name}: {d[:320]}")
+            self.fail(f"{name}: {d[:320]}")
+
+    def fail(self, m):
+        self.bad += 1
+        print(f"DIFFERENT {m}")
 
     def done(self):
         print(f"{self.n} requests compared, {self.bad} different")

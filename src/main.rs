@@ -106,7 +106,7 @@ fn serve(args: &[&str]) -> Result<()> {
         .thread_stack_size(if cfg!(debug_assertions) { 16 << 20 } else { 4 << 20 })
         .enable_all()
         .build()?;
-    rt.block_on(async {
+    let end = rt.block_on(async {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate())?;
         let data = cfg.data.display().to_string();
@@ -130,5 +130,8 @@ fn serve(args: &[&str]) -> Result<()> {
             Some(b) => bail!("this node cannot go on: {b}"),
             None => Ok(()),
         }
-    })
+    });
+    // Everything is stored. What still runs is of no use to anybody.
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    end
 }
