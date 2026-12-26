@@ -237,8 +237,14 @@ impl Shards {
             let wanted = group.target.has(&me);
             let witness = group.target.witness.contains(&me);
             let Some(c) = self.local(*g) else {
-                // Before it begins, only those matter that begin it.
+                // Before it begins, only those matter that begin it. After it has begun, nobody may do
+                // that again, so a node whose disk is new has to know the plan of today: on the way
+                // there it also sees the older ones, and would begin a group without its data.
+                let same = |p: Arc<Plan>| p.groups.get(g).is_some_and(|x| x == group);
                 if !group.founded && group.first.has(&me) {
+                    if !hub.is_up_to_date() || !self.plan().is_some_and(same) {
+                        continue;
+                    }
                     self.take_over(*g, group)?;
                     self.start(*g, group.first.witness.contains(&me))?;
                 } else if group.founded && wanted {
