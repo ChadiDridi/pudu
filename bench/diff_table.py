@@ -12,6 +12,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from compare import call, close
 
@@ -169,7 +170,7 @@ queries += [
         "status = 404", "status != 404", "status <> 404", "NOT status = 404", "404 < status", "status >= 404 AND status <= 500", "took > 99.5", "took IS NULL", "took IS NOT NULL", "NOT took IS NULL", "level = 'info'", "level <> 'info'", "level > 'info'", "level IS NULL",
         "level IN ('info', 'warn')", "level NOT IN ('info', 'warn')", "status IN (200, 404)", "level <=> NULL", "level <=> 'info'", "level LIKE 'i%'", "level LIKE '_nfo'", "level NOT LIKE 'i%'", "NOT level LIKE 'i%'", "level LIKE 'w|_%' ESCAPE '|'", "level RLIKE 'w.*'", "level NOT RLIKE '(info|warn)'",
         "tags = 'blue'", "nums = 3", "many BETWEEN 10 AND 20", "many NOT BETWEEN 10 AND 2400", "note = 'Note 3'", "note LIKE 'Note 1%'", "MATCH(message, 'timeout')", "MATCH(message, 'timeout expired', 'operator=AND')", "MATCH('message,note', 'timeout')", "QUERY('level:info AND status:404')", "NOT MATCH(message, 'timeout')", "MATCH(message, 'timeout') OR status = 404",
-        "took NOT BETWEEN 10 AND 90", "NOT (level = 'info' AND took > 50)", "NOT (level = 'info' OR took > 50)", "NOT took > 50", "NOT took <> 50", "NOT level IS NULL", "NOT (level LIKE 'i%' OR status = 200)", "NOT many + 1 = 5", "took + 1 <> 5", "LENGTH(level) <> 4", "NOT LENGTH(level) = 4", "UCASE(level) <> 'INFO'", "NOT level IN ('info')", "NOT level > 'info'",
+        "took NOT BETWEEN 10 AND 90", "NOT took BETWEEN 10 AND 90", "NOT (took >= 10 AND took <= 90)", "NOT (took > 10 AND many < 90)", "nums > 4", "nums BETWEEN 4 AND 4", "NOT nums = 3", "nums + 1 = 4", "note > 'Note 5'", "nums BETWEEN 2 AND 4", "nums NOT BETWEEN 2 AND 4", "NOT (took + 1 BETWEEN 10 AND 90)", "took + 1 BETWEEN 10 AND 90", "level BETWEEN 'e' AND 'j'", "took BETWEEN 10 AND NULL", "took BETWEEN 90 AND 10", "50 BETWEEN took AND many", "50 NOT BETWEEN took AND many", "note = 'a'", "note = 'b'", "note LIKE 'a%'", "note IN ('Note 1', 'b')", "note <> 'Note 1'", "NOT (level = 'info' AND took > 50)", "NOT (level = 'info' OR took > 50)", "NOT took > 50", "NOT took <> 50", "NOT level IS NULL", "NOT (level LIKE 'i%' OR status = 200)", "NOT many + 1 = 5", "took + 1 <> 5", "LENGTH(level) <> 4", "NOT LENGTH(level) = 4", "UCASE(level) <> 'INFO'", "NOT level IN ('info')", "NOT level > 'info'",
         "host.ip = '10.1.1.1'", "host.name = 'web-1' AND ok = TRUE", "ok = FALSE", f"{TS} > '2024-12-20'", f"{TS} >= '2024-12-20T00:00:00Z' AND {TS} < '2024-12-21'", f"{TS} BETWEEN '2024-12-03' AND '2024-12-05'", f"{TS} > CAST('2024-12-20' AS DATETIME)", f"{TS} > NOW() - INTERVAL 1 YEAR", f"{TS} < '2024-12-02'::DATE + INTERVAL 1 DAY", f"YEAR({TS}) = 2024", f"HOUR({TS}) IN (1, 2)", f"DAY_OF_WEEK({TS}) = 1",
         "small + 1 = 5", "many % 2 = 0", "bytes > small", "status = small", "LENGTH(level) = 4", "COALESCE(level, 'none') = 'none'", "ABS(many - 100) < 3", "many = 1 OR many = 2 OR many = 3", "took::INT = 5", "release = '1.2.3'", "CASE WHEN many > 10 THEN TRUE ELSE FALSE END", "ST_DISTANCE(place, ST_WKTTOSQL('POINT (10 10)')) < 100000", "1 = 1", "1 = 2", "status = '404'",
     ]],
@@ -217,6 +218,27 @@ def ask(base, q):
         return e.code, json.loads(e.read()), []
 
 
+# Here Elasticsearch fails with an internal error, contradicts its own documentation or only estimates, or
+# the difference is known and described in docs/SQL.md.
+KNOWN = {
+    "FROM tab | WHERE COUNT(*) > 1": "an internal error there",
+    "SELECT 1/0": "an internal error there",
+    "SELECT 2147483647 + 1": "an internal error there",
+    "SELECT UCASE(level) AS level, many FROM tab ORDER BY level, many LIMIT 3": "nulls come first there if a function sorts texts, and last otherwise",
+    f"SELECT LAST(level, {TS}) FROM tab": "the last value that is not null, as documented",
+    "SELECT PERCENTILE(took, 95) FROM tab": "exact here",
+    "SELECT PERCENTILE(took, 50, 'tdigest', 100) FROM tab": "exact here",
+    "SELECT PERCENTILE_RANK(took, 50) FROM tab": "exact here",
+    "SELECT COUNT(*) FROM tab HAVING COUNT(*) < 10": "HAVING is ignored there without GROUP BY",
+    "SELECT many, score * 2 FROM tab WHERE many < 50 ORDER BY many": "float is computed as double",
+    "SELECT many, status::VARCHAR FROM tab WHERE many < 50 ORDER BY many": "the name of a column is its text",
+    "SELECT COUNT(*), SUM(many) FROM tab WHERE nums + 1 = 4": "turned into `nums = 3` there, which is about each value of a list",
+    "SELECT COUNT(*), SUM(many) FROM tab WHERE note > 'Note 5'": "compares single words of a text there, and all of it here",
+    "SELECT many, items.n FROM tab WHERE many < 50 ORDER BY many": "no nested fields here",
+    "SELECT SCORE(), many FROM tab WHERE MATCH(message, 'timeout') ORDER BY SCORE() DESC, many LIMIT 5": "other scores, see the README",
+}
+
+
 def order(rows):
     return sorted(rows, key=lambda r: json.dumps(r, sort_keys=True))
 
@@ -241,7 +263,7 @@ def compare(q):
         va, vb = order(va), order(vb)
     d = close(a["columns"], b["columns"], 0, "columns") or close(va, vb, 1e-7 if "ST_" in q else 1e-9, "values")
     # An index does not tell about each row with several values.
-    if q.startswith(SQL) or re.search(r"WHERE.*(nums|tags) *(IN|[=!<>])", q):
+    if q.startswith(SQL) or re.search(r"WHERE.*(nums|tags|note) *(IN|[=!<>])", q):
         return d
     # Of some problems, Java's own words are not repeated.
     short = lambda l: sorted({re.sub(r"^(Line \d+:\d+: )(java|org)\.\S+: .*", r"\1", x) for x in l})
@@ -249,12 +271,17 @@ def compare(q):
 
 
 queries = list(dict.fromkeys(q for q in queries if not part or part in q))
-bad, lenient = 0, []
-for q in queries:
-    if d := compare(q):
+bad, known, lenient = 0, 0, []
+with ThreadPoolExecutor(1 if part else 6) as pool:
+    answers = list(zip(queries, pool.map(compare, queries)))
+for q, d in answers:
+    if d:
+        if q in KNOWN and not part:
+            known += 1
+            continue
         bad += 1
         print(f"DIFFERENT {q}\n    {d[:420]}")
-for q in lenient:
+for q in sorted(lenient):
     print("ONLY PUDU ANSWERS", q)
-print(f"{len(queries)} queries compared, {bad} different, {len(lenient)} only answered by Pudu")
+print(f"{len(queries)} queries compared, {bad} different, {known} known to be different, {len(lenient)} only answered by Pudu")
 sys.exit(bad > 0)

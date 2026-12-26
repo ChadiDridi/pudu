@@ -165,6 +165,9 @@ struct Shown {
     first: bool,
 }
 
+/// Tells which names are wanted.
+type Fits = Box<dyn Fn(&str) -> bool>;
+
 /// How many rows of SQL are shown at once, if nothing else is asked for, and at most.
 const PAGE: usize = 1000;
 const MOST: usize = 10_000;
@@ -459,6 +462,11 @@ impl Call<'_> {
             let s = self.page(app, c.state, c.ttl, Some(id), 0)?;
             return self.show(&b, s);
         }
+        // What drivers send and expect is not JSON, or has more in it.
+        if b["binary_format"] == true || matches!(b["mode"].as_str(), Some("jdbc" | "odbc")) {
+            let m = "drivers for JDBC and ODBC are not supported, only what the REST API has";
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
         if b["runtime_mappings"].as_object().is_some_and(|m| !m.is_empty()) {
             let m = "[runtime_mappings] is not supported here, put them into the mapping of the index";
             return Err(EsError::bad("illegal_argument_exception", m).into());
@@ -574,7 +582,7 @@ impl Call<'_> {
 
     /// What there is, and not what is in it.
     fn sql_about(&self, app: &App, said: &Said, zone: Zone) -> Result<Shown> {
-        let fits = |p: &Option<String>| -> Result<Box<dyn Fn(&str) -> bool>> {
+        let fits = |p: &Option<String>| -> Result<Fits> {
             Ok(match p {
                 Some(p) => {
                     let re = crate::query::wildcard(p, true)?.0;
@@ -603,9 +611,14 @@ impl Call<'_> {
                 (&["catalog", "name", "type", "kind"], l)
             }
             Said::Columns(table) => {
-                let r = Here { call: self, app, from: RefCell::new(None) }.look(table)?;
+                // Nothing is known about an index that is not there.
+                let list = match self.look(app, table) {
+                    Ok(r) => r.list,
+                    Err(e) if EsError::of(&e).kind == "index_not_found_exception" => vec![],
+                    Err(e) => return Err(e),
+                };
                 let mut all: BTreeMap<String, String> = BTreeMap::new();
-                for i in &r.list {
+                for i in &list {
                     let m = i.mapping.read();
                     let runtime = m.runtime.values().map(|r| (r.name.clone(), r.type_name().to_string()));
                     for (f, t) in m.list().into_iter().map(|f| (f.0, f.1)).chain(runtime) {

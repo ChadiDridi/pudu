@@ -204,7 +204,7 @@ impl<'a> Lexer<'a> {
         Ok((s[..n].into(), at))
     }
 
-    pub fn next(&mut self) -> Res<(Tok, Span)> {
+    pub fn take(&mut self) -> Res<(Tok, Span)> {
         self.peek()?;
         let Some((t, s)) = self.peeked.take() else { return self.fail(self.pos, "unexpected end") };
         self.pos = s.end;
@@ -224,7 +224,7 @@ impl<'a> Lexer<'a> {
     pub fn op(&mut self, o: &str) -> Res<bool> {
         let there = self.is_op(o)?;
         if there {
-            self.next()?;
+            self.take()?;
         }
         Ok(there)
     }
@@ -234,7 +234,7 @@ impl<'a> Lexer<'a> {
         let Tok::Op(o) = self.peek()? else { return Ok(None) };
         let found = l.iter().find(|x| *x == o).copied();
         if found.is_some() {
-            self.next()?;
+            self.take()?;
         }
         Ok(found)
     }
@@ -246,7 +246,7 @@ impl<'a> Lexer<'a> {
     pub fn word(&mut self, w: &str) -> Res<bool> {
         let there = self.is_word(w)?;
         if there {
-            self.next()?;
+            self.take()?;
         }
         Ok(there)
     }
@@ -287,7 +287,7 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn number(&mut self) -> Res<usize> {
-        match self.next()? {
+        match self.take()? {
             (Tok::Int(s), at) => match s.parse() {
                 Ok(n) => Ok(n),
                 Err(_) => self.fail(at.start, format!("number [{s}] is too large")),
@@ -304,7 +304,7 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn string_value(&mut self) -> Res<String> {
-        match self.next()? {
+        match self.take()? {
             (Tok::Str(s), _) => Ok(s),
             (Tok::Param(p, _), at) => match self.param(&p, at.start)?.value {
                 Val::Str(s) => Ok(s.to_string()),

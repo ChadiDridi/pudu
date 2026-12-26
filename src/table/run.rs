@@ -95,6 +95,15 @@ impl Batch {
         l.unwrap_or_else(|| vec![Val::Null; self.n])
     }
 
+    /// Forgets columns with lists, so that they are read again.
+    pub fn drop_lists(&mut self) {
+        for c in &mut self.cols {
+            if c.as_ref().is_some_and(|l| l.iter().any(|v| matches!(v, Val::Many(_)))) {
+                *c = None;
+            }
+        }
+    }
+
     /// Leaves out rows.
     pub fn keep(&mut self, which: &[bool]) {
         for l in self.cols.iter_mut().flatten() {
@@ -251,23 +260,32 @@ impl Code {
                 if a.is_null() || b.is_null() {
                     return Val::Null;
                 }
-                if matches!(a, Val::Many(_)) || matches!(b, Val::Many(_)) {
-                    e.warned.add(*at, SINGLE.into());
-                    return Val::Null;
-                }
-                Val::Bool(
+                let fits = |a: &Val, b: &Val| {
                     o[match a.order(b) {
                         Ordering::Less => 0,
                         Ordering::Equal => 1,
                         Ordering::Greater => 2,
-                    }],
-                )
+                    }]
+                };
+                if matches!(a, Val::Many(_)) || matches!(b, Val::Many(_)) {
+                    if e.cx.sql {
+                        // One is enough, of the longer list.
+                        let first = |v: &Val| v.all().first().cloned().unwrap_or_default();
+                        return Val::Bool(match a.all().len() >= b.all().len() {
+                            true => a.all().iter().any(|a| fits(a, &first(b))),
+                            false => b.all().iter().any(|b| fits(&first(a), b)),
+                        });
+                    }
+                    e.warned.add(*at, SINGLE.into());
+                    return Val::Null;
+                }
+                Val::Bool(fits(a, b))
             }
             Code::Fun { f, args, ty, tys, prep, at } => {
                 let base = e.args.len();
                 for a in args {
                     let v = a.at(e, i);
-                    if !f.whole && (v.is_null() || matches!(v, Val::Many(_))) {
+                    if !f.whole && (v.is_null() || !e.cx.sql && matches!(v, Val::Many(_))) {
                         if !v.is_null() {
                             e.warned.add(*at, SINGLE.into());
                         }
@@ -276,7 +294,11 @@ impl Code {
                     }
                     e.args.push(v);
                 }
-                let r = (f.run)(&On { cx: e.cx, ty: *ty, tys, prep }, &e.args[base..]);
+                let on = On { cx: e.cx, ty: *ty, tys, prep };
+                let r = match e.cx.sql {
+                    true => some(f, &on, &mut e.args[base..]),
+                    false => (f.run)(&on, &e.args[base..]),
+                };
                 e.args.truncate(base);
                 r.unwrap_or_else(|m| {
                     e.warned.add(*at, m);
@@ -335,6 +357,27 @@ impl Code {
     }
 }
 
+/// A condition of SQL is true if it is for one of several values, as an index finds rows. Everything else
+/// is about the first one.
+fn some(f: &Fun, on: &On<'_>, args: &mut [Val]) -> funcs::Res {
+    let Some(n) = args.iter().position(|v| matches!(v, Val::Many(_))) else { return (f.run)(on, args) };
+    let l = std::mem::take(&mut args[n]);
+    for v in &mut *args {
+        if let Val::Many(l) = v {
+            *v = l.first().cloned().unwrap_or_default();
+        }
+    }
+    let mut last = Val::Null;
+    for v in l.all() {
+        args[n] = v.clone();
+        last = (f.run)(on, args)?;
+        if on.ty != Ty::Bool || last == Val::Bool(true) {
+            break;
+        }
+    }
+    Ok(last)
+}
+
 /// Turns constants into what a function needs of them.
 fn prepare(f: &str, args: &[Ex], tys: &[Ty], cx: &Cx) -> Result<Prep, Cow<'static, str>> {
     let lit = |i: usize| match args.get(i) {
@@ -368,7 +411,7 @@ fn prepare(f: &str, args: &[Ex], tys: &[Ty], cx: &Cx) -> Result<Prep, Cow<'stati
         },
         "date_format" | "date_parse" if args.len() == 2 => match word(0) {
             Some(p) => {
-                let made = match &*f {
+                let made = match f {
                     "date_format" => crate::dates::to_write(p),
                     _ => crate::dates::joda_to_chrono(p),
                 };

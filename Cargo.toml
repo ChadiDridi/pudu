@@ -58,6 +58,8 @@ codegen-units = 4
 strip = true
 panic = "unwind"
 
-# `a AND NOT "some phrase"` is right in Tantivy 0.27 but trips one of its debug assertions.
+# `a AND NOT "some phrase"` is right in Tantivy 0.27 but trips one of its debug assertions, and a range
+# within `must_not` measures how far to go with a subtraction that may wrap around.
 [profile.dev.package.tantivy]
 debug-assertions = false
+overflow-checks = false

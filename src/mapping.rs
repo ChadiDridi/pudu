@@ -415,6 +415,16 @@ impl Mapping {
         l.filter(|s| self.subs.contains_key(*s))
     }
 
+    /// The sub-field that has a text as a keyword, whatever is in it, and how long that can be.
+    pub fn whole_text(&self, name: &str) -> Option<(&str, usize)> {
+        self.sub_fields(name).find_map(|f| match self.fields.get(f) {
+            Some(FieldType::Keyword { ignore_above }) if *ignore_above >= 8191 && !self.lowercase(f) => {
+                Some((f.as_str(), *ignore_above))
+            }
+            _ => None,
+        })
+    }
+
     /// Every field with its type, whether it can be searched, and whether it can be sorted on.
     pub fn list(&self) -> Vec<(String, String, bool, bool)> {
         let mut out = Vec::new();

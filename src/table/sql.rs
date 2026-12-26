@@ -1,6 +1,7 @@
 //! Reads SQL: `SELECT host, COUNT(*) FROM logs WHERE status >= 500 GROUP BY host`. It becomes the same
 //! commands that ES|QL has.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use super::aggs;
@@ -32,7 +33,7 @@ pub struct About<'a> {
 }
 
 pub fn parse(text: &str, params: Vec<Param>, about: &About<'_>) -> Res<Said> {
-    let mut p = Parser { l: Lexer::new(text, true, params), about, alias: vec![] };
+    let mut p = Parser { l: Lexer::new(text, true, params), about, alias: vec![], copies: Cell::new(0) };
     let mut said = p.statement()?;
     p.l.op(";")?;
     if *p.l.peek()? != Tok::End {
@@ -57,7 +58,14 @@ struct Parser<'a> {
     about: &'a About<'a>,
     /// Other names of the tables of the queries that this is in.
     alias: Vec<Option<String>>,
+    /// How many parts of the query were copied to somewhere else.
+    copies: Cell<usize>,
 }
+
+/// Copies of copies would soon be more than there is memory for.
+const COPIES: usize = 100_000;
+/// No query needs more columns than this.
+const COLUMNS: usize = 10_000;
 
 struct Item {
     node: Node,
@@ -107,9 +115,9 @@ fn found(n: Node, not: bool) -> Node {
         }
         "!=" if not => same("==", l),
         "==" if not && !simple => same("!=", l),
-        "!=" | "==" if (f == "!=") != not && simple => same("untrue", vec![same("==", l)]),
+        "!=" | "==" if (f == "!=") != not && simple => same("not true", vec![same("==", l)]),
         f if not && opposite(f).is_some() => same(opposite(f).unwrap_or(f), l),
-        f if not && simple => same("untrue", vec![same(f, l)]),
+        f if not && simple => same("not true", vec![same(f, l)]),
         f if not => same("not", vec![same(f, l)]),
         f => same(f, l),
     }
@@ -130,6 +138,35 @@ fn named(n: &Node, all: &HashMap<String, Node>) -> Node {
 }
 
 impl Parser<'_> {
+    /// A part of the query for one more place.
+    fn copy(&self, n: &Node) -> Res<Node> {
+        self.copied(n)?;
+        Ok(n.clone())
+    }
+
+    fn copied(&self, n: &Node) -> Res<()> {
+        let mut count = self.copies.get();
+        n.walk(&mut |_| count += 1);
+        self.copies.set(count);
+        if count > COPIES {
+            return self
+                .l
+                .fail(n.at.start, "the query is too large with everything that its names stand for");
+        }
+        Ok(())
+    }
+
+    /// See `named`.
+    fn named(&self, n: &Node, all: &HashMap<String, Node>) -> Res<Node> {
+        let mut size = Ok(());
+        n.walk(&mut |n| {
+            if let (Kind::Name(a), Ok(())) = (&n.kind, &size) {
+                size = all.get(a).map_or(Ok(()), |n| self.copied(n));
+            }
+        });
+        size.map(|()| named(n, all))
+    }
+
     fn statement(&mut self) -> Res<Said> {
         if self.l.is_word("select")? || self.l.is_op("(")? {
             return Ok(Said::Query(Query { text: String::new(), cmds: self.select()?, sql: true }));
@@ -184,7 +221,7 @@ impl Parser<'_> {
     /// The name of an index, or a pattern.
     fn table(&mut self) -> Res<String> {
         if let Tok::Quoted(_) = self.l.peek()? {
-            if let (Tok::Quoted(s), _) = self.l.next()? {
+            if let (Tok::Quoted(s), _) = self.l.take()? {
                 return Ok(s);
             }
         }
@@ -202,7 +239,7 @@ impl Parser<'_> {
         let at = self.l.at()?;
         let p = self.l.string_value()?;
         let braces = self.l.is_op("{")? && {
-            self.l.next()?;
+            self.l.take()?;
             true
         };
         let mut escape = None;
@@ -226,22 +263,22 @@ impl Parser<'_> {
         let mut it = p.chars();
         while let Some(c) = it.next() {
             match c {
-                c if Some(c) == escape => {
-                    match it.next() {
-                        Some(c) if "%_".contains(c) || Some(c) == escape => {
-                            if "*?\\".contains(c) {
-                                out.push('\\');
-                            }
-                            out.push(c);
+                c if Some(c) == escape => match it.next() {
+                    Some(c) if "%_".contains(c) || Some(c) == escape => {
+                        if "*?\\".contains(c) {
+                            out.push('\\');
                         }
-                        _ => return self.l.fail(
+                        out.push(c);
+                    }
+                    _ => {
+                        return self.l.fail(
                             at,
                             format!(
                                 "Pattern [{p}] is invalid: escape character can only escape itself, % and _"
                             ),
-                        ),
+                        )
                     }
-                }
+                },
                 '%' => out.push('*'),
                 '_' => out.push('?'),
                 '*' | '?' | '\\' => {
@@ -275,7 +312,7 @@ impl Parser<'_> {
 
     fn select_in(&mut self) -> Res<Vec<Cmd>> {
         self.l.need_word("select")?;
-        let top = self.l.is_word("top")?.then(|| self.l.next()).transpose()?;
+        let top = self.l.is_word("top")?.then(|| self.l.take()).transpose()?;
         let mut limit = if top.is_some() { Some(self.l.number()?) } else { None };
         let distinct = self.l.word("distinct")?;
         if !distinct {
@@ -284,6 +321,9 @@ impl Parser<'_> {
         let mut items = vec![self.item()?];
         while self.l.op(",")? {
             items.push(self.item()?);
+            if items.len() > COLUMNS {
+                return self.l.fail(self.l.last, format!("a query cannot have more than {COLUMNS} columns"));
+            }
         }
         let mut cmds = Vec::new();
         let mut tables = Vec::new();
@@ -431,7 +471,7 @@ impl Parser<'_> {
         let nth = |n: &Node, what: &str| -> Res<Option<Node>> {
             let Kind::Lit(Val::Int(i), _) = &n.kind else { return Ok(None) };
             match usize::try_from(*i - 1).ok().and_then(|i| items.get(i)) {
-                Some(i) if !is_star(&i.node) => Ok(Some(i.node.clone())),
+                Some(i) if !is_star(&i.node) => self.copy(&i.node).map(Some),
                 _ => {
                     let m = format!(
                         "Invalid ordinal [{i}] specified in [{what}] (valid range is [1, {}])",
@@ -441,7 +481,7 @@ impl Parser<'_> {
                 }
             }
         };
-        let having = having.map(|h| named(&h, &aliases));
+        let having = having.map(|h| self.named(&h, &aliases)).transpose()?;
         // A column wins over another name for something that is made of it.
         let itself = |n: &str, of: &Node| {
             let mut found = false;
@@ -452,7 +492,10 @@ impl Parser<'_> {
         others.retain(|n, node| !itself(n, node));
         let mut keys = Vec::new();
         for k in &by {
-            keys.push(nth(k, "GROUP BY")?.unwrap_or_else(|| named(k, &others)));
+            keys.push(match nth(k, "GROUP BY")? {
+                Some(n) => n,
+                None => self.named(k, &others)?,
+            });
         }
         let mut sorts = Vec::new();
         for (o, nulls) in &orders {
@@ -460,7 +503,7 @@ impl Parser<'_> {
             let node = match nth(&o.node, "ORDER BY")? {
                 Some(n) => n,
                 None if key(&o.node) => o.node.clone(),
-                None => named(&o.node, &aliases),
+                None => self.named(&o.node, &aliases)?,
             };
             // Groups without a value are the smallest, rows without one the largest.
             let nulls_first = nulls.unwrap_or(o.desc != key(&node));
@@ -556,11 +599,11 @@ impl Parser<'_> {
         let must = self.l.word("as")?;
         match self.l.peek()?.clone() {
             Tok::Quoted(s) => {
-                self.l.next()?;
+                self.l.take()?;
                 Ok(Some(s))
             }
             Tok::Word(w) if must || !RESERVED.contains(&w.to_ascii_lowercase().as_str()) => {
-                self.l.next()?;
+                self.l.take()?;
                 Ok(Some(w))
             }
             _ if must => self.l.unexpected("a name"),
@@ -627,9 +670,7 @@ impl Parser<'_> {
             let low = self.sum()?;
             self.l.need_word("and")?;
             let high = self.sum()?;
-            let at = self.l.since(start);
-            let l = vec![Node::call(at, ">=", vec![a.clone(), low]), Node::call(at, "<=", vec![a, high])];
-            Node::call(at, "and", l)
+            Node::call(self.l.since(start), "is between", vec![a, low, high])
         } else if self.l.word("in")? {
             self.l.need_op("(")?;
             if self.l.is_word("select")? {
@@ -698,7 +739,7 @@ impl Parser<'_> {
             _ => None,
         };
         if let Some((s, is_whole)) = number {
-            self.l.next()?;
+            self.l.take()?;
             let at = self.l.since(start);
             let n = if is_whole { whole(&s, at, true) } else { real(&s, at, true) };
             return self.casts(n, start);
@@ -723,7 +764,7 @@ impl Parser<'_> {
     }
 
     fn type_name(&mut self) -> Res<(String, usize)> {
-        match self.l.next()? {
+        match self.l.take()? {
             (Tok::Word(w), at) => {
                 // `VARCHAR(20)` is no other type.
                 if self.l.op("(")? {
@@ -781,7 +822,7 @@ impl Parser<'_> {
         let start = self.l.at()?;
         let mut out = String::new();
         loop {
-            match self.l.next()? {
+            match self.l.take()? {
                 (Tok::Word(w) | Tok::Quoted(w), _) => out.push_str(&w),
                 (Tok::Op("*"), _) if !out.is_empty() => {
                     out.push('*');
@@ -804,21 +845,21 @@ impl Parser<'_> {
         let start = self.l.at()?;
         match self.l.peek()?.clone() {
             Tok::Int(s) => {
-                let (_, at) = self.l.next()?;
+                let (_, at) = self.l.take()?;
                 Ok(whole(&s, at, false))
             }
             Tok::Dec(s) => {
-                let (_, at) = self.l.next()?;
+                let (_, at) = self.l.take()?;
                 Ok(real(&s, at, false))
             }
             Tok::Str(_) => self.string(),
             Tok::Param(p, _) => {
-                let (_, at) = self.l.next()?;
+                let (_, at) = self.l.take()?;
                 let p = self.l.param(&p, at.start)?;
                 Ok(Node::lit(at, p.value, p.ty))
             }
             Tok::Op("(") => {
-                self.l.next()?;
+                self.l.take()?;
                 if self.l.is_word("select")? {
                     let at = self.l.at()?;
                     return self.l.fail(at, "a query is only allowed after FROM");
@@ -828,7 +869,7 @@ impl Parser<'_> {
                 Ok(Node { at: self.l.since(start), ..e })
             }
             Tok::Op("{") => {
-                self.l.next()?;
+                self.l.take()?;
                 let n = self.braces(start)?;
                 self.l.need_op("}")?;
                 Ok(Node { at: self.l.since(start), ..n })
@@ -856,32 +897,32 @@ impl Parser<'_> {
     fn word(&mut self, w: &str, start: usize) -> Res<Node> {
         let lower = w.to_ascii_lowercase();
         let lit = |p: &mut Self, v, ty| {
-            p.l.next()?;
+            p.l.take()?;
             Ok(Node::lit(p.l.since(start), v, ty))
         };
         match lower.as_str() {
             "null" => return lit(self, Val::Null, Ty::Null),
             "true" | "false" => return lit(self, Val::Bool(lower == "true"), Ty::Bool),
             "case" => {
-                self.l.next()?;
+                self.l.take()?;
                 return self.case(start);
             }
             "interval" => {
-                self.l.next()?;
+                self.l.take()?;
                 return self.interval(start);
             }
             "select" | "from" | "where" => return self.l.unexpected("an expression"),
             _ => {}
         }
         if self.l.then("(")? {
-            self.l.next()?;
+            self.l.take()?;
             self.l.need_op("(")?;
             return self.function(lower, start);
         }
         // These need no brackets.
         let bare = matches!(lower.as_str(), "current_date" | "current_timestamp" | "current_time");
         if bare && !self.l.then(".")? {
-            self.l.next()?;
+            self.l.take()?;
             return self.finish(lower, vec![], start);
         }
         self.name()
@@ -893,7 +934,7 @@ impl Parser<'_> {
         while self.l.word("when")? {
             let c = self.expr()?;
             l.push(match &of {
-                Some(o) => Node::call(c.at, "==", vec![o.clone(), c]),
+                Some(o) => Node::call(c.at, "==", vec![self.copy(o)?, c]),
                 None => c,
             });
             self.l.need_word("then")?;
@@ -915,7 +956,7 @@ impl Parser<'_> {
         while let Some(o) = self.l.one_of(&["-", "+"])? {
             minus ^= o == "-";
         }
-        let (t, at) = self.l.next()?;
+        let (t, at) = self.l.take()?;
         let mut text = match t {
             Tok::Int(s) | Tok::Dec(s) | Tok::Str(s) => s,
             Tok::Param(p, _) => self.l.param(&p, at.start)?.value.text(Ty::Keyword, crate::dates::Zone::UTC),
@@ -989,7 +1030,7 @@ impl Parser<'_> {
                 return self.to_type(e, &t, at, start);
             }
             "extract" => {
-                let (t, at) = self.l.next()?;
+                let (t, at) = self.l.take()?;
                 let Tok::Word(w) = t else {
                     return self.l.fail(at.start, "expected a part of a date such as YEAR");
                 };
@@ -1149,7 +1190,7 @@ impl Parser<'_> {
                 ];
                 if let Some((_, n)) = long.iter().find(|x| u.eq_ignore_ascii_case(x.0)) {
                     let word = |s: &str| Node::lit(at, Val::str(s), Ty::Keyword);
-                    let year = Node::call(at, "date_extract", vec![word("year"), l[1].clone()]);
+                    let year = Node::call(at, "date_extract", vec![word("year"), self.copy(&l[1])?]);
                     let more = Node::call(at, "%", vec![year, Node::lit(at, Val::Int(*n), Ty::Int)]);
                     let start = Node::call(
                         at,
@@ -1192,7 +1233,7 @@ impl Parser<'_> {
             "first" | "first_value" | "last" | "last_value" => {
                 count(self, 1..=2)?;
                 if n == 1 {
-                    l.push(l[0].clone());
+                    l.push(self.copy(&l[0])?);
                 }
                 call(if name.starts_with('f') { "first" } else { "last" }, l)
             }
@@ -1217,7 +1258,7 @@ impl Parser<'_> {
 
 /// The number of a unit, of which there can be several.
 fn one_of(l: &mut Lexer<'_>, units: &[&str]) -> Res<usize> {
-    let (t, at) = l.next()?;
+    let (t, at) = l.take()?;
     let Tok::Word(w) = &t else { return l.fail(at.start, "expected a unit such as DAY") };
     let w = w.to_ascii_lowercase();
     match units.iter().position(|u| *u == w || w.strip_suffix('s') == Some(u)) {

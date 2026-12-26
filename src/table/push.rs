@@ -61,7 +61,7 @@ pub fn push(e: &Ex, m: &Mapping, fields: Fields<'_>) -> Result<Option<Pushed>, E
             let whole = l.iter().all(|p| p.exact.is_some());
             return Ok(Some(joined("should", l, whole)));
         }
-        "untrue" => {
+        "not true" => {
             // Exactly those that the condition does not find.
             let p = push(&args[0], m, fields)?.filter(|p| p.exact.is_some());
             return Ok(p.map(|p| Pushed { query: json!({"bool": {"must_not": [p.query]}}), exact: p.exact }));
@@ -107,6 +107,18 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
         return None;
     }
     let target = m.resolve(name);
+    if let (Target::Text(_), Some((sub, max)), true) =
+        (&target, m.whole_text(name), f != "is_null" && f != "is_not_null")
+    {
+        // What is too long for the sub-field is looked at one by one, and so is everything with lists.
+        let field = |s: Slot| fields(s).map(|(n, ty)| if s == slot { (sub, Ty::Keyword) } else { (n, ty) });
+        let mut p = simple(f, args, m, &field)?;
+        if !matches!(f, "==" | "in") || lits.iter().any(|v| v.as_str().is_none_or(|s| s.len() > max)) {
+            let not = json!({"bool": {"filter": [{"exists": {"field": name}}], "must_not": [{"exists": {"field": sub}}]}});
+            p.query = json!({"bool": {"should": [p.query, not]}});
+        }
+        return Some(Pushed { exact: None, ..p });
+    }
     // Where it is converted, the condition is about the result.
     let same = match &target {
         Target::Unmapped => {
@@ -170,6 +182,13 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
             if !matches!(target, Target::Bool(_) | Target::Ip(_)) && ty != Ty::Version =>
         {
             range(f)
+        }
+        "is between" if !matches!(target, Target::Bool(_) | Target::Ip(_)) && ty != Ty::Version => {
+            let mut o = json!({"gte": value(lits[0], &target)?, "lte": value(lits[1], &target)?});
+            if matches!(target, Target::Date(_)) {
+                o["format"] = json!("epoch_millis");
+            }
+            exact(json!({"range": {name: o}}), slot)
         }
         "like" | "rlike" if text && !turned => {
             let how = if f == "like" { "wildcard" } else { "regexp" };

@@ -830,13 +830,33 @@ pub static ALL: &[Fun] = &[
     compare!("<=", is_le),
     compare!(">", is_gt),
     compare!(">=", is_ge),
+    // Of SQL. One function, since one of several values has to be between both.
+    w!(
+        "is between",
+        3,
+        3,
+        |t| {
+            compared(&t[..2])?;
+            compared(&[t[0], t[2]]).map_err(|e| (2, e.1))
+        },
+        |_, a| {
+            let known = |k: usize| !a[0].is_null() && !a[k].is_null();
+            let (low, high) =
+                (known(1).then(|| a[0].order(&a[1]).is_ge()), known(2).then(|| a[0].order(&a[2]).is_le()));
+            Ok(match (low, high) {
+                (Some(false), _) | (_, Some(false)) => Val::Bool(false),
+                (Some(true), Some(true)) => Val::Bool(true),
+                _ => Val::Null,
+            })
+        }
+    ),
     // Of SQL: two nulls are the same.
     w!("<=>", 2, 2, compared, |_, a| Ok(Val::Bool(a[0] == a[1]))),
     f!("not", 1, 1, |t| want(t, 0, |t| t == Ty::Bool, "boolean").map(|()| Ty::Bool), |_, a| Ok(Val::Bool(
         a[0] != Val::Bool(true)
     ))),
     // Of SQL: what an index does not find.
-    w!("untrue", 1, 1, |t| want(t, 0, |t| t == Ty::Bool, "boolean").map(|()| Ty::Bool), |_, a| Ok(
+    w!("not true", 1, 1, |t| want(t, 0, |t| t == Ty::Bool, "boolean").map(|()| Ty::Bool), |_, a| Ok(
         Val::Bool(a[0] != Val::Bool(true))
     )),
     w!("is_null", 1, 1, |_| Ok(Ty::Bool), |_, a| Ok(Val::Bool(a[0].is_null()))),
@@ -966,7 +986,7 @@ pub static ALL: &[Fun] = &[
     ),
     f!("scalb", 2, 2, to_double, |_, a| finite(num(&a[0]) * 2f64.powi(int(&a[1]).clamp(-5000, 5000) as i32))),
     f!("signum", 1, 1, to_double, |_, a| Ok(Val::Num(match num(&a[0]) {
-        x if x == 0.0 => 0.0,
+        0.0 => 0.0,
         x => x.signum(),
     }))),
     real!("sin", f64::sin),

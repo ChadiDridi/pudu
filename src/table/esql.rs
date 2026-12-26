@@ -31,7 +31,7 @@ impl Parser<'_> {
     }
 
     fn source(&mut self) -> Res<Cmd> {
-        let (t, at) = self.0.next()?;
+        let (t, at) = self.0.take()?;
         let Tok::Word(w) = &t else {
             return self.0.fail(at.start, "a query begins with FROM, ROW or SHOW");
         };
@@ -91,7 +91,7 @@ impl Parser<'_> {
     }
 
     fn command(&mut self) -> Res<Cmd> {
-        let (t, at) = self.0.next()?;
+        let (t, at) = self.0.take()?;
         let Tok::Word(w) = &t else { return self.0.fail(at.start, "expected a command after '|'") };
         Ok(match w.to_ascii_lowercase().as_str() {
             "where" => Cmd::Where(self.expr()?),
@@ -192,7 +192,7 @@ impl Parser<'_> {
                     }
                 }
                 // Where it runs, which is always here.
-                let policy = policy.trim_start_matches(|c| c == '_').to_string();
+                let policy = policy.trim_start_matches('_').to_string();
                 let policy = match policy.split_once(':') {
                     Some(("any" | "remote" | "coordinator", p)) => p.to_string(),
                     _ => policy,
@@ -215,7 +215,7 @@ impl Parser<'_> {
         let start = self.0.at()?;
         let mut out = String::new();
         loop {
-            match self.0.next()? {
+            match self.0.take()? {
                 (Tok::Word(w) | Tok::Quoted(w), _) => out.push_str(&w),
                 (Tok::Param(p, _), at) => match self.0.param(&p, at.start)?.value {
                     Val::Str(s) => out.push_str(&s),
@@ -258,7 +258,7 @@ impl Parser<'_> {
                 }
                 _ => break,
             }
-            self.0.next()?;
+            self.0.take()?;
         }
         if out.is_empty() {
             return self.0.unexpected("the name of a column");
@@ -287,7 +287,7 @@ impl Parser<'_> {
         let start = self.0.at()?;
         let e = self.expr()?;
         if let (Kind::Name(n), true) = (&e.kind, self.0.is_op("=")?) {
-            self.0.next()?;
+            self.0.take()?;
             return Ok(Named { name: n.clone(), node: self.expr()? });
         }
         let name = match &e.kind {
@@ -379,7 +379,7 @@ impl Parser<'_> {
             return Ok(Node::call(at(self), if not { "is_not_null" } else { "is_null" }, vec![a]));
         }
         let not = self.0.is_word("not")? && {
-            self.0.next()?;
+            self.0.take()?;
             true
         };
         let e = if self.0.word("in")? {
@@ -393,7 +393,7 @@ impl Parser<'_> {
         } else if self.0.is_word("like")? || self.0.is_word("rlike")? {
             let how = if self.0.word("like")? { "like" } else { "rlike" };
             if how == "rlike" {
-                self.0.next()?;
+                self.0.take()?;
             }
             let mut l = vec![a];
             if self.0.op("(")? {
@@ -471,7 +471,7 @@ impl Parser<'_> {
 
     /// A number, and a time if a unit follows.
     fn constant(&mut self, minus: bool, start: usize) -> Res<Node> {
-        let (t, _) = self.0.next()?;
+        let (t, _) = self.0.take()?;
         let at = self.0.since(start);
         let n = match &t {
             Tok::Int(s) => whole(s, at, minus),
@@ -486,7 +486,7 @@ impl Parser<'_> {
             // Casts of numbers bind to them.
             return Ok(n);
         };
-        self.0.next()?;
+        self.0.take()?;
         let at = self.0.since(start);
         match (i32::try_from(*n).ok().and_then(|n| n.checked_mul(months)), n.checked_mul(ms)) {
             (Some(m), Some(ms)) => Ok(Node::lit(at, Val::Span(m, ms), ty)),
@@ -499,11 +499,11 @@ impl Parser<'_> {
         match self.0.peek()?.clone() {
             Tok::Int(_) | Tok::Dec(_) => self.constant(false, start),
             Tok::Str(s) => {
-                let (_, at) = self.0.next()?;
+                let (_, at) = self.0.take()?;
                 Ok(Node::lit(at, Val::str(s), Ty::Keyword))
             }
             Tok::Param(p, name) => {
-                let (_, at) = self.0.next()?;
+                let (_, at) = self.0.take()?;
                 let p = self.0.param(&p, at.start)?;
                 if let (true, Val::Str(s)) = (name, &p.value) {
                     if self.0.op("(")? {
@@ -514,13 +514,13 @@ impl Parser<'_> {
                 Ok(Node::lit(at, p.value, p.ty))
             }
             Tok::Op("(") => {
-                self.0.next()?;
+                self.0.take()?;
                 let e = self.expr()?;
                 self.0.need_op(")")?;
                 Ok(Node { at: self.0.since(start), ..e })
             }
             Tok::Op("[") => {
-                self.0.next()?;
+                self.0.take()?;
                 let (mut l, mut ty) = (Vec::new(), Ty::Null);
                 loop {
                     let one = self.unary()?;
@@ -546,11 +546,11 @@ impl Parser<'_> {
                 let lower = w.to_ascii_lowercase();
                 match lower.as_str() {
                     "null" => {
-                        let (_, at) = self.0.next()?;
+                        let (_, at) = self.0.take()?;
                         return Ok(Node::lit(at, Val::Null, Ty::Null));
                     }
                     "true" | "false" => {
-                        let (_, at) = self.0.next()?;
+                        let (_, at) = self.0.take()?;
                         return Ok(Node::lit(at, Val::Bool(lower == "true"), Ty::Bool));
                     }
                     _ => {}

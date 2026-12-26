@@ -25,7 +25,7 @@ use crate::dates::Zone;
 use crate::docs::Failure;
 use crate::error::EsError;
 use crate::geo;
-use crate::mapping::{FieldType, Mapping, Target};
+use crate::mapping::{Mapping, Target};
 use crate::query::{self, Ctx};
 use crate::search::{Place, Snapshot};
 use crate::storage::{stored, Fields};
@@ -123,12 +123,8 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
     match target {
         Target::Text(_) => {
             // A sub-field that has all of it is faster, and Elasticsearch takes that one too.
-            let whole = |f: &&String| match m.fields.get(*f) {
-                Some(FieldType::Keyword { ignore_above }) => *ignore_above >= WHOLE && !m.lowercase(f),
-                _ => false,
-            };
-            if let Some(f) = m.sub_fields(real).find(whole) {
-                return doc(Some(Target::Keyword(f.clone())));
+            if let Some((f, _)) = m.whole_text(real) {
+                return doc(Some(Target::Keyword(f.into())));
             }
             let short = m.resolve(&format!("{real}.keyword"));
             doc(Some(short).filter(|t| matches!(t, Target::Keyword(p) if p == real)))
@@ -141,9 +137,6 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
         t => Origin::Column(t, own),
     }
 }
-
-/// What keywords without a limit have.
-const WHOLE: usize = 8191;
 
 /// A field of one segment, ready to be read.
 enum Load {
@@ -424,7 +417,8 @@ impl Loader<'_> {
                 }
             }
         }
-        if self.cx.sql && how != How::Groups {
+        // Conditions and groups are about each of several values.
+        if self.cx.sql && !matches!(how, How::Groups | How::Fast) {
             for v in l.iter_mut().filter(|v| matches!(v, Val::Many(_))) {
                 if !self.lenient {
                     let name = self.names.iter().find(|f| f.slot == s).map_or("a field", |f| &f.name);
@@ -952,6 +946,10 @@ impl<'p> Job<'_, 'p> {
                 }
                 if b.n == 0 {
                     break;
+                }
+                if self.plan.sql && matches!(d, Do::Filter(_)) {
+                    // What was enough for a condition may not be shown.
+                    b.drop_lists();
                 }
             }
             if b.n > 0 {

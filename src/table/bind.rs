@@ -18,6 +18,7 @@ type Res<T> = Result<T, EsError>;
 /// More rows than this are never returned at once.
 pub const MOST: usize = 10_000;
 const DEFAULT: usize = 1000;
+const COLUMNS: usize = 10_000;
 
 /// A field of some indices, with the names of the indices for each type it has.
 #[derive(Clone, Debug, Default)]
@@ -71,6 +72,8 @@ struct Binder<'a> {
     /// Fields with several types can only be used after a conversion.
     seen: BTreeMap<String, Seen>,
     next: Slot,
+    /// How many columns and commands there were.
+    made: usize,
     groups: Option<Groups>,
     warnings: &'a mut Vec<String>,
     /// Whether nothing was done yet that an index does not know about.
@@ -79,6 +82,8 @@ struct Binder<'a> {
     labels: BTreeMap<Slot, String>,
     /// See `Cmd::Known`.
     aliases: Vec<Named>,
+    /// Those of them that are computed already.
+    bound: BTreeMap<String, (Ex, Ty)>,
     tables: Vec<String>,
 }
 
@@ -92,11 +97,13 @@ pub fn bind(q: &Query, world: &dyn World, cx: &Cx, zone: &str, warnings: &mut Ve
         cols: vec![],
         seen: BTreeMap::new(),
         next: 0,
+        made: 0,
         groups: None,
         warnings,
         fresh: true,
         labels: BTreeMap::new(),
         aliases: vec![],
+        bound: BTreeMap::new(),
         tables: vec![],
     };
     for c in &q.cmds {
@@ -195,6 +202,19 @@ impl Binder<'_> {
     }
 
     fn command(&mut self, c: &Cmd) -> Res<()> {
+        let new = match c {
+            Cmd::Row(l) | Cmd::Eval(l) | Cmd::Select(l) => l.len(),
+            Cmd::Stats { aggs, by } => aggs.len() + by.len(),
+            Cmd::Sort(l) => l.len(),
+            Cmd::Keep(l) | Cmd::Drop(l) => l.len(),
+            Cmd::Rename(l) => l.len(),
+            _ => 1,
+        };
+        self.made += new;
+        if self.made > COLUMNS {
+            let m = format!("a query cannot have more than {COLUMNS} columns and commands");
+            return Err(EsError::bad("verification_exception", m));
+        }
         match c {
             Cmd::From { indices, metadata, at } => self.from(indices, metadata, *at)?,
             Cmd::Row(l) => {
@@ -367,6 +387,7 @@ impl Binder<'_> {
             }
             Cmd::Known { aliases, tables } => {
                 self.aliases = aliases.clone();
+                self.bound.clear();
                 self.tables = tables.clone();
             }
             Cmd::Select(l) => self.select(l)?,
@@ -550,6 +571,7 @@ impl Binder<'_> {
         self.fresh = false;
         self.cols.clear();
         self.seen.clear();
+        self.bound.clear();
         for (n, e, ty) in out {
             let s = self.keep(e);
             self.label(&n.node, s);
@@ -636,11 +658,24 @@ impl Binder<'_> {
                     );
                 }
                 if self.known(name).is_none() {
+                    if let Some(r) = self.bound.get(name) {
+                        return Ok(r.clone());
+                    }
                     if let Some(i) = self.aliases.iter().position(|a| a.name == *name) {
                         // It is not made of itself.
                         let a = self.aliases.remove(i);
                         let r = self.expr(&a.node);
+                        // Computed once, however often it is used.
+                        let r = r.map(|(e, ty)| match e {
+                            Ex::Lit(_) => (e, ty),
+                            e => {
+                                let slot = self.keep(e);
+                                self.label(&a.node, slot);
+                                (Ex::Col(slot), ty)
+                            }
+                        });
                         self.aliases.insert(i, a);
+                        self.bound.insert(name.clone(), r.clone()?);
                         return r;
                     }
                 }
@@ -863,7 +898,9 @@ impl Binder<'_> {
             }
             _ => {
                 // In SQL, what is after a day is after all of it.
-                let whole = |k: usize| self.q.sql && matches!((f, k), (">" | "<=", 1) | ("<" | ">=", 0));
+                let whole = |k: usize| {
+                    self.q.sql && matches!((f, k), (">" | "<=", 1) | ("<" | ">=", 0) | ("is between", 2))
+                };
                 let Some(fun) = funcs::find(f) else {
                     let l =
                         similar(f, funcs::ALL.iter().map(|f| f.name).chain(aggs::ALL.iter().map(|a| a.name)));
