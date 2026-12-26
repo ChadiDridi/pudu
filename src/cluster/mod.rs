@@ -485,6 +485,11 @@ impl Cluster {
         s.sure && s.applied >= s.commit.min(s.last)
     }
 
+    /// Whether this node leads, even if it has yet to carry out something new.
+    pub fn is_sure(&self) -> bool {
+        self.shared.lock().sure
+    }
+
     /// Waits until there is a leader.
     pub fn leader(&self, end: Instant) -> Result<Id> {
         let mut s = self.shared.lock();

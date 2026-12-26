@@ -37,6 +37,7 @@ mod state;
 mod write;
 
 use plan::Plan;
+pub use write::parallel;
 
 /// A group that this node takes part in.
 pub struct Local {

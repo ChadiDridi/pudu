@@ -45,7 +45,9 @@ pub async fn start(cfg: Config) -> Result<Server> {
     let paths = cfg.pipelines.clone();
     let engine = Arc::new(tokio::task::spawn_blocking(move || Engine::open(cfg)).await??);
     engine.register();
-    let app = Arc::new(App::new(engine.clone()));
+    let app = App::new(engine.clone());
+    // What a snapshot left when the server stopped in the middle of it.
+    let _ = std::fs::remove_dir_all(crate::snapshots::make::root(&engine));
     let mut threads = Vec::new();
     let mut cluster = None;
     if engine.cfg.cluster.is_some() {
@@ -90,7 +92,13 @@ pub async fn start(cfg: Config) -> Result<Server> {
     })?;
     threads.push(upkeep);
     // Apart from each other: a mail server that does not answer must not delay the next check.
-    for (name, f) in [("alerts", App::run_alerts as fn(&App)), ("messages", App::send_alerts)] {
+    let apart = [
+        ("alerts", App::run_alerts as fn(&App)),
+        ("messages", App::send_alerts),
+        ("backups", App::run_policies),
+        ("restores", App::tidy_restores),
+    ];
+    for (name, f) in apart {
         let (s, a) = (stop.clone(), app.clone());
         threads.push(std::thread::Builder::new().name(name.into()).spawn(move || {
             while !s.load(Ordering::Relaxed) {
@@ -139,6 +147,7 @@ impl Server {
         let (app, threads) = (self.app.clone(), std::mem::take(&mut self.threads));
         let cluster = self.cluster.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            app.jobs.stop();
             // Pipelines hand over what they have, unless there is nobody to take it.
             let (done, wait) = std::sync::mpsc::channel::<()>();
             let c = &cluster;

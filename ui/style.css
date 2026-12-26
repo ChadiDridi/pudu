@@ -41,7 +41,8 @@ button.link:hover { background: var(--wash); }
 .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
 .bar .grow { flex: 1 1 260px; min-width: 0; }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
-.card > .head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; min-height: 28px; }
+.card .head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; min-height: 28px; }
+.head .bar { margin: 0; } .wrap > .head { flex-wrap: wrap; } .wrap > .head h2 { flex-basis: 100px; } .head h3 { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .card > .head h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .muted { color: var(--ink2); }
 .small { font-size: 12.5px; }
@@ -125,6 +126,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .4); }
 .form input, .form select { width: 100%; }
 .right { display: flex; justify-content: flex-end; gap: 8px; }
 .form textarea { width: 100%; }
+.form .check { width: auto; justify-self: start; }
 .action { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
 .action .form { margin: 8px 0 0; }
 form .bar { margin: 12px 0; }

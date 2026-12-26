@@ -77,3 +77,16 @@ allowed_hosts = []
 # a = "https://10.0.0.1:9200"
 # b = "https://10.0.0.2:9200"
 # c = "https://10.0.0.3:9200"
+
+# Snapshots, see docs/SNAPSHOTS.md. Repositories may only be in these directories. In a cluster,
+# all nodes have to see the same directory there.
+[snapshots]
+paths = []                           # such as ["/mnt/backup"]
+# Access to S3 and what speaks its language, for repositories of the type "s3".
+# [snapshots.s3.default]
+# endpoint = "https://s3.eu-central-1.amazonaws.com"
+# region = "eu-central-1"
+# access_key = "..."
+# secret_key = "..."
+# path_style = true                  # false: the bucket is a part of the host name
+# ca = "/etc/pudu/ca.pem"            # trust only this authority

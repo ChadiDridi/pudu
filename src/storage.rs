@@ -31,6 +31,8 @@ use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
 use crate::{dates, entry, error::EsError};
 
+pub mod restore;
+
 /// Tantivy fields, the same in every index. See `mapping` for what goes where.
 #[derive(Clone, Copy)]
 pub struct Fields {
@@ -1130,6 +1132,9 @@ impl Idx {
 
     /// Not part of what a wildcard means.
     pub fn hidden(&self) -> bool {
+        if self.is_restoring() {
+            return true;
+        }
         match setting(&self.settings.read(), "hidden") {
             Some(v) => is_on(Some(v)),
             None => self.name.starts_with('.'),
@@ -1219,8 +1224,11 @@ impl Idx {
     }
 
     /// Links what belongs to the current state into another directory.
-    fn freeze(&self, to: &Path) -> Result<()> {
+    pub fn freeze(&self, to: &Path) -> Result<()> {
         let mut w = self.write.lock();
+        if w.deleted {
+            return Err(EsError::index_not_found(&self.name).into());
+        }
         if w.dirty_since.is_some() {
             self.commit_locked(&mut w, true)?;
         }
@@ -1591,7 +1599,7 @@ fn matches_template(t: &Value, name: &str) -> bool {
 }
 
 /// Index names with a date in them: `<logs-{now/d}>`, `<logs-{now/M{yyyy.MM}}>`.
-fn date_name(s: &str) -> Result<std::borrow::Cow<'_, str>> {
+pub(crate) fn date_name(s: &str) -> Result<std::borrow::Cow<'_, str>> {
     let Some(inner) = s.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
         return Ok(s.into());
     };
@@ -1992,6 +2000,18 @@ impl Engine {
 
     /// Like `write_target`, without creating anything.
     pub fn existing_target(&self, name: &str) -> Result<Option<Arc<Idx>>> {
+        if let Some(uuid) = name.strip_prefix(restore::DIRECT) {
+            return self.direct(uuid).map(Some).ok_or_else(|| EsError::index_not_found(uuid).into());
+        }
+        let i = self.target(name)?;
+        if i.as_ref().is_some_and(|i| i.is_restoring()) {
+            let m = format!("[{name}] is being restored from a snapshot");
+            return Err(EsError::new(503, "unavailable_shards_exception", m).into());
+        }
+        Ok(i)
+    }
+
+    fn target(&self, name: &str) -> Result<Option<Arc<Idx>>> {
         if let Some(i) = self.index(name) {
             return Ok(Some(i));
         }

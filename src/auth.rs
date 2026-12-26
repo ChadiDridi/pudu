@@ -10,19 +10,22 @@ use crate::config::{Auth, Role};
 
 const ROUNDS: u32 = 100_000;
 
+/// HMAC-SHA256 with a key that is used more than once.
+pub fn hmac(key: &[u8]) -> impl Fn(&[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let inner = Sha256::new_with_prefix(block.map(|b| b ^ 0x36));
+    let outer = Sha256::new_with_prefix(block.map(|b| b ^ 0x5c));
+    move |m| outer.clone().chain_update(inner.clone().chain_update(m).finalize()).finalize().into()
+}
+
 /// PBKDF2-HMAC-SHA256 with one block of output.
 pub fn stretch(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
-    let mut key = [0u8; 64];
-    if password.len() > 64 {
-        key[..32].copy_from_slice(&Sha256::digest(password));
-    } else {
-        key[..password.len()].copy_from_slice(password.as_bytes());
-    }
-    let inner = Sha256::new_with_prefix(key.map(|b| b ^ 0x36));
-    let outer = Sha256::new_with_prefix(key.map(|b| b ^ 0x5c));
-    let hmac = |m: &[u8]| -> [u8; 32] {
-        outer.clone().chain_update(inner.clone().chain_update(m).finalize()).finalize().into()
-    };
+    let hmac = hmac(password.as_bytes());
     let mut u = hmac(&[salt, &1u32.to_be_bytes()].concat());
     let mut out = u;
     for _ in 1..rounds {

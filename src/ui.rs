@@ -7,6 +7,7 @@ pub fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "lib.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/lib.js")),
         "panels.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/panels.js")),
         "alerts.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/alerts.js")),
+        "backups.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/backups.js")),
         "charts.js" => ("text/javascript; charset=utf-8", include_bytes!("../ui/charts.js")),
         "style.css" => ("text/css; charset=utf-8", include_bytes!("../ui/style.css")),
         "logo.svg" => ("image/svg+xml", include_bytes!("../ui/logo.svg")),

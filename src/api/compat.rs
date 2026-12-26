@@ -50,7 +50,7 @@ const FEATURES: [(&str, bool, bool); 27] = [
     ("rollup", true, false),
     ("searchable_snapshots", false, true),
     ("security", true, false),
-    ("slm", true, false),
+    ("slm", true, true),
     ("spatial", true, true),
     ("sql", true, false),
     ("transform", true, false),

@@ -17,7 +17,7 @@ use crate::error::EsError;
 use crate::storage::new_id;
 
 /// Separates the name of a node from what it keeps for a client, such as a scroll.
-const MARK: char = '~';
+pub(super) const MARK: char = '~';
 
 impl App {
     /// Handles a request that another node sent, or that all nodes carry out.
@@ -47,12 +47,12 @@ impl App {
     }
 
     /// The name of this server in answers.
-    pub(super) fn node(&self) -> String {
+    pub(crate) fn node(&self) -> String {
         self.engine.cfg.cluster.as_ref().map_or("pudu".into(), |c| c.name.clone())
     }
 
     /// An id for something that this server keeps for a client.
-    pub(super) fn own_id(&self) -> String {
+    pub(crate) fn own_id(&self) -> String {
         match &self.engine.cfg.cluster {
             Some(c) => format!("{}{MARK}{}", c.name, new_id()),
             None => new_id(),
@@ -60,7 +60,7 @@ impl App {
     }
 }
 
-fn reply(r: Response) -> Result<Reply> {
+pub(super) fn reply(r: Response) -> Result<Reply> {
     if r.status >= 400 {
         // An error like any other here, for those who look at them.
         let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
@@ -76,7 +76,7 @@ fn reply(r: Response) -> Result<Reply> {
 }
 
 impl Call<'_> {
-    fn request(&self) -> Request {
+    pub(super) fn request(&self) -> Request {
         Request {
             method: self.method.to_string(),
             path: self.path.clone(),
@@ -124,6 +124,9 @@ impl Call<'_> {
                 if let Some(n) = owner {
                     return Some(c.ask(n, &self.request(), role).and_then(reply));
                 }
+            }
+            if super::snapshot::is_led(p) {
+                return self.led(c, role);
             }
             // One node checks the rules, so it is the one that knows about them.
             let one = matches!((m, p), ("GET", ["_pudu", "alert", ..]) | ("POST", ["_pudu", "lifecycle"]));
@@ -192,6 +195,9 @@ impl Call<'_> {
     /// Whether every node has to carry out a request. That is so for all that are not known to
     /// change nothing, or to send their changes themselves.
     fn is_shared(&self, m: &str, p: &[&str]) -> bool {
+        if super::snapshot::is_alone(p) {
+            return false;
+        }
         let api = match p {
             [i, api, ..] if !i.starts_with('_') || *i == "_all" => api,
             [api, ..] => api,
@@ -219,7 +225,10 @@ impl Call<'_> {
     fn share(&self, app: &App, c: &Cluster, m: &str, p: &[&str]) -> Result<Reply> {
         // An index that is new is divided over the groups there are.
         let creates = matches!((m, p), ("PUT", [i]) if !i.starts_with('_'))
-            || matches!((m, p), ("PUT" | "POST", ["_data_stream", ..]));
+            || matches!(
+                (m, p),
+                ("PUT" | "POST", ["_data_stream", ..]) | ("PUT", ["_pudu", "snapshots", "_restore", _])
+            );
         if let (true, Some(s)) = (creates, c.shards()) {
             s.wait()?;
         }

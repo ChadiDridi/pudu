@@ -1,6 +1,7 @@
 import { dataTable, h, hideTip, num, time, timeChart } from './charts.js';
 import { api, big, bytes, enc, fieldsOf, flat, guard, idx, indexNames, ms, patterns, plain, rangeOf, show, stepFor, timeFilter, toast } from './lib.js';
 import { alerts } from './alerts.js';
+import { backups } from './backups.js';
 import { METRICS, TYPES, VALUED, metricName, panel } from './panels.js';
 
 const main = document.getElementById('main');
@@ -511,8 +512,9 @@ function groups(c) {
         h('td', { class: 'num' }, g.status === 'red' && h('button', { class: 'link danger', 'aria-label': `Give up what is missing of group ${g.group}`, onclick: guard(() => restart(g)) }, 'Give up what is missing'))))))));
 }
 
-async function manage() {
-  const [st, list] = await Promise.all([api('GET', '/_pudu/status'), api('GET', '/_cat/indices/*?format=json&bytes=b')]);
+async function manage(p, id, alive) {
+  const [st, list, saved] = await Promise.all([api('GET', '/_pudu/status'), api('GET', '/_cat/indices/*?format=json&bytes=b'),
+    backups({ alive }).catch((e) => h('section', { class: 'card danger' }, `Backups: ${e.message}`))]);
   const tile = (l, v) => h('div', { class: 'card tile' }, h('div', { class: 'muted' }, l), h('div', { class: 'v' }, v));
   const up = st.uptime_seconds;
   const act = (n, t, f, cls = '') => h('button', { class: `link ${cls}`, 'aria-label': `${t} ${n}`, onclick: guard(f) }, t);
@@ -526,6 +528,7 @@ async function manage() {
         h('td', { class: 'num' }, Number(i['docs.count']) ? num(Math.round(i['store.size'] / i['docs.count'])) : '–'),
         h('td', { class: 'num' }, act(i.index, 'Merge', async () => { await api('POST', `/${enc(i.index)}/_forcemerge`); route(); }),
           act(i.index, 'Delete', async () => { if (prompt(`This deletes all documents of ${i.index} for good. Type its name to confirm.`) === i.index) { await api('DELETE', `/${enc(i.index)}`); route(); } }, 'danger')))))))),
+    saved,
     h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Pipelines')), st.pipelines.length
       ? dataTable(['Name', 'Received', 'Stored', 'Rejected'], st.pipelines.map((x) => [x.name, x.received, x.stored, x.rejected]))
       : h('p', { class: 'muted' }, 'None. Start Pudu with --pipeline my.conf to run a Logstash-syntax pipeline.')),

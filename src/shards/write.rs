@@ -66,7 +66,7 @@ fn is_free(o: &Op) -> bool {
 }
 
 /// Runs something for each of some things at the same time.
-pub(super) fn parallel<T: Send, R: Send>(l: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+pub fn parallel<T: Send, R: Send>(l: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
     let mut l = l.into_iter();
     let Some(first) = l.next() else { return vec![] };
     std::thread::scope(|s| {

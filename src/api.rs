@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -31,9 +31,10 @@ use crate::{ingest, lifecycle, pipeline, ui};
 mod alert;
 mod cluster;
 mod compat;
+mod snapshot;
 
 /// The Elasticsearch version whose API this follows. Clients refuse to talk to unknown ones.
-const ES_VERSION: &str = "8.17.0";
+pub const ES_VERSION: &str = "8.17.0";
 const MAX_SCROLL: usize = 2_000_000;
 const MAX_CURSORS: usize = 50;
 
@@ -74,12 +75,15 @@ pub struct App {
     /// Kilobytes of request bodies that may be in memory at once.
     bodies: tokio::sync::Semaphore,
     bodies_kb: u32,
+    pub jobs: crate::snapshots::jobs::Jobs,
+    /// For threads that go on after the request that started them.
+    me: Weak<App>,
 }
 
 impl App {
-    pub fn new(engine: Arc<Engine>) -> App {
+    pub fn new(engine: Arc<Engine>) -> Arc<App> {
         let bodies_kb = (crate::config::available_memory() / 32).clamp(4 << 20, 256 << 20) as u32 >> 10;
-        App {
+        Arc::new_cyclic(|me| App {
             users: Users::new(engine.cfg.auth.clone()),
             engine,
             pipelines: Mutex::new(vec![]),
@@ -93,7 +97,13 @@ impl App {
             writes: tokio::sync::Semaphore::new(12),
             bodies: tokio::sync::Semaphore::new(bodies_kb as usize),
             bodies_kb,
-        }
+            jobs: Default::default(),
+            me: me.clone(),
+        })
+    }
+
+    pub fn me(&self) -> Option<Arc<App>> {
+        self.me.upgrade()
     }
 
     /// Puts the text of a stored script where a search only has its id.
@@ -451,7 +461,7 @@ impl<'a> Call<'a> {
         } else if let Some(r) = self.entry_only(app, m, &p) {
             return r;
         }
-        if let Some(r) = self.compat(app, m, &p) {
+        if let Some(r) = self.compat(app, m, &p).or_else(|| self.snapshots(app, m, &p)) {
             return r;
         }
         let e = &app.engine;
@@ -1842,13 +1852,13 @@ impl<'a> Call<'a> {
                     v["nodes"].as_array().into_iter().flatten().map(row).collect()
                 }
             },
-            [] => return Ok(Reply {
-                status: 200,
-                ctype: "text/plain",
-                body: b"/_cat/aliases\n/_cat/count\n/_cat/health\n/_cat/indices\n/_cat/nodes\n/_cat/shards\n"
-                    .to_vec(),
-                csp: false,
-            }),
+            ["snapshots" | "repositories", ..] => self.cat_snapshots(app, rest)?,
+            [] => {
+                let l =
+                    ["aliases", "count", "health", "indices", "nodes", "repositories", "shards", "snapshots"];
+                let body = l.map(|l| format!("/_cat/{l}\n")).concat().into_bytes();
+                return Ok(Reply { status: 200, ctype: "text/plain", body, csp: false });
+            }
             _ => return Err(not_found().into()),
         };
         if self.param("format") == Some("json") {

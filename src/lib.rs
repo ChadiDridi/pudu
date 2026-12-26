@@ -36,6 +36,7 @@ pub mod search;
 pub mod server;
 pub mod shards;
 pub mod sketch;
+pub mod snapshots;
 pub mod storage;
 pub mod ui;
 pub mod vector;

@@ -34,7 +34,7 @@ pub struct Condition {
 const PHASES: [&str; 5] = ["hot", "warm", "cold", "frozen", "delete"];
 
 /// `50gb`, `100mb`, `1024b`.
-fn parse_size(s: &str) -> Option<u64> {
+pub fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_lowercase();
     let at = s.find(|c: char| !c.is_ascii_digit() && c != '.')?;
     let n: f64 = s[..at].parse().ok()?;
@@ -155,7 +155,7 @@ fn step(e: &Engine, i: &Arc<Idx>, name: &str, now: i64) -> Result<Vec<Job>, Stri
             match action.as_str() {
                 "delete" => {
                     // The index being written to has to be rolled over first.
-                    if stream.as_deref().is_some_and(is_target) {
+                    if stream.as_deref().is_some_and(is_target) || i.is_spared(now) {
                         continue;
                     }
                     return Ok(vec![job("DELETE", format!("/{}", i.name), Value::Null, &why)]);
@@ -214,7 +214,7 @@ pub fn check_retention(v: &Value) -> Result<()> {
 pub fn jobs(e: &Engine, now: i64) -> Result<Vec<Job>> {
     let mut out = Vec::new();
     if e.state_get("setting", "ilm") != Some(json!(false)) {
-        for i in e.all() {
+        for i in e.all().into_iter().filter(|i| !i.is_restoring()) {
             let Some(name) = policy_of(&i) else { continue };
             // An error shows in `_ilm/explain`.
             out.extend(step(e, &i, &name, now).unwrap_or_default());
@@ -228,7 +228,8 @@ pub fn jobs(e: &Engine, now: i64) -> Result<Vec<Job>> {
         let list: Vec<Arc<Idx>> =
             e.stream(&name).unwrap_or_default().iter().filter_map(|i| e.index(i)).collect();
         // A policy wins over the simpler setting.
-        let Some((last, older)) = list.split_last().filter(|(l, _)| policy_of(l).is_none()) else {
+        let ours = |l: &Arc<Idx>| policy_of(l).is_none() && !l.is_restoring();
+        let Some((last, older)) = list.split_last().filter(|(l, _)| ours(l)) else {
             continue;
         };
         let keep = l["data_retention"].as_str().and_then(parse_duration);
@@ -237,7 +238,7 @@ pub fn jobs(e: &Engine, now: i64) -> Result<Vec<Job>> {
             let why = "data stream lifecycle".to_string();
             out.push(Job { method: "POST", path: format!("/{name}/_rollover"), body: json!({}), why });
         }
-        for i in older {
+        for i in older.iter().filter(|i| !i.is_spared(now)) {
             if keep.is_some_and(|k| now - birth(i, &progress(i)) > k) {
                 let why = format!("data stream {name} keeps {}", l["data_retention"]);
                 out.push(Job { method: "DELETE", path: format!("/{}", i.name), body: Value::Null, why });
@@ -262,7 +263,7 @@ fn retention(e: &Engine, now: i64, out: &mut Vec<Job>) -> Result<()> {
         let mut list = Vec::new();
         let max_age = r.max_age.as_deref().and_then(parse_duration);
         let fits = |i: &Arc<Idx>| glob(&r.pattern, e.stream_of(&i.name).as_deref().unwrap_or(&i.name));
-        let all: Vec<Arc<Idx>> = e.all().into_iter().filter(fits).collect();
+        let all: Vec<Arc<Idx>> = e.all().into_iter().filter(|i| fits(i) && !i.is_spared(now)).collect();
         for (st, i) in stats(e, &all)?.into_iter().zip(all) {
             let stream = e.stream_of(&i.name);
             // What a data stream writes to cannot be deleted, so it is replaced early enough.

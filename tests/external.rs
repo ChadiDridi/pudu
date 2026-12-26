@@ -1,7 +1,8 @@
-//! Outputs to systems that are not Pudu. Each test needs one of them and says so when it is
+//! Outputs to systems that are not Pudu, and snapshots in one. Each test needs one of them and says so when it is
 //! skipped, see `.github/workflows/ci.yml` for how to start them:
 //! `PUDU_TEST_REDIS=host:port`, `PUDU_TEST_KAFKA=host:port`,
-//! `PUDU_TEST_SMTP=host:port` with `PUDU_TEST_MAILPIT=http://host:port`.
+//! `PUDU_TEST_SMTP=host:port` with `PUDU_TEST_MAILPIT=http://host:port`,
+//! `PUDU_TEST_S3=http://key:secret@host:port/bucket`.
 
 mod common;
 
@@ -160,4 +161,47 @@ fn alerts_by_mail() {
     assert!(text.contains("2 documents in 1h, above 1") && text.contains("> ü"), "{text}");
     t.ok("POST", "/app/_delete_by_query", json!({"query": {"match": {"message": "one"}}}));
     wait("the end", || find(&format!("[OK] {name}")).is_some());
+}
+
+#[test]
+fn snapshots_in_s3() {
+    let Some(url) = target("PUDU_TEST_S3") else { return };
+    let (keys, rest) = url.strip_prefix("http://").unwrap().split_once('@').unwrap();
+    let ((key, secret), (host, bucket)) = (keys.split_once(':').unwrap(), rest.split_once('/').unwrap());
+    let d = dir();
+    let mut cfg = config(&d);
+    let access = |secret: &str| -> pudu::config::S3 {
+        toml::from_str(&format!("endpoint = 'http://{host}'\naccess_key = '{key}'\nsecret_key = '{secret}'"))
+            .unwrap()
+    };
+    cfg.snapshots.s3.insert("default".into(), access(secret));
+    cfg.snapshots.s3.insert("wrong".into(), access("not-the-secret"));
+    let t = T::with(cfg, d);
+    let base = unique("some/where é+ x");
+    let repo = |client: &str, bucket: &str| json!({"type": "s3", "settings": {"bucket": bucket, "client": client, "base_path": base}});
+    let (st, v) = t.req("PUT", "/_snapshot/bad", repo("wrong", bucket));
+    assert!(st == 500 && v.to_string().contains("SignatureDoesNotMatch"), "{v}");
+    let (st, v) = t.req("PUT", "/_snapshot/bad", repo("default", "no-such-bucket"));
+    assert!(st == 500 && v.to_string().contains("NoSuchBucket"), "{v}");
+    t.ok("PUT", "/_snapshot/r", repo("default", bucket));
+    // More pieces than one page of a listing or one request to delete has.
+    for i in 0..12 {
+        t.bulk(
+            &format!("i{i}"),
+            &(0..150).map(|n| json!({"n": n, "i": i, "t": format!("{}", n * i)})).collect::<Vec<_>>(),
+        );
+    }
+    for n in 0..3 {
+        t.bulk("i1", &[json!({"n": 1000 + n})]);
+        t.ok("PUT", &format!("/_snapshot/r/s{n}?wait_for_completion=true"), Value::Null);
+    }
+    t.ok("DELETE", "/_snapshot/r/s0,s1", Value::Null);
+    let names: Vec<String> = (0..12).map(|i| format!("i{i}")).collect();
+    t.ok("DELETE", &format!("/{}", names.join(",")), Value::Null);
+    t.ok("POST", "/_snapshot/r/s2/_restore?wait_for_completion=true", Value::Null);
+    assert_eq!(t.ok("GET", "/i*/_count", Value::Null)["count"], 12 * 150 + 3);
+    let l = t.ok("GET", "/_snapshot/r/_all", Value::Null);
+    assert_eq!((&l["total"], &l["snapshots"][0]["snapshot"]), (&json!(1), &json!("s2")));
+    t.ok("DELETE", "/_snapshot/r/s2", Value::Null);
+    assert_eq!(t.ok("GET", "/_snapshot/r/_all", Value::Null)["total"], 0);
 }

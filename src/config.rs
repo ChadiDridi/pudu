@@ -19,6 +19,7 @@ pub struct Config {
     pub retention: Vec<Retention>,
     /// Lets alerts send mail.
     pub smtp: Option<Smtp>,
+    pub snapshots: Snapshots,
     pub cluster: Option<Cluster>,
 }
 
@@ -33,6 +34,7 @@ impl Default for Config {
             tls: Tls::default(),
             retention: vec![],
             smtp: None,
+            snapshots: Snapshots::default(),
             cluster: None,
         }
     }
@@ -94,6 +96,39 @@ pub struct Tls {
     pub key: Option<PathBuf>,
     /// Refuse clients without a certificate signed by this authority.
     pub client_ca: Option<PathBuf>,
+}
+
+/// Where snapshots may be kept.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Snapshots {
+    /// Repositories of the type `fs` have to be in one of these directories.
+    pub paths: Vec<PathBuf>,
+    /// Access to S3 and what speaks like it, by the name that a repository calls it.
+    pub s3: BTreeMap<String, S3>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3 {
+    /// Such as `https://s3.eu-central-1.amazonaws.com`.
+    pub endpoint: String,
+    #[serde(default = "first_region")]
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    /// The bucket is a part of the path, and not of the host name.
+    #[serde(default = "yes")]
+    pub path_style: bool,
+    /// Trust only this authority, instead of the public ones.
+    pub ca: Option<PathBuf>,
+    /// Take any certificate.
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+fn first_region() -> String {
+    "us-east-1".into()
 }
 
 /// Several servers that hold the same data.
@@ -304,6 +339,15 @@ impl Config {
                     "cluster.nodes: the address of {n} must begin with http:// or https://"
                 );
             }
+        }
+        for (n, s) in &self.snapshots.s3 {
+            anyhow::ensure!(
+                s.endpoint.starts_with("http://") || s.endpoint.starts_with("https://"),
+                "snapshots.s3.{n}.endpoint must begin with http:// or https://"
+            );
+        }
+        for p in &self.snapshots.paths {
+            anyhow::ensure!(p.is_absolute(), "snapshots.paths: {} must begin with /", p.display());
         }
         if let Some(s) = &self.smtp {
             anyhow::ensure!(s.from.contains('@'), "smtp.from must be a mail address");

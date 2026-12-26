@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.3). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.4). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -96,7 +96,7 @@ distinct counts are estimates in both and may differ by a few percent.
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler` |
 | Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
 | Pipeline aggregations | `derivative`, `cumulative_sum`, `serial_diff`, `moving_fn`, `normalize`, `bucket_script`, `bucket_selector`, `bucket_sort`, and `avg_`, `sum_`, `min_`, `max_`, `stats_`, `extended_stats_` and `percentiles_bucket` |
-| Indices | dynamic and explicit mappings, index and component templates, aliases with filters and write indices, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, `_cat`, `_stats` |
+| Indices | dynamic and explicit mappings, index and component templates, aliases with write indices, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, `_cat`, `_stats` |
 | Ingest pipelines | `append`, `bytes`, `convert`, `csv`, `date`, `dissect`, `dot_expander`, `drop`, `fail`, `foreach`, `geoip`, `grok`, `gsub`, `join`, `json`, `kv`, `lowercase`, `pipeline`, `remove`, `rename`, `script`, `set`, `sort`, `split`, `trim`, `uppercase`, `urldecode`, `user_agent`; `if`, `on_failure` and `_simulate` |
 | Scripts | [a subset of Painless](docs/SCRIPTS.md) in searches, aggregations, updates and ingest pipelines; stored scripts |
 | Logstash inputs | `beats`, `file`, `http`, `syslog`, `tcp`, `udp`, `stdin`, `generator`; codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
@@ -104,16 +104,15 @@ distinct counts are estimates in both and may differ by a few percent.
 | Logstash outputs | `elasticsearch` (this server or others), `email`, `file`, `http`, `kafka`, `null`, `redis`, `stdout`, `syslog`, `tcp`, `udp` |
 | Alerts | [rules on searches](docs/ALERTS.md), messages by webhook, Slack and mail |
 | Several nodes | [full copies or divided indices](docs/CLUSTER.md), and others take over when a node fails |
+| Backups | [snapshots](docs/SNAPSHOTS.md) to a directory or S3 (`_snapshot`), by the clock (`_slm`), only what is new is copied |
 | Security | HTTPS, client certificates, TLS for inputs and outputs, users with roles |
-| Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; alert rules |
+| Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; backups; alert rules |
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
 
 Unknown options are errors, not silently ignored, so a query never quietly means something else.
 
 ### What is missing
 
-- Snapshots to other storage. Stop the server, or use a file system that can do it, and copy the data
-  directory.
 - SQL and ES|QL.
 - Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
   other suggesters, `percolator`.
@@ -210,6 +209,7 @@ bench/gen.py bulk 20000 > /tmp/docs.ndjson
 bench/diff.py http://127.0.0.1:9201 http://127.0.0.1:9202 /tmp/docs.ndjson
 bench/diff_types.py http://127.0.0.1:9201 http://127.0.0.1:9202
 bench/crash.py target/release/pudu   # kill -9 while writing: is anything lost?
+bench/snapshot_crash.py target/release/pudu  # the same with snapshots
 bench/cluster_crash.py target/release/pudu   # the same with a cluster: are all nodes equal?
 bench/cluster_speed.py target/release/pudu /tmp/docs.ndjson 3 2   # 3 nodes, 2 copies
 ```
