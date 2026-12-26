@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use super::read::Far;
 use super::write::parallel;
 use super::Shards;
+use crate::cluster::Cluster;
 use crate::storage::Idx;
 
 /// The state of all groups is asked for at most this often.
@@ -24,9 +25,18 @@ impl Shards {
             let mut v = c.about_here();
             v["leads"] = json!(c.leads());
             v["members"] = json!(c.members());
+            (v["witness"], v["last"]) = (json!(c.is_witness()), json!(c.last()));
             (g.to_string(), v)
         });
         Value::Object(about.collect())
+    }
+
+    /// What each node knows about its groups. Nothing if it does not answer.
+    pub(super) fn everywhere(&self, hub: &Cluster) -> Vec<(String, Value)> {
+        parallel(self.cfg.nodes.keys().collect(), |n: &String| {
+            let ask = || hub.ask_soon(0, n, "groups").and_then(|b| serde_json::from_slice(&b).ok());
+            (n.clone(), if n == hub.name() { self.mine() } else { ask().unwrap_or_default() })
+        })
     }
 
     /// All groups, and the worst that is wrong with one of them. `None` if there are to be none.
@@ -39,17 +49,11 @@ impl Shards {
             return Some((status, v.clone()));
         }
         let hub = self.hub.upgrade()?;
-        let answers = parallel(self.cfg.nodes.keys().collect(), |n: &String| match n == hub.name() {
-            true => self.mine(),
-            false => {
-                let a = hub.ask_soon(0, n, "groups").and_then(|b| serde_json::from_slice(&b).ok());
-                a.unwrap_or_default()
-            }
-        });
+        let answers = self.everywhere(&hub);
         let mut worst = if plan.is_ready() { "green" } else { "yellow" };
         let mut out = Vec::new();
         for (g, group) in &plan.groups {
-            let own = answers.iter().filter_map(|a| a.get(g.to_string()));
+            let own = answers.iter().filter_map(|(_, a)| a.get(g.to_string()));
             let leader = own.filter(|a| a["leads"] == true).max_by_key(|a| a["term"].as_u64());
             let members = leader.map(|l| &l["members"]).filter(|m| m.is_object());
             let about = |n: &str| {
@@ -69,7 +73,7 @@ impl Shards {
                     let v = json!({
                         "name": n, "role": kind, "leader": leader.is_some_and(|l| l["leader"] == n),
                         "up": a["up"] == true, "behind": behind, "ready": ready,
-                        "leaving": !wanted.iter().any(|w| *w == name),
+                        "leaving": !wanted.contains(&name),
                     });
                     nodes.entry((kind, name)).or_insert(v);
                 }

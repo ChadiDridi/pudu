@@ -151,6 +151,7 @@ impl Cluster {
                     s.floor = raft.commit;
                 }
                 (s.leader, s.sure, s.last, s.commit, s.term) = new;
+                s.last_term = raft.log.last().1;
                 s.wanted |= wanted;
                 s.copying = copying;
                 (0..n).for_each(|i| s.progress[i] = raft.progress(i));

@@ -484,13 +484,31 @@ function consolePage() {
 const HEALTH = { green: ['✓', 'All nodes are there', 'muted'], yellow: ['▲', 'Some nodes are missing', 'danger'], red: ['✕', 'No leader: nothing can be written', 'danger'] };
 
 function nodes(c) {
-  const [icon, text, cls] = HEALTH[c.status];
+  // With divided indices, the status is also about their parts.
+  const [icon, text, cls] = HEALTH[!c.leader ? 'red' : c.nodes.some((n) => n.up === false) ? 'yellow' : 'green'];
   const there = (n) => (n.up === false ? h('span', { class: 'danger nowrap' }, '▲ Away') : n.up ? '✓ There' : '–');
   return h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', { class: 'grow' }, 'Nodes'), h('span', { class: cls }, `${icon} ${text}`)),
     h('div', { class: 'scroll' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'State'), h('th', {}, 'Role'), h('th', { class: 'num' }, 'Changes behind'), h('th', {}, 'Address'))),
       h('tbody', {}, c.nodes.map((n) => h('tr', {}, h('td', {}, n.name, n.name === c.asked && h('span', { class: 'muted' }, ' (this one)')), h('td', {}, there(n)), h('td', {}, n.leader ? 'Leader' : 'Follower'),
         h('td', { class: 'num' }, n.behind === null || n.up === false ? '–' : num(n.behind)), h('td', {}, n.url)))))));
+}
+
+const PARTS = { green: '✓ Complete', yellow: '▲ A copy is missing or not up to date', red: '✕ Too many nodes are missing' };
+
+/** The parts of divided indices belong to groups of nodes. */
+function groups(c) {
+  const list = (g, role) => g.nodes.filter((n) => n.role === role && !n.leaving).map((n) => `${n.name}${n.leader ? ' (leads)' : ''}${n.ready ? '' : ' ▲'}`).join(', ') || '–';
+  const restart = async (g) => {
+    if (prompt(`This gives up what only the missing nodes of group ${g.group} have, for good. Do it only if they will not come back. Type the number of the group to confirm.`) !== String(g.group)) return;
+    await api('POST', `/_pudu/cluster/groups/${g.group}/restart?accept_data_loss=true`);
+    route();
+  };
+  return h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Parts of indices')),
+    h('div', { class: 'scroll' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Group'), h('th', {}, 'State'), h('th', {}, 'Data on'), h('th', {}, 'Votes only'), h('th', {}))),
+      h('tbody', {}, c.groups.map((g) => h('tr', {}, h('td', {}, g.group), h('td', { class: g.status === 'green' ? '' : 'danger' }, PARTS[g.status]), h('td', {}, list(g, 'data')), h('td', {}, list(g, 'witness')),
+        h('td', { class: 'num' }, g.status === 'red' && h('button', { class: 'link danger', 'aria-label': `Give up what is missing of group ${g.group}`, onclick: guard(() => restart(g)) }, 'Give up what is missing'))))))));
 }
 
 async function manage() {
@@ -501,6 +519,7 @@ async function manage() {
   return h('div', { class: 'stack' }, h('h1', {}, 'Manage'),
     h('div', { class: 'tiles' }, tile('Documents', big(st.docs)), tile('Disk', bytes(st.disk_bytes)), tile('Memory', bytes(st.memory.private_bytes)), tile('Uptime', up < 60 ? `${up} s` : up < 3600 ? `${Math.floor(up / 60)} min` : up < 172800 ? `${Math.floor(up / 3600)} h` : `${Math.floor(up / 86400)} days`), tile('Version', st.version)),
     st.cluster && nodes(st.cluster),
+    st.cluster?.groups?.length > 0 && groups(st.cluster),
     h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Indices')), h('div', { class: 'scroll' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', { class: 'num' }, 'Documents'), h('th', { class: 'num' }, 'Disk'), h('th', { class: 'num' }, 'Bytes per document'), h('th', {}))),
       h('tbody', {}, list.map((i) => h('tr', {}, h('td', {}, h('a', { href: link('discover', { i: i.index, from: '' }) }, i.index)), h('td', { class: 'num' }, num(Number(i['docs.count']))), h('td', { class: 'num' }, bytes(Number(i['store.size']))),

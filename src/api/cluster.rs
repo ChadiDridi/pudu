@@ -140,6 +140,9 @@ impl Call<'_> {
             ("GET", ["_pudu", "cluster"]) => {
                 return Some(ok(if self.param(HERE).is_some() { c.about_here() } else { c.about() }));
             }
+            ("POST", ["_pudu", "cluster", "groups", g, "restart"]) => {
+                return Some(self.restart_group(c, g));
+            }
             (_, ["_pudu", "cluster", ..]) => return Some(Err(not_found().into())),
             _ => {}
         }
@@ -159,6 +162,18 @@ impl Call<'_> {
             Ok(Some(r)) => Some(reply(r)),
             Err(e) => Some(Err(e)),
         }
+    }
+
+    fn restart_group(&self, c: &Cluster, g: &str) -> Result<Reply> {
+        let bad = |m: &str| EsError::bad("illegal_argument_exception", m);
+        let s = c.shards().ok_or_else(|| bad("the indices of this cluster are not divided"))?;
+        let g = g.parse().map_err(|_| bad("a group is a number"))?;
+        if !self.flag("accept_data_loss") {
+            let m = "this gives up everything that only the missing nodes of the group have, for good, and \
+                     is only for when they will not come back. If that is so, add ?accept_data_loss=true";
+            return Err(bad(m).into());
+        }
+        ok(s.restart(g)?)
     }
 
     /// Whether every node has to carry out a request. That is so for all that are not known to

@@ -2,13 +2,17 @@
 """Kills and freezes the nodes of a cluster at random while it is written to, then checks that
 every acknowledged document is there exactly once and that all nodes hold the same.
 
-Usage: cluster_crash.py <pudu binary> [seconds] [nodes] [seed]
+Usage: cluster_crash.py <pudu binary> [seconds] [nodes] [seed] [copies]
+
+With a number of copies, indices are divided. A node looks into its own parts first, so that all
+copies are compared here too.
 """
 import collections, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 
 args = dict(enumerate(sys.argv[2:]))
 BINARY, SECONDS, NODES = sys.argv[1], int(args.get(0, 40)), int(args.get(1, 3))
 SEED = int(args.get(2, time.time()))
+COPIES = int(args.get(3, 0))
 PORT = 19310 + SEED % 100 * 10
 R = random.Random(SEED)
 DIR = tempfile.mkdtemp(prefix="pudu-cluster-", dir=os.environ.get("TMPDIR"))
@@ -22,7 +26,7 @@ class Node:
         self.conf = f"{DIR}/{NAMES[i]}.toml"
         with open(self.conf, "w") as f:
             f.write(f'listen = "127.0.0.1:{self.port}"\ndata = "{self.data}"\n[cluster]\nname = "{NAMES[i]}"\n'
-                    f'secret = "for this test only"\ntimeout_ms = 500\nlog_mb = 1\nnodes = {{ {nodes} }}\n')
+                    f'secret = "for this test only"\ntimeout_ms = 500\nlog_mb = 1\n{f"copies = {COPIES}" if COPIES else ""}\nnodes = {{ {nodes} }}\n')
 
     def start(self):
         self.log = open(f"{self.conf}.log", "a")
@@ -63,15 +67,18 @@ def writer(w):
         path = "/_bulk?refresh=true" if r.random() < 0.05 else "/_bulk"
         try:
             st, v = r.choice(nodes).req("POST", path, "\n".join(lines) + "\n")
-            good = st == 200 and not v["errors"]
-            if st == 200 and v["errors"]:
-                print("unexpected:", [i for i in v["items"] if "error" in str(i)][:1])
-        except OSError:
-            good = None
-        except http.client.HTTPException:
-            good = None
+            results = [i["index"] for i in v["items"]] if st == 200 else []
+            odd = [i for i in results if i["status"] >= 300 and not (COPIES and i["status"] in (429, 503))]
+            if odd:
+                print("unexpected:", odd[:1])
+        except (OSError, http.client.HTTPException):
+            results = []
+        # Parts of a request can fail when an index is divided.
+        there = {k for k, i in zip(ids, results) if i["status"] < 300}
+        good = len(there) == len(ids)
         with lock:
-            (acked if good else unknown).update(ids)
+            acked.update(there)
+            unknown.update(set(ids) - there)
             count["ok" if good else "failed"] += 1
         if not good:
             time.sleep(0.05)
@@ -102,13 +109,14 @@ def everything(n):
     out = {}
     st, about = n.req("GET", "/_all?expand_wildcards=all")
     for i in sorted(about):
-        n.req("POST", f"/{i}/_refresh?pudu_here")
+        n.req("POST", f"/{i}/_refresh" + ("" if COPIES else "?pudu_here"))
         after, l = None, []
         while True:
-            q = {"size": 5000, "sort": ["_seq_no"], "seq_no_primary_term": True, "version": True}
+            q = {"size": 5000, "sort": ["_seq_no", "k.keyword"], "seq_no_primary_term": True, "version": True}
             if after is not None:
                 q["search_after"] = after
-            hits = n.req("POST", f"/{i}/_search", json.dumps(q))[1]["hits"]["hits"]
+            path = f"/{i}/_search?allow_partial_search_results=false"
+            hits = n.req("POST", path, json.dumps(q))[1]["hits"]["hits"]
             if not hits:
                 break
             after = hits[-1]["sort"]
@@ -133,6 +141,9 @@ def settled():
         except OSError:
             return False
     same = len({(s["applied"], s["commit"], s["leader"]) for s in l}) == 1
+    if same and COPIES:
+        g = nodes[0].req("GET", "/_pudu/cluster")[1].get("groups") or []
+        same = g and all(g["status"] == "green" and all(n["behind"] == 0 for n in g["nodes"]) for g in g)
     return same and l[0]["leader"] and any(s["status"] == "green" for s in l)
 
 
@@ -168,8 +179,8 @@ try:
         if both:
             other.kill()
             kills += 1
-        elif R.random() < 0.15 and all(m is n or m.proc for m in nodes):
-            # A new disk. All others must be there for good first, or too few remember.
+        elif COPIES != 1 and R.random() < 0.15 and all(m is n or m.proc for m in nodes):
+            # A new disk, if anybody else has what was on it. All others must be there for good first, or too few remember.
             wait(lambda: all(m is n or m.req("GET", "/_pudu/cluster?pudu_here")[1]["leader"] for m in nodes), "others")
             shutil.rmtree(n.data)
             wipes += 1

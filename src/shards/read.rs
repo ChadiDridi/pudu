@@ -136,13 +136,22 @@ pub struct Stat {
     pub bytes: u64,
     /// The latest `@timestamp`.
     pub newest: Option<i64>,
+    /// How many parts this says nothing about, because no node with them answers.
+    pub missing: usize,
 }
 
 impl Stat {
     pub fn of(i: &Idx) -> Result<Stat> {
         let s = i.stats();
         let newest = search::newest_timestamp(i)?;
-        Ok(Stat { docs: s.docs, deleted: s.deleted, segments: s.segments, bytes: s.bytes, newest })
+        Ok(Stat {
+            docs: s.docs,
+            deleted: s.deleted,
+            segments: s.segments,
+            bytes: s.bytes,
+            newest,
+            missing: 0,
+        })
     }
 
     fn add(&mut self, o: Stat) {
@@ -151,6 +160,7 @@ impl Stat {
         self.segments += o.segments;
         self.bytes += o.bytes;
         self.newest = self.newest.max(o.newest);
+        self.missing -= 1;
     }
 }
 
@@ -702,8 +712,15 @@ pub fn shards(e: &Engine) -> Result<Arc<Shards>, EsError> {
     hub.shards().cloned().ok_or_else(|| unavailable("this node is still starting"))
 }
 
-/// How large some indices are, wherever they are.
+/// How large some indices are, wherever they are. Something that is missing must not look small, or
+/// old, so this fails then.
 pub fn stats(e: &Engine, l: &[Arc<Idx>]) -> Result<Vec<Stat>> {
+    let (l, why) = stats_there(e, l)?;
+    why.map_or(Ok(l), |e| Err(e.into()))
+}
+
+/// The same, to be looked at. Says why if there is something missing.
+pub fn stats_there(e: &Engine, l: &[Arc<Idx>]) -> Result<(Vec<Stat>, Option<EsError>)> {
     let (mut out, mut divided, mut of) = (vec![], vec![], vec![]);
     for (n, i) in l.iter().enumerate() {
         out.push(match i.groups() {
@@ -711,18 +728,17 @@ pub fn stats(e: &Engine, l: &[Arc<Idx>]) -> Result<Vec<Stat>> {
             Some(g) => {
                 divided.push((of.len(), i.clone()));
                 of.extend(g.iter().map(|_| n));
-                Stat::default()
+                Stat { missing: g.len(), ..Stat::default() }
             }
         });
     }
-    if !divided.is_empty() {
-        let far = Far::new(e, &divided)?;
-        let mut v = far.visit();
-        v.stats()?.into_iter().for_each(|(at, s)| out[of[at]].add(s));
-        // Something that is missing must not look small, or old.
-        v.complete()?;
+    if divided.is_empty() {
+        return Ok((out, None));
     }
-    Ok(out)
+    let far = Far::new(e, &divided)?;
+    let mut v = far.visit();
+    v.stats()?.into_iter().for_each(|(at, s)| out[of[at]].add(s));
+    Ok((out, v.failures().map(|f| f.1)))
 }
 
 /// Reads documents by their ids.

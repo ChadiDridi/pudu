@@ -442,6 +442,20 @@ impl Idx {
         Some(l.iter().filter_map(|g| g.as_u64().map(|g| g as u32)).collect())
     }
 
+    /// Another group has a part from now on.
+    pub fn move_part(&self, from: u32, to: u32) -> Result<()> {
+        let Some(mut l) = self.groups().filter(|l| l.contains(&from)) else { return Ok(()) };
+        guard(&self.cfg)?;
+        let mut w = self.write.lock();
+        w.wal.sync()?;
+        l.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+        if let Some(o) = self.settings.write().as_object_mut() {
+            o.insert(PARTS.into(), json!(l));
+        }
+        self.changed();
+        self.save_meta()
+    }
+
     /// How many parts the index has, and on how many nodes each of them is. One that is not divided
     /// counts as one part, however many nodes have it.
     pub fn spread(&self) -> (usize, usize) {
@@ -1490,6 +1504,8 @@ pub struct Engine {
     /// Serializes giving a data stream or alias its next index. Taken before `admin`.
     roll: Mutex<()>,
     state: RwLock<ClusterState>,
+    /// What the state says about the groups of nodes, as it was last looked at.
+    plan: Mutex<Option<Arc<Plan>>>,
     exec: Executor,
     /// In a cluster, the state is written once for each entry of the log, when all of it is done.
     changed: AtomicBool,
@@ -1662,6 +1678,7 @@ impl Engine {
             admin: Mutex::new(()),
             roll: Mutex::new(()),
             state: RwLock::new(state),
+            plan: Default::default(),
             exec,
             changed: Default::default(),
             doomed: Default::default(),
@@ -2155,8 +2172,14 @@ impl Engine {
     }
 
     /// Which groups of nodes there are, if there are any.
-    pub fn plan(&self) -> Option<Plan> {
-        serde_json::from_value(self.state_get("shards", "plan")?).ok()
+    pub fn plan(&self) -> Option<Arc<Plan>> {
+        let s = self.state.read();
+        let v = s.sections.get("shards")?.get("plan")?;
+        let mut last = self.plan.lock();
+        if last.as_ref().is_none_or(|p| v["version"] != p.version) {
+            *last = Some(Arc::new(serde_json::from_value(v.clone()).ok()?));
+        }
+        last.clone()
     }
 
     /// The groups that get the parts of a new index, or `None` if all nodes should have all of it.

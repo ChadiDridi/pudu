@@ -32,6 +32,7 @@ use crate::storage::Engine;
 
 pub mod plan;
 pub mod read;
+mod rescue;
 mod state;
 mod write;
 
@@ -126,7 +127,7 @@ impl Shards {
         self.cfg.copies.is_some()
     }
 
-    pub fn plan(&self) -> Option<Plan> {
+    pub fn plan(&self) -> Option<Arc<Plan>> {
         self.engine.plan()
     }
 
@@ -233,7 +234,10 @@ impl Shards {
             let witness = group.target.witness.contains(&me);
             let Some(c) = self.local(*g) else {
                 // Before it begins, only those matter that begin it.
-                if wanted && (group.founded || group.first.has(&me)) {
+                if !group.founded && group.first.has(&me) {
+                    self.take_over(*g, group)?;
+                    self.start(*g, group.first.witness.contains(&me))?;
+                } else if group.founded && wanted {
                     self.start(*g, witness)?;
                 }
                 continue;
@@ -247,9 +251,11 @@ impl Shards {
                 self.retire(*g)?;
             }
         }
-        // One that never began was replaced by another one.
-        let old: Vec<u32> =
-            self.here.read().keys().filter(|g| !plan.groups.contains_key(g)).copied().collect();
+        // One that never began was replaced by another one, or one that lost too many nodes. What
+        // this node has of that may still be needed until the other one has begun.
+        let needed = |g: &u32| plan.groups.values().any(|x| !x.founded && x.was.contains(g));
+        let gone = |g: &&u32| !plan.groups.contains_key(g) && !needed(g);
+        let old: Vec<u32> = self.here.read().keys().filter(gone).copied().collect();
         for g in old {
             if plan.version > 0
                 && hub.is_up_to_date()
@@ -344,14 +350,20 @@ impl Shards {
         self.engine.open_beside(cfg)
     }
 
-    /// Stops to take part in a group, and forgets what it had. What it promised to others stays.
-    fn retire(&self, g: u32) -> Result<()> {
-        let Some(l) = self.here.write().remove(&g) else { return Ok(()) };
+    /// Stops to take part in a group.
+    fn leave_alone(&self, g: u32) -> Option<Local> {
+        let l = self.here.write().remove(&g)?;
         // Requests that began before this was decided. They do not take long, or fail.
         drop(l.used.try_write_for(Duration::from_secs(5)));
         l.end();
-        l.cluster.engine().iter().for_each(|e| e.abandon());
         self.known.lock().retain(|k, _| k.0 != g);
+        Some(l)
+    }
+
+    /// Stops to take part in a group, and forgets what it had. What it promised to others stays.
+    fn retire(&self, g: u32) -> Result<()> {
+        let Some(l) = self.leave_alone(g) else { return Ok(()) };
+        l.cluster.engine().iter().for_each(|e| e.abandon());
         let gone = self.root.join(format!("gone-{g}"));
         std::fs::rename(self.dir(g), &gone)?;
         self.clear(g, &gone)?;
@@ -481,13 +493,27 @@ pub fn learn(engine: &Engine, l: &[Learn]) {
 /// Changes the plan, if nobody else was faster.
 pub fn accept(engine: &Engine, change: &[u8]) {
     let change: Value = serde_json::from_slice(change).unwrap_or_default();
-    let mut plan = engine.plan().unwrap_or_default();
+    let mut plan = (*engine.plan().unwrap_or_default()).clone();
     if let Some(g) = change["founded"].as_u64() {
         match plan.groups.get_mut(&(g as u32)) {
-            Some(g) if !g.founded => g.founded = true,
+            Some(g) if !g.founded => (g.founded, g.was) = (true, vec![]),
             _ => return,
         }
         plan.version += 1;
+    } else if let Some(node) = change["renew"]["node"].as_str() {
+        let number = |k: &str| change["renew"][k].as_u64().unwrap_or(0) as u32;
+        let (old, new) = (number("group"), number("as"));
+        if new != plan.last + 1 || !plan.groups.contains_key(&old) {
+            return;
+        }
+        // First the indices. If this ends halfway, all of it is done again.
+        for i in engine.all() {
+            if let Err(e) = i.move_part(old, new) {
+                entry::check(&e);
+                eprintln!("error: index {}: {e:#}", i.name);
+            }
+        }
+        plan.renew(old, node);
     } else {
         match serde_json::from_value::<Plan>(change["plan"].clone()) {
             Ok(new) if new.version == plan.version + 1 => plan = new,

@@ -714,6 +714,46 @@ mod tests {
         assert_eq!(x[1].as_ref().unwrap_err().kind, "version_conflict_engine_exception");
         assert_eq!(l[1].as_ref().unwrap_err().status, 409);
 
+        let part = |work, about| PartWork { uuid: "u".into(), part: 3, version: 1 << 35, about, work };
+        let ops = vec![Op::Delete { id: "d".into(), check }];
+        let c = Change::Parts(vec![
+            part(Work::Write { ops, refresh: true, last: false }, Some(json!({"name": "i"}))),
+            part(Work::Delete(json!({"match_all": {}})), None),
+            part(Work::Refresh, None),
+            part(Work::Merge, None),
+            part(Work::Drop, None),
+        ]);
+        let Change::Parts(l) = Change::decode(&c.encode()).unwrap() else { panic!() };
+        assert!(l.iter().all(|p| (p.uuid.as_str(), p.part, p.version) == ("u", 3, 1 << 35)));
+        assert!(
+            matches!(&l[0], PartWork { about: Some(a), work: Work::Write { ops, refresh: true, last: false }, .. }
+            if a["name"] == "i" && matches!(&ops[..], [Op::Delete { id, check: c }] if id == "d" && *c == check))
+        );
+        assert!(
+            matches!(&l[1], PartWork { about: None, work: Work::Delete(q), .. } if q["match_all"].is_object())
+        );
+        assert!(matches!([&l[2].work, &l[3].work, &l[4].work], [Work::Refresh, Work::Merge, Work::Drop]));
+
+        let fields = vec![("a.b".to_string(), json!({"type": "long"}))];
+        let c = Change::Learn(vec![Learn { index: "i".into(), uuid: "u".into(), fields: fields.clone() }]);
+        let Change::Learn(l) = Change::decode(&c.encode()).unwrap() else { panic!() };
+        assert_eq!((l[0].index.as_str(), l[0].uuid.as_str(), &l[0].fields), ("i", "u", &fields));
+        assert!(
+            matches!(Change::decode(&Change::Plan(vec![0, 7]).encode()), Ok(Change::Plan(b)) if b == [0, 7])
+        );
+
+        let failed = EsError::new(400, "x", "y");
+        let parts = vec![
+            PartAnswer::Stale,
+            PartAnswer::Wrote { done: vec![Ok(d.clone()), Err(failed.clone())], news: fields },
+            PartAnswer::Count(1 << 40),
+            PartAnswer::Failed(failed),
+        ];
+        let Answer::Parts(l) = Answer::decode(&Answer::Parts(parts.clone()).encode()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(l, parts);
+
         let entries = vec![Entry { index: 9, term: 2, time: -5, data: vec![1, 2, 3] }];
         let members =
             (4, Members { data: vec!["a".into(), "b".into()], witness: vec!["c".into()], version: 7 });

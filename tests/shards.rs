@@ -321,6 +321,107 @@ fn one_copy_and_one_node_less() {
     assert!(all(&l[0], "x").len() >= 400);
 }
 
+/// Documents that have their number as id, so that each belongs to a certain part.
+fn numbered(t: &T, index: &str, l: std::ops::Range<i64>) -> Value {
+    let b: String = l.map(|n| format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{{\"n\":{n}}}\n")).collect();
+    t.ok("POST", &format!("/{index}/_bulk?refresh=true"), json!(b))
+}
+
+fn red(l: &Nodes) -> Vec<u64> {
+    let v = get(l.up().next().unwrap(), "/_pudu/cluster");
+    let groups = v["groups"].as_array().into_iter().flatten().filter(|g| g["status"] == "red");
+    groups.map(|g| g["group"].as_u64().unwrap()).collect()
+}
+
+fn restart(g: u64) -> String {
+    format!("/_pudu/cluster/groups/{g}/restart?accept_data_loss=true")
+}
+
+#[test]
+fn a_part_is_lost() {
+    let mut l = Nodes::with(3, |c| c.cluster.as_mut().unwrap().copies = Some(1));
+    settled(&l, 3);
+    assert_eq!(numbered(&l[0], "x", 0..300)["errors"], false);
+    l.stop(1);
+    std::fs::remove_dir_all(l.data(1)).unwrap();
+    l.start(1);
+    wait("the others to miss it", || red(&l).len() == 1 && here(&l[1])["leader"].is_string());
+    // One can still look at it.
+    let v = l[0].ok("GET", "/_cat/indices/x?format=json", Value::Null);
+    assert_eq!((&v[0]["health"], &v[0]["pri"]), (&json!("red"), &json!("3")));
+    let v = get(&l[2], "/x/_stats");
+    assert_eq!((&v["_shards"]["failed"], &v["indices"]["x"]["health"]), (&json!(1), &json!("red")));
+    let n = v["_all"]["primaries"]["docs"]["count"].as_i64().unwrap();
+    assert!(n > 100 && n < 300 && get(&l[1], "/_pudu/status")["docs"] == n, "{v}");
+    let g = red(&l)[0];
+    let (status, v) = l[0].req("POST", &format!("/_pudu/cluster/groups/{g}/restart"), Value::Null);
+    assert!(status == 400 && v.to_string().contains("accept_data_loss"), "{v}");
+    let well = (1..4).find(|x| *x != g).unwrap();
+    let (status, v) = l[0].req("POST", &restart(well), Value::Null);
+    assert!(status == 400 && v.to_string().contains("needs no help"), "{v}");
+    assert_eq!(l[0].req("POST", &restart(9), Value::Null).0, 404);
+    let v = l[2].ok("POST", &restart(g), Value::Null);
+    assert_eq!((&v["group"], &v["instead_of"], &v["data_from"]), (&json!(4), &json!(g), &Value::Null));
+    settled(&l, 3);
+    let left = all(&l[0], "x");
+    assert!(left.len() > 100 && left.len() < 300, "{}", left.len());
+    // Its place is not empty for long, and all agree on what is there.
+    assert_eq!(numbered(&l[1], "x", 0..300)["errors"], false);
+    for t in l.up() {
+        assert_eq!(all(t, "x"), (0..300).collect::<Vec<_>>());
+    }
+    (0..3).for_each(|i| l.stop(i));
+    (0..3).for_each(|i| l.start(i));
+    l.whole();
+    settled(&l, 3);
+    assert_eq!(all(&l[1], "x"), (0..300).collect::<Vec<_>>());
+}
+
+#[test]
+fn most_nodes_are_lost() {
+    let mut l = Nodes::with(3, two);
+    settled(&l, 3);
+    assert_eq!(numbered(&l[0], "x", 0..300)["errors"], false);
+    l[1].bulk("y", &docs(0, 300));
+    let groups = get(&l[0], "/_pudu/cluster")["groups"].clone();
+    let has = |g: &&Value| {
+        let l = g["nodes"].as_array().unwrap();
+        l.iter().any(|n| n["name"] == "c" && n["role"] == "data")
+    };
+    assert_eq!(groups.as_array().unwrap().iter().filter(has).count(), 2);
+    let before = all(&l[2], "x");
+    assert_eq!(before.len(), 300);
+    (0..3).for_each(|i| l.stop(i));
+    (0..2).for_each(|i| std::fs::remove_dir_all(l.data(i)).unwrap());
+    std::fs::remove_dir_all(l.data(2).join("cluster")).unwrap();
+    (0..3).for_each(|i| l.start(i));
+    wait("the nodes", || (0..3).all(|i| here(&l[i])["leader"].is_string()) && red(&l).len() == 3);
+    let mut kept = 0;
+    for g in red(&l) {
+        let v = l[0].ok("POST", &restart(g), Value::Null);
+        assert!(v["data_from"].is_null() || v["data_from"] == "c", "{v}");
+        kept += i32::from(v["data_from"] == "c");
+    }
+    assert_eq!(kept, 2);
+    settled(&l, 3);
+    let left = all(&l[0], "x");
+    assert!(left.len() > 150 && left.len() < 300, "{}", left.len());
+    assert_eq!(numbered(&l[1], "x", 0..300)["errors"], false);
+    l[1].bulk("y", &docs(300, 100));
+    // All of it is on two nodes again.
+    let y = all(&l[2], "y");
+    for gone in 0..3 {
+        l.stop(gone);
+        for t in l.up() {
+            assert_eq!(all(t, "x"), (0..300).collect::<Vec<_>>());
+            assert_eq!(all(t, "y"), y);
+        }
+        l.start(gone);
+        l.whole();
+        settled(&l, 3);
+    }
+}
+
 #[test]
 fn grows_and_shrinks() {
     let mut l = Nodes::down(4, |c| {

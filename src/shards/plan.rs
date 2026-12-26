@@ -26,9 +26,29 @@ pub struct Group {
     pub first: Members,
     /// It had a leader. Before that it gets no data.
     pub founded: bool,
+    /// Until then: the lost groups whose place it takes, see `rescue`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub was: Vec<u32>,
 }
 
 impl Plan {
+    /// Gives up a group. Another one takes its place, and a node begins that alone.
+    pub fn renew(&mut self, g: u32, node: &str) {
+        let Some(old) = self.groups.remove(&g) else { return };
+        let version = old.target.version + 1;
+        let mut was = if old.founded { vec![] } else { old.was };
+        was.push(g);
+        let new = Group {
+            first: Members { data: vec![node.to_string()], witness: vec![], version },
+            target: Members { version: version + 1, ..old.target },
+            founded: false,
+            was,
+        };
+        self.last += 1;
+        self.groups.insert(self.last, new);
+        self.version += 1;
+    }
+
     /// Groups that can get data.
     pub fn ready(&self) -> impl Iterator<Item = u32> + '_ {
         self.groups.iter().filter(|(_, g)| g.founded).map(|(n, _)| *n)
@@ -64,9 +84,12 @@ pub fn place(nodes: &[String], shards: usize, copies: usize, old: &Plan) -> Plan
     plan.copies = copies;
     let at: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let ids = |l: &[String]| l.iter().filter_map(|n| at.get(n.as_str()).copied()).collect::<Vec<_>>();
-    // One that can never begin has no data either. Another one takes its place.
+    // One that can never begin has no data either. Another one takes its place. But if it took the
+    // place of one with data, there are indices that need it.
     plan.groups.retain(|_, g| {
-        g.founded || g.first.data.iter().chain(&g.first.witness).all(|n| at.contains_key(n.as_str()))
+        g.founded
+            || !g.was.is_empty()
+            || g.first.data.iter().chain(&g.first.witness).all(|n| at.contains_key(n.as_str()))
     });
     while plan.groups.len() < shards {
         plan.last += 1;
@@ -296,5 +319,26 @@ mod tests {
                 found(&mut p);
             }
         }
+    }
+
+    #[test]
+    fn another_group_takes_the_place_of_a_lost_one() {
+        let l = names(0..4);
+        let mut p = place(&l, 4, 2, &Plan::default());
+        found(&mut p);
+        let old = p.groups[&2].clone();
+        p.renew(2, &old.target.data[1]);
+        let g = &p.groups[&5];
+        assert_eq!((&g.first.data[..], &g.was[..], g.founded), (&old.target.data[1..], &[2][..], false));
+        assert!(g.target.data == old.target.data && g.target.version > g.first.version);
+        assert!(p.groups.len() == 4 && place(&l, 4, 2, &p) == p);
+        // The one that should begin it is lost as well. Indices need the group all the same.
+        let rest: Vec<String> = l.iter().filter(|n| **n != old.target.data[1]).cloned().collect();
+        assert!(place(&rest, 4, 2, &p).groups.contains_key(&5));
+        p.renew(5, &old.target.data[0]);
+        assert_eq!(p.groups[&6].was, [2, 5]);
+        found(&mut p);
+        let p = place(&rest, 4, 2, &p);
+        check(&rest, 4, 2, &p);
     }
 }

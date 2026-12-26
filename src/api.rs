@@ -1698,11 +1698,13 @@ impl<'a> Call<'a> {
 
     fn stats(&self, app: &App, expr: &str) -> Result<Reply> {
         let mut o = Map::new();
-        let (mut docs, mut bytes) = (0, 0);
+        let (mut docs, mut bytes, mut parts, mut missing) = (0, 0, 0, 0);
         let l = self.indices(app, expr)?;
-        for (i, s) in l.iter().zip(shards::read::stats(&app.engine, &l)?) {
+        for (i, s) in l.iter().zip(shards::read::stats_there(&app.engine, &l)?.0) {
             docs += s.docs;
             bytes += s.bytes;
+            parts += i.spread().0;
+            missing += s.missing;
             let t = json!({
                 "docs": {"count": s.docs, "deleted": s.deleted, "total_size_in_bytes": s.bytes},
                 "store": {"size_in_bytes": s.bytes, "total_data_set_size_in_bytes": s.bytes, "reserved_in_bytes": 0},
@@ -1710,13 +1712,12 @@ impl<'a> Call<'a> {
             });
             o.insert(
                 i.name.clone(),
-                json!({"uuid": i.uuid, "health": "green", "status": "open", "primaries": t, "total": t}),
+                json!({"uuid": i.uuid, "health": health(&s), "status": "open", "primaries": t, "total": t}),
             );
         }
         let t = json!({"docs": {"count": docs}, "store": {"size_in_bytes": bytes}});
-        let n = o.len();
         ok(json!({
-            "_shards": {"total": n, "successful": n, "failed": 0}, "_all": {"primaries": t, "total": t}, "indices": o
+            "_shards": {"total": parts, "successful": parts - missing, "failed": missing}, "_all": {"primaries": t, "total": t}, "indices": o
         }))
     }
 
@@ -1725,7 +1726,7 @@ impl<'a> Call<'a> {
         let e = &app.engine;
         let all = e.all();
         let (mut docs, mut bytes) = (0, 0);
-        for s in shards::read::stats(e, &all)? {
+        for s in shards::read::stats_there(e, &all)?.0 {
             docs += s.docs;
             bytes += s.bytes;
         }
@@ -1750,14 +1751,14 @@ impl<'a> Call<'a> {
             ["indices", x @ ..] => {
                 let mut v = Vec::new();
                 let l = self.indices(app, x.first().unwrap_or(&""))?;
-                for (i, s) in l.iter().zip(shards::read::stats(e, &l)?) {
+                for (i, s) in l.iter().zip(shards::read::stats_there(e, &l)?.0) {
                     let size = |b: u64| match self.param("bytes") {
                         Some("b") => b.to_string(),
                         _ => human(b),
                     };
                     let (parts, copies) = i.spread();
                     v.push(vec![
-                        ("health", "green".into()),
+                        ("health", health(&s).into()),
                         ("status", "open".into()),
                         ("index", i.name.clone()),
                         ("uuid", i.uuid.clone()),
@@ -2074,6 +2075,15 @@ fn human(b: u64) -> String {
         v /= 1024.0;
     }
     format!("{v:.1}tb")
+}
+
+/// The color of an index.
+fn health(s: &shards::read::Stat) -> &'static str {
+    if s.missing > 0 {
+        "red"
+    } else {
+        "green"
+    }
 }
 
 /// Resident memory, and the part of it that is not reclaimable file cache.

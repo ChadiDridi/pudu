@@ -296,6 +296,11 @@ pub struct Answer {
 
 impl Http {
     pub fn new(tls: &ClientTls, timeout: Duration) -> Result<Http> {
+        Http::keeping(2, tls, timeout)
+    }
+
+    /// Keeps up to `idle` unused connections to each server.
+    pub fn keeping(idle: usize, tls: &ClientTls, timeout: Duration) -> Result<Http> {
         use ureq::tls::{Certificate, ClientCert, PrivateKey, RootCerts, TlsConfig};
         tls.check()?;
         let mut t = TlsConfig::builder()
@@ -319,8 +324,8 @@ impl Http {
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
-            .max_idle_connections(4)
-            .max_idle_connections_per_host(2)
+            .max_idle_connections(2 * idle)
+            .max_idle_connections_per_host(idle)
             .user_agent(concat!("pudu/", env!("CARGO_PKG_VERSION")))
             .proxy(None)
             .build()

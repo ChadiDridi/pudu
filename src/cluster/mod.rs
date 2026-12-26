@@ -92,6 +92,7 @@ struct Shared {
     term: u64,
     /// The last entry that is in the log, that is decided, and that is carried out.
     last: u64,
+    last_term: u64,
     commit: u64,
     applied: u64,
     /// What is on disk without the log.
@@ -129,7 +130,8 @@ impl Lines {
         Ok(Lines {
             fast: Http::new(&tls, Duration::from_millis(cfg.timeout_ms))?,
             quick: Http::new(&tls, Duration::from_millis((cfg.timeout_ms * 4).max(10_000)))?,
-            slow: Http::new(&tls, PATIENCE + Duration::from_secs(15))?,
+            // As many requests as clients have at once.
+            slow: Http::keeping(32, &tls, PATIENCE + Duration::from_secs(15))?,
         })
     }
 }
@@ -329,6 +331,7 @@ impl Cluster {
             applied,
             checkpoint,
             last: raft.log.last().0,
+            last_term: raft.log.last().1,
             term: raft.term(),
             progress: vec![(0, None); names.len()],
             ..Default::default()
@@ -770,6 +773,12 @@ impl Cluster {
             }
         }
         self.about_here()
+    }
+
+    /// Index and term of the last entry in the log here.
+    pub fn last(&self) -> (u64, u64) {
+        let s = self.shared.lock();
+        (s.last, s.last_term)
     }
 
     pub fn about_here(&self) -> Value {
