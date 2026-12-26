@@ -269,7 +269,6 @@ def pick(r, name=""):
 
 # Where Elasticsearch 8.17 is wrong, and why. All are looked at again in the other direction below.
 KNOWN = {
-    "~boxplot": "a single value has no lower end",
     "variable all": "the aggregations in the buckets get other documents than those of the bucket",
     "significant bool": "`key_as_string` is no string",
     "significant text by": "fails if nothing is in the first bucket",
@@ -280,41 +279,80 @@ KNOWN = {
     "order": "says nothing about a wrong order if there are no buckets",
     "off": "does not know how far off the counts may be",
     "nowhere": "refuses some formats for fields that are not there. Another index could have them as a date",
-    "whisker": "finds no whisker if all values are the same",
+    "whisker": "finds no lower whisker if all values are the same",
     "half": "half of the values are below 7 if all are 7",
-    "scores": "takes the length of a text into account",
+    "scores": "weighs words otherwise",
     "offset": "does not take the `offset` into account for `hard_bounds`",
     "text": "reads the ends of a `range` over dates by their format, also if they look like numbers",
     "missing": "sorts buckets without a value first in one of the two directions",
 }
 
 
-def reason(name, a, b, d):
-    """Whether two different answers are one of the known cases."""
+def without(v, wrong):
+    """The same without the parts that `wrong(key, value)` picks."""
+    if isinstance(v, dict):
+        return {k: without(x, wrong) for k, x in v.items() if not wrong(k, x)}
+    return [without(x, wrong) for x in v] if isinstance(v, list) else v
+
+
+def reason(name, a, b, d, tol):
+    """Whether two different answers are one of the known cases, and different in nothing else."""
     why = next((why for k, why in KNOWN.items() if name.startswith(k)), None)
-    if name.startswith("~boxplot"):
-        return why if '"NaN"' in json.dumps(a) and '"NaN"' not in json.dumps(b) else None
+    status = (a.get("status", 200), b.get("status", 200))
+    if "boxplot" in name and status == (200, 200):
+        gone = set()
+
+        def whisker(k, x):
+            if isinstance(x, dict) and x.get("lower") == "NaN" and x.get("min") != "Infinity":
+                gone.add(k)
+                return x["min"] != x["max"]
+            return k.startswith("lower") and x == "NaN"
+
+        left = without(a, whisker)
+        # Where the one has no whisker, the other has the value itself.
+        same = close(tidy(left["aggregations"]["r"]), pick(b), tol)
+        while same and same.split(": only in Pudu: ")[0].rsplit(".", 1)[-1] in ("lower", "lower_as_string"):
+            path = same.split(": ")[0]
+            at, there = left["aggregations"]["r"], pick(b)
+            steps = [int(s) if s.isdigit() else s for s in path.replace("[", ".").replace("]", "").split(".") if s]
+            for s in steps[:-1]:
+                at, there = at[s], there[s]
+            if there["lower"] != there["min"] or there["min"] != at["min"]:
+                return None
+            at[steps[-1]] = there[steps[-1]]
+            same = close(tidy(left["aggregations"]["r"]), pick(b), tol)
+        return KNOWN["whisker"] if gone and same is None else None
     if name.startswith("whole top"):
         return why if name.split()[-1] in ("0", "None") else None
     if "-1 and 0" in d and close(json.loads(json.dumps(pick(a)).replace('upper_bound": -1', 'upper_bound": 0')), pick(b), 1e-7) is None:
         return KNOWN["off"]
     if " nowhere " in name and a.get("status") == 400 and "pattern" in json.dumps(a):
         return KNOWN["nowhere"]
-    if "boxplot" in name and '"NaN"' in json.dumps(a) and '"NaN"' not in json.dumps(b):
-        return KNOWN["whisker"]
     if name.startswith("option ranks") and d.endswith("50.0 and 100.0"):
-        return KNOWN["half"]
+        half = lambda k, x: k == "7.0"
+        return KNOWN["half"] if without(pick(a), half) == without(pick(b), half) else None
     if name.startswith("option hard_bounds") and "entries" in d:
         # Those that begin within the bounds.
         lo, hi = (float(json.loads(name.split(" ", 2)[2].replace("'", '"').replace("None", "null")).get(k) or e) for k, e in (("min", "-inf"), ("max", "inf")))
         right = [x["key"] for x in b["aggregations"]["r"]["buckets"]]
         return KNOWN["offset"] if right == [k for k in range(-2, 60, 3) if lo <= k <= hi and k <= 37] else None
     if name.startswith("option range") and "'from': '" in name:
-        return KNOWN["text"]
-    if name.startswith(("path tt", "path ex.variance_sampling")) and name_of_query == "few":
-        return KNOWN["missing"]
+        # As if they were not in quotes, which both understand in the same way.
+        ends = {k: float(v) if k in ("from", "to") else v for k, v in aggs[name]["range"]["ranges"][0].items()}
+        plain = {"range": {**aggs[name]["range"], "ranges": [ends]}}
+        r = call(es, "POST", f"/{INDEX}/_search", {"size": 0, "query": QUERIES[name_of_query], "aggs": {"r": plain}})[1]
+        return KNOWN["text"] if pick(r) == pick(b) else None
+    if name.startswith("path ") and status == (200, 200) and name_of_query == "few":
+        if sorted(pick(a, name)) != sorted(pick(b, name)):
+            return None
+        # Those that have a value are in the same order.
+        path = name.split()[1].split(".")
+        value = lambda x: x[path[0]].get(path[1] if len(path) > 1 else "value")
+        l = [[x["key"] for x in r["aggregations"]["r"]["buckets"] if value(x) not in (None, "NaN")] for r in (a, b)]
+        return KNOWN["missing"] if l[0] == l[1] else None
     if name.startswith("option scores") and "_score" in d:
-        return KNOWN["scores"]
+        score = lambda k, x: k in ("_score", "max_score")
+        return KNOWN["scores"] if without(pick(a), score) == without(pick(b), score) else None
     if name.startswith(("sigma order nope", "path", "order")):
         return why if name_of_query == "none" and "Invalid aggregation order path" in json.dumps(b) else None
     if name == "variable all":
@@ -350,7 +388,7 @@ for (name, name_of_query), ((sa, a), (sb, b)) in zip(jobs, answers):
     d = f"status {sa} and {sb}: {json.dumps(b if sb != 200 else a)[:300]}" if sa != sb else None
     if not d and sa == 200:
         d = close(pick(a, name), pick(b, name), tol)
-    if d and (why := reason(name, a, b, d)):
+    if d and (why := reason(name, a, b, d, tol)):
         known[why] = known.get(why, 0) + 1
     elif d:
         bad += 1

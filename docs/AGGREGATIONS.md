@@ -61,7 +61,7 @@ only these on. `random_sampler` is there for compatibility: it looks at every do
 With `"timeout": "2s"` in a search, the answer is what was found until then, and has `"timed_out": true`.
 Without it, a search ends when it is done, or when its client hangs up.
 
-Aggregations can be 10 levels deep, and all buckets of an answer together at most 65,536.
+Aggregations can be 10 levels deep, and all buckets of an answer together at most 65,536. An `order` can have 100 parts.
 
 ## Where the answers differ
 
@@ -79,7 +79,7 @@ in these cases:
 | A `format` for numbers that is none, and no such field | an error | the answer for no values, since another index may have the field as a date |
 | An `order` by something that is not there, and no buckets | nothing | an error, as with buckets |
 | `range` over dates with ends such as `"2024"` in quotes | the year 2024 | 2024 milliseconds after 1970. In `date_range` it is the year |
-| `_score` in `top_hits` | depends on the length of the text | does not |
+| `_score` in `top_hits` | depends on the length of the text, and on how many documents have the field | on how many documents and `nested` objects there are |
 | Aggregations in a `variable_width_histogram` | can be about other documents than those in the bucket | are about those in the bucket |
 | `significant_terms` of a boolean | `key_as_string` is `true` | is `"true"`, as in `terms` |
 | `significant_text` below other buckets | an error if nothing is in the first of them | works |

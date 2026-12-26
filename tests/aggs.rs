@@ -283,8 +283,8 @@ fn numbers() {
     });
 }
 
-/// Options that versions up to 0.7.1 accepted and did nothing with. What is expected is what
-/// Elasticsearch 8.17 answers.
+/// Options that versions up to 0.7.1 accepted and did nothing with. `bench/diff_aggs.py`
+/// compares many more of them with Elasticsearch.
 #[test]
 fn options() {
     let day = 86_400_000i64;

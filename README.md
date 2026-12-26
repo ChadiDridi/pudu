@@ -147,7 +147,7 @@ mappings that is not so yet, see below.
   time grows with the number of documents: 50,000 vectors of 384 dimensions take about 25 ms.
   From 384 dimensions on, they are kept with 8 bits per number, and the best candidates are compared
   again with the exact ones.
-- Scores do not take the length of a text into account. Sorted by score, documents that match equally well
+- Scores do not take the length of a text into account, and count all documents, also those without the field. Sorted by score, documents that match equally well
   may come in another order.
 - A search ends when its client hangs up. Elasticsearch does the same. Writes are always done to the end.
 - Decimals are kept in 64 bits, totals are always exact, and a value that does not fit the type of
