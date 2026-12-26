@@ -101,13 +101,13 @@ fn addr(o: &mut Opts, port: Option<i64>) -> Result<(String, u16)> {
 }
 
 /// Splits `http://user:password@host:9200/path`.
-struct Url {
-    base: String,
-    auth: Option<String>,
+pub struct Url {
+    pub base: String,
+    pub auth: Option<String>,
 }
 
 impl Url {
-    fn new(s: &str, port: u16, tls: bool) -> Url {
+    pub fn new(s: &str, port: u16, tls: bool) -> Url {
         let (scheme, rest) = s.split_once("://").unwrap_or((if tls { "https" } else { "http" }, s));
         let (login, rest) = match rest.rsplit_once('@') {
             Some((l, r)) => (Some(l), r),
@@ -125,6 +125,16 @@ impl Url {
             basic(&dec(u), &dec(p))
         });
         Url { base, auth }
+    }
+}
+
+/// The header for an API key: `id:key` as shown by Elasticsearch, or already encoded.
+pub fn api_key(k: &str) -> String {
+    use base64::Engine as _;
+    if k.contains(':') {
+        format!("ApiKey {}", base64::engine::general_purpose::STANDARD.encode(k))
+    } else {
+        format!("ApiKey {k}")
     }
 }
 
@@ -181,12 +191,7 @@ impl Elastic {
         let https = given.as_deref() == Some("true") || hosts.iter().any(|h| h.starts_with("https://"));
         let tls = tls(o, https)?.unwrap_or_default();
         let auth = match (o.str("api_key"), o.str("user"), o.str("password")) {
-            (Some(k), ..) => {
-                use base64::Engine as _;
-                // `id:key` as shown by Elasticsearch, or already encoded.
-                let k = if k.contains(':') { base64::engine::general_purpose::STANDARD.encode(k) } else { k };
-                Some(format!("ApiKey {k}"))
-            }
+            (Some(k), ..) => Some(api_key(&k)),
             (_, Some(u), p) => Some(basic(&u, &p.unwrap_or_default())),
             _ => None,
         };

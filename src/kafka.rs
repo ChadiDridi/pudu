@@ -1,17 +1,18 @@
-//! A producer for Kafka 2.1 and later: metadata, record batches, SASL. Nothing else of the
-//! protocol, which keeps it a few hundred lines instead of a C library.
+//! What is needed of the protocol of Kafka 2.1 and later: metadata, record batches, SASL, and here a
+//! producer. The consumer is in `sources/kafka.rs`. That keeps it a few hundred lines instead of a C
+//! library.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
 
 use crate::event::{Event, Template};
 use crate::filters::Opts;
 use crate::net::{ClientTls, Conn};
 use crate::outputs::{tls, Format, Remote};
+use crate::scram::{Hash, Scram};
 
 /// Brokers refuse batches over 1 MB unless told otherwise.
 const MAX_BATCH: usize = 900 << 10;
@@ -26,14 +27,27 @@ enum Zip {
 
 enum Sasl {
     Plain,
-    Scram,
+    Scram(Hash),
 }
 
-pub struct Kafka {
+/// How to reach the brokers.
+pub struct Link {
     servers: Vec<(String, u16)>,
     tls: Option<ClientTls>,
     sasl: Option<(Sasl, String, String)>,
     client: String,
+}
+
+/// What the brokers say about themselves.
+#[derive(Default)]
+pub struct Meta {
+    pub brokers: HashMap<i32, (String, u16)>,
+    /// The leader of each partition, or an error code.
+    pub topics: BTreeMap<String, std::result::Result<Vec<i32>, i16>>,
+}
+
+pub struct Kafka {
+    link: Link,
     topic: Template,
     key: Option<Template>,
     format: Format,
@@ -54,32 +68,32 @@ struct State {
 }
 
 #[derive(Default)]
-struct Out(Vec<u8>);
+pub struct Out(pub Vec<u8>);
 
 impl Out {
-    fn i16(&mut self, v: i16) -> &mut Self {
+    pub fn i16(&mut self, v: i16) -> &mut Self {
         self.0.extend_from_slice(&v.to_be_bytes());
         self
     }
-    fn i32(&mut self, v: i32) -> &mut Self {
+    pub fn i32(&mut self, v: i32) -> &mut Self {
         self.0.extend_from_slice(&v.to_be_bytes());
         self
     }
-    fn i64(&mut self, v: i64) -> &mut Self {
+    pub fn i64(&mut self, v: i64) -> &mut Self {
         self.0.extend_from_slice(&v.to_be_bytes());
         self
     }
-    fn str(&mut self, s: &str) -> &mut Self {
+    pub fn str(&mut self, s: &str) -> &mut Self {
         self.i16(s.len() as i16);
         self.0.extend_from_slice(s.as_bytes());
         self
     }
-    fn bytes(&mut self, b: &[u8]) -> &mut Self {
+    pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
         self.i32(b.len() as i32);
         self.0.extend_from_slice(b);
         self
     }
-    fn varint(&mut self, v: i64) -> &mut Self {
+    pub fn varint(&mut self, v: i64) -> &mut Self {
         let mut z = ((v << 1) ^ (v >> 63)) as u64;
         while z >= 0x80 {
             self.0.push(z as u8 | 0x80);
@@ -90,31 +104,53 @@ impl Out {
     }
 }
 
-struct In<'a>(&'a [u8]);
+pub struct In<'a>(pub &'a [u8]);
 
-impl In<'_> {
-    fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+impl<'a> In<'a> {
+    pub fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
         ensure!(self.0.len() >= N, "answer cut short");
         let (a, b) = self.0.split_at(N);
         self.0 = b;
         Ok(a.try_into().unwrap())
     }
-    fn i16(&mut self) -> Result<i16> {
+    pub fn i16(&mut self) -> Result<i16> {
         self.take().map(i16::from_be_bytes)
     }
-    fn i32(&mut self) -> Result<i32> {
+    pub fn i32(&mut self) -> Result<i32> {
         self.take().map(i32::from_be_bytes)
     }
-    fn i64(&mut self) -> Result<i64> {
+    pub fn i64(&mut self) -> Result<i64> {
         self.take().map(i64::from_be_bytes)
     }
-    fn skip(&mut self, n: usize) -> Result<()> {
+    pub fn skip(&mut self, n: usize) -> Result<()> {
         ensure!(self.0.len() >= n, "answer cut short");
         self.0 = &self.0[n..];
         Ok(())
     }
+    pub fn slice(&mut self, n: usize) -> Result<&'a [u8]> {
+        ensure!(self.0.len() >= n, "answer cut short");
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    /// With their length before them. Empty for null.
+    pub fn bytes(&mut self) -> Result<&'a [u8]> {
+        let n = self.i32()?;
+        self.slice(n.max(0) as usize)
+    }
+    pub fn varint(&mut self) -> Result<i64> {
+        let mut z = 0u64;
+        for shift in (0..64).step_by(7) {
+            let [b] = self.take()?;
+            z |= u64::from(b & 127) << shift;
+            if b < 128 {
+                return Ok((z >> 1) as i64 ^ -((z & 1) as i64));
+            }
+        }
+        bail!("a number that does not end")
+    }
     /// `None` for null.
-    fn str(&mut self) -> Result<Option<String>> {
+    pub fn str(&mut self) -> Result<Option<String>> {
         let n = self.i16()?;
         if n < 0 {
             return Ok(None);
@@ -124,12 +160,12 @@ impl In<'_> {
         self.0 = b;
         Ok(Some(String::from_utf8_lossy(a).into_owned()))
     }
-    fn list(&mut self) -> Result<usize> {
+    pub fn list(&mut self) -> Result<usize> {
         Ok(self.i32()?.clamp(0, 1 << 20) as usize)
     }
 }
 
-fn crc32c(b: &[u8]) -> u32 {
+pub fn crc32c(b: &[u8]) -> u32 {
     static T: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let t = T.get_or_init(|| {
         std::array::from_fn(|i| {
@@ -200,18 +236,7 @@ fn batch(records: &[Record], zip: Zip) -> Result<Vec<u8>> {
     Ok(out.0)
 }
 
-fn hmac(key: &[u8], m: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        k[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let inner = Sha256::new_with_prefix(k.map(|b| b ^ 0x36)).chain_update(m).finalize();
-    Sha256::new_with_prefix(k.map(|b| b ^ 0x5c)).chain_update(inner).finalize().into()
-}
-
-fn error_name(code: i16) -> String {
+pub fn error_name(code: i16) -> String {
     let n = match code {
         1 => "offset out of range",
         2 => "corrupt message",
@@ -219,6 +244,16 @@ fn error_name(code: i16) -> String {
         5 => "leader not available",
         6 => "not the leader of the partition",
         7 => "request timed out",
+        14 => "the coordinator is loading",
+        15 => "no coordinator",
+        16 => "not the coordinator",
+        22 => "an old generation",
+        23 => "other consumers of the group share topics in other ways",
+        24 => "invalid group",
+        25 => "unknown member",
+        26 => "invalid session timeout",
+        27 => "the group is rebalancing",
+        30 => "group authorization failed",
         10 => "message too large",
         17 => "invalid topic",
         19 => "not enough replicas",
@@ -236,8 +271,12 @@ fn is_final(code: i16) -> bool {
     matches!(code, 10 | 17 | 87)
 }
 
-impl Kafka {
-    pub fn new(o: &mut Opts) -> Result<Kafka> {
+impl Link {
+    pub fn servers(&self) -> &[(String, u16)] {
+        &self.servers
+    }
+
+    pub fn new(o: &mut Opts) -> Result<Link> {
         let servers = o.str("bootstrap_servers").unwrap_or_else(|| "localhost:9092".into());
         let servers = servers
             .split(',')
@@ -269,9 +308,10 @@ impl Kafka {
         let sasl = if login {
             let m = match mechanism.as_deref() {
                 Some("PLAIN") => Sasl::Plain,
-                Some("SCRAM-SHA-256") => Sasl::Scram,
+                Some("SCRAM-SHA-256") => Sasl::Scram(Hash::Sha256),
+                Some("SCRAM-SHA-512") => Sasl::Scram(Hash::Sha512),
                 m => bail!(
-                    "sasl_mechanism => {} is not supported, only PLAIN and SCRAM-SHA-256",
+                    "sasl_mechanism => {} is not supported, only PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512",
                     m.unwrap_or("GSSAPI")
                 ),
             };
@@ -280,29 +320,159 @@ impl Kafka {
             None
         };
         o.ignore(&[
-            "batch_size",
-            "buffer_memory",
             "client_dns_lookup",
             "connections_max_idle_ms",
-            "key_serializer",
-            "linger_ms",
-            "max_request_size",
-            "metadata_fetch_timeout_ms",
             "metadata_max_age_ms",
-            "partitioner",
             "receive_buffer_bytes",
             "reconnect_backoff_ms",
             "request_timeout_ms",
-            "retries",
             "retry_backoff_ms",
             "send_buffer_bytes",
-            "value_serializer",
         ]);
-        Ok(Kafka {
+        Ok(Link {
             servers,
             tls: tls(o, secure)?,
             sasl,
             client: o.str("client_id").unwrap_or_else(|| "pudu".into()),
+        })
+    }
+
+    pub fn call(&self, c: &mut Conn, id: i32, api: i16, version: i16, body: &[u8]) -> Result<Vec<u8>> {
+        let mut o = Out::default();
+        o.i32(0).i16(api).i16(version).i32(id).str(&self.client);
+        o.0.extend_from_slice(body);
+        let n = (o.0.len() as i32 - 4).to_be_bytes();
+        o.0[..4].copy_from_slice(&n);
+        c.write_all(&o.0)?;
+        c.flush()?;
+        let mut head = [0; 4];
+        c.read_exact(&mut head)?;
+        let n = u32::from_be_bytes(head) as usize;
+        ensure!((4..=MAX_ANSWER).contains(&n), "unexpected answer, is this Kafka?");
+        let mut b = vec![0; n];
+        c.read_exact(&mut b)?;
+        ensure!(b[..4] == id.to_be_bytes(), "answers out of order");
+        b.drain(..4);
+        Ok(b)
+    }
+
+    pub fn open(&self, host: &str, port: u16) -> Result<Conn> {
+        let mut c = Conn::connect(host, port, self.tls.as_ref())?;
+        let Some((m, user, password)) = &self.sasl else {
+            return Ok(c);
+        };
+        let name = match m {
+            Sasl::Plain => "PLAIN",
+            Sasl::Scram(Hash::Sha256) => "SCRAM-SHA-256",
+            Sasl::Scram(Hash::Sha512) => "SCRAM-SHA-512",
+        };
+        let mut o = Out::default();
+        o.str(name);
+        let a = self.call(&mut c, 0, 17, 1, &o.0)?;
+        let code = In(&a).i16()?;
+        ensure!(code == 0, "SASL {name}: {}", error_name(code));
+        let mut say = |m: &str| -> Result<String> {
+            let mut o = Out::default();
+            o.bytes(m.as_bytes());
+            let a = self.call(&mut c, 0, 36, 0, &o.0)?;
+            let mut i = In(&a);
+            let code = i.i16()?;
+            let why = i.str()?.unwrap_or_default();
+            ensure!(code == 0, "SASL {name}: {} {why}", error_name(code));
+            let n = i.list()?;
+            ensure!(i.0.len() >= n, "answer cut short");
+            Ok(String::from_utf8_lossy(&i.0[..n]).into_owned())
+        };
+        match m {
+            Sasl::Plain => {
+                say(&format!("\0{user}\0{password}"))?;
+            }
+            Sasl::Scram(h) => {
+                let (scram, first) = Scram::new(*h, user, password)?;
+                let (second, want) = scram.answer(&say(&first)?)?;
+                Scram::check(&want, &say(&second)?)?;
+            }
+        }
+        Ok(c)
+    }
+
+    /// Asks about topics, or about all there are.
+    pub fn describe(&self, topics: Option<&[String]>, create: bool, known: &[(String, u16)]) -> Result<Meta> {
+        let mut o = Out::default();
+        match topics {
+            Some(l) => {
+                o.i32(l.len() as i32);
+                for t in l {
+                    o.str(t);
+                }
+            }
+            None => {
+                o.i32(-1);
+            }
+        }
+        // Whether the brokers may make them, if they are set up to.
+        o.0.push(u8::from(create));
+        let mut last = anyhow!("no servers");
+        for (h, p) in self.servers.iter().chain(known) {
+            let asked = self.open(h, *p).and_then(|mut c| self.call(&mut c, 1, 3, 4, &o.0));
+            match asked.and_then(|a| Meta::read(&a)) {
+                Ok(m) => return Ok(m),
+                Err(e) => last = e.context(format!("{h}:{p}")),
+            }
+        }
+        Err(last)
+    }
+}
+
+impl Meta {
+    fn read(answer: &[u8]) -> Result<Meta> {
+        let mut m = Meta::default();
+        let mut i = In(answer);
+        i.i32()?;
+        for _ in 0..i.list()? {
+            let id = i.i32()?;
+            let host = i.str()?.unwrap_or_default();
+            let port = i.i32()?;
+            i.str()?;
+            m.brokers.insert(id, (host, port as u16));
+        }
+        i.str()?;
+        i.i32()?;
+        for _ in 0..i.list()? {
+            let code = i.i16()?;
+            let name = i.str()?.unwrap_or_default();
+            i.skip(1)?;
+            let mut leaders = BTreeMap::new();
+            for _ in 0..i.list()? {
+                i.i16()?;
+                let (n, leader) = (i.i32()?, i.i32()?);
+                for _ in 0..2 {
+                    let k = i.list()?;
+                    i.skip(k * 4)?;
+                }
+                leaders.insert(n, leader);
+            }
+            m.topics.insert(name, if code == 0 { Ok(leaders.into_values().collect()) } else { Err(code) });
+        }
+        Ok(m)
+    }
+}
+
+impl Kafka {
+    pub fn new(o: &mut Opts) -> Result<Kafka> {
+        o.ignore(&[
+            "batch_size",
+            "buffer_memory",
+            "key_serializer",
+            "linger_ms",
+            "max_request_size",
+            "metadata_fetch_timeout_ms",
+            "partitioner",
+            "retries",
+            "value_serializer",
+        ]);
+        Ok(Kafka {
+            link: Link::new(o)?,
             topic: Template::new(&o.need("topic_id")?)?,
             key: o.str("message_key").map(|k| Template::new(&k)).transpose()?,
             // Like Logstash, whose plain codec puts the time and host before the message.
@@ -326,134 +496,15 @@ impl Kafka {
         })
     }
 
-    fn call(&self, c: &mut Conn, id: i32, api: i16, version: i16, body: &[u8]) -> Result<Vec<u8>> {
-        let mut o = Out::default();
-        o.i32(0).i16(api).i16(version).i32(id).str(&self.client);
-        o.0.extend_from_slice(body);
-        let n = (o.0.len() as i32 - 4).to_be_bytes();
-        o.0[..4].copy_from_slice(&n);
-        c.write_all(&o.0)?;
-        c.flush()?;
-        let mut head = [0; 4];
-        c.read_exact(&mut head)?;
-        let n = u32::from_be_bytes(head) as usize;
-        ensure!((4..=MAX_ANSWER).contains(&n), "unexpected answer, is this Kafka?");
-        let mut b = vec![0; n];
-        c.read_exact(&mut b)?;
-        ensure!(b[..4] == id.to_be_bytes(), "answers out of order");
-        b.drain(..4);
-        Ok(b)
-    }
-
-    fn open(&self, host: &str, port: u16) -> Result<Conn> {
-        let mut c = Conn::connect(host, port, self.tls.as_ref())?;
-        let Some((m, user, password)) = &self.sasl else {
-            return Ok(c);
-        };
-        let name = if matches!(m, Sasl::Plain) { "PLAIN" } else { "SCRAM-SHA-256" };
-        let mut o = Out::default();
-        o.str(name);
-        let a = self.call(&mut c, 0, 17, 1, &o.0)?;
-        let code = In(&a).i16()?;
-        ensure!(code == 0, "SASL {name}: {}", error_name(code));
-        let mut say = |m: &str| -> Result<String> {
-            let mut o = Out::default();
-            o.bytes(m.as_bytes());
-            let a = self.call(&mut c, 0, 36, 0, &o.0)?;
-            let mut i = In(&a);
-            let code = i.i16()?;
-            let why = i.str()?.unwrap_or_default();
-            ensure!(code == 0, "SASL {name}: {} {why}", error_name(code));
-            let n = i.list()?;
-            ensure!(i.0.len() >= n, "answer cut short");
-            Ok(String::from_utf8_lossy(&i.0[..n]).into_owned())
-        };
-        match m {
-            Sasl::Plain => {
-                say(&format!("\0{user}\0{password}"))?;
-            }
-            Sasl::Scram => {
-                // RFC 5802.
-                use base64::Engine as _;
-                let b64 = base64::engine::general_purpose::STANDARD;
-                let mut nonce = [0u8; 18];
-                std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-                let first =
-                    format!("n={},r={}", user.replace('=', "=3D").replace(',', "=2C"), b64.encode(nonce));
-                let server = say(&format!("n,,{first}"))?;
-                let get = |s: &str, k: &str| {
-                    s.split(',')
-                        .find_map(|p| p.strip_prefix(k).map(str::to_string))
-                        .context("bad SCRAM answer")
-                };
-                let (r, s, i) = (get(&server, "r=")?, get(&server, "s=")?, get(&server, "i=")?);
-                ensure!(r.starts_with(&b64.encode(nonce)), "bad SCRAM nonce");
-                let rounds: u32 = i.parse()?;
-                ensure!((1..=1_000_000).contains(&rounds), "bad SCRAM iteration count");
-                let salted = crate::auth::stretch(password, &b64.decode(s)?, rounds);
-                let key = hmac(&salted, b"Client Key");
-                let auth = format!("{first},{server},c=biws,r={r}");
-                let sig = hmac(&Sha256::digest(key), auth.as_bytes());
-                let proof: Vec<u8> = key.iter().zip(sig).map(|(a, b)| a ^ b).collect();
-                let last = say(&format!("c=biws,r={r},p={}", b64.encode(proof)))?;
-                let want = hmac(&hmac(&salted, b"Server Key"), auth.as_bytes());
-                ensure!(
-                    get(&last, "v=")? == b64.encode(want),
-                    "the server does not know the password either"
-                );
-            }
-        }
-        Ok(c)
-    }
-
     fn lookup(&self, st: &mut State, topic: &str) -> Result<()> {
-        let mut o = Out::default();
-        o.i32(1).str(topic);
-        o.0.push(1); // create it if the brokers are set up to
-        let mut last = anyhow!("no servers");
         let known: Vec<(String, u16)> = st.brokers.values().cloned().collect();
-        for (h, p) in self.servers.iter().chain(&known) {
-            let asked = self.open(h, *p).and_then(|mut c| self.call(&mut c, 1, 3, 4, &o.0));
-            match asked.and_then(|a| Self::metadata(st, topic, &a)) {
-                Ok(()) => return Ok(()),
-                Err(e) => last = e.context(format!("{h}:{p}")),
-            }
+        let mut m = self.link.describe(Some(&[topic.to_string()]), true, &known)?;
+        st.brokers.extend(m.brokers);
+        match m.topics.remove(topic) {
+            Some(Ok(l)) if !l.is_empty() => drop(st.topics.insert(topic.into(), l)),
+            Some(Err(code)) => bail!("topic {topic}: {}", error_name(code)),
+            _ => bail!("topic {topic} has no partitions"),
         }
-        Err(last)
-    }
-
-    fn metadata(st: &mut State, topic: &str, answer: &[u8]) -> Result<()> {
-        let mut i = In(answer);
-        i.i32()?;
-        for _ in 0..i.list()? {
-            let id = i.i32()?;
-            let host = i.str()?.unwrap_or_default();
-            let port = i.i32()?;
-            i.str()?;
-            st.brokers.insert(id, (host, port as u16));
-        }
-        i.str()?;
-        i.i32()?;
-        for _ in 0..i.list()? {
-            let code = i.i16()?;
-            let name = i.str()?.unwrap_or_default();
-            i.skip(1)?;
-            let mut leaders = BTreeMap::new();
-            for _ in 0..i.list()? {
-                i.i16()?;
-                let (n, leader) = (i.i32()?, i.i32()?);
-                for _ in 0..2 {
-                    let k = i.list()?;
-                    i.skip(k * 4)?;
-                }
-                leaders.insert(n, leader);
-            }
-            if name == topic {
-                ensure!(code == 0, "topic {topic}: {}", error_name(code));
-                st.topics.insert(name, leaders.into_values().collect());
-            }
-        }
-        ensure!(st.topics.get(topic).is_some_and(|t| !t.is_empty()), "topic {topic} has no partitions");
         Ok(())
     }
 
@@ -470,11 +521,11 @@ impl Kafka {
             Some(c) => c,
             None => {
                 let (h, p) = st.brokers.get(&leader).cloned().context("unknown broker")?;
-                self.open(&h, p)?
+                self.link.open(&h, p)?
             }
         };
         // Version 7 is the first one that takes zstd.
-        let a = self.call(&mut c, id, 0, 7, &o.0)?;
+        let a = self.link.call(&mut c, id, 0, 7, &o.0)?;
         st.conns.insert(leader, c);
         let mut i = In(&a);
         ensure!(i.list()? == 1, "unexpected answer");

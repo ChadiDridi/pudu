@@ -148,3 +148,27 @@ pub fn wait(what: &str, f: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Where another system is, if there is one to test with.
+pub fn target(var: &str) -> Option<String> {
+    let v = std::env::var(var).ok();
+    if v.is_none() {
+        eprintln!("skipped, {var} is not set");
+    }
+    v
+}
+
+/// A server with a pipeline.
+pub fn run(conf: &str) -> T {
+    let d = dir();
+    let f = d.join("p.conf");
+    std::fs::write(&f, conf).unwrap();
+    let mut cfg = config(&d);
+    cfg.pipelines = vec![f];
+    T::with(cfg, d)
+}
+
+pub fn unique(s: &str) -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!("{s}-{t}")
+}

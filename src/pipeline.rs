@@ -179,6 +179,7 @@ pub struct Running {
     pub stats: Arc<Stats>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
+    sources: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Running {
@@ -186,6 +187,11 @@ impl Running {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
+        }
+        // They still tell others what is stored now. If those do not answer, it is read again.
+        let t = std::time::Instant::now();
+        while self.sources.iter().any(|s| !s.is_finished()) && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -212,8 +218,9 @@ pub fn start(engine: &Arc<Engine>, path: &FsPath, port: u16) -> Result<Running> 
     let sink = Sink { tx, stop: stop.clone(), stats: stats.clone() };
     let state = engine.cfg.data.join("inputs").join(&name);
     std::fs::create_dir_all(&state)?;
-    for i in ins {
-        i.start(sink.clone(), &state).with_context(ctx)?;
+    let mut sources = Vec::new();
+    for (i, p) in ins.into_iter().zip(&c.inputs) {
+        sources.extend(i.start(&p.name, sink.clone(), &state).with_context(ctx)?);
     }
     drop(sink);
     let (engine, st, sp, label) = (engine.clone(), stats.clone(), stop.clone(), name.clone());
@@ -255,7 +262,7 @@ pub fn start(engine: &Arc<Engine>, path: &FsPath, port: u16) -> Result<Running> 
         }
         acks.into_iter().for_each(|a| a());
     })?;
-    Ok(Running { name, path: path.to_path_buf(), stats, stop, worker: Some(worker) })
+    Ok(Running { name, path: path.to_path_buf(), stats, stop, worker: Some(worker), sources })
 }
 
 /// Index name and ingest pipeline.

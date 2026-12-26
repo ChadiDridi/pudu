@@ -11,32 +11,10 @@ mod common;
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use common::{config, dir, free_port, wait, T};
+use common::{config, dir, free_port, run, target, unique, wait, T};
 use pudu::config::{Ldap, Oidc, User};
 use pudu::net::{ClientTls, Http};
 use serde_json::{json, Value};
-
-fn target(var: &str) -> Option<String> {
-    let v = std::env::var(var).ok();
-    if v.is_none() {
-        eprintln!("skipped, {var} is not set");
-    }
-    v
-}
-
-fn run(conf: &str) -> T {
-    let d = dir();
-    let f = d.join("p.conf");
-    std::fs::write(&f, conf).unwrap();
-    let mut cfg = config(&d);
-    cfg.pipelines = vec![f];
-    T::with(cfg, d)
-}
-
-fn unique(s: &str) -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    format!("{s}-{t}")
-}
 
 #[test]
 fn redis() {

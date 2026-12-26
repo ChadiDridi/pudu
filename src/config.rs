@@ -117,6 +117,8 @@ pub struct S3 {
     pub region: String,
     pub access_key: String,
     pub secret_key: String,
+    /// Belongs to keys that are only good for some time.
+    pub session_token: Option<String>,
     /// The bucket is a part of the path, and not of the host name.
     #[serde(default = "yes")]
     pub path_style: bool,

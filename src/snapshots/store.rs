@@ -257,14 +257,18 @@ impl S3 {
         path: &str,
         query: &str,
         body: &str,
-    ) -> [(&'static str, String); 3] {
+        more: &[(&'static str, String)],
+    ) -> Vec<(&'static str, String)> {
         let time = dates::to_utc(now).format("%Y%m%dT%H%M%SZ").to_string();
         let day = &time[..8];
-        let names = "host;x-amz-content-sha256;x-amz-date";
-        let request = format!(
-            "{method}\n{path}\n{query}\nhost:{}\nx-amz-content-sha256:{body}\nx-amz-date:{time}\n\n{names}\n{body}",
-            self.host
-        );
+        let mut all = vec![("host", self.host.clone()), ("x-amz-content-sha256", body.to_string())];
+        all.push(("x-amz-date", time.clone()));
+        all.extend(more.iter().cloned());
+        all.extend(self.cfg.session_token.iter().map(|t| ("x-amz-security-token", t.clone())));
+        all.sort();
+        let names = all.iter().map(|h| h.0).collect::<Vec<_>>().join(";");
+        let heads: String = all.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+        let request = format!("{method}\n{path}\n{query}\n{heads}\n{names}\n{body}");
         let scope = format!("{day}/{}/s3/aws4_request", self.cfg.region);
         let what = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{}", digest(request.as_bytes()));
         let first = format!("AWS4{}", self.cfg.secret_key).into_bytes();
@@ -275,11 +279,25 @@ impl S3 {
             self.cfg.access_key,
             hex(&signature)
         );
-        [("authorization", proof), ("x-amz-content-sha256", body.to_string()), ("x-amz-date", time)]
+        // The client says for itself which host it asks.
+        all.retain(|h| h.0 != "host");
+        all.insert(0, ("authorization", proof));
+        all
     }
 
     /// Sends a request, a few times if need be. The query has to be sorted by name.
     fn call(&self, method: &str, name: &str, query: &[(&str, &str)], body: &[u8]) -> Result<Answer> {
+        self.call_with(method, name, query, &[], body)
+    }
+
+    fn call_with(
+        &self,
+        method: &str,
+        name: &str,
+        query: &[(&str, &str)],
+        more: &[(&'static str, String)],
+        body: &[u8],
+    ) -> Result<Answer> {
         let path = match name {
             // The bucket itself.
             "" => encode_path(if self.path == "/" { "/" } else { self.path.trim_end_matches('/') }),
@@ -292,7 +310,7 @@ impl S3 {
         let sum = digest(body);
         let mut pauses = PAUSES.iter();
         loop {
-            let h = self.sign(dates::now_ms(), method, &path, &query, &sum);
+            let h = self.sign(dates::now_ms(), method, &path, &query, &sum, more);
             let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let r = self.http.send(method, &url, &h, body);
             let again = r.as_ref().map_or(true, |a| a.status >= 500 || matches!(a.status, 408 | 429));
@@ -309,7 +327,7 @@ impl S3 {
         anyhow::anyhow!("status {} {} {}", a.status, get("Code"), get("Message"))
     }
 
-    fn put(&self, name: &str, b: &[u8]) -> Result<()> {
+    pub fn put(&self, name: &str, b: &[u8]) -> Result<()> {
         let a = self.call("PUT", name, &[], b)?;
         if a.status != 200 {
             return Err(Self::fail(&a));
@@ -317,7 +335,7 @@ impl S3 {
         Ok(())
     }
 
-    fn get(&self, name: &str) -> Result<Option<Vec<u8>>> {
+    pub fn get(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let a = self.call("GET", name, &[], b"")?;
         match a.status {
             200 => Ok(Some(a.body)),
@@ -328,7 +346,29 @@ impl S3 {
         }
     }
 
-    fn list(&self, dir: &str) -> Result<Vec<Item>> {
+    /// The bytes from one place to another.
+    pub fn range(&self, name: &str, from: u64, to: u64) -> Result<Vec<u8>> {
+        let a = self.call_with("GET", name, &[], &[("range", format!("bytes={from}-{}", to - 1))], b"")?;
+        let whole = a.status == 200 && from == 0;
+        if !whole && a.status != 206 {
+            return Err(Self::fail(&a));
+        }
+        anyhow::ensure!(a.body.len() as u64 == to - from, "{name} has changed while it was read");
+        Ok(a.body)
+    }
+
+    /// Copies an object of another bucket, without fetching it.
+    pub fn copy(&self, bucket: &str, name: &str, to: &str) -> Result<()> {
+        let from = encode_path(&format!("/{bucket}/{name}"));
+        let a = self.call_with("PUT", to, &[], &[("x-amz-copy-source", from)], b"")?;
+        // An error can come after the server has begun to answer.
+        if a.status != 200 || String::from_utf8_lossy(&a.body).contains("<Error>") {
+            return Err(Self::fail(&a).context(format!("cannot copy {name}")));
+        }
+        Ok(())
+    }
+
+    pub fn list(&self, dir: &str) -> Result<Vec<Item>> {
         let prefix = format!("{}{dir}", self.prefix);
         let mut out = Vec::new();
         let mut next: Option<String> = None;
@@ -361,7 +401,7 @@ impl S3 {
         }
     }
 
-    fn delete(&self, name: &str) -> Result<()> {
+    pub fn delete(&self, name: &str) -> Result<()> {
         let a = self.call("DELETE", name, &[], b"")?;
         if !matches!(a.status, 200 | 204 | 404) {
             return Err(Self::fail(&a).context(format!("cannot delete {name}")));
@@ -382,6 +422,7 @@ mod tests {
             region: "us-east-1".into(),
             access_key: "AKIAIOSFODNN7EXAMPLE".into(),
             secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
             path_style: false,
             ca: None,
             insecure: false,
@@ -389,7 +430,7 @@ mod tests {
         let s = S3::new(&cfg, "examplebucket", "").unwrap();
         assert_eq!(s.host, "examplebucket.s3.amazonaws.com");
         let now = dates::parse_iso("2013-05-24T00:00:00Z").unwrap();
-        let h = s.sign(now, "GET", "/", "max-keys=2&prefix=J", &digest(b""));
+        let h = s.sign(now, "GET", "/", "max-keys=2&prefix=J", &digest(b""), &[]);
         assert_eq!(h[2].1, "20130524T000000Z");
         let want = "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7";
         assert!(h[0].1.ends_with(want), "{}", h[0].1);

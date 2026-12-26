@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.5). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.6). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -99,7 +99,7 @@ distinct counts are estimates in both and may differ by a few percent.
 | Indices | dynamic and explicit mappings, index and component templates, aliases with write indices and filters, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, `_cat`, `_stats` |
 | Ingest pipelines | `append`, `bytes`, `convert`, `csv`, `date`, `dissect`, `dot_expander`, `drop`, `fail`, `foreach`, `geoip`, `grok`, `gsub`, `join`, `json`, `kv`, `lowercase`, `pipeline`, `remove`, `rename`, `script`, `set`, `sort`, `split`, `trim`, `uppercase`, `urldecode`, `user_agent`; `if`, `on_failure` and `_simulate` |
 | Scripts | [a subset of Painless](docs/SCRIPTS.md) in searches, aggregations, updates and ingest pipelines; stored scripts |
-| Logstash inputs | `beats`, `file`, `http`, `syslog`, `tcp`, `udp`, `stdin`, `generator`; codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
+| Logstash inputs | [`beats`, `elasticsearch`, `exec`, `file`, `generator`, `heartbeat`, `http`, `http_poller`, `jdbc` (PostgreSQL, MySQL, MariaDB), `kafka`, `redis`, `s3`, `stdin`, `syslog`, `tcp`, `udp`](docs/PIPELINES.md#inputs); codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
 | Logstash filters | `cidr`, `clone`, `csv`, `date`, `dissect`, `drop`, `fingerprint`, `geoip`, `grok`, `json`, `kv`, `mutate`, `prune`, `ruby` ([a subset](docs/PIPELINES.md#ruby)), `split`, `syslog_pri`, `translate`, `truncate`, `urldecode`, `useragent` |
 | Logstash outputs | `elasticsearch` (this server or others), `email`, `file`, `http`, `kafka`, `null`, `redis`, `stdout`, `syslog`, `tcp`, `udp` |
 | Alerts | [rules on searches](docs/ALERTS.md), messages by webhook, Slack and mail |
@@ -114,6 +114,7 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 ### What is missing
 
 - SQL and ES|QL.
+- Inputs: `gelf`, `jdbc` with other databases, and all that is not in the list above.
 - Permissions for single fields, SAML and Kerberos.
 - Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
   other suggesters, `percolator`.

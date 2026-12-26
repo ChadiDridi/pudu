@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "pudu"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1116,6 +1116,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tantivy",
  "tokio",
  "tokio-rustls",

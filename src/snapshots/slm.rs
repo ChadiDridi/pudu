@@ -44,7 +44,7 @@ const MONTHS: [&str; 12] =
 const WEEKDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 
 /// `*`, `5`, `1-5`, `*/10`, `3/20`, `MON-FRI`, and lists of these.
-fn numbers(s: &str, from: u32, to: u32, names: &[&str]) -> Option<Vec<u32>> {
+pub fn numbers(s: &str, from: u32, to: u32, names: &[&str]) -> Option<Vec<u32>> {
     let one = |s: &str| {
         let n = names.iter().position(|n| n.eq_ignore_ascii_case(s)).map(|n| n as u32 + from);
         n.or_else(|| s.parse().ok()).filter(|n| (from..=to).contains(n))

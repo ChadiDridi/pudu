@@ -118,7 +118,7 @@ pub fn parse_iso(s: &str) -> Option<i64> {
             return Some(d.and_utc().timestamp_millis());
         }
     }
-    for f in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M%z"] {
+    for f in ["%Y-%m-%dT%H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M%#z"] {
         if let Ok(d) = DateTime::parse_from_str(&s, f) {
             return Some(d.timestamp_millis());
         }

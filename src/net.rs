@@ -299,8 +299,17 @@ impl Http {
         Http::keeping(2, tls, timeout)
     }
 
+    /// Goes where it is sent. The login is not told to other servers.
+    pub fn following(redirects: u32, tls: &ClientTls, timeout: Duration) -> Result<Http> {
+        Http::build(2, redirects, tls, timeout)
+    }
+
     /// Keeps up to `idle` unused connections to each server.
     pub fn keeping(idle: usize, tls: &ClientTls, timeout: Duration) -> Result<Http> {
+        Http::build(idle, 0, tls, timeout)
+    }
+
+    fn build(idle: usize, redirects: u32, tls: &ClientTls, timeout: Duration) -> Result<Http> {
         use ureq::tls::{Certificate, ClientCert, PrivateKey, RootCerts, TlsConfig};
         tls.check()?;
         let mut t = TlsConfig::builder()
@@ -322,7 +331,7 @@ impl Http {
             .timeout_global(Some(timeout))
             .timeout_connect(Some(Duration::from_secs(5)))
             .http_status_as_error(false)
-            .max_redirects(0)
+            .max_redirects(redirects)
             .max_redirects_will_error(false)
             .max_idle_connections(2 * idle)
             .max_idle_connections_per_host(idle)

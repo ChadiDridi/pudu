@@ -1,4 +1,5 @@
-//! Pipeline inputs: file, stdin, tcp, udp, syslog, beats, http, generator.
+//! Pipeline inputs: file, stdin, tcp, udp, syslog, beats, http, generator. Those that fetch their events
+//! from other systems are in `sources`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -20,6 +21,7 @@ use crate::event::{Event, Path, Template};
 use crate::filters::{syslog_labels, Opts};
 use crate::net::{self, Conn};
 use crate::pipeline::Sink;
+use crate::sources::{self, Ctx, Source};
 
 /// Longer lines are cut into pieces of this size.
 const MAX_LINE: usize = 1 << 20;
@@ -66,6 +68,25 @@ impl Codec {
         };
         o.done()?;
         Ok(c)
+    }
+
+    /// Reads a message that is whole, whatever lines it has.
+    pub fn whole(&self, s: String) -> Vec<Event> {
+        match self {
+            _ if s.is_empty() => vec![],
+            Codec::Plain => vec![Event::new(s)],
+            // Several may follow each other.
+            Codec::Json if serde_json::from_str::<serde::de::IgnoredAny>(&s).is_err() && s.contains('\n') => {
+                s.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| from_json(l.into())).collect()
+            }
+            Codec::Json => from_json(s),
+            Codec::Multiline { .. } => {
+                let mut d = self.clone().decoder();
+                let mut v: Vec<Event> = s.lines().flat_map(|l| d.line(l.into())).collect();
+                v.extend(d.flush());
+                v
+            }
+        }
     }
 
     pub fn decoder(self) -> Decoder {
@@ -137,25 +158,35 @@ impl Decoder {
 
 enum Kind {
     Stdin,
-    File { patterns: Vec<String>, exclude: Vec<String>, from_start: bool, interval: Duration },
+    File {
+        patterns: Vec<String>,
+        exclude: Vec<String>,
+        from_start: bool,
+        interval: Duration,
+    },
     Tcp(String),
     Udp(String),
     Syslog(String),
     Beats(String),
     Http(String),
-    Generator { lines: Vec<String>, count: u64 },
+    Generator {
+        lines: Vec<String>,
+        count: u64,
+    },
+    /// With what tells it apart from others in this pipeline.
+    Source(Box<dyn Source>, String),
 }
 
 /// What every input can add to its events.
 #[derive(Clone, Default)]
-struct Extra {
+pub struct Extra {
     ty: Option<String>,
     tags: Vec<String>,
     fields: Vec<(Path, Template)>,
 }
 
 impl Extra {
-    fn apply(&self, mut v: Vec<Event>) -> Vec<Event> {
+    pub fn apply(&self, mut v: Vec<Event>) -> Vec<Event> {
         for e in &mut v {
             if let Some(t) = &self.ty {
                 e.data.entry("type").or_insert_with(|| json!(t));
@@ -218,7 +249,8 @@ impl Input {
 
     fn build(p: &Plugin) -> Result<Input> {
         let mut o = Opts::new(p.opts.clone());
-        o.ignore(&["id", "enable_metric"]);
+        let id = o.str("id");
+        o.ignore(&["enable_metric", "ecs_compatibility"]);
         let addr = |o: &mut Opts, port: Option<i64>| -> Result<String> {
             let host = o.str("host").unwrap_or_else(|| "0.0.0.0".into());
             let Some(port) = o.num("port")?.or(port) else { bail!("missing required option 'port'") };
@@ -274,13 +306,26 @@ impl Input {
                 }
                 Kind::Generator { lines, count: o.num("count")?.unwrap_or(0).max(0) as u64 }
             }
-            _ => bail!("not supported. Available: beats, file, generator, http, stdin, syslog, tcp, udp"),
+            name => match sources::new(name, &mut o)? {
+                Some(s) => {
+                    let id = id.unwrap_or_else(|| s.identity());
+                    Kind::Source(s, format!("{name}-{:016x}.json", crate::sketch::hash_bytes(id.as_bytes())))
+                }
+                None => bail!(
+                    "not supported. Available: beats, file, generator, http, stdin, syslog, tcp, udp, {}",
+                    sources::NAMES
+                ),
+            },
+        };
+        let codec = match &kind {
+            Kind::Source(s, _) => Some(json!(s.codec())),
+            _ => None,
         };
         let listens = matches!(kind, Kind::Tcp(_) | Kind::Beats(_) | Kind::Http(_));
         let i = Input {
             tls: if listens { tls(&mut o)? } else { None },
             kind,
-            codec: Codec::new(o.take("codec"))?,
+            codec: Codec::new(o.take("codec").or(codec))?,
             extra: Extra {
                 ty: o.str("type"),
                 tags: o.strs("tags"),
@@ -296,13 +341,24 @@ impl Input {
     }
 
     /// Binds sockets before returning, so that a busy port is an error at startup.
-    pub fn start(self, sink: Sink, state: &FsPath) -> Result<()> {
+    /// The thread is the one of an input that has something to say to others when it ends.
+    pub fn start(
+        self,
+        name: &str,
+        sink: Sink,
+        state: &FsPath,
+    ) -> Result<Option<std::thread::JoinHandle<()>>> {
         let Input { kind, codec, extra, tls } = self;
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name.to_string()).stack_size(512 << 10).spawn(f).map(|_| ())
         };
         let bind = |a: &str| TcpListener::bind(a).with_context(|| format!("cannot listen on {a}"));
         match kind {
+            Kind::Source(s, place) => {
+                let ctx = Arc::new(Ctx { name: name.into(), sink, extra, codec, place: state.join(place) });
+                let t = std::thread::Builder::new().name(format!("in-{name}"));
+                return Ok(Some(t.spawn(move || s.run(ctx))?));
+            }
             Kind::Stdin => spawn(
                 "in-stdin",
                 Box::new(move || lines(std::io::stdin(), codec, &extra, &sink, &json!(null))),
@@ -430,7 +486,7 @@ impl Input {
                 }),
             )?,
         }
-        Ok(())
+        Ok(None)
     }
 }
 

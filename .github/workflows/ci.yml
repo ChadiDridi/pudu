@@ -22,6 +22,11 @@ jobs:
       PUDU_TEST_LDAP: 127.0.0.1:19389
       PUDU_TEST_LDAPS: 127.0.0.1:19636
       PUDU_TEST_KEYCLOAK: 127.0.0.1:19080
+      PUDU_TEST_KAFKA_JAVA: 127.0.0.1:19413
+      PUDU_TEST_POSTGRES: pudu:pudu-secret@127.0.0.1:19414/shop
+      PUDU_TEST_POSTGRES_CA: /tmp/tls/cert.pem
+      PUDU_TEST_MYSQL: pudu:pudu-secret@127.0.0.1:19415/shop
+      PUDU_TEST_MARIADB: pudu:pudu-secret@127.0.0.1:19416/shop
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -30,7 +35,8 @@ jobs:
         run: |
           for i in redis:7-alpine axllent/mailpit redpandadata/redpanda:v24.2.7 \
               ghcr.io/versity/versitygw:latest osixia/openldap:1.5.0 \
-              quay.io/keycloak/keycloak:26.3.3; do
+              quay.io/keycloak/keycloak:26.3.3 apache/kafka:4.1.0 postgres:16-alpine \
+              mysql:8.4 mariadb:11.4; do
             { docker pull -q $i || { sleep 15; docker pull -q $i; }; } &
           done
           wait
@@ -49,6 +55,30 @@ jobs:
           docker run -d --name ldap -p 127.0.0.1:19389:389 -p 127.0.0.1:19636:636 \
             -e LDAP_DOMAIN=example.org -e LDAP_ADMIN_PASSWORD=admin-password \
             -e LDAP_TLS_VERIFY_CLIENT=never osixia/openldap:1.5.0
+          docker run -d --name kafka -p 127.0.0.1:19413:19413 -e KAFKA_NODE_ID=1 \
+            -e KAFKA_PROCESS_ROLES=broker,controller -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_LISTENERS=PLAINTEXT://:9092,OUT://:19413,CONTROLLER://:9093 \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092,OUT://127.0.0.1:19413 \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,OUT:PLAINTEXT \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+            apache/kafka:4.1.0
+          mkdir /tmp/tls
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+            -subj /CN=pudu-test -addext subjectAltName=IP:127.0.0.1 \
+            -addext basicConstraints=critical,CA:FALSE -keyout /tmp/tls/key.pem -out /tmp/tls/cert.pem
+          chmod 644 /tmp/tls/key.pem
+          docker run -d -p 127.0.0.1:19414:5432 -v /tmp/tls:/tls:ro -e POSTGRES_USER=pudu \
+            -e POSTGRES_PASSWORD=pudu-secret -e POSTGRES_DB=shop -e POSTGRES_HOST_AUTH_METHOD=md5 \
+            --entrypoint sh postgres:16-alpine -c 'cp /tls/*.pem /tmp && chown postgres /tmp/*.pem &&
+              chmod 600 /tmp/key.pem && exec docker-entrypoint.sh postgres -c ssl=on \
+              -c ssl_cert_file=/tmp/cert.pem -c ssl_key_file=/tmp/key.pem'
+          docker run -d --name mysql -p 127.0.0.1:19415:3306 -e MYSQL_ROOT_PASSWORD=root-secret \
+            -e MYSQL_USER=pudu -e MYSQL_PASSWORD=pudu-secret -e MYSQL_DATABASE=shop mysql:8.4
+          docker run -d --name maria -p 127.0.0.1:19416:3306 -e MARIADB_ROOT_PASSWORD=root-secret \
+            -e MARIADB_USER=pudu -e MARIADB_PASSWORD=pudu-secret -e MARIADB_DATABASE=shop mariadb:11.4
           for n in $(seq 60); do
             docker exec -i ldap ldapadd -x -H ldap://localhost -D cn=admin,dc=example,dc=org \
               -w admin-password < tests/data/people.ldif && break
@@ -56,6 +86,13 @@ jobs:
           done
           curl -s -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors --fail \
             http://127.0.0.1:19080/realms/master/.well-known/openid-configuration
+          for n in $(seq 60); do
+            docker exec mysql mysql -h127.0.0.1 -upudu -ppudu-secret shop -e 'SELECT 1' &&
+              docker exec maria mariadb -h127.0.0.1 -upudu -ppudu-secret shop -e 'SELECT 1' &&
+              docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list && break
+            sleep 1
+          done
+          docker exec -i kafka bash -s < tests/data/kafka.sh
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

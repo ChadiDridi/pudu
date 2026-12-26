@@ -1,6 +1,6 @@
 [package]
 name = "pudu"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A tiny, single-binary alternative to the ELK stack: Elasticsearch-compatible search, Logstash-compatible pipelines and a web UI, without the JVM."
@@ -34,6 +34,7 @@ send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha2 = "0.10"
+socket2 = "0.6"
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "zstd-compression"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "fs", "signal", "time", "sync", "macros"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
