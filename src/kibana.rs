@@ -34,6 +34,11 @@ pub struct Note {
     pub skipped: bool,
 }
 
+/// Kibana's query language in Lucene syntax.
+pub fn kql_to_lucene(q: &str) -> Result<String, String> {
+    kql::to_lucene(q)
+}
+
 /// What a data view says about the indices of a panel.
 #[derive(Clone, Debug, Default)]
 struct View {

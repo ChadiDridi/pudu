@@ -41,6 +41,7 @@ pub mod sketch;
 pub mod snapshots;
 pub mod sources;
 pub mod storage;
+pub mod table;
 pub mod ui;
 pub mod vector;
 pub mod wal;

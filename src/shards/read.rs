@@ -18,6 +18,8 @@ use crate::cluster::{Cluster, Fresh};
 use crate::error::EsError;
 use crate::search::{self, Fruit, Hit, Near, Request, Snapshot};
 use crate::storage::{part_of, Doc, Engine, Idx};
+use crate::table::plan::Plan;
+use crate::table::read::{self as table, Part as Rows};
 
 /// How long a node keeps what it searched, for the second question of the same search.
 const MOMENT: Duration = Duration::from_secs(10);
@@ -88,6 +90,8 @@ enum What {
     /// Documents by their id.
     Get(Vec<(usize, String)>),
     Stats,
+    /// The first steps of a plan, on the matches of a query.
+    Table(Box<Plan>, String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,6 +114,7 @@ enum Found {
     Places(Vec<DocAddress>),
     Rows(Vec<Option<Row>>),
     Stats(Vec<(usize, Stat)>),
+    Table(Rows),
 }
 
 /// A document as it is stored.
@@ -479,6 +484,14 @@ impl Visit<'_> {
         Ok(out)
     }
 
+    /// Runs the first steps of a plan on all parts.
+    pub fn table(&mut self, plan: &Plan, q: &Value) -> Result<Vec<Rows>> {
+        let q = q.to_string();
+        let l = self.all(|| What::Table(plan.clone().into(), q.clone()), false)?;
+        self.complete()?;
+        Ok(l.into_iter().filter_map(|(_, f)| if let Found::Table(p) = f { Some(p) } else { None }).collect())
+    }
+
     /// How large each part is. Parts of groups that do not answer are missing.
     pub fn stats(&mut self) -> Result<Vec<(usize, Stat)>> {
         let l = self.all(|| What::Stats, false)?;
@@ -699,6 +712,7 @@ fn find(snap: &Snapshot, what: &What) -> Result<Found> {
             }
             Found::Rows(out)
         }
+        What::Table(plan, q) => Found::Table(table::find(snap, plan, &serde_json::from_str(q)?)?),
         What::Stats => {
             let l = snap.here().iter().map(|p| Ok((p.at, Stat::of(p.data())?)));
             Found::Stats(l.collect::<Result<_>>()?)

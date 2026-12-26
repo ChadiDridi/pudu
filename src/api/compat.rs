@@ -26,6 +26,8 @@ pub struct Kept {
     end: i64,
     /// The response as JSON.
     body: Arc<str>,
+    /// See `Call::finished`.
+    flat: bool,
     /// See `Who::mark`.
     owner: String,
 }
@@ -42,7 +44,7 @@ const FEATURES: [(&str, bool, bool); 27] = [
     ("enrich", true, false),
     ("enterprise_search", false, true),
     ("eql", true, false),
-    ("esql", true, false),
+    ("esql", true, true),
     ("frozen_indices", true, false),
     ("graph", false, true),
     ("ilm", true, true),
@@ -55,7 +57,7 @@ const FEATURES: [(&str, bool, bool); 27] = [
     ("security", true, false),
     ("slm", true, true),
     ("spatial", true, true),
-    ("sql", true, false),
+    ("sql", true, true),
     ("transform", true, false),
     ("universal_profiling", false, true),
     ("voting_only", true, false),
@@ -259,15 +261,7 @@ impl Call<'_> {
             ("POST" | "GET", [i, "_async_search"]) => self.async_start(app, i),
             ("GET", ["_async_search", "status", id]) => self.async_get(app, id, true),
             ("GET", ["_async_search", id]) => self.async_get(app, id, false),
-            ("DELETE", ["_async_search", id]) => {
-                let mut all = app.kept.lock();
-                match all.get(*id).filter(|k| k.owner == self.who.mark()).is_some()
-                    && all.remove(*id).is_some()
-                {
-                    true => super::acknowledged(),
-                    false => Err(gone(id)),
-                }
-            }
+            ("DELETE", ["_async_search", id]) => self.async_delete(app, id),
             _ => return None,
         })
     }
@@ -365,6 +359,11 @@ impl Call<'_> {
     }
 
     fn resolve_index(&self, app: &App, expr: &str) -> Result<Reply> {
+        ok(self.resolved(app, expr))
+    }
+
+    /// The names of indices, aliases and data streams that fit, and that somebody may know about.
+    pub(super) fn resolved(&self, app: &App, expr: &str) -> Value {
         let e = &app.engine;
         let hidden = self.wants_hidden();
         let fits = |n: &str, hide: bool| {
@@ -403,7 +402,7 @@ impl Call<'_> {
                 json!({"name": n, "backing_indices": l, "timestamp_field": "@timestamp"})
             })
             .collect();
-        ok(json!({"indices": indices, "aliases": named, "data_streams": streams}))
+        json!({"indices": indices, "aliases": named, "data_streams": streams})
     }
 
     fn simulate_template(&self, app: &App, name: Option<&&str>) -> Result<Reply> {
@@ -442,13 +441,19 @@ impl Call<'_> {
         }))
     }
 
-    /// Searches are fast enough to be waited for, so there is only ever a finished answer. It is
-    /// kept if the client asks for that.
+    /// Searches are fast enough to be waited for, so there is only ever a finished answer.
     fn async_start(&self, app: &App, index: &str) -> Result<Reply> {
         let start = now_ms();
         let b = self.search_body(app)?;
         let body = self.run_search(app, index, &b)?;
-        let ttl = match self.param("keep_alive") {
+        self.finished(app, start, body, false)
+    }
+
+    /// Shows an answer, and keeps it if the client asks for that. `flat` ones are not inside of
+    /// anything.
+    pub(super) fn finished(&self, app: &App, start: i64, body: String, flat: bool) -> Result<Reply> {
+        let b = self.json().unwrap_or_default();
+        let ttl = match self.param("keep_alive").or(b["keep_alive"].as_str()) {
             Some(_) => self.ttl("keep_alive")?,
             None => Duration::from_secs(5 * 86400),
         };
@@ -457,9 +462,10 @@ impl Call<'_> {
             start,
             end: now_ms(),
             body: body.into(),
+            flat,
             owner: self.who.mark(),
         };
-        if !self.flag("keep_on_completion") {
+        if !self.flag("keep_on_completion") && b["keep_on_completion"] != true {
             return raw(200, k.to_json(None, false));
         }
         let id = app.own_id();
@@ -476,7 +482,16 @@ impl Call<'_> {
         raw(200, answer)
     }
 
-    fn async_get(&self, app: &App, id: &str, status: bool) -> Result<Reply> {
+    pub(super) fn async_delete(&self, app: &App, id: &str) -> Result<Reply> {
+        let mut all = app.kept.lock();
+        if all.get(id).is_none_or(|k| k.owner != self.who.mark()) {
+            return Err(gone(id));
+        }
+        all.remove(id);
+        ok(json!({"acknowledged": true}))
+    }
+
+    pub(super) fn async_get(&self, app: &App, id: &str, status: bool) -> Result<Reply> {
         let ttl = self.param("keep_alive").map(|_| self.ttl("keep_alive")).transpose()?;
         let mut all = app.kept.lock();
         let k = all.get_mut(id).filter(|k| k.owner == self.who.mark()).ok_or_else(|| gone(id))?;
@@ -535,6 +550,10 @@ impl Kept {
         if status {
             let shards = "{\"total\":1,\"successful\":1,\"skipped\":0,\"failed\":0}";
             return format!("{{{head},\"_shards\":{shards},\"completion_status\":200}}");
+        }
+        if self.flat {
+            let rest = self.body.strip_prefix('{').unwrap_or("}");
+            return format!("{{{id}\"is_partial\":false,\"is_running\":false,{rest}");
         }
         format!("{{{head},\"response\":{}}}", self.body)
     }

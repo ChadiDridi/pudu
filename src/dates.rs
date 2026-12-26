@@ -189,6 +189,46 @@ pub fn format_as(ms: i64, format: &str) -> serde_json::Value {
     }
 }
 
+/// A pattern of Java's for `write_as`. Fractions of seconds that `chrono` cannot write are marked.
+pub fn to_write(p: &str) -> String {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut it = p.chars().peekable();
+    while let Some(c) = it.next() {
+        quoted ^= c == '\'';
+        if quoted || c != 'S' {
+            out.push(c);
+            continue;
+        }
+        out.push(FRACTION);
+        while it.next_if_eq(&'S').is_some() {
+            out.push(FRACTION);
+        }
+    }
+    joda_to_chrono(&out)
+}
+
+const FRACTION: char = '\u{2}';
+
+/// A date in a zone, with a format of `to_write`.
+pub fn write_as(ms: i64, f: &str, zone: Zone) -> Option<String> {
+    use std::fmt::Write as _;
+    let off = chrono::FixedOffset::east_opt((zone.offset(ms) / 1000) as i32)?;
+    let mut s = String::new();
+    write!(s, "{}", to_utc(ms).with_timezone(&off).format(f)).ok()?;
+    let digits = format!("{:03}000000", ms.rem_euclid(1000));
+    let mut n = 0;
+    let digit = |c: char| {
+        n = if c == FRACTION { n + 1 } else { 0 };
+        if n > 0 {
+            digits.chars().nth(n - 1).unwrap_or('0')
+        } else {
+            c
+        }
+    };
+    Some(s.chars().map(digit).collect())
+}
+
 /// Date math: `now-15m`, `now/d`, `2024-01-01||+1M/d`. With `round_up`, a rounding step
 /// resolves to the last millisecond of the unit (what `lte` and `gt` need).
 pub fn parse_math(s: &str, now: i64, round_up: bool) -> Option<i64> {
@@ -377,7 +417,8 @@ pub fn joda_to_chrono(p: &str) -> String {
             ('m', _) => "%-M",
             ('s', 2) => "%S",
             ('s', _) => "%-S",
-            ('Z' | 'X', _) => "%z",
+            ('x' | 'X', 3) => "%:z",
+            ('Z' | 'X' | 'x', _) => "%z",
             ('S', _) => {
                 // Fractions: chrono swallows the preceding dot with %.f.
                 if out.ends_with('.') {
@@ -405,7 +446,7 @@ pub fn joda_to_chrono(p: &str) -> String {
 /// Parses `s` with a chrono format. Dates with no year get the most recent matching one,
 /// dates with no offset are in `zone`.
 pub fn parse_with(s: &str, fmt: &str, zone: Zone) -> Option<i64> {
-    if fmt.contains("%z") {
+    if fmt.contains("%z") || fmt.contains("%:z") {
         if let Ok(d) = DateTime::parse_from_str(s, fmt) {
             return Some(d.timestamp_millis());
         }

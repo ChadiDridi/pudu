@@ -102,6 +102,10 @@ impl Call<'_> {
             },
             ["_pit"] => text(&body()["id"]),
             ["_async_search", "status", id] | ["_async_search", id] => vec![id.to_string()],
+            ["_query" | "_sql", "async", .., id] => vec![id.to_string()],
+            ["_sql"] | ["_sql", "close"] if self.body.windows(8).any(|w| w == b"\"cursor\"") => {
+                text(&body()["cursor"])
+            }
             ["_tasks", id] => vec![id.to_string()],
             [.., "_search" | "_async_search"] if self.body.windows(5).any(|w| w == b"\"pit\"") => {
                 text(&body()["pit"]["id"])
@@ -205,7 +209,7 @@ impl Call<'_> {
         }
         let alone = match api {
             "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
-            | "_async_search" => true,
+            | "_async_search" | "_query" | "_sql" => true,
             "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
             "_monitoring" | "_tasks" | "_security" => true,
             "_cluster" => p != ["_cluster", "settings"],

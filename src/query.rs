@@ -195,7 +195,7 @@ fn num_term(f: Field, path: &str, n: &Num) -> Term {
 }
 
 /// Turns a `*`/`?` pattern into an anchored regex, and the literal text it starts with.
-fn wildcard(p: &str, ignore_case: bool) -> Result<(regex::Regex, String)> {
+pub fn wildcard(p: &str, ignore_case: bool) -> Result<(regex::Regex, String)> {
     let mut re = String::from(if ignore_case { "(?is)^" } else { "(?s)^" });
     let mut prefix = String::new();
     let mut literal = !ignore_case;

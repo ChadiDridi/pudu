@@ -33,6 +33,7 @@ mod compat;
 mod door;
 mod security;
 mod snapshot;
+mod table;
 
 use security::{limited, Gate};
 
@@ -77,6 +78,8 @@ pub struct App {
     tasks: Mutex<BTreeMap<u64, (String, String, Value)>>,
     /// Finished asynchronous searches.
     kept: Mutex<HashMap<String, compat::Kept>>,
+    /// The rest of what SQL found, see `table::Rest`.
+    tables: Mutex<HashMap<String, Cursor<table::Paged>>>,
     /// The last run of each alert rule.
     lasts: Mutex<crate::alerts::Lasts>,
     /// Held while the state of a rule is read, changed and stored.
@@ -111,6 +114,7 @@ impl App {
             pits: Mutex::new(HashMap::new()),
             tasks: Mutex::default(),
             kept: Mutex::default(),
+            tables: Mutex::default(),
             lasts: Mutex::default(),
             alerting: Mutex::default(),
             slots: tokio::sync::Semaphore::new(16),
@@ -181,6 +185,7 @@ impl App {
         self.scrolls.lock().retain(|_, c| c.expires > now);
         self.pits.lock().retain(|_, c| c.expires > now);
         self.kept.lock().retain(|_, k| k.expires > now);
+        self.tables.lock().retain(|_, c| c.expires > now);
     }
 }
 
@@ -305,7 +310,8 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
             };
         }
         let reads = ["search", "_count", "_mget", "_pit", "_field_caps"];
-        let writes = changes && !reads.iter().any(|r| parts.uri.path().contains(r));
+        let asks = ["/_query", "/_sql"].iter().any(|r| parts.uri.path().starts_with(r));
+        let writes = changes && !asks && !reads.iter().any(|r| parts.uri.path().contains(r));
         let _write = match app.engine.cfg.cluster {
             Some(_) if writes => Some(app.writes.acquire().await),
             _ => None,
@@ -415,12 +421,20 @@ impl<'a> Call<'a> {
             url_decode(s, plus)
                 .ok_or_else(|| EsError::bad("illegal_argument_exception", format!("bad escape in [{s}]")))
         };
-        let path =
+        let path: Vec<String> =
             path.split('/').filter(|s| !s.is_empty()).map(|s| dec(s, false)).collect::<Result<_, _>>()?;
         let mut params = BTreeMap::new();
         for p in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
             params.insert(dec(k, true)?, dec(v, true)?);
+        }
+        if path.first().is_some_and(|p: &String| matches!(p.as_str(), "_query" | "_sql")) {
+            // Tables have several forms.
+            let accept = h.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let kinds = [("text/csv", "csv"), ("text/tab-separated-values", "tsv"), ("text/plain", "txt")];
+            if let Some((_, f)) = kinds.iter().find(|k| accept.starts_with(k.0)) {
+                params.entry("format".into()).or_insert_with(|| f.to_string());
+            }
         }
         let mut out = std::borrow::Cow::Borrowed(body);
         if h.get(header::CONTENT_ENCODING).is_some_and(|e| e == "gzip") {
@@ -546,7 +560,8 @@ impl<'a> Call<'a> {
         } else if let Some(r) = self.entry_only(app, m, p) {
             return r;
         }
-        let r = self.compat(app, m, p).or_else(|| self.snapshots(app, m, p));
+        let r =
+            self.compat(app, m, p).or_else(|| self.snapshots(app, m, p)).or_else(|| self.tables(app, m, p));
         if let Some(r) = r.or_else(|| self.security(app, m, p)) {
             return r;
         }

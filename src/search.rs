@@ -28,6 +28,7 @@ use crate::query::{self, keyword_term, term_word, Ctx, Inner, KNN};
 use crate::scan::{self, Level};
 use crate::shards::read::{Far, Row, Visit};
 use crate::storage::{analyzer, glob, stored, Engine, Idx};
+use crate::table;
 
 /// Same default as `index.max_result_window`.
 pub const MAX_WINDOW: usize = 10_000;
@@ -122,9 +123,28 @@ impl Snapshot {
         self.far.as_mut().map_or(Ok(()), |f| f.keep(ttl))
     }
 
+    /// The number after the last place.
+    pub fn places(&self) -> usize {
+        self.names.last().map_or(0, |n| n.1)
+    }
+
     /// The other nodes can forget about it.
     pub fn close(&self) {
         self.far.iter().for_each(Far::close);
+    }
+
+    /// Runs the first steps of a plan everywhere.
+    pub fn tables(&self, plan: &table::plan::Plan, q: &Value) -> Result<Vec<table::read::Part>> {
+        let here = || table::read::find(self, plan, q);
+        let Some(far) = &self.far else { return Ok(vec![here()?]) };
+        let mut v = far.visit();
+        let (here, far) = std::thread::scope(|s| {
+            let far = s.spawn(|| v.table(plan, q));
+            (here(), far.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+        });
+        let mut l = vec![here?];
+        l.extend(far?);
+        Ok(l)
     }
 
     fn index_of(&self, at: usize) -> usize {

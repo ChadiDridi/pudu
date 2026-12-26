@@ -78,6 +78,9 @@ fn need(m: &str, p: &[&str]) -> Need {
         };
     }
     match (m, p) {
+        // The names are in the query.
+        ("POST", ["_query"] | ["_query", "async"] | ["_sql"]) => Indices(&[READ]),
+        (_, ["_query", "async", ..] | ["_sql", "async", ..] | ["_sql", "close"]) => Nobody,
         ("GET", [] | ["_license"] | ["_xpack", ..] | ["_cat"] | ["_tasks", ..]) => Nobody,
         ("GET", ["_rollup", ..] | ["_remote", "info"] | ["_enrich", ..] | ["_ml", ..]) => Nobody,
         ("POST", ["_monitoring", "bulk"]) => Nobody,

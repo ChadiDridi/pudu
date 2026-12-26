@@ -807,7 +807,7 @@ fn postgres_error(b: &[u8]) -> anyhow::Error {
 }
 
 /// Only for servers that still want it. As text.
-fn md5(b: &[u8]) -> String {
+pub fn md5(b: &[u8]) -> String {
     let mut m = b.to_vec();
     m.push(0x80);
     m.resize(m.len().next_multiple_of(64) + if m.len() % 64 > 56 { 64 } else { 0 }, 0);
