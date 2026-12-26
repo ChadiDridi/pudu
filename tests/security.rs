@@ -1059,3 +1059,208 @@ fn scripts_that_never_end_well() {
     }
     sam.ok("GET", "/one/_search", Value::Null);
 }
+
+fn esql(q: &str) -> Value {
+    json!({ "query": q })
+}
+
+/// The first column of an answer, as numbers.
+fn first(v: &Value) -> Vec<i64> {
+    let l = v.get("values").or(v.get("rows")).and_then(Value::as_array).unwrap_or_else(|| panic!("{v}"));
+    let mut l: Vec<i64> = l.iter().map(|r| r[0].as_i64().unwrap_or_else(|| panic!("{v}"))).collect();
+    l.sort();
+    l
+}
+
+#[test]
+fn tables_show_what_may_be_read() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    for (i, n, team) in [("logs-1", 1, "a"), ("logs-1", 2, "b"), ("logs-2", 3, "a"), ("secret", 4, "a")] {
+        root.ok("POST", &format!("/{i}/_doc/{n}?refresh=true"), json!({"n": n, "team": team, "word": "x y"}));
+    }
+    root.ok("PUT", "/secret/_alias/both", Value::Null);
+    root.ok("PUT", "/logs-1/_alias/both", Value::Null);
+    let lookup = json!({"settings": {"index": {"mode": "lookup"}}, "mappings": {"properties": {
+        "team": {"type": "keyword"}, "boss": {"type": "keyword"}}}});
+    for i in ["bosses", "hidden"] {
+        root.ok("PUT", &format!("/{i}"), lookup.clone());
+        root.ok("POST", &format!("/{i}/_doc?refresh=true"), json!({"team": "a", "boss": "z"}));
+    }
+    add(&t, "ann", can(&["logs-*", "bosses"], &["read"]));
+    add(&t, "nobody", json!({"cluster": ["monitor"]}));
+    add(&t, "writer", can(&["*"], &["write", "create_index"]));
+    add(&t, "looker", can(&["*"], &["view_index_metadata", "monitor"]));
+    let (ann, nobody, writer, looker) = (of(&t, "ann"), of(&t, "nobody"), of(&t, "writer"), of(&t, "looker"));
+
+    assert_eq!(first(&ann.ok("POST", "/_query", esql("FROM * | KEEP n | WHERE n > 0"))), [1, 2, 3]);
+    assert_eq!(first(&ann.ok("POST", "/_query", esql("FROM logs-*,-logs-2 | KEEP n"))), [1, 2]);
+    assert_eq!(first(&ann.ok("POST", "/_sql", esql("SELECT n FROM \"logs-*\""))), [1, 2, 3]);
+    let join = |i: &str| format!("FROM logs-1 | WHERE n == 1 | LOOKUP JOIN {i} ON team | KEEP n, boss");
+    assert_eq!(ann.ok("POST", "/_query", esql(&join("bosses")))["values"], json!([[1, "z"]]));
+    for q in [
+        "FROM secret",
+        "FROM both",
+        "FROM logs-1,secret",
+        "FROM \"secret\"",
+        "FROM nope",
+        "FROM secret | STATS COUNT(*)",
+        "FROM secret | LIMIT 0",
+        "FROM secret METADATA _id, _source",
+        &join("hidden"),
+        &join("secret"),
+    ] {
+        ann.no("POST", "/_query", esql(q));
+        ann.no("POST", "/_query/async", esql(q));
+    }
+    for q in [
+        "SELECT * FROM secret",
+        "SELECT COUNT(*) FROM both",
+        "SELECT * FROM \"logs-1,secret\"",
+        "SELECT * FROM (SELECT n FROM secret)",
+        "DESCRIBE secret",
+        "SHOW COLUMNS FROM secret",
+    ] {
+        ann.no("POST", "/_sql", esql(q));
+        ann.no("GET", "/_sql", esql(q));
+    }
+    // A filter cannot fetch from elsewhere what the query may not read.
+    let far = json!({"terms": {"n": {"index": "secret", "id": "4", "path": "n"}}});
+    for p in ["_query", "_sql"] {
+        let q = if p == "_sql" { "SELECT n FROM \"logs-1\"" } else { "FROM logs-1 | KEEP n" };
+        let (st, v) = ann.req("POST", &format!("/{p}"), json!({"query": q, "filter": far}));
+        assert!(st >= 400, "{v}");
+        let near = json!({"term": {"n": 2}});
+        assert_eq!(first(&ann.ok("POST", &format!("/{p}"), json!({"query": q, "filter": near}))), [2]);
+    }
+    // Which tables there are is only told about those.
+    let names = |u: &As| -> Vec<String> {
+        let v = u.ok("POST", "/_sql", esql("SHOW TABLES"));
+        let mut l: Vec<String> =
+            v["rows"].as_array().unwrap().iter().map(|r| r[1].as_str().unwrap().to_string()).collect();
+        l.sort();
+        l
+    };
+    assert_eq!(names(&ann), ["bosses", "logs-1", "logs-2"]);
+    assert!(names(&root).contains(&"secret".to_string()));
+    // Neither those who only write nor those who only look at settings read rows.
+    for (who, u) in [("nobody", &nobody), ("writer", &writer), ("looker", &looker)] {
+        for q in ["FROM logs-1", "FROM secret | STATS COUNT(*)", "FROM logs-1 | KEEP n | LIMIT 0"] {
+            let (st, v) = u.req("POST", "/_query", esql(q));
+            assert_eq!(st, 403, "{who} {q}: {v}");
+        }
+        for q in ["SELECT * FROM \"logs-1\"", "SELECT COUNT(*) FROM secret", "DESCRIBE \"logs-1\""] {
+            let (st, v) = u.req("POST", "/_sql", esql(q));
+            assert_eq!(st, 403, "{who} {q}: {v}");
+        }
+        let (st, v) = u.req("POST", "/_sql", esql("SHOW TABLES"));
+        assert!(st == 403 || v["rows"] == json!([]), "{who}: {v}");
+        let (st, v) = u.req("POST", "/_query", esql("FROM *"));
+        assert!(st >= 400 || v["values"] == json!([]), "{who}: {v}");
+    }
+    assert_eq!(t.req("POST", "/_query", esql("ROW a = 1")).0, 401);
+    assert_eq!(t.req("POST", "/_sql", esql("SELECT 1")).0, 401);
+}
+
+#[test]
+fn tables_show_some_of_the_documents() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    for n in 0..60 {
+        let team = if n % 3 == 0 { "a" } else { "b" };
+        let refresh = if n % 20 == 19 { "?refresh=true" } else { "" };
+        let d = json!({"n": n, "team": team, "boss": format!("boss {n}"), "tags": [n, n + 1]});
+        root.ok("PUT", &format!("/people/_doc/{n}{refresh}"), d);
+    }
+    let lookup = json!({"settings": {"index": {"mode": "lookup"}}, "mappings": {"properties": {
+        "n": {"type": "long"}, "team": {"type": "keyword"}, "pay": {"type": "long"}}}});
+    root.ok("PUT", "/people-pay", lookup);
+    for (n, team) in [(0, "a"), (1, "b"), (3, "b")] {
+        root.ok(
+            "PUT",
+            &format!("/people-pay/_doc/{n}?refresh=true"),
+            json!({"n": n, "team": team, "pay": 100 + n}),
+        );
+    }
+    add(
+        &t,
+        "ann",
+        json!({"indices": [{"names": ["people*"], "privileges": ["read"], "query": {"term": {"team": "a"}}}]}),
+    );
+    let ann = of(&t, "ann");
+    let mine: Vec<i64> = (0..60).filter(|n| n % 3 == 0).collect();
+    for q in [
+        "FROM people | KEEP n",
+        "FROM people | WHERE team == \"a\" OR team == \"b\" | KEEP n",
+        "FROM people | WHERE NOT team == \"zzz\" | KEEP n",
+        "FROM people | WHERE LENGTH(team) == 1 | KEEP n",
+        "FROM people | SORT boss DESC | KEEP n",
+        "FROM people | STATS c = COUNT(*) BY n | KEEP n",
+        "FROM people METADATA _id | WHERE _id IS NOT NULL | KEEP n",
+        "FROM people | WHERE team IS NULL OR n >= 0 | KEEP n",
+    ] {
+        assert_eq!(first(&ann.ok("POST", "/_query", esql(q))), mine, "{q}");
+    }
+    for (q, n) in [
+        ("FROM people | STATS COUNT(*)", 20),
+        ("FROM people | WHERE team == \"b\" | STATS COUNT(*)", 0),
+        ("FROM people | STATS COUNT_DISTINCT(boss)", 20),
+        ("FROM people | STATS MAX(n)", 57),
+        ("FROM people | WHERE QSTR(\"team:b\") | STATS COUNT(*)", 0),
+        ("FROM people | WHERE KQL(\"NOT team:a\") | STATS COUNT(*)", 0),
+    ] {
+        assert_eq!(first(&ann.ok("POST", "/_query", esql(q))), [n], "{q}");
+    }
+    for (q, n) in [
+        ("SELECT COUNT(*) FROM people", 20),
+        ("SELECT COUNT(*) FROM people WHERE team <> 'a'", 0),
+        ("SELECT COUNT(*) FROM people WHERE NOT (n BETWEEN 0 AND 2)", 19),
+        ("SELECT COUNT(DISTINCT boss) FROM people", 20),
+        ("SELECT COUNT(*) FROM people WHERE QUERY('team:b')", 0),
+    ] {
+        assert_eq!(first(&ann.ok("POST", "/_sql", esql(q))), [n], "{q}");
+    }
+    // Nor does the filter of a request widen it, nor another index that is looked up.
+    let all = json!({"query": "FROM people | KEEP n", "filter": {"bool": {"should": [{"match_all": {}}]}}});
+    assert_eq!(first(&ann.ok("POST", "/_query", all)), mine);
+    let q = "FROM people | WHERE n < 4 | DROP team | LOOKUP JOIN people-pay ON n | KEEP n, pay | SORT n";
+    let seen = |u: &As| u.ok("POST", "/_query", esql(q))["values"].clone();
+    assert_eq!(seen(&root), json!([[0, 100], [1, 101], [2, null], [3, 103]]));
+    assert_eq!(seen(&ann), json!([[0, 100], [3, null]]));
+    // Page after page.
+    let mut v = ann.ok("POST", "/_sql", json!({"query": "SELECT n FROM people", "fetch_size": 7}));
+    let mut l = first(&v);
+    while let Some(c) = v["cursor"].as_str() {
+        v = ann.ok("POST", "/_sql", json!({ "cursor": c }));
+        l.extend(first(&v));
+    }
+    l.sort();
+    assert_eq!(l, mine);
+    // What is waiting belongs to who asked for it.
+    add(&t, "bob", can(&["people*"], &["read"]));
+    let bob = of(&t, "bob");
+    for fetch in ["SELECT n FROM people", "SELECT n FROM people ORDER BY boss"] {
+        let v = bob.ok("POST", "/_sql", json!({"query": fetch, "fetch_size": 7}));
+        let c = json!({"cursor": v["cursor"]});
+        for (p, b) in [("_sql", &c), ("_sql/close", &c)] {
+            let (st, v) = ann.req("POST", &format!("/{p}"), b.clone());
+            assert!(st == 404 || st == 403 || v["succeeded"] == false, "{p}: {st} {v}");
+        }
+        assert_eq!(bob.ok("POST", "/_sql", c.clone())["rows"].as_array().unwrap().len(), 7);
+        assert_eq!(bob.ok("POST", "/_sql/close", c)["succeeded"], true);
+    }
+    let b = json!({"query": "FROM people | KEEP n", "keep_on_completion": true});
+    let id = bob.ok("POST", "/_query/async", b)["id"].as_str().unwrap().to_string();
+    for (m, p) in [("GET", "_query/async"), ("DELETE", "_query/async"), ("GET", "_sql/async")] {
+        assert!(matches!(ann.req(m, &format!("/{p}/{id}"), Value::Null).0, 403 | 404), "{m} {p}");
+    }
+    assert_eq!(
+        bob.ok("GET", &format!("/_query/async/{id}"), Value::Null)["values"].as_array().unwrap().len(),
+        60
+    );
+    // Rights that were taken away end what was still to be read.
+    let v = bob.ok("POST", "/_sql", json!({"query": "SELECT n FROM people", "fetch_size": 7}));
+    root.ok("PUT", "/_security/role/bob", can(&["other"], &["read"]));
+    let (st, v) = bob.req("POST", "/_sql", json!({"cursor": v["cursor"]}));
+    assert!(matches!(st, 403 | 404), "{st} {v}");
+}

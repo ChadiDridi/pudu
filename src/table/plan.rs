@@ -4,6 +4,7 @@
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
+use super::ast::{place, Span};
 use super::val::{Ty, Val};
 
 pub type Slot = u32;
@@ -212,8 +213,11 @@ pub struct Plan {
     pub fields: Vec<Field>,
     pub steps: Vec<Step>,
     pub out: Vec<Column>,
-    /// Line, column and text of what can go wrong.
-    pub places: Vec<(usize, usize, String)>,
+    /// The query, and where in it is what can go wrong. Only who was asked says so.
+    #[serde(skip)]
+    pub text: String,
+    #[serde(skip)]
+    pub places: Vec<Span>,
     /// What there is to begin with, if it does not come from documents.
     pub rows: Option<Vec<Vec<(Slot, Val)>>>,
     /// Only some of the documents.
@@ -222,6 +226,13 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Line, column and text of something.
+    pub fn place(&self, at: u32) -> (usize, usize, &str) {
+        let s = self.places.get(at as usize).copied().unwrap_or_default();
+        let (l, c) = place(&self.text, s.start);
+        (l, c, self.text.get(s.start..s.end).unwrap_or(""))
+    }
+
     /// Removes what has no effect, and puts together what belongs together.
     pub fn tidy(&mut self) {
         let mut need: FxHashSet<Slot> = self.out.iter().map(|c| c.slot).collect();

@@ -11,6 +11,18 @@ pub const DEPTH: usize = 100;
 /// Each of these operators adds a level to the tree as well, all together no more than this.
 const LINKS: usize = 300;
 
+/// No query is longer than this, in bytes.
+const LONG: usize = 1_000_000;
+
+pub fn sized(text: &str) -> Res<()> {
+    match text.len() > LONG {
+        true => {
+            Err(EsError::parsing(format!("the query is too large, [{}] bytes and not [{LONG}]", text.len())))
+        }
+        false => Ok(()),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
     Word(String),

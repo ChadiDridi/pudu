@@ -452,7 +452,8 @@ impl Call<'_> {
         if let Some(id) = b["cursor"].as_str() {
             let id = id.to_string();
             let mut all = app.tables.lock();
-            let mine = all.get(&id).is_some_and(|c| c.owner == self.who.mark());
+            let there = |c: &Cursor<Paged>| c.owner == self.who.mark() && c.expires > Instant::now();
+            let mine = all.get(&id).is_some_and(there);
             let Some(c) = mine.then(|| all.remove(&id)).flatten() else {
                 let m = format!("No search context found for id [{id}]");
                 return Err(EsError::new(404, "search_context_missing_exception", m).into());

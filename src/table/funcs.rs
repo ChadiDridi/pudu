@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 
 use chrono::{Datelike, Timelike};
+use rustc_hash::FxHashSet;
 
 use super::val::{decimal, Ip, Ty, Val};
 use crate::dates::{self, Zone};
@@ -33,6 +34,8 @@ pub enum Prep {
     Format(String),
     Step(Step),
     Shape(geo::Shape),
+    /// A long list, and whether there is a null in it.
+    Among(FxHashSet<Val>, bool),
 }
 
 /// What a function knows besides its arguments.
@@ -871,13 +874,17 @@ pub static ALL: &[Fun] = &[
             }
             Ok(Ty::Bool)
         },
-        |_, a| {
+        |o, a| {
             if a[0].all().len() != 1 {
                 return if a[0].is_null() { Ok(Val::Null) } else { Err(SINGLE.into()) };
             }
-            Ok(match a[1..].iter().any(|v| *v == a[0]) {
+            let (found, null) = match o.prep {
+                Prep::Among(l, null) => (l.contains(&a[0]), *null),
+                _ => (a[1..].contains(&a[0]), a[1..].iter().any(Val::is_null)),
+            };
+            Ok(match found {
                 true => Val::Bool(true),
-                false if a[1..].iter().any(Val::is_null) => Val::Null,
+                false if null => Val::Null,
                 false => Val::Bool(false),
             })
         }

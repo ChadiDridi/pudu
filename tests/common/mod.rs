@@ -44,7 +44,13 @@ impl T {
     }
 
     pub fn with(cfg: Config, dir: PathBuf) -> T {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            // More than `main` has, since nothing is optimized here.
+            .thread_stack_size(16 << 20)
+            .enable_all()
+            .build()
+            .unwrap();
         let server = rt.block_on(server::start(cfg)).unwrap();
         T { addr: server.addr, dir, server: Some(server), rt, auth: None }
     }

@@ -202,6 +202,9 @@ impl Code {
                 // Those that an index has to answer are never computed.
                 let Some(fun) = funcs::find(f) else { return Ok(Code::Lit(Val::Null)) };
                 let prep = prepare(f, args, tys, cx).map_err(Cow::into_owned)?;
+                if let Prep::Among(..) = prep {
+                    l.truncate(1);
+                }
                 Code::Fun { f: fun, args: l, ty: *ty, tys: tys.clone(), prep, at: *at }
             }
         })
@@ -378,6 +381,15 @@ fn some(f: &Fun, on: &On<'_>, args: &mut [Val]) -> funcs::Res {
     Ok(last)
 }
 
+/// Whether the constants of a call are what it needs, without those within its arguments.
+pub fn check_constants(e: &Ex, cx: &Cx) -> Result<(), String> {
+    let Ex::Call { f, args, tys, .. } = e else { return Ok(()) };
+    match funcs::find(f) {
+        Some(_) => prepare(f, args, tys, cx).map(|_| ()).map_err(Cow::into_owned),
+        None => Ok(()),
+    }
+}
+
 /// Turns constants into what a function needs of them.
 fn prepare(f: &str, args: &[Ex], tys: &[Ty], cx: &Cx) -> Result<Prep, Cow<'static, str>> {
     let lit = |i: usize| match args.get(i) {
@@ -401,6 +413,10 @@ fn prepare(f: &str, args: &[Ex], tys: &[Ty], cx: &Cx) -> Result<Prep, Cow<'stati
             }
             None => Prep::None,
         },
+        "in" if args.len() > 9 && args[1..].iter().all(Ex::is_lit) => {
+            let l = (1..args.len()).filter_map(lit);
+            Prep::Among(l.cloned().collect(), (1..args.len()).any(|i| lit(i).is_none()))
+        }
         "cidr_match" => match words(1) {
             Some(l) => {
                 let net =

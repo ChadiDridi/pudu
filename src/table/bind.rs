@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 
+use rustc_hash::FxHashMap;
+
 use super::aggs;
 use super::ast::{Cmd, Kind, Named, Node, Order, Query, Span};
 use super::funcs::{self, Cx};
 use super::plan::{AggOf, Column, Ex, Field, Key, Plan, Slot, Step};
 use super::push::SEARCHES;
-use super::run::Code;
+use super::run::{self, Code};
 use super::val::{Ty, Val};
 use crate::dates;
 use crate::error::EsError;
@@ -85,10 +87,13 @@ struct Binder<'a> {
     /// Those of them that are computed already.
     bound: BTreeMap<String, (Ex, Ty)>,
     tables: Vec<String>,
+    /// The numbers of the places in the plan.
+    at: FxHashMap<(usize, usize), u32>,
 }
 
 pub fn bind(q: &Query, world: &dyn World, cx: &Cx, zone: &str, warnings: &mut Vec<String>) -> Res<Plan> {
-    let plan = Plan { sql: q.sql, now: cx.now, zone: zone.into(), ..Default::default() };
+    let plan =
+        Plan { sql: q.sql, now: cx.now, zone: zone.into(), text: q.text.clone(), ..Default::default() };
     let mut b = Binder {
         q,
         world,
@@ -105,6 +110,7 @@ pub fn bind(q: &Query, world: &dyn World, cx: &Cx, zone: &str, warnings: &mut Ve
         aliases: vec![],
         bound: BTreeMap::new(),
         tables: vec![],
+        at: FxHashMap::default(),
     };
     for c in &q.cmds {
         b.command(c)?;
@@ -183,15 +189,11 @@ impl Binder<'_> {
     }
 
     fn at(&mut self, s: Span) -> u32 {
-        let (l, c) = self.q.place(s);
-        let p = (l, c, self.q.text(s).to_string());
-        match self.plan.places.iter().position(|x| *x == p) {
-            Some(n) => n as u32,
-            None => {
-                self.plan.places.push(p);
-                self.plan.places.len() as u32 - 1
-            }
-        }
+        let places = &mut self.plan.places;
+        *self.at.entry((s.start, s.end)).or_insert_with(|| {
+            places.push(s);
+            places.len() as u32 - 1
+        })
     }
 
     /// Puts a column at the end. One with the same name is replaced.
@@ -794,18 +796,21 @@ impl Binder<'_> {
             _ => false,
         };
         // What cannot be computed is said here, once, and not for every row.
-        let code = Code::new(&e, self.cx).map_err(|m| {
-            let at = if let Ex::Call { at, .. } | Ex::Cast { at, .. } = &e { *at as usize } else { 0 };
-            let (l, c, _) = self.plan.places.get(at).cloned().unwrap_or_default();
+        let failed = |m: String| {
+            let at = if let Ex::Call { at, .. } | Ex::Cast { at, .. } = &e { *at } else { 0 };
+            let (l, c, _) = self.plan.place(at);
             EsError::bad("verification_exception", format!("Found 1 problem\nline {l}:{c}: {m}"))
-        })?;
+        };
+        // Its parts have been here before.
+        run::check_constants(&e, self.cx).map_err(failed)?;
         if !lit {
             return Ok((e, ty));
         }
+        let code = Code::new(&e, self.cx).map_err(failed)?;
         let mut found = Vec::new();
         let v = code.one(self.cx, &mut |at, m| found.push((at, m)));
         if let (true, Some((at, m))) = (self.q.sql, found.first()) {
-            let (l, c, _) = self.plan.places.get(*at as usize).cloned().unwrap_or_default();
+            let (l, c, _) = self.plan.place(*at);
             return Err(EsError::bad(
                 "verification_exception",
                 format!("Found 1 problem\nline {l}:{c}: {m}"),
@@ -949,11 +954,21 @@ impl Binder<'_> {
                             }
                         })
                     };
-                    let found = std::iter::once(i).chain(0..l.len()).filter(|k| *k < l.len());
+                    let others = if f == "in" { 1 } else { l.len() };
+                    let found = std::iter::once(i).chain(0..others).filter(|k| *k < l.len());
                     match found.into_iter().find_map(|k| Some((k, fits(k)?))) {
                         Some((k, (v, t))) => {
                             l[k] = Ex::Lit(v);
                             tys[k] = t;
+                            // The rest of a long list at once, as far as it can be.
+                            for j in if f == "in" && k > 0 { k + 1..l.len() } else { 0..0 } {
+                                if let (Ex::Lit(v), true) = (&l[j], tys[j].is_text()) {
+                                    if let Some(v) = self.literal(v, t) {
+                                        l[j] = Ex::Lit(v);
+                                        tys[j] = t;
+                                    }
+                                }
+                            }
                         }
                         None if i >= args.len() => return self.fail(n.at, format!("[{text}] needs {what}")),
                         None => {
@@ -1152,7 +1167,7 @@ fn converts(f: &str, n: usize) -> Option<Ty> {
 
 /// How a problem with one of the values is told, in two parts like Elasticsearch does.
 pub fn warn(plan: &Plan, at: u32, m: &str) -> [String; 2] {
-    let (l, c, t) = plan.places.get(at as usize).cloned().unwrap_or_default();
+    let (l, c, t) = plan.place(at);
     // Some look for the names that Java has for these.
     let math = ["overflow", "by zero", "finite", "negative", "Log of"].iter().any(|w| m.contains(w));
     let kind = if math { "ArithmeticException" } else { "IllegalArgumentException" };

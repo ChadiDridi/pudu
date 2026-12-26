@@ -33,6 +33,7 @@ pub struct About<'a> {
 }
 
 pub fn parse(text: &str, params: Vec<Param>, about: &About<'_>) -> Res<Said> {
+    super::lex::sized(text)?;
     let mut p = Parser { l: Lexer::new(text, true, params), about, alias: vec![], copies: Cell::new(0) };
     let mut said = p.statement()?;
     p.l.op(";")?;
@@ -1243,7 +1244,7 @@ impl Parser<'_> {
                 l.truncate(2);
                 call(&name, l)
             }
-            "st_aswkt" => {
+            "st_aswkt" | "st_astext" => {
                 count(self, 1..=1)?;
                 Ok(Node { at, kind: Kind::Cast(l.remove(0).into(), Ty::Keyword) })
             }
@@ -1387,7 +1388,9 @@ pub fn functions() -> Vec<(String, &'static str)> {
         "avg",
         "count",
         "first",
+        "first_value",
         "last",
+        "last_value",
         "max",
         "min",
         "sum",
@@ -1434,8 +1437,18 @@ pub fn functions() -> Vec<(String, &'static str)> {
     ];
     let more = [
         "cast",
+        "ceiling",
         "convert",
         "current_date",
+        "date_add",
+        "date_diff",
+        "datepart",
+        "datetrunc",
+        "day_name",
+        "month_name",
+        "random",
+        "sign",
+        "truncate",
         "current_timestamp",
         "now",
         "today",
@@ -1450,8 +1463,10 @@ pub fn functions() -> Vec<(String, &'static str)> {
         "format",
         "database",
         "user",
+        "st_astext",
         "st_aswkt",
         "st_distance",
+        "st_geomfromtext",
         "st_wkttosql",
         "st_x",
         "st_y",

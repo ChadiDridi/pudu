@@ -83,7 +83,9 @@ Elasticsearch needed. The numbers for each query, the method and its limits are 
 **Are the answers the same?** [bench/diff.py](bench/diff.py) and
 [bench/diff_types.py](bench/diff_types.py) send 620 searches and aggregations to both and compare
 totals, documents, order and every bucket. All 620 agree with Elasticsearch 8.17. Percentiles and large
-distinct counts are estimates in both and may differ by a few percent.
+distinct counts are estimates in both and may differ by a few percent. For ES|QL and SQL,
+[bench/diff_table.py](bench/diff_table.py) does the same with 972 queries: 957 agree, and the other 15 are
+[explained](docs/SQL.md#what-works).
 
 ## What works
 
@@ -93,6 +95,7 @@ distinct counts are estimates in both and may differ by a few percent.
 | Search | `_search`, `_msearch`, `_count`, scroll, point in time, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, `collapse`, `post_filter`, `knn`, runtime fields |
 | Field types | text, `keyword`, numbers, dates, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias` |
 | Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
+| ES\|QL and SQL | [`_query` and `_sql`](docs/SQL.md) as of 8.17, with `LOOKUP JOIN`, parameters, cursors, and tables as text or CSV |
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler` |
 | Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
 | Pipeline aggregations | `derivative`, `cumulative_sum`, `serial_diff`, `moving_fn`, `normalize`, `bucket_script`, `bucket_selector`, `bucket_sort`, and `avg_`, `sum_`, `min_`, `max_`, `stats_`, `extended_stats_` and `percentiles_bucket` |
@@ -113,7 +116,10 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 
 ### What is missing
 
-- SQL and ES|QL.
+- For [ES|QL and SQL](docs/SQL.md#what-is-missing): `ENRICH`, what came after 8.17, and drivers for JDBC
+  and ODBC.
+- Searching in other clusters, enrich policies, and `terms` queries with values from another document.
+- Machine learning, APM, Fleet and Elastic's security solution.
 - Inputs: `gelf`, `jdbc` with other databases, and all that is not in the list above.
 - Permissions for single fields, SAML and Kerberos.
 - Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
@@ -132,6 +138,8 @@ Unknown options are errors, not silently ignored, so a query never quietly means
   time grows with the number of documents: 50,000 vectors of 384 dimensions take about 25 ms.
   From 384 dimensions on, they are kept with 8 bits per number, and the best candidates are compared
   again with the exact ones.
+- Scores do not take the length of a text into account. Sorted by score, documents that match equally well
+  may come in another order.
 - Decimals are kept in 64 bits, totals are always exact, and a value that does not fit the type of
   its field is stored but not indexed instead of rejecting the document.
 

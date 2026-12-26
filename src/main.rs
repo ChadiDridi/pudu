@@ -102,6 +102,8 @@ fn serve(args: &[&str]) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .max_blocking_threads(32)
+        // Deeply nested queries and scripts need some. It only takes memory if it is used.
+        .thread_stack_size(if cfg!(debug_assertions) { 16 << 20 } else { 4 << 20 })
         .enable_all()
         .build()?;
     rt.block_on(async {

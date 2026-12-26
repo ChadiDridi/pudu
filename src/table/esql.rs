@@ -8,6 +8,7 @@ use crate::error::EsError;
 type Res<T> = Result<T, EsError>;
 
 pub fn parse(text: &str, params: Vec<Param>) -> Res<Query> {
+    super::lex::sized(text)?;
     let mut p = Parser(Lexer::new(text, false, params));
     let cmds = p.query()?;
     Ok(Query { text: text.into(), cmds, sql: false })
@@ -523,6 +524,10 @@ impl Parser<'_> {
                 self.0.take()?;
                 let (mut l, mut ty) = (Vec::new(), Ty::Null);
                 loop {
+                    let at = self.0.at()?;
+                    if *self.0.peek()? == Tok::Op("[") {
+                        return self.0.fail(at, "a list cannot be in another one");
+                    }
                     let one = self.unary()?;
                     let Kind::Lit(v, t) = one.kind else {
                         return self.0.fail(one.at.start, "only constants can be in a list");
