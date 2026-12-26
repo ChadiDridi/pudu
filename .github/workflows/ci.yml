@@ -79,14 +79,10 @@ jobs:
             -e MYSQL_USER=pudu -e MYSQL_PASSWORD=pudu-secret -e MYSQL_DATABASE=shop mysql:8.4
           docker run -d --name maria -p 127.0.0.1:19416:3306 -e MARIADB_ROOT_PASSWORD=root-secret \
             -e MARIADB_USER=pudu -e MARIADB_PASSWORD=pudu-secret -e MARIADB_DATABASE=shop mariadb:11.4
-          for n in $(seq 60); do
-            # It starts twice, and may stop in the middle of this the first time.
-            docker exec -i ldap ldapadd -c -x -H ldap://localhost -D cn=admin,dc=example,dc=org \
-              -w admin-password < tests/data/people.ldif || true
-            sleep 1
-            docker exec ldap ldapsearch -x -H ldap://localhost -D cn=admin,dc=example,dc=org \
-              -w admin-password -b "cn=readers,ou=groups,dc=example,dc=org" -s base && break
-          done
+          # Before it is ready, it takes entries but does not notice who is in which group.
+          until docker logs ldap 2>&1 | grep -q 'Running /container/run/process/slapd'; do sleep 1; done
+          until docker exec -i ldap ldapadd -c -x -H ldap://localhost -D cn=admin,dc=example,dc=org \
+              -w admin-password < tests/data/people.ldif; do sleep 1; done
           curl -s -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors --fail \
             http://127.0.0.1:19080/realms/master/.well-known/openid-configuration
           for n in $(seq 60); do
