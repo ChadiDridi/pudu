@@ -29,6 +29,9 @@ pub enum Ex {
     },
 }
 
+/// Functions look at the values as they are.
+const LOWERED: [&str; 9] = ["==", "!=", "<", "<=", ">", ">=", "in", "is between", "like"];
+
 impl Ex {
     pub fn uses(&self, out: &mut FxHashSet<Slot>) {
         match self {
@@ -39,6 +42,26 @@ impl Ex {
             Ex::Call { args, .. } => args.iter().for_each(|a| a.uses(out)),
             Ex::Cast { e, .. } => e.uses(out),
         }
+    }
+
+    /// The condition as it is for columns whose texts were made lowercase before they were indexed:
+    /// what they are compared to is as well.
+    pub fn lowered(&self, lower: &dyn Fn(Slot) -> bool) -> Ex {
+        let mut e = self.clone();
+        if let Ex::Call { f, args, .. } = &mut e {
+            let about = args.iter().any(|a| matches!(a, Ex::Col(s) if lower(*s)));
+            let alone = args.iter().filter(|a| !a.is_lit()).count() == 1;
+            if about && alone && LOWERED.contains(&f.as_str()) {
+                for a in args {
+                    if let Ex::Lit(Val::Str(s)) = a {
+                        *a = Ex::Lit(Val::str(s.to_lowercase()));
+                    }
+                }
+            } else {
+                args.iter_mut().for_each(|a| *a = a.lowered(lower));
+            }
+        }
+        e
     }
 
     pub fn is_lit(&self) -> bool {

@@ -3,8 +3,11 @@
 use tantivy::columnar::{Cardinality, Column, DynamicColumn, StrColumn};
 use tantivy::{DocId, SegmentReader};
 
+use crate::asked::Key;
 use crate::docs::{Calc, Late, Type};
-use crate::mapping::Target;
+use crate::mapping::{Span, Target};
+use crate::query::{ip_num, ip_text};
+use crate::sketch::{hash_bytes, mix};
 use crate::storage::Fields;
 
 /// The values of one field in one segment.
@@ -19,6 +22,13 @@ pub enum Col {
     Calc(Box<Calc>),
     /// Another column, with a value for the documents that have none in it.
     Or(Box<Col>, u64),
+    /// Another column as decimal numbers.
+    Real(Box<Col>),
+    /// Addresses in their own order, which is not that of their texts: the place in the list for
+    /// each value of a column.
+    Ips(Column<u64>, Vec<u32>, Vec<u128>),
+    /// Where ranges begin and where they end. All those of a document are one value.
+    Pairs(Box<Col>, Box<Col>),
     /// Computed texts in alphabetical order: the position in the list for each document.
     Sorted(Vec<u32>, Vec<String>, Option<Box<Late>>),
 }
@@ -69,7 +79,12 @@ impl Col {
             Target::Index(name) => {
                 return Ok(Col::Sorted(vec![0; r.max_doc() as usize], vec![name.clone()], None))
             }
-            Target::Text(_) | Target::Range(..) | Target::Unmapped => return Ok(Col::Empty),
+            Target::Range(p, span) => {
+                let of = if *span == Span::Ip { Target::Keyword } else { Target::Double };
+                let end = |e| Col::open(r, &of(format!("{p}.{e}"))).map(Box::new);
+                return Ok(Col::Pairs(end("gte")?, end("lte")?));
+            }
+            Target::Text(_) | Target::Unmapped => return Ok(Col::Empty),
         };
         let want_bool = matches!(t, Target::Bool(_));
         for h in r.fast_fields().dynamic_column_handles(&name)? {
@@ -85,37 +100,63 @@ impl Col {
         Ok(Col::Empty)
     }
 
-    /// The column with a value for documents without one. `None` if it is not of the right type.
-    pub fn or(self, v: &serde_json::Value, t: &Target) -> Option<Col> {
-        let date = matches!(t, Target::Date(_));
-        let raw = if matches!(t, Target::Geo(_)) {
-            crate::geo::pack(crate::geo::point(v)?) as u64
-        } else {
-            let n = match v {
-                v if date && v.is_string() => crate::dates::parse_date(v.as_str()?)? as f64,
-                v => v
-                    .as_f64()
-                    .or_else(|| v.as_str()?.parse().ok())
-                    .or_else(|| v.as_bool().map(|b| b.into()))?,
-            };
-            match &self {
-                Col::Empty => n.to_bits(),
-                c if c.is_float() => n.to_bits(),
-                _ if n.fract() != 0.0 => return None,
-                _ => n as i64 as u64,
+    /// The addresses in a column, in the order of its values.
+    pub fn addresses(&self) -> tantivy::Result<Vec<u128>> {
+        let mut ips = Vec::new();
+        if let Col::S(_, s) = self {
+            ips.reserve_exact(s.num_terms());
+            let mut st = s.dictionary().stream()?;
+            while st.advance() {
+                let ip = std::str::from_utf8(st.key()).ok().and_then(|s| s.parse().ok());
+                ips.push(ip.map_or(u128::MAX, ip_num));
             }
+        }
+        Ok(ips)
+    }
+
+    /// The column with its values in the order of the addresses that they are.
+    pub fn by_address(self) -> tantivy::Result<Col> {
+        let ips = self.addresses()?;
+        let Col::S(c, _) = self else { return Ok(self) };
+        let mut order: Vec<u32> = (0..ips.len() as u32).collect();
+        order.sort_unstable_by_key(|i| ips[*i as usize]);
+        let mut places = vec![0; ips.len()];
+        order.iter().enumerate().for_each(|(place, i)| places[*i as usize] = place as u32);
+        Ok(Col::Ips(c, places, order.into_iter().map(|i| ips[i as usize]).collect()))
+    }
+
+    /// The column in which there is room for a value: of decimal numbers if it is one.
+    pub fn with(self, k: &Key) -> Col {
+        match self {
+            Col::Empty => Col::Empty,
+            c if matches!(k, Key::F(_)) && !c.is_float() && !c.is_text() => Col::Real(Box::new(c)),
+            c => c,
+        }
+    }
+
+    /// The column with a value for documents without one.
+    pub fn or(self, k: &Key, t: &Target) -> Col {
+        let c = self.with(k);
+        let raw = match k {
+            // A place on earth.
+            Key::I(i) if matches!(t, Target::Geo(_)) => *i as u64,
+            k if c.is_float() || matches!(c, Col::Empty) => k.number().unwrap_or(0.0).to_bits(),
+            Key::I(i) => *i as u64,
+            Key::U(u) => *u,
+            Key::Bool(b) => u64::from(*b),
+            k => k.number().unwrap_or(0.0) as i64 as u64,
         };
-        Some(Col::Or(Box::new(self), raw))
+        Col::Or(Box::new(c), raw)
     }
 
     /// Whether a document can have several values.
     pub fn is_multi(&self) -> bool {
         let c = match self {
-            Col::Empty | Col::Sorted(..) => return false,
+            Col::Empty | Col::Sorted(..) | Col::Pairs(..) => return false,
             Col::Calc(_) => return true,
-            Col::Or(c, _) => return c.is_multi(),
+            Col::Or(c, _) | Col::Real(c) => return c.is_multi(),
             Col::I(c) => c.get_cardinality(),
-            Col::U(c) | Col::S(c, _) => c.get_cardinality(),
+            Col::U(c) | Col::S(c, _) | Col::Ips(c, ..) => c.get_cardinality(),
             Col::F(c) => c.get_cardinality(),
             Col::B(c) => c.get_cardinality(),
         };
@@ -153,6 +194,25 @@ impl Col {
                     }
                 }
             }
+            Col::Real(c) => {
+                let mut real = |i, v| f(i, c.as_f64(v).to_bits());
+                c.values(docs, distinct, &mut real as &mut dyn FnMut(usize, u64));
+            }
+            Col::Pairs(from, to) => {
+                let mut all: Vec<(usize, u64)> = Vec::new();
+                let text = from.is_text();
+                for c in [from, to] {
+                    let mut add = |i, v| {
+                        let v = if text { hash_bytes(c.string(v).as_bytes()) } else { v };
+                        match all.binary_search_by_key(&i, |x| x.0) {
+                            Ok(at) => all[at].1 = mix(all[at].1 ^ v),
+                            Err(at) => all.insert(at, (i, mix(v))),
+                        }
+                    };
+                    c.values(docs, false, &mut add as &mut dyn FnMut(usize, u64));
+                }
+                all.into_iter().for_each(|(i, v)| f(i, v));
+            }
             Col::Calc(c) => {
                 let mut seen = Vec::new();
                 for (i, d) in docs.iter().enumerate() {
@@ -179,13 +239,14 @@ impl Col {
             Col::F(c) => each(c, docs, distinct, f64::to_bits, &mut f),
             Col::B(c) => each(c, docs, distinct, u64::from, &mut f),
             Col::S(c, _) => each(c, docs, distinct, |v| v, &mut f),
+            Col::Ips(c, places, _) => each(c, docs, distinct, |v| places[v as usize].into(), &mut f),
         }
     }
 
     /// Whether the raw values are positions in a list of texts.
     pub fn is_text(&self) -> bool {
         match self {
-            Col::S(..) | Col::Sorted(..) => true,
+            Col::S(..) | Col::Sorted(..) | Col::Ips(..) => true,
             Col::Calc(c) => c.ty() == Type::Text,
             Col::Or(c, _) => c.is_text(),
             _ => false,
@@ -201,6 +262,24 @@ impl Col {
         }
     }
 
+    /// Whether whole numbers became decimal ones, to have room for one that is not.
+    pub fn is_real(&self) -> bool {
+        match self {
+            Col::Real(_) => true,
+            Col::Or(c, _) => c.is_real(),
+            _ => false,
+        }
+    }
+
+    /// Whether what looks like a negative number is a large one.
+    pub fn is_unsigned(&self) -> bool {
+        match self {
+            Col::U(_) => true,
+            Col::Or(c, _) => c.is_unsigned(),
+            _ => false,
+        }
+    }
+
     pub fn is_int(&self) -> bool {
         match self {
             Col::I(_) => true,
@@ -212,7 +291,7 @@ impl Col {
 
     pub fn is_float(&self) -> bool {
         match self {
-            Col::F(_) => true,
+            Col::F(_) | Col::Real(_) => true,
             Col::Calc(c) => c.ty() == Type::Double,
             Col::Or(c, _) => c.is_float() || matches!(**c, Col::Empty),
             _ => false,
@@ -221,7 +300,7 @@ impl Col {
 
     pub fn as_f64(&self, raw: u64) -> f64 {
         match self {
-            Col::Calc(_) | Col::Or(..) if self.is_float() => f64::from_bits(raw),
+            Col::Calc(_) | Col::Or(..) | Col::Real(_) if self.is_float() => f64::from_bits(raw),
             Col::Calc(_) => raw as i64 as f64,
             Col::Or(c, _) => c.as_f64(raw),
             Col::I(_) => raw as i64 as f64,
@@ -260,6 +339,7 @@ impl Col {
                 let _ = c.ord_to_str(ord, &mut s);
             }
             Col::Calc(c) => s = c.text(ord),
+            Col::Ips(_, _, l) => s = l.get(ord as usize).map_or(s, |n| ip_text(*n)),
             Col::Or(c, _) => return c.string(ord),
             Col::Sorted(_, l, _) => s = l.get(ord as usize).cloned().unwrap_or_default(),
             _ => {}

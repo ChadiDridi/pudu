@@ -16,12 +16,14 @@ use tantivy::{BitSet, DocAddress, DocId, Score, SegmentReader};
 
 use super::category::{Category, Sorter};
 use super::sums::{best, gather, one, Chosen, Cluster, Compared, Line, Moments, Sample, Texts, Together};
-use super::{auto_limit, Agg, Cut, Filter, Grid, Input, Kind, Mode, Part, Pick, Rounding, AUTO};
+use super::{auto_limit, limits, Agg, Cut, Filter, Grid, Input, Kind, Mode, Part, Pick, Rounding, AUTO};
+use crate::asked::{Asked, Key, Look, Of};
 use crate::columns::Col;
-use crate::dates::{self, Zone};
+use crate::dates::Zone;
 use crate::docs::{self, Bound, DocHost, Env, Lines, Type};
 use crate::error::EsError;
-use crate::formats::Format;
+use crate::fields;
+use crate::formats::{DateFormat, Format};
 use crate::geo;
 use crate::halt;
 use crate::mapping::Target;
@@ -43,6 +45,15 @@ pub struct Plan {
     weights: Vec<Arc<dyn Weight>>,
     /// The values that a bucket has several of, or that a metric needs besides its own.
     parts: Vec<Target>,
+    /// What documents without a value count as, here and in each of the parts.
+    missing: Option<Key>,
+    missing_parts: Vec<Option<Key>>,
+    /// What a bucket has to be for, and must not be for.
+    lists: [Option<Listed>; 2],
+    /// Where this page of a `composite` begins.
+    after: Option<Vec<Key>>,
+    /// The ranges, as exact as the column is.
+    ends: Vec<(Option<f64>, Option<f64>)>,
     sort: Vec<SortPlan>,
     /// The `nested` field around this aggregation, and the one that it goes to.
     level: (Option<String>, Option<String>),
@@ -55,6 +66,53 @@ impl Plan {
     pub fn needs_scores(&self) -> bool {
         self.agg.needs_scores()
     }
+}
+
+/// The terms that `include` and `exclude` are about.
+enum Listed {
+    These(FxHashSet<Key>),
+    Like(Filter),
+}
+
+impl Listed {
+    fn new(name: &str, f: &Filter, asked: &Asked<'_>) -> Result<Listed, String> {
+        match f {
+            Filter::List(l) => {
+                let keys = l.iter().map(|v| asked.listed(v).map(Key::plain));
+                Ok(Listed::These(keys.collect::<Result<_, _>>()?))
+            }
+            Filter::Regex(_) if asked.of != Of::Text => Err(format!("Aggregation [{name}] cannot support regular expression style include/exclude settings as they can only be applied to string fields. Use an array of values for include/exclude clauses")),
+            f => Ok(Listed::Like(f.clone())),
+        }
+    }
+
+    fn has(&self, k: &Key) -> bool {
+        match self {
+            Listed::These(l) => l.contains(&k.clone().plain()),
+            Listed::Like(f) => f.matches(&k.text()),
+        }
+    }
+}
+
+/// The same aggregation with what only its field could tell the meaning of.
+fn settled(name: &str, kind: &Kind, asked: Asked<'_>) -> Result<Option<Kind>, String> {
+    let mut out = kind.clone();
+    match &mut out {
+        Kind::Range { raw, ranges, date, zone, from: None, .. } => {
+            let asked = asked.at(*zone);
+            *ranges = raw
+                .iter()
+                .map(|(name, a, z)| Ok((name.clone(), asked.end(a, *date)?, asked.end(z, *date)?)))
+                .collect::<Result<_, String>>()?;
+            super::arrange(ranges);
+        }
+        Kind::DateHistogram { raw, bounds, hard, rounding, .. } if !raw.is_null() => {
+            let asked = asked.at(rounding.zone);
+            (*bounds, *hard) = limits(name, raw, |v| asked.bound(v)).map_err(|e| e.to_string())?;
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(out))
 }
 
 fn target(ctx: &Ctx<'_>, field: &str, input: &Input) -> Target {
@@ -70,15 +128,6 @@ fn target(ctx: &Ctx<'_>, field: &str, input: &Input) -> Target {
             Target::Runtime(Arc::new(Bound::script(p.clone(), ty, of, ctx.env())))
         }
         None => of.unwrap_or(Target::Unmapped),
-    }
-}
-
-/// Whether the values are dates.
-fn is_date(t: &Target) -> bool {
-    match t {
-        Target::Date(_) => true,
-        Target::Runtime(b) => b.ty == Type::Date,
-        _ => false,
     }
 }
 
@@ -111,7 +160,22 @@ fn check_format(kind: &Kind, f: Option<&Format>, t: &Target) -> Result<()> {
     }
 }
 
-fn check(kind: &Kind, t: &Target) -> Result<()> {
+/// Whether an aggregation makes no sense with texts.
+fn numeric(kind: &Kind) -> bool {
+    match kind {
+        Kind::Metric { op, .. } => *op != super::Metric::Count,
+        Kind::DateHistogram { .. }
+        | Kind::AutoDate { .. }
+        | Kind::Histogram { .. }
+        | Kind::Range { .. }
+        | Kind::Percentiles { .. }
+        | Kind::Ranks { .. }
+        | Kind::Deviation { .. } => true,
+        _ => false,
+    }
+}
+
+fn check(ctx: &Ctx<'_>, kind: &Kind, name: Option<&str>, t: &Target) -> Result<()> {
     let bad = |m: String| Err(EsError::bad("illegal_argument_exception", m).into());
     let geo = matches!(
         kind,
@@ -131,12 +195,19 @@ fn check(kind: &Kind, t: &Target) -> Result<()> {
         Target::Unmapped => true,
         Target::Text(_) if words => return Ok(()),
         _ if numbers => match t {
-            Target::Long(_) | Target::Double(_) | Target::Bool(_) => true,
+            Target::Long(_) | Target::Double(_) => true,
+            Target::Bool(_) => !matches!(kind, Kind::Boxes { .. }),
             Target::Runtime(b) => matches!(b.ty, Type::Long | Type::Double | Type::Bool),
             _ => false,
         },
+        Target::Double(_) if matches!(kind, Kind::Terms { pick: Pick::Rare(_), .. }) => {
+            return bad("RareTerms aggregation does not support floating point fields.".into())
+        }
+        Target::Double(_) if matches!(kind, Kind::Terms { pick: Pick::Significant, .. }) => {
+            return bad("No support for examining floating point numerics".into())
+        }
         _ if words || matches!(kind, Kind::Text { .. }) => match t {
-            Target::Keyword(_) => true,
+            Target::Keyword(_) | Target::Index(_) => true,
             Target::Runtime(b) => b.ty == Type::Text,
             _ => false,
         },
@@ -150,34 +221,48 @@ fn check(kind: &Kind, t: &Target) -> Result<()> {
     if !fits && !matches!(t, Target::Text(_)) {
         return bad(format!("Field {t:?} is not supported for this aggregation"));
     }
+    ctx.sorts(name, t)?;
+    let named = |p: &str| match t {
+        Target::Index(_) => ("_index".to_string(), "constant_keyword".to_string()),
+        _ => (p.to_string(), ctx.mapping.type_name(p).to_string()),
+    };
     match t {
-        Target::Text(p) if !matches!(kind, Kind::Missing { .. }) => bad(format!("Fielddata is disabled on [{p}]. Text fields cannot be aggregated or sorted on, use a keyword field such as [{p}.keyword]")),
         Target::Unmapped => Ok(()),
-        Target::Geo(p) if !geo && !matches!(kind, Kind::Missing { .. } | Kind::Metric { op: super::Metric::Count, .. }) => {
+        Target::Geo(_) if matches!(kind, Kind::Cardinality { .. }) => Ok(()),
+        Target::Geo(p)
+            if !geo
+                && !matches!(kind, Kind::Missing { .. } | Kind::Metric { op: super::Metric::Count, .. }) =>
+        {
             bad(format!("Field [{p}] of type [geo_point] is not supported for this aggregation"))
         }
         Target::Vector(p, _) if !matches!(kind, Kind::Missing { .. }) => {
             bad(format!("Field [{p}] of type [dense_vector] is not supported for aggregations"))
         }
-        Target::Range(p, _) if !matches!(kind, Kind::Missing { .. }) => {
+        Target::Range(..)
+            if matches!(
+                kind,
+                Kind::Missing { .. }
+                    | Kind::Cardinality { .. }
+                    | Kind::Metric { op: super::Metric::Count, .. }
+            ) =>
+        {
+            Ok(())
+        }
+        Target::Range(p, _) => {
             bad(format!("Field [{p}] is a range, which is not supported for aggregations"))
         }
         Target::Runtime(b) if geo && b.ty != Type::Geo => bad(format!("[{}] does not give points", b.name)),
+        Target::Runtime(b) if b.ty == Type::Text && numeric(kind) && name.is_some_and(|n| n == b.name) => {
+            bad(format!("Field [{}] of type [{}] is not supported for this aggregation", b.name, b.ty.name()))
+        }
         Target::Geo(_) | Target::Runtime(_) => Ok(()),
         t if geo => bad(format!("this aggregation needs a geo_point, not {t:?}")),
-        Target::Keyword(p) | Target::Ip(p)
-            if matches!(
-                kind,
-                Kind::DateHistogram { .. }
-                    | Kind::AutoDate { .. }
-                    | Kind::Histogram { .. }
-                    | Kind::Range { .. }
-                    | Kind::Percentiles { .. }
-                    | Kind::Ranks { .. }
-                    | Kind::Deviation { .. }
-            ) || matches!(kind, Kind::Metric { op, .. } if *op != super::Metric::Count) =>
-        {
-            bad(format!("Field [{p}] of type [keyword] is not supported for this aggregation"))
+        Target::Keyword(p) | Target::Ip(p) | Target::Index(p) if numeric(kind) => {
+            let (name, ty) = named(p);
+            bad(format!("Field [{name}] of type [{ty}] is not supported for this aggregation"))
+        }
+        t if matches!(kind, Kind::IpRange { .. }) && !matches!(t, Target::Ip(_)) => {
+            bad(format!("Field {t:?} is not supported for aggregation [ip_range]"))
         }
         _ => Ok(()),
     }
@@ -187,10 +272,45 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
     let mut out = Vec::new();
     for a in aggs {
         let target = a.kind.field().map_or(Target::Unmapped, |f| target(ctx, f, &a.input));
-        check(&a.kind, &target)?;
+        check(ctx, &a.kind, a.kind.field(), &target)?;
         check_format(&a.kind, a.input.format.as_ref(), &target)?;
-        if let (Some(f), true) = (a.kind.field(), is_date(&target)) {
-            info.dates.insert(f.to_string());
+        let said = |m: String| anyhow::Error::from(EsError::bad("illegal_argument_exception", m));
+        let holds = a.kind.holds();
+        let asked = || Asked::new(ctx, &target, holds, a.input.format.as_ref());
+        let known = !matches!(target, Target::Unmapped);
+        if a.kind.field().is_some() {
+            let look = match (known, holds) {
+                (false, Type::Date) => Look::Date(DateFormat::default()),
+                _ => Look::of(ctx, &target),
+            };
+            info.look(&a.input, known, look);
+        }
+        let missing = match (&a.input.missing, &a.kind) {
+            (Some(m), Kind::IpRange { .. } | Kind::Prefix { .. }) => {
+                Some(fields::ip(m).map(|ip| Key::Ip(ip_num(ip))).map_err(said)?)
+            }
+            (Some(m), _) => Some(asked().missing(m).map_err(said)?),
+            _ => None,
+        };
+        let settled = settled(&a.name, &a.kind, asked()).map_err(said)?;
+        if let Some(k) = &settled {
+            info.settle(a, known, k.clone());
+        }
+        let mut ends = Vec::new();
+        if let Some(Kind::Range { ranges, .. }) = &settled {
+            let own = asked();
+            let exact = |v: Option<f64>| v.map(|v| own.kept(v)).transpose();
+            // The ends of a `date_range` are whole numbers.
+            let date = matches!(a.kind, Kind::Range { date: true, .. });
+            for (_, a, z) in ranges {
+                ends.push(if date { (*a, *z) } else { (exact(*a).map_err(said)?, exact(*z).map_err(said)?) });
+            }
+        }
+        let mut lists = [None, None];
+        if let Kind::Terms { include, exclude, .. } = &a.kind {
+            for (l, f) in lists.iter_mut().zip([include, exclude]) {
+                *l = f.as_ref().map(|f| Listed::new(&a.name, f, &asked())).transpose().map_err(said)?;
+            }
         }
         let queries: Vec<&Value> = match &a.kind {
             Kind::Filter { query } => vec![query],
@@ -237,7 +357,9 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
             _ => vec![],
         };
         let mut parts: Vec<Target> = Vec::new();
-        for p in list {
+        let mut missing_parts = Vec::new();
+        let mut after = Vec::new();
+        for (n, p) in list.into_iter().enumerate() {
             let t = self::target(ctx, &p.field, &p.input);
             let place =
                 matches!(p.cut, Cut::Tile(_)) || matches!(a.kind, Kind::Line { .. }) && parts.is_empty();
@@ -249,27 +371,52 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
                     let m = format!("[geo_line] cannot use {t:?} as its [{}]", p.name);
                     return Err(EsError::bad("illegal_argument_exception", m).into());
                 }
-                t => check(&a.kind, t)?,
+                t => check(ctx, &a.kind, Some(&p.field), t)?,
             }
             check_format(&a.kind, p.input.format.as_ref(), &t)?;
-            if is_date(&t) {
-                info.dates.insert(p.field.clone());
+            let holds = match p.cut {
+                Cut::Value if matches!(a.kind, Kind::Tuples { .. }) => Type::Text,
+                Cut::Date(_) => Type::Date,
+                Cut::Tile(_) => Type::Geo,
+                _ => Type::Double,
+            };
+            let known = !matches!(t, Target::Unmapped);
+            info.look(&p.input, known, Look::of(ctx, &t));
+            let asked = Asked::new(ctx, &t, holds, p.input.format.as_ref());
+            let own = p.input.missing.as_ref().map(|m| asked.missing(m));
+            missing_parts.push(own.transpose().map_err(said)?);
+            if let Kind::Tuples { after: Some(all), .. } = &a.kind {
+                let key = match (p.cut, &all[&p.name]) {
+                    (_, Value::Null) => Ok(Key::Null),
+                    (Cut::Tile(_), v) => Ok(Key::S(super::plain(v))),
+                    (Cut::Interval(..), v) => super::number(v)
+                        .map(Key::real)
+                        .ok_or_else(|| format!("For input string: \"{}\"", super::plain(v))),
+                    (Cut::Date(r), v) => asked.at(r.zone).after(v),
+                    // What another index has, this one is not asked for.
+                    (Cut::Value, v) if !known => asked.missing(v),
+                    (Cut::Value, v) => asked.after(v),
+                };
+                after.push(key.map_err(|m| said(format!("Cannot set after key in the composite aggregation [{}] - incompatible value in the position {n}: {m}", a.name)))?);
             }
             parts.push(t);
         }
         if let Kind::TopMetrics { fields, request } = &a.kind {
             for f in fields {
                 let t = ctx.resolve(f);
-                check(&a.kind, &t)?;
-                if is_date(&t) {
-                    info.dates.insert(f.clone());
-                }
+                check(ctx, &a.kind, Some(f), &t)?;
+                info.name(f, !matches!(t, Target::Unmapped), Look::of(ctx, &t));
                 parts.push(t);
             }
             for f in request.sort_fields() {
-                if is_date(&ctx.resolve(f)) {
-                    info.dates.insert(f.to_string());
+                let t = ctx.resolve(f);
+                if let Of::Text | Of::Ip = Asked::new(ctx, &t, Type::Double, None).of {
+                    return Err(said(format!(
+                        "error building sort for field [{f}] of type [{}]: only supported on numeric fields",
+                        ctx.mapping.type_name(f)
+                    )));
                 }
+                info.name(f, !matches!(t, Target::Unmapped), Look::of(ctx, &t));
             }
         }
         let sort = match &a.kind {
@@ -277,11 +424,20 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
             Kind::TopMetrics { request, .. } => request.plan_sort(ctx)?,
             _ => vec![],
         };
+        let mut agg = a.clone();
+        if let Some(k) = settled {
+            agg.kind = k;
+        }
         out.push(Plan {
-            agg: a.clone(),
+            agg,
             target,
             weights,
             parts,
+            missing,
+            missing_parts,
+            lists,
+            after: matches!(&a.kind, Kind::Tuples { after: Some(_), .. }).then_some(after),
+            ends,
             sort,
             level,
             names: ctx.fields.names,
@@ -296,60 +452,6 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
         });
     }
     Ok(out)
-}
-
-/// A bucket key that means the same in every segment.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Key {
-    /// No value.
-    Null,
-    /// Integers, dates (ms), histogram steps, positions in a list of ranges or filters.
-    I(i64),
-    Bool(bool),
-    /// Bits of a float.
-    F(u64),
-    S(String),
-    Many(Vec<Key>),
-}
-
-impl Key {
-    pub fn json(&self) -> Value {
-        match self {
-            Key::Null => Value::Null,
-            Key::I(n) => json!(n),
-            Key::Bool(b) => json!(b),
-            Key::F(f) => json!(f64::from_bits(*f)),
-            Key::S(s) => json!(s),
-            Key::Many(l) => l.iter().map(Key::json).collect(),
-        }
-    }
-
-    pub fn text(&self) -> String {
-        match self {
-            Key::Null => "null".into(),
-            Key::I(i) => i.to_string(),
-            Key::Bool(b) => b.to_string(),
-            Key::F(f) => f64::from_bits(*f).to_string(),
-            Key::S(s) => s.clone(),
-            Key::Many(l) => l.iter().map(Key::text).collect::<Vec<_>>().join("|"),
-        }
-    }
-
-    pub fn order(&self, o: &Key) -> std::cmp::Ordering {
-        match (self, o) {
-            (Key::F(a), Key::F(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
-            // The same field can hold integers in one index and decimals in another.
-            (Key::I(a), Key::F(b)) => (*a as f64).total_cmp(&f64::from_bits(*b)),
-            (Key::F(a), Key::I(b)) => f64::from_bits(*a).total_cmp(&(*b as f64)),
-            (Key::Many(a), Key::Many(b)) => a
-                .iter()
-                .zip(b)
-                .map(|(a, b)| a.order(b))
-                .find(|c| c.is_ne())
-                .unwrap_or(std::cmp::Ordering::Equal),
-            _ => Ord::cmp(self, o),
-        }
-    }
 }
 
 /// The order of the buckets of a `composite` aggregation.
@@ -380,25 +482,6 @@ pub fn compare(parts: &[Part], a: &[Key], b: &[Key]) -> std::cmp::Ordering {
         }
     }
     Equal
-}
-
-/// The `after` of a `composite` aggregation as keys.
-pub fn after_key(parts: &[Part], after: &serde_json::Map<String, Value>) -> Vec<Key> {
-    let key = |p: &Part| match &after[&p.name] {
-        Value::Null => Key::Null,
-        Value::Bool(b) => Key::Bool(*b),
-        Value::Number(n) => match (n.as_i64(), p.cut) {
-            (Some(i), Cut::Value | Cut::Date(_)) => Key::I(i),
-            _ => Key::F(n.as_f64().unwrap_or(0.0).to_bits()),
-        },
-        Value::String(s) => match p.cut {
-            // Formatted by us, or by somebody else.
-            Cut::Date(_) => crate::dates::parse_date(s).map_or_else(|| Key::S(s.clone()), Key::I),
-            _ => Key::S(s.clone()),
-        },
-        v => Key::S(v.to_string()),
-    };
-    parts.iter().map(key).collect()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -855,23 +938,56 @@ struct Node {
 
 /// Raw key of the bucket for documents without a value.
 const MISSING: u64 = u64::MAX;
+
+/// The same number has to hash alike whatever the type of its column, and whole numbers must not
+/// be rounded to decimal ones for that.
+fn hash_whole(n: i128) -> u64 {
+    match i64::try_from(n) {
+        Ok(n) => mix(n as u64),
+        Err(_) => mix(mix(n as u64)),
+    }
+}
+
+fn hash_real(f: f64) -> u64 {
+    match f.fract() == 0.0 && f.abs() < 1.8e19 {
+        true => hash_whole(f as i128),
+        false => mix(f.to_bits()),
+    }
+}
+
+fn hash_number(c: &Col, raw: u64) -> u64 {
+    match c {
+        c if c.is_float() => hash_real(f64::from_bits(raw)),
+        c if c.is_unsigned() => hash_whole(raw.into()),
+        _ => hash_whole((raw as i64).into()),
+    }
+}
+
+fn hash_key(k: &Key) -> u64 {
+    match k {
+        Key::I(i) => hash_whole((*i).into()),
+        Key::U(u) => hash_whole((*u).into()),
+        k => hash_real(k.number().unwrap_or(0.0)),
+    }
+}
 const UNSET: u32 = u32::MAX;
 
 /// The column with another value for documents that have none.
-fn open(r: &SegmentReader, t: &Target, missing: Option<&Value>) -> tantivy::Result<Col> {
+fn open(r: &SegmentReader, t: &Target, missing: Option<&Key>) -> tantivy::Result<Col> {
     let col = Col::open(r, t)?;
-    let Some(m) = missing else { return Ok(col) };
-    col.or(m, t).ok_or_else(|| {
-        tantivy::TantivyError::InvalidArgument(format!("[missing] cannot be {m} for a field of this type"))
+    Ok(match missing {
+        Some(m) => col.or(m, t),
+        None => col,
     })
 }
 
 /// The address that documents without one are to have.
-fn address(m: &Value) -> tantivy::Result<u128> {
-    let ip = m.as_str().and_then(|s| s.parse().ok()).map(ip_num);
-    ip.ok_or_else(|| {
-        tantivy::TantivyError::InvalidArgument(format!("[missing] is {m}, which is not an IP string literal"))
-    })
+fn address(m: &Key) -> u128 {
+    if let Key::Ip(n) = m {
+        *n
+    } else {
+        u128::MAX
+    }
 }
 
 /// The addresses of documents, looked up in those of `addresses` if it knows them.
@@ -920,22 +1036,9 @@ fn hand_on(subs: &mut [Node], scores: &Scores, mut l: Vec<(DocId, u32, Score)>) 
     scores.replace(before);
 }
 
-/// The addresses in a column, in the order of its values.
-fn addresses(col: &Col) -> tantivy::Result<Vec<u128>> {
-    let mut ips = Vec::new();
-    if let Col::S(_, s) = col {
-        let mut st = s.dictionary().stream()?;
-        while st.advance() {
-            let ip = std::str::from_utf8(st.key()).ok().and_then(|s| s.parse().ok());
-            ips.push(ip.map_or(u128::MAX, ip_num));
-        }
-    }
-    Ok(ips)
-}
-
 impl Node {
     fn open(p: &Plan, r: &SegmentReader, root: bool, at: At, scores: &Scores) -> tantivy::Result<Node> {
-        let missing = p.agg.input.missing.as_ref();
+        let missing = p.missing.as_ref();
         let special = matches!(
             p.agg.kind,
             Kind::Terms { .. }
@@ -946,7 +1049,14 @@ impl Node {
                 | Kind::IpRange { .. }
                 | Kind::Prefix { .. }
         );
-        let col = open(r, &p.target, missing.filter(|_| !special))?;
+        // There is no number that says that there is none.
+        let special = special
+            && !(matches!(p.agg.kind, Kind::Terms { .. }) && missing.is_some_and(|m| m.number().is_some()));
+        let mut col = open(r, &p.target, missing.filter(|_| !special))?;
+        if let Some(m) = missing.filter(|_| special) {
+            col = col.with(m);
+        }
+        let part = |n: usize| open(r, &p.parts[n], p.missing_parts[n].as_ref());
         let lines = |fields: &[String]| Lines::new(p.env.clone().unwrap(), r, fields);
         let work = match &p.agg.kind {
             Kind::Terms { field, words: Some(w), .. }
@@ -961,7 +1071,7 @@ impl Node {
                 }
             }
             Kind::Text { .. } => {
-                let missing = missing.map(super::plain);
+                let missing = missing.map(Key::text);
                 Work::Texts { col, missing, seen: FxHashMap::default(), none: vec![] }
             }
             Kind::Categories { field, threshold, without, .. } => Work::Categories {
@@ -972,19 +1082,19 @@ impl Node {
                 sorter: Sorter::default(),
                 threshold: *threshold,
                 without: without.clone(),
-                missing: missing.map(super::plain),
+                missing: missing.map(Key::text),
             },
             Kind::Together { parts, mode } => {
                 let mut cols = Vec::new();
-                for (n, (t, part)) in p.parts.iter().zip(parts).enumerate() {
+                for (n, t) in p.parts.iter().enumerate().take(parts.len()) {
                     // A field that is not there says nothing about the others.
                     if !matches!(t, Target::Unmapped) {
-                        cols.push((n, open(r, t, part.input.missing.as_ref())?));
+                        cols.push((n, part(n)?));
                     }
                 }
                 Work::Together { cols, mode: *mode, out: vec![] }
             }
-            Kind::Test { a, b, filters, how } => {
+            Kind::Test { filters, how, .. } => {
                 let mut sets = p.weights.iter().map(|w| bitset(&**w, r));
                 let mut who = [None, None];
                 for (w, f) in who.iter_mut().zip(filters) {
@@ -993,27 +1103,20 @@ impl Node {
                     }
                 }
                 Work::Groups {
-                    cols: [
-                        open(r, &p.parts[0], a.input.missing.as_ref())?,
-                        open(r, &p.parts[1], b.input.missing.as_ref())?,
-                    ],
+                    cols: [part(0)?, part(1)?],
                     who,
                     paired: *how == Compared::Paired,
                     out: vec![],
                 }
             }
-            Kind::Line { point, sort, size, desc, .. } => Work::Line {
-                point: open(r, &p.parts[0], point.input.missing.as_ref())?,
-                sort: open(r, &p.parts[1], sort.input.missing.as_ref())?,
-                size: *size,
-                desc: *desc,
-                out: vec![],
-            },
+            Kind::Line { size, desc, .. } => {
+                Work::Line { point: part(0)?, sort: part(1)?, size: *size, desc: *desc, out: vec![] }
+            }
             Kind::Prefix { v6, bits, .. } => {
                 let free = 128 - bits - if *v6 { 0 } else { 96 };
                 let mask = u128::MAX.checked_shl(free).unwrap_or(0);
-                let missing = missing.map(address).transpose()?;
-                Work::Prefix { ips: addresses(&col)?, col, v6: *v6, mask, nets: IndexSet::new(), missing }
+                let missing = missing.map(address);
+                Work::Prefix { ips: col.addresses()?, col, v6: *v6, mask, nets: IndexSet::new(), missing }
             }
             Kind::Best { size, per, .. } => {
                 Work::Best { col: (*per != usize::MAX).then_some(col), size: *size, per: *per, kept: vec![] }
@@ -1026,12 +1129,16 @@ impl Node {
                     Col::S(_, s) if root && s.num_terms() <= 1 << 20 => vec![UNSET; s.num_terms()],
                     _ => vec![],
                 };
-                Work::Terms { col, dense, missing: missing.is_some() }
+                Work::Terms { col, dense, missing: special && missing.is_some() }
             }
             Kind::Tuples { parts, .. } => {
                 let mut cols = Vec::new();
-                for t in &p.parts {
-                    cols.push(open(r, t, None)?);
+                for (t, m) in p.parts.iter().zip(&p.missing_parts) {
+                    let c = Col::open(r, t)?;
+                    cols.push(match m {
+                        Some(m) => c.with(m),
+                        None => c,
+                    });
                 }
                 Work::Tuples {
                     cols,
@@ -1048,13 +1155,14 @@ impl Node {
                 Work::Histogram { col, interval: *interval, offset: *offset }
             }
             Kind::Range { ranges, from, .. } => {
-                Work::Range { col, ranges: ranges.iter().map(|r| (r.1, r.2)).collect(), from: *from }
+                let own = || ranges.iter().map(|r| (r.1, r.2)).collect();
+                Work::Range { col, ranges: if from.is_some() { own() } else { p.ends.clone() }, from: *from }
             }
             Kind::IpRange { ranges, .. } => Work::IpRange {
-                ips: addresses(&col)?,
+                ips: col.addresses()?,
                 col,
                 ranges: ranges.iter().map(|r| (r.1, r.2)).collect(),
-                missing: missing.map(address).transpose()?,
+                missing: missing.map(address),
             },
             Kind::Cells { grid, precision, bounds, .. } => {
                 let (bounds, inside) = (bounds.clone(), FxHashMap::default());
@@ -1090,20 +1198,16 @@ impl Node {
                         hashes.push(hash_bytes(st.key()));
                     }
                 }
-                let missing = missing.map(|m| match m.as_f64() {
-                    Some(n) if !col.is_text() => mix(n.to_bits()),
-                    _ => hash_bytes(super::plain(m).as_bytes()),
+                let missing = missing.map(|m| match m.number() {
+                    Some(_) => hash_key(m),
+                    None => hash_bytes(m.text().as_bytes()),
                 });
                 Work::Distinct { col, hashes, missing, out: vec![] }
             }
             Kind::Percentiles { .. } | Kind::Ranks { .. } | Kind::Deviation { .. } | Kind::Boxes { .. } => {
                 Work::Quantiles(col, vec![])
             }
-            Kind::Weighted { value, weight } => Work::Weighted(
-                open(r, &p.parts[0], value.input.missing.as_ref())?,
-                open(r, &p.parts[1], weight.input.missing.as_ref())?,
-                vec![],
-            ),
+            Kind::Weighted { .. } => Work::Weighted(part(0)?, part(1)?, vec![]),
             Kind::Bounds { .. } => Work::Corners(col, vec![]),
             Kind::Centroid { .. } => Work::Center(col, vec![]),
             Kind::TopHits(req) => Work::Top {
@@ -1603,8 +1707,7 @@ impl Node {
                     let h = match c {
                         Col::S(..) => hashes[v as usize],
                         c if c.is_text() => hash_bytes(c.string(v).as_bytes()),
-                        // The same number must hash alike whatever the column type.
-                        _ => mix(c.as_f64(v).to_bits()),
+                        _ => hash_number(c, v),
                     };
                     grow(out, parents[i]).add(h);
                 });
@@ -1812,7 +1915,7 @@ impl Node {
                     let c = &kept[*parent as usize][*n as usize];
                     let key = c.key.zip(col.as_ref()).map(|(k, col)| match col.is_text() {
                         true => hash_bytes(col.string(k).as_bytes()),
-                        false => mix(col.as_f64(k).to_bits()),
+                        false => hash_number(col, k),
                     });
                     out[*parent as usize].list.push(Chosen {
                         score: c.score,
@@ -1874,27 +1977,20 @@ impl Node {
         }
         .into_iter();
         let mut tuples = match &mut work {
-            Work::Tuples { cols, seen, parts, .. } => {
-                tuple_keys(cols, &p.parts, parts, std::mem::take(seen))?
-            }
+            Work::Tuples { cols, seen, parts, .. } => tuple_keys(cols, p, parts, std::mem::take(seen))?,
             _ => vec![],
         };
-        let allowed = |k: &Key| match &p.agg.kind {
-            Kind::Terms { include, exclude, .. } => {
-                let fits = |f: &Option<Filter>, or| f.as_ref().map_or(or, |f| f.matches(&k.text()));
-                fits(include, true) && !fits(exclude, false)
-            }
-            _ => true,
-        };
+        let has = |l: &Option<Listed>, k: &Key, or| l.as_ref().map_or(or, |l| l.has(k));
+        let allowed = |k: &Key| has(&p.lists[0], k, true) && !has(&p.lists[1], k, false);
         for (&(parent, raw), &count) in keys.iter().zip(&counts) {
             let subs: Vec<Partial> = subs.iter_mut().map(|s| s.next().unwrap()).collect();
             if count < floor {
                 continue;
             }
             let key = match &work {
-                Work::Terms { col, .. } => match &p.agg.input.missing {
-                    Some(m) if raw == MISSING => missing_key(m, &p.target),
-                    _ if col.is_text() => Key::S(names.next().unwrap_or_default()),
+                Work::Terms { col, missing, .. } => match &p.missing {
+                    Some(m) if raw == MISSING && *missing => m.clone(),
+                    _ if col.is_text() => named(names.next().unwrap_or_default(), &p.target),
                     _ => key_of(col, &p.target, raw),
                 },
                 Work::Words { vocabulary, .. } => Key::S(vocabulary[raw as usize].clone()),
@@ -1918,13 +2014,12 @@ impl Node {
             merge(&mut b.subs, subs);
         }
         tuples.clear();
-        if let Kind::Tuples { composite: true, parts, after, size, .. } = &p.agg.kind {
-            let after = after.as_ref().map(|a| after_key(parts, a));
+        if let Kind::Tuples { composite: true, parts, size, .. } = &p.agg.kind {
             for (all, _) in &mut out {
                 // Only the first ones can be among the first ones of all segments.
                 let list = |k: &Key| if let Key::Many(l) = k { l.clone() } else { vec![] };
                 let mut keys: Vec<Vec<Key>> = all.keys().map(list).collect();
-                if let Some(a) = &after {
+                if let Some(a) = &p.after {
                     keys.retain(|k| compare(parts, k, a).is_gt());
                 }
                 keys.sort_by(|a, b| compare(parts, a, b));
@@ -1950,12 +2045,12 @@ impl Node {
 /// The keys for raw values of several columns, looking up each text once.
 fn tuple_keys(
     cols: &[Col],
-    targets: &[Target],
+    plan: &Plan,
     parts: &[Part],
     seen: IndexSet<Tuple>,
 ) -> tantivy::Result<Vec<Vec<Key>>> {
     let mut out: Vec<Vec<Key>> = seen.iter().map(|_| Vec::with_capacity(parts.len())).collect();
-    for (n, ((c, t), p)) in cols.iter().zip(targets).zip(parts).enumerate() {
+    for (n, ((c, t), p)) in cols.iter().zip(&plan.parts).zip(parts).enumerate() {
         let text = c.is_text() && matches!(p.cut, Cut::Value);
         let mut names = vec![].into_iter();
         if text {
@@ -1963,11 +2058,8 @@ fn tuple_keys(
         }
         for (o, tuple) in out.iter_mut().zip(&seen) {
             o.push(match (tuple[n], p.cut) {
-                (None, _) => match &p.input.missing {
-                    Some(m) => missing_key(m, t),
-                    None => Key::Null,
-                },
-                (Some(_), Cut::Value) if text => Key::S(names.next().unwrap_or_default()),
+                (None, _) => plan.missing_parts[n].clone().unwrap_or(Key::Null),
+                (Some(_), Cut::Value) if text => named(names.next().unwrap_or_default(), t),
                 (Some(v), Cut::Value) => key_of(c, t, v),
                 (Some(v), Cut::Date(_)) => Key::I(v as i64),
                 (Some(v), Cut::Interval(..)) => Key::F(v),
@@ -1978,25 +2070,25 @@ fn tuple_keys(
     Ok(out)
 }
 
+/// The key for a text, which may be an address.
+fn named(s: String, t: &Target) -> Key {
+    match (t, s.parse()) {
+        (Target::Ip(_), Ok(ip)) => Key::Ip(ip_num(ip)),
+        _ => Key::S(s),
+    }
+}
+
 /// The key for a raw value that is not a text.
 fn key_of(col: &Col, t: &Target, raw: u64) -> Key {
     match (col, t) {
         (c, _) if c.is_bool() => Key::Bool(raw == 1),
-        (c, Target::Double(_)) => Key::F(c.as_f64(raw).to_bits()),
+        // Only documents without a value.
+        (c, Target::Bool(_)) => Key::Bool(c.as_f64(raw) != 0.0),
+        (c, Target::Double(_)) => Key::real(c.as_f64(raw)),
+        (c, _) if c.is_real() => Key::F(raw),
         (c, Target::Runtime(_)) if c.is_float() => Key::F(raw),
-        (Col::U(_), _) if raw > i64::MAX as u64 => Key::F((raw as f64).to_bits()),
+        (c, _) if c.is_unsigned() => Key::unsigned(raw),
         (c, _) => Key::I(c.as_i64(raw)),
-    }
-}
-
-fn missing_key(m: &Value, t: &Target) -> Key {
-    let m = &*super::plain(m);
-    match t {
-        Target::Date(_) => dates::parse_date(m).map_or(Key::S(m.into()), Key::I),
-        Target::Long(_) => m.parse().map_or(Key::S(m.into()), Key::I),
-        Target::Double(_) => m.parse::<f64>().map_or(Key::S(m.into()), |f| Key::F(f.to_bits())),
-        Target::Bool(_) if m == "true" || m == "false" => Key::Bool(m == "true"),
-        _ => Key::S(m.into()),
     }
 }
 

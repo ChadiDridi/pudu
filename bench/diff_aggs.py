@@ -283,7 +283,6 @@ KNOWN = {
     "half": "half of the values are below 7 if all are 7",
     "scores": "weighs words otherwise",
     "offset": "does not take the `offset` into account for `hard_bounds`",
-    "text": "reads the ends of a `range` over dates by their format, also if they look like numbers",
     "missing": "sorts buckets without a value first in one of the two directions",
 }
 
@@ -336,12 +335,6 @@ def reason(name, a, b, d, tol):
         lo, hi = (float(json.loads(name.split(" ", 2)[2].replace("'", '"').replace("None", "null")).get(k) or e) for k, e in (("min", "-inf"), ("max", "inf")))
         right = [x["key"] for x in b["aggregations"]["r"]["buckets"]]
         return KNOWN["offset"] if right == [k for k in range(-2, 60, 3) if lo <= k <= hi and k <= 37] else None
-    if name.startswith("option range") and "'from': '" in name:
-        # As if they were not in quotes, which both understand in the same way.
-        ends = {k: float(v) if k in ("from", "to") else v for k, v in aggs[name]["range"]["ranges"][0].items()}
-        plain = {"range": {**aggs[name]["range"], "ranges": [ends]}}
-        r = call(es, "POST", f"/{INDEX}/_search", {"size": 0, "query": QUERIES[name_of_query], "aggs": {"r": plain}})[1]
-        return KNOWN["text"] if pick(r) == pick(b) else None
     if name.startswith("path ") and status == (200, 200) and name_of_query == "few":
         if sorted(pick(a, name)) != sorted(pick(b, name)):
             return None

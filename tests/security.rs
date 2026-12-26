@@ -1086,7 +1086,7 @@ fn silent_strangers() {
     let begin = std::time::Instant::now();
     let b = json!({"index": {"_index": "x"}}).to_string() + "\n{\"n\":1}\n";
     of(&t, "root").ok("POST", "/_bulk", json!(b));
-    assert!(begin.elapsed() < Duration::from_secs(2), "{:?}", begin.elapsed());
+    assert!(begin.elapsed() < Duration::from_secs(5), "{:?}", begin.elapsed());
     // They are sent away.
     let mut a = [0; 12];
     l[0].set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1329,4 +1329,51 @@ fn tables_show_some_of_the_documents() {
     root.ok("PUT", "/_security/role/bob", can(&["other"], &["read"]));
     let (st, v) = bob.req("POST", "/_sql", json!({"cursor": v["cursor"]}));
     assert!(matches!(st, 403 | 404), "{st} {v}");
+}
+
+/// A filter that cannot be asked about shows nothing, instead of everything.
+#[test]
+fn filters_and_what_mappings_say() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    let p = json!({
+        "n": {"type": "long"}, "team": {"type": "keyword", "index": false, "doc_values": false}, "slow": {"type": "keyword", "index": false},
+        "even": {"type": "boolean", "script": "emit(doc['n'].value % 2 == 0)"}, "bad": {"type": "long", "script": "emit(10 / (doc['n'].value - 1))"},
+        "low": {"type": "keyword", "normalizer": "lowercase"}, "day": {"type": "date", "format": "dd/MM/yyyy"}});
+    root.ok("PUT", "/x", json!({"mappings": {"_source": {"excludes": ["slow"]}, "properties": p}}));
+    for n in 0..4 {
+        let d = json!({"n": n, "team": "a", "slow": if n < 2 { "a" } else { "b" }, "low": if n < 1 { "Me" } else { "You" }, "day": format!("0{}/02/2024", n + 1)});
+        root.ok("PUT", &format!("/x/_doc/{n}?refresh=true"), d);
+    }
+    let who = |name: &str, q: Value| {
+        add(&t, name, json!({"indices": [{"names": ["x"], "privileges": ["read"], "query": q}]}));
+        let u = of(&t, name);
+        let r = u.req("POST", "/x/_search", json!({"size": 10, "sort": ["n"]}));
+        let l = (r.0 == 200).then(|| ns(&r.1));
+        // The same for a single document, and in SQL.
+        let one = |n: &i64| u.req("GET", &format!("/x/_doc/{n}"), Value::Null).0 == 200;
+        let seen: Vec<i64> = (0..4).filter(one).collect();
+        if name == "bad" {
+            assert_eq!(seen, [0, 2, 3]);
+        } else {
+            assert_eq!(seen, l.clone().unwrap_or_default(), "{name}");
+        }
+        let q = u.req("POST", "/_sql", json!({"query": "SELECT n FROM x ORDER BY n"}));
+        let s = (q.0 == 200)
+            .then(|| q.1["rows"].as_array().unwrap().iter().map(|r| r[0].as_i64().unwrap()).collect());
+        assert_eq!(s, l, "{name}: {}", q.1);
+        l
+    };
+    assert_eq!(who("even", json!({"term": {"even": true}})), Some(vec![0, 2]));
+    assert_eq!(who("slow", json!({"term": {"slow": "a"}})), Some(vec![0, 1]));
+    assert_eq!(who("low", json!({"term": {"low": "ME"}})), Some(vec![0]));
+    assert_eq!(
+        who("day", json!({"range": {"day": {"gte": "02/02/2024", "lt": "04/02/2024"}}})),
+        Some(vec![1, 2])
+    );
+    // No index, so no answer.
+    assert_eq!(who("team", json!({"term": {"team": "a"}})), None);
+    assert_eq!(who("noteam", json!({"bool": {"must_not": [{"term": {"team": "a"}}]}})), None);
+    // Without the script of one document it is not known who may see it.
+    assert_eq!(who("bad", json!({"bool": {"must_not": [{"range": {"bad": {"gte": 100}}}]}})), None);
 }

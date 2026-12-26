@@ -99,8 +99,8 @@ impl Cluster {
         if e.data[0] == raft::MEMBERS {
             return Ok(nothing(200));
         }
-        let change = Change::decode(&e.data)?;
-        let r = entry::run(e.index, e.time, || {
+        let (change, reads) = Change::decode(&e.data)?;
+        let r = entry::run(e.index, e.time, reads, || {
             catch_unwind(AssertUnwindSafe(|| match change {
                 Change::Docs(l) => Answer::Docs(crate::ingest::apply(engine, l)),
                 Change::Parts(l) => Answer::Parts(l.into_iter().map(|w| shards::work(engine, w)).collect()),

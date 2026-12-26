@@ -25,7 +25,9 @@ impl Texts {
             len += 1;
             *self.chars.entry(c).or_default() += times;
         }
-        self.merge(Texts { count: times, min: len, max: len, total: len * times, chars: BTreeMap::new() });
+        // A text without a letter is counted, and does not say how long texts are.
+        let min = if len == 0 { u64::MAX } else { len };
+        self.merge(Texts { count: times, min, max: len, total: len * times, chars: BTreeMap::new() });
     }
 
     pub fn merge(&mut self, o: Texts) {
@@ -545,7 +547,7 @@ mod tests {
         let mut t = Texts::default();
         t.add("aab", 2);
         t.add("", 1);
-        assert_eq!((t.count, t.min, t.max, t.total), (3, 0, 3, 6));
+        assert_eq!((t.count, t.min, t.max, t.total), (3, 3, 3, 6));
         assert_eq!(t.spread()[0], ('a', 4.0 / 6.0));
         assert!((t.entropy() - 0.918_295_834).abs() < 1e-9);
         assert_eq!(Texts::default().entropy(), 0.0);

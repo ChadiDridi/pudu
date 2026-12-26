@@ -64,6 +64,8 @@ enum Event {
         from: Id,
         reply: Option<Reply>,
         fresh: bool,
+        /// Whether this node is in the configuration of the other one.
+        known: bool,
     },
     Propose {
         data: Vec<u8>,
@@ -265,7 +267,7 @@ impl Cluster {
             engine: Some(engine.clone()),
         };
         // Settings that must be the same everywhere.
-        let rules = format!("2;{}", engine.cfg.storage.dynamic_strings);
+        let rules = format!("3;{}", engine.cfg.storage.dynamic_strings);
         Cluster::open(setup, cfg, lines, rules, Some(app), Weak::new())
     }
 
@@ -594,7 +596,7 @@ impl Cluster {
                 }
                 421 | 404 => Ok(Err(Refusal::NotLeader)),
                 429 => Ok(Err(Refusal::Busy)),
-                409 | 403 => Err(unavailable(String::from_utf8_lossy(&a.body))),
+                409 | 403 | http::UNKNOWN => Err(unavailable(String::from_utf8_lossy(&a.body))),
                 _ => Err(self.unknown()),
             },
             Err(e) if never_sent(&e) => {

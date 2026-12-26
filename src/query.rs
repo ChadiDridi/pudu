@@ -14,19 +14,20 @@ use tantivy::query::{
     EmptyQuery, EnableScoring, ExistsQuery, Explanation, FuzzyTermQuery, Occur, PhrasePrefixQuery,
     PhraseQuery, Query, RangeQuery, Scorer, TermQuery, TermSetQuery, Weight,
 };
-use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::schema::{Field, IndexRecordOption, OwnedValue};
 use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader, Term};
 
 use crate::columns::Col;
 use crate::dates::{self, Zone};
 use crate::docs::{self, Calc, Decay, DocHost, Env, Failure, Program, Runtime, Type};
 use crate::error::EsError;
+use crate::fields::{self, Moment, Rules};
 use crate::formats::DateFormat;
 use crate::geo;
 use crate::mapping::{Mapping, Span, Target, CHILD};
 use crate::qstring::{self, Ast, Leaf};
 use crate::scan::{Check, Found, Join, Judge, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
-use crate::search::Request;
+use crate::search::{Request, MAX_WINDOW};
 use crate::storage::{analyzer, glob, Fields};
 use crate::vector;
 
@@ -52,6 +53,8 @@ pub struct Ctx<'a> {
     pub only: Option<&'a Value>,
     /// Look only at fields as they were stored.
     stored: bool,
+    /// What a field cannot have is not found, where it is an error otherwise.
+    lenient: bool,
 }
 
 /// The only key of a query that says which documents of which index may be seen.
@@ -261,7 +264,20 @@ fn as_score(v: f64) -> Option<Score> {
 type Fits<T> = fn(T, T, T, T) -> bool;
 
 /// A bound and whether it belongs to the range.
-type End = Option<(String, bool)>;
+type End = Option<(Value, bool)>;
+
+/// Something is wrong with a value of a query.
+fn failed<T>(m: String) -> Result<T> {
+    perr(format!("failed to create query: {m}"))
+}
+
+fn truth(s: &str) -> Result<bool> {
+    match s {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        s => failed(format!("Can't parse boolean value [{s}], expected [true] or [false]")),
+    }
+}
 
 fn relation<T: PartialOrd>(how: &str) -> Result<Fits<T>> {
     Ok(match how {
@@ -316,6 +332,7 @@ impl<'a> Ctx<'a> {
             inner: Rc::default(),
             only: None,
             stored: false,
+            lenient: false,
         }
     }
 
@@ -327,6 +344,7 @@ impl<'a> Ctx<'a> {
             // the place of a real one here.
             runtime: &[],
             stored: true,
+            lenient: false,
             env: OnceCell::new(),
             zone: Zone::UTC,
             path: None,
@@ -368,7 +386,7 @@ impl<'a> Ctx<'a> {
         let new = || {
             let mut m = self.mapping.clone();
             if self.stored {
-                m.runtime.clear();
+                m.only_own_runtime();
             }
             for r in self.runtime {
                 m.runtime.insert(r.name.clone(), r.clone());
@@ -385,8 +403,10 @@ impl<'a> Ctx<'a> {
 
     pub fn resolve(&self, name: &str) -> Target {
         let own = self.runtime.iter().find(|r| r.name == name);
-        match own.or_else(|| self.mapping.runtime.get(name).filter(|_| !self.stored)) {
-            Some(r) => Target::Runtime(Arc::new(docs::Bound::runtime(r, self.env()))),
+        // What the mapping of a field says about its values belongs to it.
+        let seen = |_: &&Arc<docs::Runtime>| !self.stored || self.mapping.is_computed(name);
+        match own.or_else(|| self.mapping.runtime.get(name).filter(seen)) {
+            Some(r) => Target::Runtime(Arc::new(docs::Bound::runtime(r, self.env(), self.stored))),
             None => self.mapping.resolve(name),
         }
     }
@@ -458,11 +478,15 @@ impl<'a> Ctx<'a> {
             "term" => {
                 let (f, v, m) = field_body(name, b, "value")?;
                 only(name, m, &["value", "case_insensitive"])?;
-                if is_true(m.and_then(|m| m.get("case_insensitive"))) {
+                let whole = matches!(self.resolve(f), Target::Bool(_));
+                if is_true(m.and_then(|m| m.get("case_insensitive"))) && !whole {
+                    if let Some(q) = self.same_everywhere(f, &text(v), true) {
+                        return Ok(q);
+                    }
                     let re = format!("(?i)^{}$", regex::escape(&text(v)));
                     return self.matching(f, "", regex::Regex::new(&re)?);
                 }
-                self.term(f, &text(v))
+                self.term(f, v)
             }
             "terms" => {
                 let o: Vec<_> = b
@@ -491,8 +515,8 @@ impl<'a> Ctx<'a> {
                     &["gt", "gte", "lt", "lte", "format", "time_zone", "from", "to", "relation"],
                 )?;
                 let get = |incl: &str, excl: &str| match (m.get(incl), m.get(excl)) {
-                    (Some(v), _) if !v.is_null() => Some((text(v), true)),
-                    (_, Some(v)) if !v.is_null() => Some((text(v), false)),
+                    (Some(v), _) if !v.is_null() => Some((v.clone(), true)),
+                    (_, Some(v)) if !v.is_null() => Some((v.clone(), false)),
                     _ => None,
                 };
                 let format = match m.get("format").and_then(Value::as_str).map(DateFormat::parse) {
@@ -509,9 +533,10 @@ impl<'a> Ctx<'a> {
                     },
                 };
                 let (lo, hi) = (get("gte", "gt").or(get("from", "")), get("lte", "lt").or(get("to", "")));
-                if let Target::Range(p, s) = self.resolve(f) {
+                let of = self.resolve(f);
+                if let Target::Range(p, s) = &of {
                     let how = m.get("relation").map_or("INTERSECTS".into(), text).to_uppercase();
-                    return self.ranges(&p, s, (lo, hi), &how, format, tz);
+                    return self.ranges(&of, (p, *s), (lo, hi), &how, format, tz);
                 }
                 self.range(f, lo, hi, format, tz)
             }
@@ -535,21 +560,25 @@ impl<'a> Ctx<'a> {
                         "auto_generate_synonyms_phrase_query",
                     ],
                 )?;
-                self.do_match(f, &text(v), m)
+                match is_true(m.and_then(|m| m.get("lenient"))) {
+                    // Then it is a text, which for a date is not the same as a number.
+                    true => self.forgiving(true).or_none(self.do_match(f, &json!(text(v)), m)),
+                    false => self.do_match(f, v, m),
+                }
             }
             "match_phrase" => {
                 let (f, v, m) = field_body(name, b, "query")?;
                 only(name, m, &["query", "slop", "zero_terms_query"])?;
                 let slop = m.and_then(|m| m.get("slop")).and_then(Value::as_u64).unwrap_or(0);
-                self.phrase(f, &text(v), slop as u32)
+                self.phrase(f, v, slop as u32)
             }
             "match_phrase_prefix" | "match_bool_prefix" => {
                 let (f, v, m) = field_body(name, b, "query")?;
                 only(name, m, &["query"])?;
-                self.phrase_prefix(f, &text(v))
+                self.phrase_prefix(f, v)
             }
             "multi_match" => {
-                let Some(q) = b.get("query").map(text) else {
+                let Some(q) = &b.get("query").map(|q| json!(text(q))) else {
                     return perr("[multi_match] requires a [query]");
                 };
                 only(
@@ -572,6 +601,11 @@ impl<'a> Ctx<'a> {
                     None => vec!["*".into()],
                 };
                 let ty = b.get("type").and_then(Value::as_str).unwrap_or("best_fields");
+                let lenient = match b.get("lenient") {
+                    None => fields.iter().any(|f| f == "*" || f.starts_with("*^")),
+                    l => is_true(l),
+                };
+                let ctx = self.forgiving(lenient);
                 let mut qs = Vec::new();
                 for f in fields {
                     let (f, boost) = match f.split_once('^') {
@@ -581,20 +615,16 @@ impl<'a> Ctx<'a> {
                     for f in self.expand(&f) {
                         let sub = match ty {
                             "phrase" => {
-                                self.phrase(&f, &q, b.get("slop").and_then(Value::as_u64).unwrap_or(0) as u32)
+                                self.phrase(&f, q, b.get("slop").and_then(Value::as_u64).unwrap_or(0) as u32)
                             }
-                            "phrase_prefix" | "bool_prefix" => self.phrase_prefix(&f, &q),
+                            "phrase_prefix" | "bool_prefix" => self.phrase_prefix(&f, q),
                             "best_fields" | "most_fields" | "cross_fields" => {
-                                self.do_match(&f, &q, b.as_object())
+                                self.do_match(&f, q, b.as_object())
                             }
                             t => return perr(format!("[multi_match] query does not support type [{t}]")),
                         };
-                        match sub {
-                            Ok(s) if boost != 1.0 => qs.push(Box::new(BoostQuery::new(s, boost)) as Q),
-                            Ok(s) => qs.push(s),
-                            // Searching for "abc" in several fields skips the numeric ones.
-                            Err(_) => {}
-                        }
+                        let s = ctx.or_none(sub)?;
+                        qs.push(if boost != 1.0 { Box::new(BoostQuery::new(s, boost)) } else { s });
                     }
                 }
                 if qs.is_empty() {
@@ -610,8 +640,14 @@ impl<'a> Ctx<'a> {
             "prefix" => {
                 let (f, v, m) = field_body(name, b, "value")?;
                 only(name, m, &["value", "case_insensitive"])?;
-                let v = text(v);
+                let mut v = text(v);
+                if self.rules(&self.resolve(f)).lowercase {
+                    v = v.to_lowercase();
+                }
                 let ci = is_true(m.and_then(|m| m.get("case_insensitive")));
+                if let Some(q) = self.same_everywhere(f, &format!("{v}*"), ci) {
+                    return Ok(q);
+                }
                 let re =
                     regex::Regex::new(&format!("{}^{}", if ci { "(?i)" } else { "" }, regex::escape(&v)))?;
                 self.matching(f, if ci { "" } else { &v }, re)
@@ -673,9 +709,13 @@ impl<'a> Ctx<'a> {
                         None => return perr(format!("unknown time_zone [{z}]")),
                     },
                 };
-                let zoned = Ctx { zone, ..self.clone() };
+                let lenient = match b.get("lenient") {
+                    None => fields.as_ref().is_none_or(|l| l.iter().any(|f| f == "*")),
+                    l => is_true(l),
+                };
+                let zoned = Ctx { zone, lenient, ..self.clone() };
                 if name.starts_with("simple") {
-                    return self.ast(&qstring::parse_simple(&q, and), fields.as_deref());
+                    return zoned.ast(&qstring::parse_simple(&q, and), fields.as_deref());
                 }
                 match qstring::parse(&q, and) {
                     Ok(ast) => zoned.ast(&ast, fields.as_deref()),
@@ -735,9 +775,7 @@ impl<'a> Ctx<'a> {
                     || perr(format!("[distance_feature] cannot use [origin] or [pivot] on field [{f}]"));
                 let (dist, pivot): (Distance, f64) = match &col {
                     Target::Date(_) => {
-                        let Some(o) = dates::parse_math(&text(&b["origin"]), self.now, true) else {
-                            return bad();
-                        };
+                        let o = self.date(&col, &json!(text(&b["origin"])), true, None, Zone::UTC)?;
                         let Some(p) = dates::parse_duration(&text(&b["pivot"])) else { return bad() };
                         (Arc::new(move |c, v| (c.as_i64(v) - o).abs() as f64), p as f64)
                     }
@@ -973,6 +1011,7 @@ impl<'a> Ctx<'a> {
                 return perr(format!("[inner_hits] does not support [{k}]"));
             }
             let request = Arc::new(Request::parse(&Value::Object(o))?);
+            request.within(MAX_WINDOW)?;
             let mut all = self.inner.borrow_mut();
             if all.iter().any(|i| i.name == name) {
                 let m = format!("[inner_hits] already contains an entry for key [{name}]");
@@ -1169,7 +1208,7 @@ impl<'a> Ctx<'a> {
         let (dist, scale, offset): (Distance, _, _) = match &t {
             Target::Date(_) => {
                 let from = match o.get("origin") {
-                    Some(v) => dates::parse_math(&text(v), self.now, false).ok_or_else(bad)?,
+                    Some(v) => self.date(&t, &json!(text(v)), false, None, Zone::UTC)?,
                     None => self.now,
                 };
                 let span = |v: &Value| match v.as_f64() {
@@ -1321,7 +1360,7 @@ impl<'a> Ctx<'a> {
             for (seg, d, s) in &mut out {
                 let (_, src) =
                     crate::storage::stored(self.searcher, &self.fields, tantivy::DocAddress::new(*seg, *d))?;
-                let mut v: Value = serde_json::from_str(&src)?;
+                let mut v = crate::search::source_of(&src)?;
                 let direct = v.get_mut(&path).map(Value::take);
                 let v = direct.unwrap_or_else(|| path.split('.').fold(v, |mut v, k| v[k].take()));
                 if let Ok(v) = vector::parse(&v) {
@@ -1444,7 +1483,16 @@ impl<'a> Ctx<'a> {
         if f == "*" {
             return self.default_fields();
         }
-        self.mapping.fields.keys().filter(|k| glob(f, k)).cloned().collect()
+        let usable = |k: &&String| !matches!(self.resolve(k), Target::Geo(_) | Target::Vector(..));
+        self.mapping.fields.keys().filter(|k| glob(f, k)).filter(usable).cloned().collect()
+    }
+
+    fn forgiving(&self, lenient: bool) -> Ctx<'a> {
+        Ctx { lenient: self.lenient || lenient, ..self.clone() }
+    }
+
+    fn or_none(&self, q: Result<Q>) -> Result<Q> {
+        q.or_else(|e| if self.lenient { Ok(none()) } else { Err(e) })
     }
 
     /// Where words with no field name are searched.
@@ -1466,78 +1514,152 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn date(&self, s: &str, round_up: bool, format: Option<&DateFormat>, tz: Zone) -> Result<i64> {
-        let ms = match format {
-            Some(f) => f.math(s, self.now, round_up, tz),
-            None => dates::parse_math_in(s, self.now, round_up, tz),
-        };
-        match ms {
-            Some(ms) => Ok(ms),
-            None => perr(format!("failed to parse date field [{s}]")),
+    /// What the parameters of a field say about its values, or the type of what a script computes.
+    pub fn rules<'t>(&'t self, t: &'t Target) -> &'t Rules {
+        match t {
+            Target::Runtime(b) => &b.rules,
+            Target::Keyword(p) => self.mapping.keyword_rules(p),
+            Target::Text(p)
+            | Target::Bool(p)
+            | Target::Long(p)
+            | Target::Double(p)
+            | Target::Date(p)
+            | Target::Ip(p)
+            | Target::Geo(p)
+            | Target::Range(p, _) => self.mapping.rules(p),
+            Target::Vector(..) | Target::Index(_) | Target::Unmapped => Rules::plain(),
         }
     }
 
-    fn term(&self, f: &str, v: &str) -> Result<Q> {
-        let fs = &self.fields;
-        if f == "_id" {
-            return Ok(Box::new(TermQuery::new(Term::from_field_text(fs.id, v), IndexRecordOption::Basic)));
+    /// Fails for a field that can be found in no way.
+    fn searchable(&self, f: &str, t: &Target) -> Result<()> {
+        if let (Target::Unmapped, "binary") = (t, self.mapping.type_name(self.mapping.real(f))) {
+            let m =
+                format!("failed to create query: Field [{f}] of type [binary] does not support searching");
+            return Err(EsError::bad("query_shard_exception", m).into());
         }
-        Ok(match self.resolve(f) {
+        let r = self.rules(t);
+        let why = match t {
+            Target::Text(_) if !r.index => "",
+            Target::Text(_) => return Ok(()),
+            _ if !r.index && !r.columns => " nor has doc values",
+            _ => return Ok(()),
+        };
+        let m = format!("failed to create query: Cannot search on field [{f}] since it is not indexed{why}.");
+        Err(EsError::bad("query_shard_exception", m).into())
+    }
+
+    /// Whether a field can be sorted and aggregated on, or why not.
+    pub fn sorts(&self, name: Option<&str>, t: &Target) -> Result<()> {
+        let binary = || name.filter(|f| self.mapping.type_name(self.mapping.real(f)) == "binary");
+        // The name says more than what it stands for, where the field is a keyword inside a text.
+        let name = match t {
+            Target::Runtime(_) | Target::Index(_) => None,
+            Target::Unmapped => binary(),
+            _ => name,
+        };
+        let r = name.map_or(Ok(()), |f| self.mapping.sorts(f, None));
+        r.map_err(|m| EsError::bad("illegal_argument_exception", m).into())
+    }
+
+    /// The time that a date in a query means.
+    fn date(&self, t: &Target, v: &Value, up: bool, format: Option<&DateFormat>, zone: Zone) -> Result<i64> {
+        let at = Moment { now: self.now, up, zone, format, exactly: self.mapping.reject_malformed };
+        self.rules(t).time(v, &at).or_else(perr)
+    }
+
+    fn number(&self, path: &str, v: &OwnedValue) -> Term {
+        let mut t = json_term(self.fields.number, path);
+        match v {
+            OwnedValue::I64(i) => t.append_type_and_fast_value(*i),
+            OwnedValue::U64(u) => t.append_type_and_fast_value(*u),
+            OwnedValue::F64(f) => t.append_type_and_fast_value(*f),
+            _ => {}
+        }
+        t
+    }
+
+    fn boolean(&self, path: &str, b: bool) -> Q {
+        let mut t = json_term(self.fields.keyword, path);
+        t.append_type_and_fast_value(b);
+        Box::new(TermQuery::new(t, IndexRecordOption::Basic))
+    }
+
+    fn term(&self, f: &str, v: &Value) -> Result<Q> {
+        let fs = &self.fields;
+        let s = &*text(v);
+        if f == "_id" {
+            return Ok(Box::new(TermQuery::new(Term::from_field_text(fs.id, s), IndexRecordOption::Basic)));
+        }
+        let t = self.resolve(f);
+        self.searchable(f, &t)?;
+        let same = || Some((v.clone(), true));
+        Ok(match &t {
             Target::Keyword(p) => {
-                let v = if self.mapping.lowercase(&p) { &v.to_lowercase() } else { v };
-                Box::new(TermQuery::new(str_term(fs.keyword, &p, v), IndexRecordOption::Basic))
+                let s = if self.rules(&t).lowercase { &s.to_lowercase() } else { s };
+                Box::new(TermQuery::new(str_term(fs.keyword, p, s), IndexRecordOption::Basic))
             }
-            Target::Text(p) => {
-                Box::new(TermQuery::new(str_term(fs.text, &p, v), IndexRecordOption::WithFreqs))
-            }
-            Target::Bool(p) => {
-                let b = match v {
-                    "true" => true,
-                    "false" | "" => false,
-                    _ => return perr(format!("Can't parse boolean value [{v}], expected [true] or [false]")),
-                };
-                let mut t = json_term(fs.keyword, &p);
-                t.append_type_and_fast_value(b);
-                Box::new(TermQuery::new(t, IndexRecordOption::Basic))
-            }
+            Target::Text(p) => Box::new(TermQuery::new(str_term(fs.text, p, s), IndexRecordOption::WithFreqs)),
+            Target::Bool(p) => self.boolean(p, truth(s)?),
             Target::Long(p) | Target::Double(p) => {
-                let Some(n) = num(v) else {
-                    return perr(format!("failed to create query: For input string: \"{v}\""));
+                let n = match self.rules(&t).num {
+                    Some(n) => n.same(s).or_else(failed)?.map(|v| self.number(p, &v)),
+                    None => match num(s) {
+                        Some(n) => Some(num_term(fs.number, p, &n)),
+                        None => return failed(format!("For input string: \"{s}\"")),
+                    },
                 };
-                let t = num_term(fs.number, &p, &n);
-                Box::new(RangeQuery::new(Bound::Included(t.clone()), Bound::Included(t)))
+                match n {
+                    Some(t) => Box::new(RangeQuery::new(Bound::Included(t.clone()), Bound::Included(t))),
+                    None => none(),
+                }
             }
-            Target::Date(_) => {
-                let b = Some((v.to_string(), true));
-                return self.range(f, b.clone(), b, None, Zone::UTC);
-            }
+            Target::Date(_) => return self.range(f, same(), same(), None, Zone::UTC),
             Target::Ip(p) => {
-                if let Some((net, bits)) = v.split_once('/') {
-                    let (Ok(net), Ok(bits)) = (net.parse::<std::net::IpAddr>(), bits.parse::<u8>()) else {
-                        return perr(format!("'{v}' is not an IP string literal."));
+                if let Some((net, bits)) = s.split_once('/') {
+                    let net = fields::ip(&json!(net)).or_else(failed)?;
+                    let most = if net.is_ipv4() { 32 } else { 128 };
+                    let Some(bits) = bits.parse::<u32>().ok().filter(|b| *b <= most) else {
+                        return failed(format!("Illegal prefix length [{bits}] in [{s}]. Must be 0-32 for IPv4 ranges, 0-128 for IPv6 ranges"));
                     };
-                    return Ok(self.multi(fs.keyword, &p, "", move |s| {
-                        s.parse().is_ok_and(|ip| in_net(ip, net, bits))
+                    let free = most - bits;
+                    let cut = move |ip| ip_num(ip).checked_shr(free).unwrap_or(0);
+                    return Ok(self.multi(fs.keyword, p, "", move |s| {
+                        s.parse().is_ok_and(|ip| cut(ip) == cut(net))
                     }));
                 }
-                let Ok(ip) = v.parse::<std::net::IpAddr>() else {
-                    return perr(format!("'{v}' is not an IP string literal."));
+                let ip = fields::ip(&json!(s)).or_else(failed)?;
+                let term = |s: String| -> Box<dyn Query> {
+                    Box::new(TermQuery::new(str_term(fs.keyword, p, &s), IndexRecordOption::Basic))
                 };
-                Box::new(TermQuery::new(str_term(fs.keyword, &p, &ip.to_string()), IndexRecordOption::Basic))
+                match ip {
+                    // Older indices have these as they were written.
+                    std::net::IpAddr::V4(v4) if !self.mapping.modern => {
+                        any(vec![term(ip.to_string()), term(v4.to_ipv6_mapped().to_string())])
+                    }
+                    _ => term(ip.to_string()),
+                }
             }
             Target::Runtime(b) => match b.ty {
                 Type::Text => {
-                    let v = v.to_string();
-                    self.computed(b, move |c, x| c.text(x) == v)
+                    let v = s.to_string();
+                    self.computed(b.clone(), move |c, x| c.text(x) == v)
                 }
                 Type::Bool => {
-                    let v = u64::from(v == "true");
-                    self.computed(b, move |_, x| x == v)
+                    let v = u64::from(truth(s)?);
+                    self.computed(b.clone(), move |_, x| x == v)
                 }
                 Type::Geo => return perr(format!("[term] cannot be used on the geo field [{f}]")),
-                _ => {
-                    let b = Some((v.to_string(), true));
-                    return self.range(f, b.clone(), b, None, Zone::UTC);
+                Type::Date => return self.range(f, same(), same(), None, Zone::UTC),
+                Type::Long | Type::Double => {
+                    let n = b.rules.num.unwrap_or(fields::Num::Double);
+                    match n.same(s).or_else(failed)? {
+                        Some(OwnedValue::I64(i)) => self.computed(b.clone(), move |_, x| x as i64 == i),
+                        Some(OwnedValue::F64(v)) => {
+                            self.computed(b.clone(), move |_, x| f64::from_bits(x) == v)
+                        }
+                        _ => none(),
+                    }
                 }
             },
             Target::Geo(_) => {
@@ -1547,100 +1669,162 @@ impl<'a> Ctx<'a> {
                 )
                 .into())
             }
-            Target::Range(p, s) => {
-                let b = Some((v.to_string(), true));
-                return self.ranges(&p, s, (b.clone(), b), "INTERSECTS", None, Zone::UTC);
+            Target::Range(p, span) => {
+                return self.ranges(&t, (p, *span), (same(), same()), "INTERSECTS", None, Zone::UTC)
             }
             Target::Vector(..) => {
                 return perr(format!("Field [{f}] of type [dense_vector] doesn't support term queries"))
             }
-            Target::Index(name) => {
-                if name == v {
-                    all()
-                } else {
-                    none()
-                }
-            }
+            Target::Index(_) => self.same_everywhere(f, s, false).unwrap_or_else(none),
             Target::Unmapped => none(),
         })
     }
 
+    /// The name of the index, and what is the same in all of its documents, is compared with a
+    /// pattern. Only `*` has a meaning in it, even in a `wildcard` query.
+    fn same_everywhere(&self, f: &str, pattern: &str, ci: bool) -> Option<Q> {
+        let Target::Index(name) = self.resolve(f) else { return None };
+        let fits = match ci {
+            true => glob(&pattern.to_lowercase(), &name.to_lowercase()),
+            false => glob(pattern, &name),
+        };
+        Some(if fits { all() } else { none() })
+    }
+
     fn terms(&self, f: &str, vals: &[Value]) -> Result<Q> {
-        let t = |v: &Value| match (f, self.resolve(f)) {
+        let of = self.resolve(f);
+        self.searchable(f, &of)?;
+        let lowercase = self.rules(&of).lowercase;
+        let t = |v: &Value| match (f, &of) {
             ("_id", _) => Some(Term::from_field_text(self.fields.id, &text(v))),
-            (_, Target::Keyword(p)) if !self.mapping.lowercase(&p) => {
-                Some(str_term(self.fields.keyword, &p, &text(v)))
+            (_, Target::Keyword(p)) if lowercase => {
+                Some(str_term(self.fields.keyword, p, &text(v).to_lowercase()))
             }
-            (_, Target::Text(p)) => Some(str_term(self.fields.text, &p, &text(v))),
+            (_, Target::Keyword(p)) => Some(str_term(self.fields.keyword, p, &text(v))),
+            (_, Target::Text(p)) => Some(str_term(self.fields.text, p, &text(v))),
             _ => None,
         };
         if vals.iter().all(|v| t(v).is_some()) {
             return Ok(Box::new(TermSetQuery::new(vals.iter().filter_map(t))));
         }
-        if let Target::Runtime(b) = self.resolve(f) {
+        if let Target::Runtime(b) = of {
             if b.ty == Type::Text {
                 let set: HashSet<String> = vals.iter().map(text).collect();
                 return Ok(self.computed(b, move |c, x| set.contains(&c.text(x))));
             }
         }
-        Ok(any(vals.iter().map(|v| self.term(f, &text(v))).collect::<Result<_>>()?))
+        Ok(any(vals.iter().map(|v| self.term(f, v)).collect::<Result<_>>()?))
     }
 
     fn range(&self, f: &str, lo: End, hi: End, format: Option<&DateFormat>, tz: Zone) -> Result<Q> {
         if lo.is_none() && hi.is_none() {
             return self.exists(f);
         }
+        let of = self.resolve(f);
+        self.searchable(f, &of)?;
         let fs = &self.fields;
-        let bound = |b: End, t: &dyn Fn(&str) -> Result<Term>| -> Result<Bound<Term>> {
-            Ok(match b {
-                None => Bound::Unbounded,
-                Some((v, true)) => Bound::Included(t(&v)?),
-                Some((v, false)) => Bound::Excluded(t(&v)?),
-            })
+        let time = |b: End, upper: bool| -> Result<Option<(i64, bool)>> {
+            // What is left out of a bound that does not belong to the range counts the other way.
+            let read = |(v, incl)| Ok((self.date(&of, &v, upper == incl, format, tz)?, incl));
+            b.map(read).transpose()
         };
-        let (lo, hi) = match self.resolve(f) {
+        // The texts that are in the range.
+        let within = |lo: End, hi: End, lowercase: bool| {
+            let of =
+                move |b: End| b.map(|(v, i)| (if lowercase { text(&v).to_lowercase() } else { text(&v) }, i));
+            let (lo, hi) = (of(lo), of(hi));
+            move |v: &str| {
+                lo.as_ref().is_none_or(|(b, incl)| v > &**b || (*incl && v == b))
+                    && hi.as_ref().is_none_or(|(b, incl)| v < &**b || (*incl && v == b))
+            }
+        };
+        let bound = |b: Option<(Term, bool)>| match b {
+            None => Bound::Unbounded,
+            Some((t, true)) => Bound::Included(t),
+            Some((t, false)) => Bound::Excluded(t),
+        };
+        let numbers = |n: fields::Num, lo: End, hi: End| -> Result<Option<(fields::Edge, fields::Edge)>> {
+            let edge = |b: End, upper| match b {
+                None => Ok(Some(None)),
+                Some((v, incl)) => match n.edge(&text(&v), incl, upper) {
+                    Ok(None) => Ok(None),
+                    Ok(e) => Ok(Some(e)),
+                    Err(m) => failed(m),
+                },
+            };
+            Ok(edge(lo, false)?.zip(edge(hi, true)?))
+        };
+        let (lo, hi) = match &of {
             Target::Unmapped => return Ok(none()),
-            Target::Index(_) => return perr("Field [_index] does not support [range] queries"),
+            Target::Index(_) if f == "_index" => {
+                return perr("Field [_index] does not support [range] queries")
+            }
+            Target::Index(v) => return Ok(if within(lo, hi, false)(v) { all() } else { none() }),
             Target::Date(p) => {
-                let i = |ms| num_term(fs.number, &p, &Num::I(ms));
-                let lo = match lo {
-                    None => Bound::Unbounded,
-                    Some((v, true)) => Bound::Included(i(self.date(&v, false, format, tz)?)),
-                    Some((v, false)) => Bound::Excluded(i(self.date(&v, true, format, tz)?)),
-                };
-                let hi = match hi {
-                    None => Bound::Unbounded,
-                    Some((v, true)) => Bound::Included(i(self.date(&v, true, format, tz)?)),
-                    Some((v, false)) => Bound::Excluded(i(self.date(&v, false, format, tz)?)),
-                };
-                (lo, hi)
+                let i =
+                    |b: Option<(i64, bool)>| b.map(|(ms, incl)| (num_term(fs.number, p, &Num::I(ms)), incl));
+                (bound(i(time(lo, false)?)), bound(i(time(hi, true)?)))
             }
-            Target::Long(p) | Target::Double(p) => {
-                // Tantivy needs both bounds to have the same type.
-                let float = [&lo, &hi]
-                    .iter()
-                    .any(|b| b.as_ref().is_some_and(|b| matches!(num(&b.0), Some(Num::F(_)))));
-                let t = |v: &str| match num(v) {
-                    Some(Num::I(i)) if float => Ok(num_term(fs.number, &p, &Num::F(i as f64))),
-                    Some(n) => Ok(num_term(fs.number, &p, &n)),
-                    None => perr(format!("For input string: \"{v}\"")),
-                };
-                (bound(lo, &t)?, bound(hi, &t)?)
-            }
+            Target::Long(p) | Target::Double(p) => match self.rules(&of).num {
+                Some(n) => {
+                    let Some((lo, hi)) = numbers(n, lo, hi)? else { return Ok(none()) };
+                    let term = |e: fields::Edge| bound(e.map(|(v, incl)| (self.number(p, &v), incl)));
+                    (term(lo), term(hi))
+                }
+                None => {
+                    // Tantivy needs both bounds to have the same type.
+                    let float = [&lo, &hi]
+                        .iter()
+                        .any(|b| b.as_ref().is_some_and(|b| matches!(num(&text(&b.0)), Some(Num::F(_)))));
+                    let term = |b: End| -> Result<Bound<Term>> {
+                        let Some((v, incl)) = b else { return Ok(Bound::Unbounded) };
+                        let n = match num(&text(&v)) {
+                            Some(Num::I(i)) if float => Num::F(i as f64),
+                            Some(n) => n,
+                            None => return failed(format!("For input string: \"{}\"", text(&v))),
+                        };
+                        Ok(bound(Some((num_term(fs.number, p, &n), incl))))
+                    };
+                    (term(lo)?, term(hi)?)
+                }
+            },
             Target::Keyword(p) => {
-                let t = |v: &str| Ok(str_term(fs.keyword, &p, v));
-                (bound(lo, &t)?, bound(hi, &t)?)
+                let lowercase = self.rules(&of).lowercase;
+                let term = |b: End| {
+                    bound(b.map(|(v, incl)| {
+                        let v = if lowercase { text(&v).to_lowercase() } else { text(&v) };
+                        (str_term(fs.keyword, p, &v), incl)
+                    }))
+                };
+                (term(lo), term(hi))
+            }
+            Target::Text(p) => return Ok(self.multi(fs.text, p, "", within(lo, hi, false))),
+            Target::Bool(_) | Target::Runtime(_) if self.is_bool(&of) => {
+                let end = |b: End| -> Result<Option<(bool, bool)>> {
+                    b.map(|(v, incl)| Ok((truth(&text(&v))?, incl))).transpose()
+                };
+                let (lo, hi) = (end(lo)?, end(hi)?);
+                let fits = move |v: bool| {
+                    lo.is_none_or(|(b, incl)| v & !b || (incl && v == b))
+                        && hi.is_none_or(|(b, incl)| !v & b || (incl && v == b))
+                };
+                return Ok(match &of {
+                    Target::Bool(p) => any([false, true]
+                        .into_iter()
+                        .filter(|v| fits(*v))
+                        .map(|v| self.boolean(p, v))
+                        .collect()),
+                    Target::Runtime(b) => self.computed(b.clone(), move |_, x| fits(x == 1)),
+                    _ => none(),
+                });
             }
             Target::Ip(p) => {
-                let ip = |b: End| match b {
-                    None => Ok(None),
-                    Some((v, incl)) => match v.parse::<std::net::IpAddr>() {
-                        Ok(ip) => Ok(Some((ip_num(ip), incl))),
-                        Err(_) => perr(format!("'{v}' is not an IP string literal.")),
-                    },
+                let ip = |b: End| -> Result<Option<(u128, bool)>> {
+                    let read = |(v, incl)| Ok((ip_num(fields::ip(&v).or_else(failed)?), incl));
+                    b.map(read).transpose()
                 };
                 let (lo, hi) = (ip(lo)?, ip(hi)?);
-                return Ok(self.multi(fs.keyword, &p, "", move |s| {
+                return Ok(self.multi(fs.keyword, p, "", move |s| {
                     s.parse().is_ok_and(|x| {
                         let x = ip_num(x);
                         lo.is_none_or(|(b, incl)| x > b || (incl && x == b))
@@ -1648,56 +1832,81 @@ impl<'a> Ctx<'a> {
                     })
                 }));
             }
-            Target::Runtime(b) if b.ty == Type::Text => {
-                return Ok(self.computed(b, move |c, x| {
-                    let v = c.text(x);
-                    lo.as_ref().is_none_or(|(b, incl)| v > *b || (*incl && v == *b))
-                        && hi.as_ref().is_none_or(|(b, incl)| v < *b || (*incl && v == *b))
-                }))
-            }
-            Target::Runtime(b) if matches!(b.ty, Type::Long | Type::Double | Type::Date) => {
-                let date = b.ty == Type::Date;
-                let n = |v: End, upper: bool| match v {
-                    None => Ok(None),
-                    Some((s, incl)) if date => {
-                        Ok(Some((self.date(&s, upper == incl, format, tz)? as f64, incl)))
-                    }
-                    Some((s, incl)) => match s.parse::<f64>() {
-                        Ok(x) => Ok(Some((x, incl))),
-                        Err(_) => perr(format!("For input string: \"{s}\"")),
-                    },
+            Target::Runtime(b) => {
+                let b = b.clone();
+                let whole = |e: fields::Edge| match e {
+                    Some((OwnedValue::I64(i), incl)) => Some((i, incl)),
+                    _ => None,
                 };
-                let (lo, hi, float) = (n(lo, false)?, n(hi, true)?, b.ty == Type::Double);
-                return Ok(self.computed(b, move |_, x| {
-                    let v = if float { f64::from_bits(x) } else { x as i64 as f64 };
-                    lo.is_none_or(|(b, incl)| v > b || (incl && v == b))
-                        && hi.is_none_or(|(b, incl)| v < b || (incl && v == b))
-                }));
+                let real = |e: fields::Edge| match e {
+                    Some((OwnedValue::F64(f), incl)) => Some((f, incl)),
+                    _ => None,
+                };
+                match b.ty {
+                    Type::Text => {
+                        let fits = within(lo, hi, false);
+                        return Ok(self.computed(b, move |c, x| fits(&c.text(x))));
+                    }
+                    Type::Date | Type::Long => {
+                        let (lo, hi) = if b.ty == Type::Date {
+                            (time(lo, false)?, time(hi, true)?)
+                        } else {
+                            let Some((lo, hi)) = numbers(fields::Num::Long, lo, hi)? else {
+                                return Ok(none());
+                            };
+                            (whole(lo), whole(hi))
+                        };
+                        return Ok(self.computed(b, move |_, x| {
+                            let v = x as i64;
+                            lo.is_none_or(|(b, incl)| v > b || (incl && v == b))
+                                && hi.is_none_or(|(b, incl)| v < b || (incl && v == b))
+                        }));
+                    }
+                    Type::Double => {
+                        let Some((lo, hi)) = numbers(fields::Num::Double, lo, hi)? else { return Ok(none()) };
+                        let (lo, hi) = (real(lo), real(hi));
+                        return Ok(self.computed(b, move |_, x| {
+                            let v = f64::from_bits(x);
+                            lo.is_none_or(|(b, incl)| v > b || (incl && v == b))
+                                && hi.is_none_or(|(b, incl)| v < b || (incl && v == b))
+                        }));
+                    }
+                    _ => {
+                        return perr(format!("[range] queries are not supported on the type of field [{f}]"))
+                    }
+                }
             }
-            Target::Range(p, s) => return self.ranges(&p, s, (lo, hi), "INTERSECTS", format, tz),
-            Target::Text(_) | Target::Bool(_) | Target::Runtime(_) | Target::Geo(_) | Target::Vector(..) => {
+            Target::Range(p, s) => return self.ranges(&of, (p, *s), (lo, hi), "INTERSECTS", format, tz),
+            Target::Bool(_) | Target::Geo(_) | Target::Vector(..) => {
                 return perr(format!("[range] queries are not supported on the type of field [{f}]"))
             }
         };
         Ok(Box::new(RangeQuery::new(lo, hi)))
     }
 
+    fn is_bool(&self, t: &Target) -> bool {
+        match t {
+            Target::Bool(_) => true,
+            Target::Runtime(b) => b.ty == Type::Bool,
+            _ => false,
+        }
+    }
+
     /// Fields that hold ranges. Of several in a document, one has to fit.
     fn ranges(
         &self,
-        p: &str,
-        span: Span,
+        of: &Target,
+        (p, span): (&str, Span),
         (lo, hi): (End, End),
         how: &str,
         format: Option<&DateFormat>,
         tz: Zone,
     ) -> Result<Q> {
+        self.searchable(p, of)?;
         if span == Span::Ip {
             let end = |b: End, upper: bool| -> Result<u128> {
-                let Some((s, incl)) = b else { return Ok(if upper { u128::MAX } else { 0 }) };
-                let Ok(ip) = s.parse().map(ip_num) else {
-                    return perr(format!("'{s}' is not an IP string literal."));
-                };
+                let Some((v, incl)) = b else { return Ok(if upper { u128::MAX } else { 0 }) };
+                let ip = ip_num(fields::ip(&v).or_else(failed)?);
                 Ok(match (incl, upper) {
                     (true, _) => ip,
                     (_, true) => ip.saturating_sub(1),
@@ -1713,6 +1922,7 @@ impl<'a> Ctx<'a> {
                 Ok(pairs(from, to, ip, move |a, b| fits(a, b, lo, hi)))
             }));
         }
+        let num = self.rules(of).num;
         // A step to the next value where the bound itself does not belong to the range.
         let end = |b: End, upper: bool| -> Result<f64> {
             let step = if upper { -1 } else { 1 };
@@ -1720,16 +1930,25 @@ impl<'a> Ctx<'a> {
                 // The same as where an open range of a document ends.
                 (None, Span::Double) => f64::MAX * -f64::from(step),
                 (None, _) => (if upper { i64::MAX } else { i64::MIN }) as f64,
-                (Some((s, incl)), Span::Date) => {
-                    let ms = self.date(&s, upper == incl, format, tz)?;
+                (Some((v, incl)), Span::Date) => {
+                    // Numbers are read like texts here, so that 2024 is a year.
+                    let ms = self.date(of, &json!(text(&v)), upper == incl, format, tz)?;
                     (if incl { ms } else { ms + i64::from(step) }) as f64
                 }
-                (Some((s, incl)), _) => {
-                    let Ok(x) = s.parse::<f64>() else {
-                        return perr(format!("For input string: \"{s}\""));
+                (Some((v, incl)), _) => {
+                    let x = match num {
+                        Some(n) => n.part(&text(&v)).or_else(failed)?,
+                        None => match text(&v).parse::<f64>() {
+                            Ok(x) => x,
+                            Err(_) => return failed(format!("For input string: \"{}\"", text(&v))),
+                        },
                     };
                     match (incl, span, upper) {
                         (true, ..) => x,
+                        (_, Span::Double, _) if num == Some(fields::Num::Float) => {
+                            let x = x as f32;
+                            f64::from(if upper { x.next_down() } else { x.next_up() })
+                        }
                         (_, Span::Double, true) => x.next_down(),
                         (_, Span::Double, false) => x.next_up(),
                         _ => x + f64::from(step),
@@ -1794,14 +2013,30 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    fn do_match(&self, f: &str, s: &str, m: Option<&Map<String, Value>>) -> Result<Q> {
-        let Target::Text(p) = self.resolve(f) else {
-            return self.term(f, s);
+    fn do_match(&self, f: &str, v: &Value, m: Option<&Map<String, Value>>) -> Result<Q> {
+        let of = self.resolve(f);
+        let Target::Text(p) = &of else {
+            if !self.rules(&of).split {
+                return self.term(f, v);
+            }
+            let words = text(v);
+            let words =
+                words.split_whitespace().map(|w| self.term(f, &json!(w))).collect::<Result<Vec<_>>>()?;
+            let every =
+                m.and_then(|m| m.get("operator")).is_some_and(|o| text(o).eq_ignore_ascii_case("and"));
+            return Ok(match words.len() {
+                0 => none(),
+                _ if every => {
+                    Box::new(BooleanQuery::new(words.into_iter().map(|q| (Occur::Must, q)).collect()))
+                }
+                _ => any(words),
+            });
         };
+        self.searchable(f, &of)?;
         let opt = |k: &str| m.and_then(|m| m.get(k)).filter(|v| !v.is_null());
         let fuzz = opt("fuzziness");
         let units: Vec<Q> = self
-            .words(&p, s)
+            .words(p, &text(v))
             .into_iter()
             .map(|mut w| -> Q {
                 if w.len() > 1 {
@@ -1835,11 +2070,13 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn phrase(&self, f: &str, s: &str, slop: u32) -> Result<Q> {
-        let Target::Text(p) = self.resolve(f) else {
-            return self.term(f, s);
+    fn phrase(&self, f: &str, v: &Value, slop: u32) -> Result<Q> {
+        let of = self.resolve(f);
+        let Target::Text(p) = &of else {
+            return self.term(f, v);
         };
-        let mut w = self.words(&p, s).concat();
+        self.searchable(f, &of)?;
+        let mut w = self.words(p, &text(v)).concat();
         Ok(match w.len() {
             0 => none(),
             1 => Box::new(TermQuery::new(w.pop().unwrap(), IndexRecordOption::WithFreqs)),
@@ -1851,26 +2088,31 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn phrase_prefix(&self, f: &str, s: &str) -> Result<Q> {
-        let Target::Text(p) = self.resolve(f) else {
+    fn phrase_prefix(&self, f: &str, v: &Value) -> Result<Q> {
+        let (of, s) = (self.resolve(f), &*text(v));
+        let Target::Text(p) = &of else {
             return self.matching(f, s, regex::Regex::new(&format!("^{}", regex::escape(s)))?);
         };
-        let w = self.words(&p, s).concat();
+        self.searchable(f, &of)?;
+        let w = self.words(p, s).concat();
         Ok(match &w[..] {
             [] => none(),
-            [t] => self.multi(self.fields.text, &p, term_word(t).unwrap_or_default(), |_| true),
+            [t] => self.multi(self.fields.text, p, term_word(t).unwrap_or_default(), |_| true),
             _ => Box::new(PhrasePrefixQuery::new(w)),
         })
     }
 
     fn wildcard(&self, f: &str, p: &str, ci: bool) -> Result<Q> {
-        // Indexed words are lowercase, so on text fields the pattern has to be too.
-        let p = if matches!(self.resolve(f), Target::Text(_)) { p.to_lowercase() } else { p.to_string() };
-        let (re, prefix) = wildcard(&p, ci)?;
+        if let Some(q) = self.same_everywhere(f, p, ci) {
+            return Ok(q);
+        }
+        let lower = self.rules(&self.resolve(f)).lowercase;
+        let (re, prefix) = if lower { wildcard(&p.to_lowercase(), ci) } else { wildcard(p, ci) }?;
         self.matching(f, &prefix, re)
     }
 
     fn regexp(&self, f: &str, p: &str, ci: bool) -> Result<Q> {
+        let p = if self.rules(&self.resolve(f)).lowercase { &p.to_lowercase() } else { p };
         let re =
             regex::RegexBuilder::new(&format!("^(?:{p})$")).case_insensitive(ci).size_limit(1 << 20).build();
         match re {
@@ -1880,17 +2122,31 @@ impl<'a> Ctx<'a> {
     }
 
     fn fuzzy(&self, f: &str, v: &str, d: u8) -> Result<Q> {
-        let t = match self.resolve(f) {
-            Target::Text(p) => str_term(self.fields.text, &p, &v.to_lowercase()),
-            Target::Keyword(p) => str_term(self.fields.keyword, &p, v),
-            _ => return self.term(f, v),
+        let of = self.resolve(f);
+        self.searchable(f, &of)?;
+        let t = match &of {
+            Target::Text(p) => str_term(self.fields.text, p, v),
+            Target::Keyword(p) if self.rules(&of).lowercase => {
+                str_term(self.fields.keyword, p, &v.to_lowercase())
+            }
+            Target::Keyword(p) => str_term(self.fields.keyword, p, v),
+            Target::Unmapped => return Ok(none()),
+            Target::Index(name) if f != "_index" => {
+                return Ok(if edits(name, v) <= d.into() { all() } else { none() })
+            }
+            _ => {
+                let ty = self.mapping.type_name(f);
+                return perr(format!("Can only use fuzzy queries on keyword and text fields - not on [{f}] which is of type [{ty}]"));
+            }
         };
         Ok(Box::new(FuzzyTermQuery::new(t, d, true)))
     }
 
     /// Documents with a term that starts with `prefix` and matches `re`.
     fn matching(&self, f: &str, prefix: &str, re: regex::Regex) -> Result<Q> {
-        let (field, path) = match self.resolve(f) {
+        let of = self.resolve(f);
+        self.searchable(f, &of)?;
+        let (field, path) = match of {
             Target::Text(p) => (self.fields.text, p),
             Target::Keyword(p) | Target::Ip(p) => (self.fields.keyword, p),
             Target::Unmapped => return Ok(none()),
@@ -1934,27 +2190,42 @@ impl<'a> Ctx<'a> {
                 Box::new(BooleanQuery::new(c))
             }
             Ast::Leaf(Some(f), leaf) if f.contains('*') => {
-                any(self.expand(f).iter().filter_map(|f| self.leaf(f, leaf).ok()).collect())
+                let l = self.expand(f);
+                any(l.iter().map(|f| self.or_none(self.leaf(f, leaf))).collect::<Result<_>>()?)
             }
-            Ast::Leaf(Some(f), leaf) => self.leaf(f, leaf)?,
+            Ast::Leaf(Some(f), leaf) => self.or_none(self.leaf(f, leaf))?,
             Ast::Leaf(None, leaf) => {
                 let fields: Vec<String> = match fields {
                     Some(f) => f.iter().flat_map(|f| self.expand(f)).collect(),
                     None => self.default_fields(),
                 };
-                any(fields.iter().filter_map(|f| self.leaf(f, leaf).ok()).collect())
+                any(fields.iter().map(|f| self.or_none(self.leaf(f, leaf))).collect::<Result<_>>()?)
             }
         })
     }
 
     fn leaf(&self, f: &str, l: &Leaf) -> Result<Q> {
         match l {
-            Leaf::Term(s) => self.do_match(f, s, None),
-            Leaf::Phrase(s, slop) => self.phrase(f, s, *slop),
+            Leaf::Term(s) => self.do_match(f, &json!(s), None),
+            Leaf::Phrase(s, slop) => self.phrase(f, &json!(s), *slop),
+            // Words are stored in lowercase. The query of that name does not care, but this does.
+            Leaf::Wildcard(p) if matches!(self.resolve(f), Target::Text(_)) => {
+                self.wildcard(f, &p.to_lowercase(), false)
+            }
             Leaf::Wildcard(p) => self.wildcard(f, p, false),
             Leaf::Regex(p) => self.regexp(f, p, false),
+            Leaf::Fuzzy(s, d) if matches!(self.resolve(f), Target::Text(_)) => {
+                self.fuzzy(f, &s.to_lowercase(), *d)
+            }
             Leaf::Fuzzy(s, d) => self.fuzzy(f, s, *d),
-            Leaf::Range(lo, hi) => self.range(f, lo.clone(), hi.clone(), None, self.zone),
+            Leaf::Range(lo, hi) => {
+                let words = matches!(self.resolve(f), Target::Text(_));
+                let end = |b: &Option<(String, bool)>| {
+                    b.as_ref()
+                        .map(|(s, incl)| (json!(if words { s.to_lowercase() } else { s.clone() }), *incl))
+                };
+                self.range(f, end(lo), end(hi), None, self.zone)
+            }
             Leaf::Exists => self.exists(f),
         }
     }
@@ -1980,6 +2251,25 @@ impl PartialOrd for Ranked {
     fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(o))
     }
+}
+
+/// How many characters have to be added, taken away, replaced or swapped to get from one to the other.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    // The last three rows are enough.
+    let (mut old, mut last) = (vec![0; b.len() + 1], (0..=b.len()).collect::<Vec<_>>());
+    for i in 1..=a.len() {
+        let mut row = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let same = usize::from(a[i - 1] != b[j - 1]);
+            row[j] = (last[j] + 1).min(row[j - 1] + 1).min(last[j - 1] + same);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                row[j] = row[j].min(old[j - 2] + 1);
+            }
+        }
+        (old, last) = (last, row);
+    }
+    last[b.len()]
 }
 
 /// `AUTO` depends on the length of the word, like in Elasticsearch.

@@ -16,18 +16,20 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 
+use crate::asked::java_text;
 use crate::dates::{self, Zone};
 use crate::docs::{Program, Type};
 use crate::error::EsError;
-use crate::formats::{DateFormat, Format};
+use crate::formats::{self, Format};
 use crate::geo;
-use crate::search::Request;
+use crate::search::{Request, MAX_WINDOW};
 
 use pipes::Pipe;
 use sums::Compared;
 
+pub use crate::asked::Key;
 pub use render::{finish, Info, More};
-pub use run::{merge, plan, Key, Partial, Plan, Run};
+pub use run::{merge, plan, Partial, Plan, Run};
 
 /// Collects all `top_hits` among some aggregations.
 pub fn tops(l: &[Agg], out: &mut Vec<Arc<Request>>) {
@@ -108,10 +110,27 @@ impl Step {
                 (s, s.saturating_add(n))
             }
             Step::Calendar(u) => {
-                let s = dates::floor(dates::to_utc(v), u);
-                match s.and_then(|s| Some((s.timestamp_millis(), dates::add(s, 1, u)?.timestamp_millis()))) {
-                    Some(r) => r,
-                    None => (v, v + 1),
+                const DAY: i64 = 86_400_000;
+                let day = v.div_euclid(DAY);
+                let days = |from: i64, to: i64| (from.saturating_mul(DAY), to.saturating_mul(DAY));
+                let months = |n: i64| {
+                    let (year, month, _) = formats::civil(day);
+                    let first = (month - 1) / n * n + 1;
+                    let next = if first + n > 12 { (year + 1, 1) } else { (year, first + n) };
+                    days(formats::day_of(year, first, 1), formats::day_of(next.0, next.1, 1))
+                };
+                match u {
+                    's' => Step::Fixed(1000).bucket(v),
+                    'm' => Step::Fixed(60_000).bucket(v),
+                    'h' | 'H' => Step::Fixed(3_600_000).bucket(v),
+                    'w' => {
+                        let monday = day - formats::weekday(day);
+                        days(monday, monday + 7)
+                    }
+                    'M' => months(1),
+                    'q' => months(3),
+                    'y' => months(12),
+                    _ => days(day, day + 1),
                 }
             }
         }
@@ -148,7 +167,7 @@ enum Metric {
 #[derive(Clone, Debug)]
 enum Filter {
     Regex(regex::Regex),
-    List(Vec<String>),
+    List(Vec<Value>),
     /// One of several parts of all values.
     Part(u64, u64),
 }
@@ -159,7 +178,7 @@ impl Filter {
             Value::String(s) => Ok(Filter::Regex(
                 regex::Regex::new(&format!("^(?:{s})$")).map_err(|e| EsError::parsing(e.to_string()))?,
             )),
-            Value::Array(a) => Ok(Filter::List(a.iter().map(plain).collect())),
+            Value::Array(a) => Ok(Filter::List(a.clone())),
             Value::Object(o) => match (o.get("partition"), o.get("num_partitions")) {
                 (Some(p), Some(n)) if n.as_u64() > p.as_u64() => {
                     Ok(Filter::Part(p.as_u64().unwrap_or(0), n.as_u64().unwrap_or(1)))
@@ -173,7 +192,7 @@ impl Filter {
     fn matches(&self, s: &str) -> bool {
         match self {
             Filter::Regex(r) => r.is_match(s),
-            Filter::List(l) => l.iter().any(|x| x == s),
+            Filter::List(l) => l.iter().any(|x| plain(x) == s),
             Filter::Part(p, n) => crate::sketch::hash_bytes(s.as_bytes()) % n == *p,
         }
     }
@@ -289,6 +308,8 @@ enum Kind {
         field: String,
         rounding: Rounding,
         min_doc_count: u64,
+        /// The limits as they were given. Only the field can read them, see `run::settled`.
+        raw: Value,
         /// There are buckets from here to there, also without documents.
         bounds: Limits<i64>,
         /// Buckets beyond these are left out.
@@ -316,8 +337,10 @@ enum Kind {
     },
     Range {
         field: String,
+        /// As they were given, for the field to read.
+        raw: Vec<(Option<String>, Value, Value)>,
         /// With a name if it was given one.
-        ranges: Vec<(Option<String>, Option<f64>, Option<f64>)>,
+        ranges: Vec<Span>,
         date: bool,
         keyed: bool,
         /// Ranges of the distance from a point, in a unit of so many metres.
@@ -519,8 +542,8 @@ impl Agg {
     }
 }
 
-pub fn parse(v: &Value, now: i64) -> Result<Vec<Agg>> {
-    let l = parse_level(v, now, 0)?.0;
+pub fn parse(v: &Value) -> Result<Vec<Agg>> {
+    let l = parse_level(v, 0)?.0;
     rates(&l, None)?;
     Ok(l)
 }
@@ -556,7 +579,7 @@ fn rates(l: &[Agg], around: Option<Step>) -> Result<()> {
     Ok(())
 }
 
-fn parse_level(v: &Value, now: i64, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>)> {
+fn parse_level(v: &Value, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>)> {
     if depth > 10 {
         return perr("aggregations are nested too deeply");
     }
@@ -591,7 +614,7 @@ fn parse_level(v: &Value, now: i64, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>
             pipes.push(p);
             continue;
         }
-        let (kind, input) = parse_kind(name, ty, body, now)?;
+        let (kind, input) = parse_kind(name, ty, body)?;
         if depth > 0 && matches!(kind, Kind::Global) {
             return perr(format!(
                 "Aggregator [{name}] of type [global] can only be defined as a top level aggregation"
@@ -601,7 +624,7 @@ fn parse_level(v: &Value, now: i64, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>
             return perr(format!("[random_sampler] aggregation [{name}] cannot have a parent aggregation"));
         }
         let (subs, sub_pipes) = match children {
-            Some(c) => parse_level(c, now, depth + 1)?,
+            Some(c) => parse_level(c, depth + 1)?,
             None => (vec![], vec![]),
         };
         if let Some(order) = kind.order() {
@@ -913,19 +936,23 @@ fn percents(name: &str, b: &Value) -> Result<Vec<f64>> {
 /// From where to where there are buckets. Either end can be missing.
 pub type Limits<T> = (Option<T>, Option<T>);
 
-/// How the dates in an aggregation itself are written.
-fn dates_in(b: &Value) -> Result<DateFormat> {
-    match b.get("format").and_then(Value::as_str) {
-        Some(f) => Ok(DateFormat::parse(f).map_err(|m| EsError::bad("illegal_argument_exception", m))?),
-        None => Ok(DateFormat::default()),
-    }
+/// A range to count in, with a name if it was given one.
+type Span = (Option<String>, Option<f64>, Option<f64>);
+
+/// Puts ranges in the order of where they begin.
+fn arrange(l: &mut [Span]) {
+    l.sort_by(|a, b| {
+        let n = |v: Option<f64>, d| v.unwrap_or(d);
+        let by = n(a.1, f64::NEG_INFINITY).total_cmp(&n(b.1, f64::NEG_INFINITY));
+        by.then(n(a.2, f64::INFINITY).total_cmp(&n(b.2, f64::INFINITY)))
+    });
 }
 
 /// `extended_bounds` and `hard_bounds` of a histogram.
 fn limits<T: Copy + PartialOrd + std::fmt::Debug>(
     name: &str,
     b: &Value,
-    read: impl Fn(&Value) -> Option<T>,
+    read: impl Fn(&Value) -> Result<T, String>,
 ) -> Result<(Limits<T>, Limits<T>)> {
     let of = |key: &str| -> Result<Limits<T>> {
         let Some(v) = b.get(key) else { return Ok((None, None)) };
@@ -938,8 +965,8 @@ fn limits<T: Copy + PartialOrd + std::fmt::Debug>(
         let end = |k: &str| match o.get(k).filter(|v| !v.is_null()) {
             None => Ok(None),
             Some(v) => match read(v) {
-                Some(v) => Ok(Some(v)),
-                None => perr(format!("failed to parse [{key}.{k}] of [{name}]: [{}]", plain(v))),
+                Ok(v) => Ok(Some(v)),
+                Err(m) => perr(format!("failed to parse [{key}.{k}] of [{name}]: {m}")),
             },
         };
         match (end("min")?, end("max")?) {
@@ -1006,7 +1033,7 @@ fn whole(name: &str, b: &Value, key: &str, default: u64, least: u64) -> Result<u
     }
 }
 
-fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)> {
+fn parse_kind(name: &str, ty: &str, b: &Value) -> Result<(Kind, Input)> {
     const SOURCE: [&str; 3] = ["field", "script", "missing"];
     let with = |keys: &[&'static str]| known(name, ty, b, &[&SOURCE[..], keys].concat());
     let input = |ty: Type| parse_input(name, b, ty);
@@ -1156,17 +1183,22 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             ])?;
             let (field, input) = input(Type::Date)?;
             let rounding = parse_rounding(name, b)?;
-            let written = dates_in(b)?;
-            let time = |v: &Value| match v {
-                Value::Number(n) => n.as_i64(),
-                v => written.math(v.as_str()?, now, false, rounding.zone),
-            };
-            let (bounds, hard) = limits(name, b, time)?;
+            limits(name, b, |v| match v {
+                Value::Number(_) | Value::String(_) => Ok(()),
+                v => Err(format!("it does not support values like [{v}]")),
+            })?;
+            let mut raw = Value::Null;
+            for k in ["extended_bounds", "hard_bounds"] {
+                if let Some(v) = b.get(k) {
+                    raw[k] = v.clone();
+                }
+            }
             let kind = Kind::DateHistogram {
                 field,
                 min_doc_count: min_doc_count(0)?,
-                bounds,
-                hard,
+                raw,
+                bounds: (None, None),
+                hard: (None, None),
                 rounding,
                 keyed: keyed(false),
                 order: parse_order(name, b, ("_key", true))?,
@@ -1205,7 +1237,8 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 return perr("[interval] must be >0 for histogram aggregation");
             }
             let (field, input) = input(Type::Double)?;
-            let (bounds, hard) = limits(name, b, number)?;
+            let real = |v: &Value| number(v).ok_or_else(|| format!("[{}]", plain(v)));
+            let (bounds, hard) = limits(name, b, real)?;
             let kind = Kind::Histogram {
                 field,
                 interval,
@@ -1232,46 +1265,32 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                     None => return perr(format!("unknown time_zone [{z}]")),
                 },
             };
-            let written = if date { dates_in(b)? } else { DateFormat::default() };
-            let val = |v: Option<&Value>| -> Result<Option<f64>> {
-                let Some(v) = v.filter(|v| !v.is_null()) else {
-                    return Ok(None);
-                };
-                let math = |s: &str| written.math(s, now, false, zone).map(|x| x as f64);
-                let n = match v {
-                    // Also a number is what the format makes of it: a year, or seconds.
-                    Value::Number(n) if date => math(&(n.as_f64().unwrap_or(0.0) as i64).to_string()),
-                    Value::Number(n) => n.as_f64(),
-                    _ if date => math(&plain(v)),
-                    // A plain `range` can be about dates as well.
-                    v => number(v).or_else(|| (ty == "range").then(|| math(&plain(v)))?),
-                };
-                match n {
-                    Some(n) => Ok(Some(n)),
-                    None if date => perr(format!("failed to parse date field [{}] in [{name}]", plain(v))),
-                    None => perr(format!("[{name}]: bad range bound {v}")),
-                }
-            };
-            let mut ranges = Vec::new();
+            let (mut raw, mut ranges) = (vec![], vec![]);
             for r in b.get("ranges").and_then(Value::as_array).into_iter().flatten() {
-                let (mut from, to) = (val(r.get("from"))?, val(r.get("to"))?);
-                if ty == "geo_distance" && r.get("key").is_none() {
-                    // Named after what was asked for, which is not the same as from 0.
-                    let show = |v: Option<f64>| v.map_or("*".to_string(), |v| format!("{v:?}"));
-                    ranges.push((Some(format!("{}-{}", show(from), show(to))), from.or(Some(0.0)), to));
-                    continue;
-                }
+                let end = |k: &str| match r.get(k) {
+                    None | Some(Value::Null) => Ok(Value::Null),
+                    Some(v @ (Value::Number(_) | Value::String(_))) => Ok(v.clone()),
+                    Some(v) => perr(format!("[range] {k} doesn't support values like [{v}] in [{name}]")),
+                };
+                let (from, to) = (end("from")?, end("to")?);
+                let key = r.get("key").map(plain);
                 if ty == "geo_distance" {
-                    from = from.or(Some(0.0));
+                    let far = |v: &Value| match (v, number(v)) {
+                        (Value::Null, _) => Ok(None),
+                        (_, Some(n)) => Ok(Some(n)),
+                        _ => perr(format!("[{name}]: bad range bound {v}")),
+                    };
+                    let (from, to) = (far(&from)?, far(&to)?);
+                    // Named after what was asked for, which is not the same as from 0.
+                    let show = |v: Option<f64>| v.map_or("*".to_string(), java_text);
+                    let key = key.unwrap_or_else(|| format!("{}-{}", show(from), show(to)));
+                    ranges.push((Some(key), from.or(Some(0.0)), to));
+                } else {
+                    raw.push((key, from, to));
                 }
-                ranges.push((r.get("key").map(plain), from, to));
             }
-            ranges.sort_by(|a, b| {
-                let n = |v: Option<f64>, d| v.unwrap_or(d);
-                let by = n(a.1, f64::NEG_INFINITY).total_cmp(&n(b.1, f64::NEG_INFINITY));
-                by.then(n(a.2, f64::INFINITY).total_cmp(&n(b.2, f64::INFINITY)))
-            });
-            if ranges.is_empty() {
+            arrange(&mut ranges);
+            if raw.is_empty() && ranges.is_empty() {
                 return perr(format!("No [ranges] specified for the [{name}] aggregation"));
             }
             let from = if ty == "geo_distance" {
@@ -1284,7 +1303,7 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 None
             };
             let (field, input) = input(if date { Type::Date } else { Type::Double })?;
-            (Kind::Range { field, ranges, date, keyed: keyed(false), from, zone }, input)
+            (Kind::Range { field, raw, ranges, date, keyed: keyed(false), from, zone }, input)
         }
         "ip_range" => {
             with(&["ranges", "keyed"])?;
@@ -1292,9 +1311,9 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             for r in b.get("ranges").and_then(Value::as_array).into_iter().flatten() {
                 let ip = |k: &str| match r.get(k).filter(|v| !v.is_null()).map(plain) {
                     None => Ok(None),
-                    Some(s) => match s.parse() {
-                        Ok(ip) => Ok(Some((crate::query::ip_num(ip), s))),
-                        Err(_) => perr(format!("'{s}' is not an IP string literal.")),
+                    Some(s) => match crate::fields::ip(&json!(s)) {
+                        Ok(ip) => Ok(Some((crate::query::ip_num(ip), ip.to_string()))),
+                        Err(m) => perr(m),
                     },
                 };
                 let (mut lo, mut hi) = (ip("from")?, ip("to")?);
@@ -1686,7 +1705,9 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
             known(name, ty, b, &KEYS)?;
             let mut b = b.as_object().cloned().unwrap_or_default();
             b.entry("size").or_insert(json!(3));
-            (Kind::TopHits(Arc::new(Request::parse(&Value::Object(b))?)), none)
+            let request = Request::parse(&Value::Object(b))?;
+            request.within(MAX_WINDOW)?;
+            (Kind::TopHits(Arc::new(request)), none)
         }
         "top_metrics" => {
             known(name, ty, b, &["metrics", "sort", "size"])?;
@@ -1696,7 +1717,9 @@ fn parse_kind(name: &str, ty: &str, b: &Value, now: i64) -> Result<(Kind, Input)
                 None => return perr(format!("[{name}] requires [metrics]")),
             };
             let request = json!({"size": b.get("size").unwrap_or(&json!(1)), "sort": b.get("sort")});
-            (Kind::TopMetrics { request: Arc::new(Request::parse(&request)?), fields }, none)
+            let request = Request::parse(&request)?;
+            request.within(MAX_WINDOW)?;
+            (Kind::TopMetrics { request: Arc::new(request), fields }, none)
         }
         "scripted_metric" => {
             known(name, ty, b, &["init_script", "map_script", "combine_script", "reduce_script", "params"])?;
@@ -1790,6 +1813,28 @@ impl Kind {
             | Kind::Histogram { order, .. }
             | Kind::DateHistogram { order, .. } => Some(order),
             _ => None,
+        }
+    }
+
+    /// What a field would hold that an index does not have.
+    fn holds(&self) -> Type {
+        match self {
+            Kind::Terms { .. }
+            | Kind::Tuples { .. }
+            | Kind::Missing { .. }
+            | Kind::Cardinality { .. }
+            | Kind::Metric { op: Metric::Count, .. }
+            | Kind::Text { .. }
+            | Kind::Categories { .. }
+            | Kind::Best { .. }
+            | Kind::IpRange { .. }
+            | Kind::Prefix { .. } => Type::Text,
+            Kind::DateHistogram { .. } | Kind::AutoDate { .. } | Kind::Range { date: true, .. } => Type::Date,
+            Kind::Cells { .. }
+            | Kind::Bounds { .. }
+            | Kind::Centroid { .. }
+            | Kind::Range { from: Some(_), .. } => Type::Geo,
+            _ => Type::Double,
         }
     }
 

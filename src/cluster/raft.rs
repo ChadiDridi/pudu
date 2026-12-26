@@ -10,6 +10,8 @@
 //! may have voted and stored entries before. It only takes part in elections once it caught up
 //! with a leader, or if all nodes are empty, which is how a cluster begins.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -253,6 +255,8 @@ pub struct Raft<L> {
     /// All nodes there are. Others that are named in the log are added at the end.
     names: Vec<String>,
     peers: Vec<Peer>,
+    /// Nodes that do not listen to this one, because it is not in their configuration.
+    deaf: BTreeSet<Id>,
     /// Who takes part, and since which entry. The last one counts, whether it is decided or not.
     /// The first one is from before the log begins.
     history: Vec<(u64, Members)>,
@@ -311,6 +315,7 @@ impl<L: Log> Raft<L> {
             confirmed: false,
             names: names.to_vec(),
             peers: vec![Peer::default(); names.len()],
+            deaf: BTreeSet::new(),
             history,
             voters: Voters::default(),
             fixed,
@@ -439,7 +444,32 @@ impl<L: Log> Raft<L> {
     /// Leads only until another one can: because it has no data to answer with, or no longer
     /// takes part.
     fn is_leaving(&self) -> bool {
-        self.is_leader() && (self.witness || !self.votes(self.me) && self.is_settled() && self.is_sure())
+        self.is_leader()
+            && (self.witness
+                || !self.votes(self.me) && self.is_settled() && self.is_sure()
+                || self.is_unheard() && (0..self.peers.len()).any(|i| self.can_follow(i, self.commit)))
+    }
+
+    /// Whether there are nodes that cannot follow this one. While the nodes get a new configuration
+    /// one by one, that is so for the one that comes or goes.
+    fn is_unheard(&self) -> bool {
+        self.deaf.iter().any(|i| self.votes(*i))
+    }
+
+    /// Whether another node could lead, which needs to have the log up to an entry.
+    fn can_follow(&self, i: Id, has: u64) -> bool {
+        let p = &self.peers[i];
+        i != self.me
+            && self.votes(i)
+            && !self.is_witness(i)
+            && !self.deaf.contains(&i)
+            && p.joined
+            && p.matched >= has
+    }
+
+    /// A node answered that it does not know this one.
+    pub fn unheard(&mut self, by: Id) {
+        self.deaf.insert(by);
     }
 
     fn wait(&mut self, now: u64) {
@@ -447,8 +477,8 @@ impl<L: Log> Raft<L> {
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         self.quiet = now + self.timeout + self.rng % self.timeout;
-        // Those with data go first.
-        self.deadline = self.quiet + if self.witness { self.timeout } else { 0 };
+        // Those with data go first, and those that all others know.
+        self.deadline = self.quiet + if self.witness || self.is_unheard() { self.timeout } else { 0 };
     }
 
     fn follow(&mut self, term: u64, leader: Option<Id>, now: u64) -> Result<()> {
@@ -727,7 +757,7 @@ impl<L: Log> Raft<L> {
         }
         let due = now >= self.peers[to].sent + self.timeout / 8;
         let p = &self.peers[to];
-        if self.is_leaving() && self.votes(to) && !self.is_witness(to) && p.joined && p.matched == last.0 {
+        if self.is_leaving() && self.can_follow(to, last.0) {
             self.follow(v.term, None, now)?;
             return Ok(Some(Msg::Go { term: v.term }));
         }
@@ -920,6 +950,7 @@ impl<L: Log> Raft<L> {
     /// Takes the answer to a message, `None` if there was none.
     pub fn reply(&mut self, from: Id, r: Option<Reply>, now: u64) -> Result<()> {
         let Some(r) = r else { return Ok(()) };
+        self.deaf.remove(&from);
         let term = match r {
             Reply::Vote { term, pre: true, ballot } if ballot != Ballot::No => term - 1,
             Reply::Vote { term, .. } | Reply::Append { term, .. } | Reply::Busy { term } => term,
@@ -1100,6 +1131,8 @@ mod tests {
     enum Mail {
         Ask(Msg, u64),
         Answer(Reply, u64),
+        /// The receiver is not in the configuration of the sender.
+        Unknown(u64),
     }
 
     struct World {
@@ -1121,6 +1154,8 @@ mod tests {
         slow: Id,
         tag: u64,
         names: Vec<String>,
+        /// How many of the nodes are in the configuration of each node.
+        known: Vec<usize>,
         /// Who took part first and who shall, if that can change.
         first: Option<Members>,
         target: Members,
@@ -1148,6 +1183,7 @@ mod tests {
                 slow: seed as usize % n,
                 tag: 0,
                 names: (0..n).map(|i| i.to_string()).collect(),
+                known: vec![n; n],
                 target: first.clone().unwrap_or_default(),
                 first,
             };
@@ -1258,7 +1294,7 @@ mod tests {
 
         /// What the thread around `Raft` does after something happened.
         fn work(&mut self, i: Id) {
-            let n = self.nodes.len();
+            let n = self.known[i];
             if !self.nodes[i].up {
                 return;
             }
@@ -1329,6 +1365,13 @@ mod tests {
                     continue;
                 }
                 match m {
+                    Mail::Ask(_, tag) if from >= self.known[to] => self.send(to, from, || Mail::Unknown(tag)),
+                    Mail::Unknown(tag) => {
+                        if self.open.get(&(to, from)).is_some_and(|o| o.0 == tag) {
+                            self.open.remove(&(to, from));
+                            self.nodes[to].raft.unheard(from);
+                        }
+                    }
                     Mail::Ask(m, tag) => {
                         let r = self.nodes[to].raft.handle(from, m, now).unwrap();
                         // Lost if it crashes before the answer is on its way, see `crash`.
@@ -1382,7 +1425,7 @@ mod tests {
                 self.first.clone().map(|f| if self.truth.is_empty() { f } else { Members::default() });
             let x = &mut self.nodes[i];
             let (data, witness) = (x.raft.data, x.raft.witness);
-            x.raft = Raft::new(i, &self.names, first, x.raft.log.clone(), 300, seed, now);
+            x.raft = Raft::new(i, &self.names[..self.known[i]], first, x.raft.log.clone(), 300, seed, now);
             (x.raft.data, x.raft.witness) = (data, witness);
             x.state = x.safe.clone();
             x.up = true;
@@ -1623,6 +1666,79 @@ mod tests {
         w.nodes[1].raft.data = 5;
         (0..2000).for_each(|_| w.step());
         assert!(w.nodes.iter().all(|n| n.raft.leader.is_none()));
+    }
+
+    /// One node after the other gets a new configuration, in which one more or one less takes part.
+    /// The next one only waits for the last one to be there.
+    #[test]
+    fn configurations_change_one_by_one() {
+        let run = |seed: u64| {
+            let grows = seed % 2 == 0;
+            let mut w = World::new(4, seed);
+            w.loss = if seed % 3 == 0 { 10 } else { 0 };
+            if grows {
+                w.known = vec![3, 3, 3, 4];
+                (0..3).for_each(|i| {
+                    w.crash(i);
+                    w.start(i);
+                });
+                w.crash(3);
+            }
+            // When the new node starts.
+            let begin = w.chance(4) as usize;
+            let there = |w: &mut World, i: Id, what: &str| {
+                let mut last = None;
+                for round in 0..4000 {
+                    w.step();
+                    if round % 7 == 0 {
+                        w.propose();
+                    }
+                    let commit = w.nodes[i].raft.commit;
+                    let goal = *last.get_or_insert(w.acked.last().map_or(1, |a| a.0) + 5);
+                    if commit >= goal && w.nodes[i].raft.leader.is_some() {
+                        return;
+                    }
+                }
+                panic!("seed {seed}, {what} {i}: {:?} {:#?}", w.known, w.show());
+            };
+            (0..3).for_each(|i| there(&mut w, i, "at first"));
+            for i in 0..3 {
+                if grows && begin == i {
+                    w.start(3);
+                }
+                (0..w.chance(100)).for_each(|_| w.step());
+                w.crash(i);
+                (0..w.chance(200)).for_each(|_| w.step());
+                w.known[i] = if grows { 4 } else { 3 };
+                w.start(i);
+                there(&mut w, i, "with its new configuration");
+            }
+            if !grows {
+                w.crash(3);
+            } else if begin == 3 {
+                w.start(3);
+            }
+            w.loss = 0;
+            let n = if grows { 4 } else { 3 };
+            (0..n).for_each(|i| there(&mut w, i, "in the end"));
+            let end = w.acked.last().unwrap().0;
+            for _ in 0..200 {
+                w.step();
+            }
+            for (i, x) in w.nodes[..n].iter().enumerate() {
+                let state: HashMap<u64, &Vec<u8>> = x.state.iter().map(|(i, d)| (*i, d)).collect();
+                for (at, d) in w.acked.iter().filter(|a| a.0 <= end) {
+                    assert_eq!(state.get(at), Some(&d), "seed {seed}: node {i} lost {at}");
+                }
+            }
+        };
+        let seeds = std::env::var("RAFT_SEEDS").map_or(300, |s| s.parse().unwrap());
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                s.spawn(move || (1 + t..=seeds).step_by(threads as usize).for_each(run));
+            }
+        });
     }
 
     #[test]

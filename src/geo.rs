@@ -53,7 +53,7 @@ pub fn point(v: &Value) -> Option<Point> {
             (o.get("type")?.as_str()?.eq_ignore_ascii_case("point")).then(|| point(&o["coordinates"]))?
         }
         Value::Object(o) => match o.get("geohash") {
-            Some(h) => from_hash(h.as_str()?).map(|(lo, hi)| ((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0)),
+            Some(h) => from_hash(h.as_str()?).map(|(lo, _)| lo),
             None => valid((num(o.get("lat")?)?, num(o.get("lon")?)?)),
         },
         Value::Array(a) if (2..=3).contains(&a.len()) => valid((a[1].as_f64()?, a[0].as_f64()?)),
@@ -70,11 +70,98 @@ pub fn point(v: &Value) -> Option<Point> {
                     let lon = b.split(',').next()?;
                     valid((a.trim().parse().ok()?, lon.trim().parse().ok()?))
                 }
-                None => from_hash(s).map(|(lo, hi)| ((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0)),
+                None => from_hash(s).map(|(lo, _)| lo),
             }
         }
         _ => None,
     }
+}
+
+/// The point of a document, or why it is none. With `forgive`, one beyond a pole or the date line is
+/// moved to where that is on the globe. With `exactly`, what is not known makes it none.
+pub fn read(v: &Value, ignore_z: bool, exactly: bool, forgive: bool) -> Result<Point, String> {
+    let z = |v: Option<f64>| match v {
+        Some(z) if !ignore_z => Err(format!("found Z value [{z}] but [ignore_z_value] parameter is [false]")),
+        _ => Ok(()),
+    };
+    let text = |s: &str| {
+        let s = s.trim();
+        let mut n = match s.get(..5) {
+            Some(p) if p.eq_ignore_ascii_case("point") => {
+                let inner = s[5..].trim().strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+                let l =
+                    inner.map(|s| s.split_whitespace().map(|x| x.parse().ok()).collect::<Option<Vec<f64>>>());
+                let mut l = l.flatten().ok_or("expected number in [POINT]")?;
+                if l.len() > 1 {
+                    l.swap(0, 1);
+                }
+                l
+            }
+            _ if s.contains(',') => {
+                let l = s.split(',').map(|x| x.trim().parse().ok()).collect::<Option<Vec<f64>>>();
+                l.ok_or("latitude and longitude must be numbers")?
+            }
+            _ if exactly && s.bytes().any(|b| b.is_ascii_uppercase()) => vec![],
+            _ => match from_hash(s) {
+                Some((lo, _)) => vec![lo.0, lo.1],
+                None => vec![],
+            },
+        };
+        match n.len() {
+            2 => {}
+            3 => z(n.pop())?,
+            _ => return Err(format!("[{s}] is not a point")),
+        }
+        Ok((n[0], n[1]))
+    };
+    let list = |a: &[Value]| {
+        let l = a.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>();
+        match l.as_deref() {
+            Some([lon, lat]) => Ok((*lat, *lon)),
+            Some([lon, lat, h]) => z(Some(*h)).map(|()| (*lat, *lon)),
+            _ => Err("a list of longitude and latitude expected".to_string()),
+        }
+    };
+    let (lat, lon) = match v {
+        Value::String(s) => text(s)?,
+        Value::Array(a) => list(a)?,
+        Value::Object(o) if o.contains_key("coordinates") => {
+            let ty = o.get("type").and_then(Value::as_str).ok_or("Required [type]")?;
+            if !ty.eq_ignore_ascii_case("point") {
+                return Err("[type] for geo_point can only be 'Point'".into());
+            }
+            list(o["coordinates"].as_array().map_or(&[][..], Vec::as_slice))?
+        }
+        Value::Object(o) if o.contains_key("geohash") && !exactly => {
+            text(o["geohash"].as_str().unwrap_or_default())?
+        }
+        Value::Object(o) => {
+            if let Some(k) = o.keys().find(|k| exactly && !matches!(k.as_str(), "lat" | "lon" | "z")) {
+                return Err(format!(
+                    "field [{k}] not supported - must be one of: lon, lat, z, type, coordinates"
+                ));
+            }
+            z(o.get("z").and_then(num))?;
+            let part = |k: &str| o.get(k).ok_or(format!("Required [{k}]"));
+            let number = |k: &str| num(part(k)?).ok_or(format!("[{k}] must be a number"));
+            (number("lat")?, number("lon")?)
+        }
+        _ => return Err("geo_point expected".into()),
+    };
+    if !lat.is_finite() || !lon.is_finite() {
+        return Err(format!("invalid latitude or longitude [{lat}, {lon}]"));
+    }
+    if lat.abs() <= 90.0 && lon.abs() <= 180.0 {
+        return Ok((lat, lon));
+    }
+    if !forgive {
+        let (what, v) = if lat.abs() > 90.0 { ("latitude", lat) } else { ("longitude", lon) };
+        return Err(format!("illegal {what} value [{v}]"));
+    }
+    // Over a pole it goes down on the other side.
+    let up = (lat + 90.0).rem_euclid(360.0);
+    let (lat, lon) = if up > 180.0 { (270.0 - up, lon + 180.0) } else { (up - 90.0, lon) };
+    Ok((lat, if lon.abs() <= 180.0 { lon } else { (lon + 180.0).rem_euclid(360.0) - 180.0 }))
 }
 
 /// One or several points.

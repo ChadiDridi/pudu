@@ -440,6 +440,7 @@ impl Call<'_> {
             }
         }
         let mut mapping = mapping_for(&app.engine.cfg, "", &settings);
+        mapping.modern = true;
         for m in templates.iter().filter_map(|t| t.get("mappings")) {
             mapping.merge_lenient(m)?;
         }

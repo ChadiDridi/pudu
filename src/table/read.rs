@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
 
 use anyhow::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -24,9 +25,10 @@ use crate::columns::Col;
 use crate::dates::Zone;
 use crate::docs::Failure;
 use crate::error::EsError;
+use crate::fields::Num;
 use crate::geo;
 use crate::halt;
-use crate::mapping::{Mapping, Target};
+use crate::mapping::{Mapping, Seen, Target};
 use crate::query::{self, Ctx};
 use crate::search::{Place, Snapshot};
 use crate::storage::{stored, Fields};
@@ -80,7 +82,8 @@ enum Origin {
     Score,
     Id,
     Source,
-    Column(Target, Ty),
+    /// Also whether SQL shows it with the digits of a `float`.
+    Column(Target, Ty, bool),
     /// Documents that were written once do not have it.
     Version,
     /// The documents themselves have it as it was written, in these fields. Short texts are also in a
@@ -90,6 +93,8 @@ enum Origin {
         ty: Ty,
         name: String,
         column: Option<Target>,
+        /// What its values mean, if nothing else has them.
+        how: Option<Arc<(Mapping, String)>>,
     },
 }
 
@@ -120,7 +125,15 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
         let copied = m.fields.keys().filter(|f| m.copies(f).any(|c| c == real)).cloned();
         std::iter::once(base).chain(copied).collect::<Vec<_>>()
     };
-    let doc = |column| Origin::Doc { paths: paths(), ty: own, name: real.into(), column };
+    let unread = m.is_unread(real);
+    let how = unread.then(|| Arc::new((m.alone(real), real.to_string())));
+    let doc = |column| Origin::Doc { paths: paths(), ty: own, name: real.into(), column, how };
+    match target {
+        Target::Runtime(_) | Target::Unmapped => {}
+        Target::Text(_) => {}
+        _ if unread => return doc(None),
+        _ => {}
+    }
     match target {
         Target::Text(_) => {
             // A sub-field that has all of it is faster, and Elasticsearch takes that one too.
@@ -135,7 +148,10 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
             true => doc(None),
             false => Origin::Nothing,
         },
-        t => Origin::Column(t, own),
+        t => {
+            let float = matches!(m.rules(real).num, Some(Num::Float | Num::Half));
+            Origin::Column(t, own, float)
+        }
     }
 }
 
@@ -156,6 +172,7 @@ enum Load {
         ty: Ty,
         column: Option<Box<Cells>>,
         whole: bool,
+        how: Option<Arc<(Mapping, String)>>,
     },
 }
 
@@ -265,16 +282,16 @@ impl Loader<'_> {
                 Some(Origin::Score) => Load::Score,
                 Some(Origin::Id) => Load::Id,
                 Some(Origin::Source) => Load::Source,
-                Some(Origin::Column(t, ty)) => Load::Column(Cells::new(self.reader, t, *ty)?),
+                Some(Origin::Column(t, ty, _)) => Load::Column(Cells::new(self.reader, t, *ty)?),
                 Some(Origin::Version) => {
                     let t = Target::Long(crate::mapping::VERSION.into());
                     Load::Version(Cells::new(self.reader, &t, Ty::Long)?)
                 }
-                Some(Origin::Doc { paths, ty, name, column }) => {
+                Some(Origin::Doc { paths, ty, name, column, how }) => {
                     let first = self.paths.len();
                     self.paths.extend(paths.iter().cloned());
                     let has = match ty {
-                        Ty::Text => Some(self.having(name)?),
+                        Ty::Text if how.is_none() => Some(self.having(name)?),
                         _ => None,
                     };
                     let whole = matches!(column, Some(Target::Keyword(f)) if f != name);
@@ -284,7 +301,15 @@ impl Loader<'_> {
                         // Columns have several values in another order.
                         col = (whole || *ty == Ty::Point || !c.col.is_multi()).then_some(c);
                     }
-                    Load::Doc { has, first, count: paths.len(), ty: *ty, column: col, whole }
+                    Load::Doc {
+                        has,
+                        first,
+                        count: paths.len(),
+                        ty: *ty,
+                        column: col,
+                        whole,
+                        how: how.clone(),
+                    }
                 }
             };
             self.open.insert(s, l);
@@ -349,14 +374,15 @@ impl Loader<'_> {
                     c.read(docs)?
                 }
                 Load::Doc { has, column, ty, whole, .. } => {
+                    let placed = *ty == Ty::Point && column.is_some();
                     let l = match column {
                         Some(c) if how != How::Exact || *whole || *ty == Ty::Point => c.read(docs)?,
                         _ => vec![Val::Null; n],
                     };
                     // The rest is too long for a column, or not there at all.
-                    let left = |i: &usize| match *ty {
-                        Ty::Point => !l[*i].is_null(),
-                        _ => l[*i].is_null() && has.as_ref().is_none_or(|h| h.contains(docs[*i])),
+                    let left = |i: &usize| match placed {
+                        true => !l[*i].is_null(),
+                        false => l[*i].is_null() && has.as_ref().is_none_or(|h| h.contains(docs[*i])),
                     };
                     wanted.push((s, (0..n).filter(left).collect(), l));
                     continue;
@@ -384,14 +410,19 @@ impl Loader<'_> {
                     let (s, _, out) = &mut wanted[w];
                     out[i] = match self.open.get(s) {
                         Some(Load::Id) => Val::str(id),
+                        Some(Load::Source) if src.is_empty() => Val::Null,
                         Some(Load::Source) => Val::str(src),
-                        Some(Load::Doc { first, count, ty, .. }) => {
+                        Some(Load::Doc { first, count, ty, how, .. }) => {
                             let found = match &found {
                                 Some(f) => f,
                                 None => found.insert(pick(src, &self.paths)?),
                             };
                             let l = found[*first..first + count].iter().flatten();
-                            Val::many(l.flat_map(|v| values(v, *ty)).collect())
+                            let read = |v| match how {
+                                Some(h) => known(h, v, *ty),
+                                None => values(v, *ty),
+                            };
+                            Val::many(l.flat_map(read).collect())
                         }
                         _ => Val::Null,
                     };
@@ -407,7 +438,7 @@ impl Loader<'_> {
     fn set(&mut self, s: Slot, mut l: Vec<Val>, how: How, b: &mut Batch) -> Result<()> {
         if let Some((o, to)) = self.origins.get(&s) {
             let from = match o {
-                Origin::Column(_, ty) | Origin::Doc { ty, .. } => *ty,
+                Origin::Column(_, ty, _) | Origin::Doc { ty, .. } => *ty,
                 _ => *to,
             };
             // The same field can have another type elsewhere.
@@ -416,6 +447,16 @@ impl Loader<'_> {
                     let one = |v: &Val| funcs::cast(v, from, *to, self.cx).unwrap_or(Val::Null);
                     *v = Val::many(v.all().iter().map(one).collect());
                 }
+            }
+        }
+        let float = matches!(self.origins.get(&s), Some((Origin::Column(_, _, true), _)));
+        if self.cx.sql && float && matches!(how, How::Same | How::Exact) {
+            for v in &mut l {
+                let short = |v: &Val| match v {
+                    Val::Num(f) => Val::Num(crate::fields::short(*f)),
+                    v => v.clone(),
+                };
+                *v = Val::many(v.all().iter().map(short).collect());
             }
         }
         // Conditions and groups are about each of several values.
@@ -433,6 +474,24 @@ impl Loader<'_> {
         }
         b.put(s, l);
         Ok(())
+    }
+}
+
+/// The values of a field that is in documents only, by the rules of its mapping, which has nothing
+/// else.
+fn known(how: &(Mapping, String), v: &Value, ty: Ty) -> Vec<Val> {
+    match v {
+        // Two numbers are one place.
+        Value::Array(l) if ty != Ty::Point || !l.first().is_some_and(Value::is_number) => {
+            return l.iter().flat_map(|v| known(how, v, ty)).collect();
+        }
+        _ => {}
+    }
+    match how.0.seen(&how.1, v) {
+        Seen::Date(ms) => vec![Val::Int(ms)],
+        Seen::Point(p) => vec![Val::Point(p.0, p.1)],
+        Seen::Value(v) => values(&v, ty),
+        Seen::Nothing | Seen::Ignored => vec![],
     }
 }
 
@@ -462,6 +521,9 @@ fn values(v: &Value, ty: Ty) -> Vec<Val> {
 /// Finds the values at some paths, without keeping anything else of a document.
 fn pick(source: &str, paths: &[String]) -> Result<Vec<Vec<Value>>> {
     let mut out = vec![vec![]; paths.len()];
+    if source.is_empty() {
+        return Ok(out);
+    }
     let mut path = String::new();
     let mut de = serde_json::Deserializer::from_str(source);
     de.deserialize_any(Pick { paths, path: &mut path, out: &mut out })?;
@@ -603,6 +665,15 @@ pub fn find(snap: &Snapshot, plan: &Plan, base: &Value) -> Result<Part> {
             Some(Step::Filter(l)) if !before.is_empty() => l,
             _ => &[],
         };
+        let lower: Vec<Slot> =
+            plan.fields.iter().filter(|f| m.lowercase(m.real(&f.name))).map(|f| f.slot).collect();
+        let own = (!lower.is_empty() && !conds.is_empty())
+            .then(|| Step::Filter(conds.iter().map(|c| c.lowered(&|s| lower.contains(&s))).collect()));
+        let first = own.as_ref().map(|s| Do::new(s, &cx)).transpose()?;
+        let conds = match &own {
+            Some(Step::Filter(l)) => l,
+            _ => conds,
+        };
         let name = |s: Slot| plan.fields.iter().find(|f| f.slot == s).map(|f| (f.name.as_str(), f.ty));
         let (mut filter, mut must, mut exact) = (vec![], vec![], vec![]);
         if !asked.is_null() {
@@ -643,6 +714,7 @@ pub fn find(snap: &Snapshot, plan: &Plan, base: &Value) -> Result<Part> {
             plan,
             cx: &cx,
             before,
+            first: first.as_ref(),
             last: end,
             local,
             place: p,
@@ -830,6 +902,8 @@ struct Job<'a, 'p> {
     plan: &'p Plan,
     cx: &'a Cx,
     before: &'a [Do<'p>],
+    /// The first of these, if this index needs its own.
+    first: Option<&'a Do<'a>>,
     last: Option<&'a Do<'p>>,
     local: usize,
     place: &'a Place,
@@ -939,6 +1013,7 @@ impl<'p> Job<'_, 'p> {
             self.budget.halt().check()?;
             let mut b = Batch::new(docs.len());
             for (i, d) in self.before.iter().enumerate() {
+                let d = self.first.filter(|_| i == 0).unwrap_or(d);
                 let how = if matches!(d, Do::Filter(_)) { How::Fast } else { How::Same };
                 loader.load(&needs[i], docs, scores, how, &mut b)?;
                 let skip: &[bool] = if i == 0 { &skip } else { &[] };

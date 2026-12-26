@@ -134,6 +134,8 @@ macro_rules! a {
 pub static ALL: &[Agg] = &[
     a!("rows", 0, 0, 0, |_| Ok(Ty::Long), |_, _| State::Rows(0)),
     a!("count", 1, 0, 0, any, |_, _| State::Count(0)),
+    // How many rows have a value, which may be several.
+    a!("count_rows", 1, 0, 0, any, |_, _| State::Rows(0)),
     a!("count_distinct", 1, 0, 1, any, |_, _| State::Distinct(Distinct::default())),
     a!(
         "sum",
@@ -220,7 +222,7 @@ impl State {
     pub fn add(&mut self, a: &[&Val]) -> usize {
         let mut grown = 0;
         match self {
-            State::Rows(n) => *n += 1,
+            State::Rows(n) => *n += u64::from(a.first().is_none_or(|v| !v.is_null())),
             State::Count(n) => *n += a[0].all().len() as u64,
             State::Whole(s, n) => {
                 for v in a[0].all() {

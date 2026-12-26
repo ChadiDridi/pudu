@@ -18,6 +18,7 @@ use tantivy::{DocId, SegmentReader, TantivyDocument};
 use crate::columns::Col;
 use crate::dates::{self, Zone};
 use crate::error::EsError;
+use crate::fields::Rules;
 use crate::mapping::{Mapping, Target};
 use crate::script::{self, event::given, Host, Script, V};
 use crate::storage::Fields;
@@ -173,6 +174,9 @@ pub struct Runtime {
     pub ty: Type,
     pub def: Value,
     program: Option<Program>,
+    rules: Arc<Rules>,
+    /// Whether a document in which the script fails has no value, instead of failing the search.
+    quiet: bool,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -198,7 +202,22 @@ impl Runtime {
                 s.entry("lang").or_insert(json!("painless"));
             }
         }
-        Ok(Runtime { name: name.into(), ty: Type::parse(ty)?, def, program })
+        let ty = Type::parse(ty)?;
+        let mut own = def.as_object().cloned().unwrap_or_default();
+        own.insert("type".into(), json!(ty.name()));
+        let quiet = def.get("on_script_error").is_some_and(|v| v == "continue");
+        Ok(Runtime { name: name.into(), ty, def, program, rules: Arc::new(Rules::new(&own)), quiet })
+    }
+
+    /// A field of a mapping with a `script`. Elasticsearch computes it when a document comes, and
+    /// refuses the document if that fails. Here it is too late for that.
+    pub fn of_mapping(name: &str, def: &Map<String, Value>) -> Result<Runtime> {
+        let mut own = def.clone();
+        if def.get("type").is_some_and(|t| t == "date_nanos") {
+            own.insert("type".into(), json!("date"));
+        }
+        let r = Runtime::new(name, &Value::Object(own))?;
+        Ok(Runtime { quiet: true, ..r })
     }
 
     pub fn parse_all(v: Option<&Value>) -> Result<Vec<Arc<Runtime>>> {
@@ -219,6 +238,9 @@ pub struct Bound {
     /// `_value` in the script comes from here.
     of: Option<Target>,
     pub env: Arc<Env>,
+    /// How the values that it is compared with are read.
+    pub rules: Arc<Rules>,
+    quiet: bool,
 }
 
 impl std::fmt::Debug for Bound {
@@ -228,12 +250,16 @@ impl std::fmt::Debug for Bound {
 }
 
 impl Bound {
-    pub fn runtime(r: &Runtime, env: Arc<Env>) -> Bound {
-        Bound { name: r.name.clone(), ty: r.ty, program: r.program.clone(), of: None, env }
+    /// With `loud`, a script that fails is never passed over.
+    pub fn runtime(r: &Runtime, env: Arc<Env>, loud: bool) -> Bound {
+        let (rules, quiet) = (r.rules.clone(), r.quiet && !loud);
+        Bound { name: r.name.clone(), ty: r.ty, program: r.program.clone(), of: None, env, rules, quiet }
     }
 
     pub fn script(p: Program, ty: Type, of: Option<Target>, env: Arc<Env>) -> Bound {
-        Bound { name: "script".into(), ty, program: Some(p), of, env }
+        let own = Map::from_iter([("type".to_string(), json!(ty.name()))]);
+        let rules = Arc::new(Rules::new(&own));
+        Bound { name: "script".into(), ty, program: Some(p), of, env, rules, quiet: false }
     }
 }
 
@@ -267,8 +293,9 @@ fn root_of(r: &SegmentReader, f: &Fields, store: &StoreReader, d: DocId) -> Opti
     // Only the root has one, and it comes after the objects in it.
     (d..r.max_doc()).take(100_000).find_map(|d| {
         let doc: TantivyDocument = store.get(d).ok()?;
-        let b = doc.get_first(f.source)?;
-        serde_json::from_slice(b.as_bytes()?).ok()
+        let b = doc.get_first(f.source)?.as_bytes()?.to_vec();
+        // An index may not keep it.
+        Some(if b.is_empty() { json!({}) } else { serde_json::from_slice(&b).unwrap_or_default() })
     })
 }
 
@@ -397,7 +424,7 @@ impl DocHost {
 
     fn resolve(&self, name: &str) -> Target {
         match self.env.mapping.runtime.get(name) {
-            Some(r) => Target::Runtime(Arc::new(Bound::runtime(r, self.env.clone()))),
+            Some(r) => Target::Runtime(Arc::new(Bound::runtime(r, self.env.clone(), false))),
             None => self.env.mapping.resolve(name),
         }
     }
@@ -654,11 +681,38 @@ impl Late {
     }
 }
 
+/// The values at a path of a source, where a dot can be in a name or lead into an object. Only
+/// points are objects themselves.
+fn at(v: Value, path: &str, points: bool, out: &mut Vec<Value>) {
+    match v {
+        Value::Null => {}
+        Value::Array(a) if points && path.is_empty() && a.first().is_some_and(Value::is_number) => {
+            out.push(Value::Array(a))
+        }
+        Value::Array(a) => a.into_iter().for_each(|v| at(v, path, points, out)),
+        Value::Object(mut o) if !path.is_empty() => {
+            if let Some(v) = o.remove(path) {
+                at(v, "", points, out);
+            }
+            for (i, _) in path.match_indices('.') {
+                if let Some(v) = o.remove(&path[..i]) {
+                    at(v, &path[i + 1..], points, out);
+                }
+            }
+        }
+        Value::Object(o) if points => out.push(Value::Object(o)),
+        Value::Object(_) => {}
+        v if path.is_empty() => out.push(v),
+        _ => {}
+    }
+}
+
 /// A column that a script computes.
 pub struct Calc {
     host: DocHost,
     ty: Type,
     name: String,
+    rules: Arc<Rules>,
     of: Option<(Target, Col)>,
     /// Texts seen so far. Their raw value is the position.
     texts: RefCell<IndexSet<String>>,
@@ -670,10 +724,15 @@ impl Calc {
             Some(t) => Some((t.clone(), Col::open(r, t)?)),
             None => None,
         };
+        let host = DocHost::new(b.env.clone(), r, b.program.as_ref());
+        if b.quiet {
+            *host.quiet.borrow_mut() = Some(None);
+        }
         Ok(Calc {
-            host: DocHost::new(b.env.clone(), r, b.program.as_ref()),
+            host,
             ty: b.ty,
             name: b.name.clone(),
+            rules: b.rules.clone(),
             of,
             texts: RefCell::default(),
         })
@@ -692,10 +751,16 @@ impl Calc {
         if self.host.script.is_none() {
             // Without a script the value is the one in the source.
             self.host.doc.set(d);
-            let mut v = self.host.source().whole().unwrap_or_default();
-            let direct = v.as_object_mut().and_then(|o| o.remove(&self.name));
-            let v = direct.unwrap_or_else(|| self.name.split('.').fold(v, |mut v, k| v[k].take()));
-            take(V::from(&v));
+            let mut found = Vec::new();
+            let source = self.host.source().whole().unwrap_or_default();
+            at(source, &self.name, self.ty == Type::Geo, &mut found);
+            let exactly = self.host.env.mapping.reject_malformed;
+            for v in &found {
+                match self.ty {
+                    Type::Date => out.extend(self.rules.date(v, exactly).map(|ms| ms as u64)),
+                    _ => out.extend(self.raw(&V::from(v))),
+                }
+            }
         } else if let Some((t, c)) = &self.of {
             for v in values(c, t, d) {
                 *self.host.value.borrow_mut() = v;
@@ -754,7 +819,7 @@ impl Calc {
     pub fn sorted(self, max: DocId, highest: bool, wanted: impl Fn(DocId) -> bool) -> Col {
         let mut ords = Vec::with_capacity(max as usize);
         let mut failed = HashMap::new();
-        *self.host.quiet.borrow_mut() = Some(None);
+        let quiet = self.host.quiet.replace(Some(None)).is_some();
         for d in 0..max {
             let mut best: Option<u64> = None;
             if !wanted(d) {
@@ -787,8 +852,8 @@ impl Calc {
         order.iter().enumerate().for_each(|(n, i)| rank[*i as usize] = n as u32);
         ords.iter_mut().filter(|o| **o != u32::MAX).for_each(|o| *o = rank[*o as usize]);
         let dict = order.iter().filter_map(|i| texts.get_index(*i as usize).cloned()).collect();
-        let late =
-            (!failed.is_empty()).then(|| Box::new(Late { failed, failure: self.host.env.failure.clone() }));
+        let late = (!failed.is_empty() && !quiet)
+            .then(|| Box::new(Late { failed, failure: self.host.env.failure.clone() }));
         Col::Sorted(ords, dict, late)
     }
 }
@@ -802,12 +867,12 @@ pub fn shown(v: &V) -> Value {
     }
 }
 
-/// Options that a query on a runtime field compares its values with.
-pub fn show(ty: Type, raw: u64, c: &Col) -> Value {
-    match ty {
+/// A value of a runtime field as it appears in `fields`.
+pub fn show(b: &Bound, raw: u64, c: &Col) -> Value {
+    match b.ty {
         Type::Long => json!(raw as i64),
         Type::Double => json!(f64::from_bits(raw)),
-        Type::Date => json!(dates::format_ms(raw as i64)),
+        Type::Date => json!(b.rules.format().write(raw as i64, Zone::UTC)),
         Type::Bool => json!(raw == 1),
         Type::Text => json!(c.string(raw)),
         Type::Geo => {

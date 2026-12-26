@@ -9,6 +9,7 @@ struct Entry {
     now: i64,
     ids: u64,
     drawn: u64,
+    reads: u64,
 }
 
 thread_local! {
@@ -16,16 +17,16 @@ thread_local! {
     static FAILED: RefCell<Option<Failure>> = const { RefCell::new(None) };
 }
 
-/// Runs `f` as the application of log entry `index`, written at `now`. An error means that this
-/// node could not do what the others did.
-pub fn run<R>(index: u64, now: i64, f: impl FnOnce() -> R) -> Result<R, Failure> {
+/// Runs `f` as the application of log entry `index`, written at `now` by a node that made indices
+/// of the kind `reads`. An error means that this node could not do what the others did.
+pub fn run<R>(index: u64, now: i64, reads: u64, f: impl FnOnce() -> R) -> Result<R, Failure> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             CURRENT.set(None);
         }
     }
-    CURRENT.set(Some(Entry { index, now, ids: 0, drawn: 0 }));
+    CURRENT.set(Some(Entry { index, now, ids: 0, drawn: 0, reads }));
     FAILED.take();
     let _reset = Reset;
     let r = f();
@@ -35,6 +36,12 @@ pub fn run<R>(index: u64, now: i64, f: impl FnOnce() -> R) -> Result<R, Failure>
 /// The number of the entry being applied, 0 when there is none.
 pub fn index() -> u64 {
     CURRENT.get().map_or(0, |e| e.index)
+}
+
+/// What new indices are like, see `mapping::READS`. A node with a new version may carry out what one
+/// with an older version wrote, and what others have already done.
+pub fn reads() -> u64 {
+    CURRENT.get().map_or(crate::mapping::READS, |e| e.reads)
 }
 
 pub fn now() -> Option<i64> {
@@ -119,7 +126,7 @@ mod tests {
     #[test]
     fn the_same_on_every_node() {
         let node = |skip: bool| {
-            run(7, 1000, || {
+            run(7, 1000, 1, || {
                 let mut out = vec![now().unwrap() as u64];
                 for n in 0..3 {
                     go_to(n);
@@ -137,7 +144,7 @@ mod tests {
         assert!(a[1] != a[2] && a[0] != a[3]);
         assert_eq!((index(), now()), (0, None));
         let full = std::io::Error::other("disk full");
-        assert!(run(8, 0, || check(&anyhow::Error::from(full).context("x"))).is_err());
-        assert!(run(8, 0, || check(&anyhow::anyhow!("a mistake"))).is_ok());
+        assert!(run(8, 0, 1, || check(&anyhow::Error::from(full).context("x"))).is_err());
+        assert!(run(8, 0, 1, || check(&anyhow::anyhow!("a mistake"))).is_ok());
     }
 }

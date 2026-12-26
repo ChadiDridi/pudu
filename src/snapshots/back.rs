@@ -19,6 +19,7 @@ use super::{is_meant, missing, repository, unknown, STATE};
 use crate::api::App;
 use crate::error::EsError;
 use crate::ingest::{write, Batch};
+use crate::mapping::Mapping;
 use crate::security::Who;
 use crate::storage::restore::{assemble, Files, DIRECT};
 use crate::storage::{flat_settings, new_id, Op};
@@ -75,7 +76,10 @@ impl Ask {
             aliases: flag(b, "include_aliases", true)?,
             state: flag(b, "include_global_state", false)?,
             partial: flag(b, "partial", false)?,
-            settings: settings.into_iter().filter(|(k, _)| !k.is_empty()).collect(),
+            settings: settings
+                .into_iter()
+                .filter(|(k, _)| !k.is_empty() && !k.starts_with("pudu."))
+                .collect(),
             without: list(&b["ignore_index_settings"])?
                 .split(',')
                 .map(|s| s.trim().replace("index.", ""))
@@ -96,7 +100,7 @@ fn names(d: &Value) -> impl Iterator<Item = &str> {
 }
 
 /// What will be there: indices with their new names, and the request that creates them.
-fn plan<'a>(m: &'a Manifest, ask: &Ask) -> Result<(Vec<(String, &'a IndexData)>, Value)> {
+fn plan<'a>(m: &'a Manifest, ask: &Ask, clustered: bool) -> Result<(Vec<(String, &'a IndexData)>, Value)> {
     let expr = if ask.indices.is_empty() { "*" } else { &ask.indices };
     let is = |n: &str| m.streams.contains_key(n) || m.indices.iter().any(|i| i.name == n);
     if let Some(n) = unknown(expr, is).filter(|_| !ask.ignore_unavailable) {
@@ -123,6 +127,12 @@ fn plan<'a>(m: &'a Manifest, ask: &Ask) -> Result<(Vec<(String, &'a IndexData)>,
                 format!("index [{}] is not complete in this snapshot, use [partial] to get the rest", i.name);
             return Err(EsError::new(500, "snapshot_restore_exception", m).into());
         }
+        // The nodes of a cluster write the documents again, and what they do not find in them
+        // would be gone.
+        if clustered && !Mapping::keeps_all(&i.mappings) {
+            let m = format!("index [{}] does not keep the whole [_source] of its documents: it can only be restored to a single node", i.name);
+            return Err(EsError::new(500, "snapshot_restore_exception", m).into());
+        }
         chosen.push((name, i));
     }
     let mut aliases: Map<String, Value> = Map::new();
@@ -141,7 +151,9 @@ fn plan<'a>(m: &'a Manifest, ask: &Ask) -> Result<(Vec<(String, &'a IndexData)>,
     let new_streams: Map<String, Value> = new_streams.collect();
     let indices = chosen.iter().map(|(name, i)| {
         let mut s = i.settings.as_object().cloned().unwrap_or_default();
-        s.retain(|k, _| !ask.without.iter().any(|w| !w.is_empty() && crate::storage::glob(w, k)));
+        // How its files are to be read is no matter of choice.
+        let own = |k: &str| k.starts_with("pudu.");
+        s.retain(|k, _| own(k) || !ask.without.iter().any(|w| !w.is_empty() && crate::storage::glob(w, k)));
         s.extend(ask.settings.clone());
         json!({"name": name, "created": i.created, "settings": s, "mappings": i.mappings, "parts": i.parts.len()})
     });
@@ -160,7 +172,7 @@ pub fn restore(app: &App, job: &Job, ask: &Ask) -> Result<Value> {
         let e = "there is no global state in this snapshot";
         return Err(EsError::new(500, "snapshot_restore_exception", e).into());
     }
-    let (chosen, what) = plan(&m, ask)?;
+    let (chosen, what) = plan(&m, ask, app.engine.cfg.cluster.is_some())?;
     let parts = chosen.iter().flat_map(|(_, i)| i.parts.iter().flatten());
     job.moved.total.store(parts.flat_map(|p| &p.files).map(|f| f.size).sum(), Ordering::Relaxed);
     let id = new_id();
@@ -320,7 +332,7 @@ mod tests {
         m.indices =
             vec![index("a-1", some()), index(".ds-logs-2026-000001", some()), index("half", vec![None])];
         m.streams.insert("logs".into(), json!({"indices": [".ds-logs-2026-000001"], "generation": 1}));
-        let go = |b: Value| plan(&m, &Ask::parse(&b).unwrap());
+        let go = |b: Value| plan(&m, &Ask::parse(&b).unwrap(), false);
         assert!(go(json!({})).is_err_and(|e| e.to_string().contains("not complete")));
         assert!(go(json!({"indices": "a-1,b"})).is_err_and(|e| e.to_string().contains("no such index [b]")));
         let (l, what) = go(json!({"indices": ["*", "-half"], "rename_pattern": "(.)(.*)", "rename_replacement": "new_$1x$2",

@@ -66,7 +66,7 @@ Aggregations can be 10 levels deep, and all buckets of an answer together at mos
 ## Where the answers differ
 
 [bench/diff_aggs.py](../bench/diff_aggs.py) sends 8,951 aggregations to Elasticsearch 8.17.4 and to Pudu and
-compares every number. All are the same, on one node and with an index that is divided over three, except for 244
+compares every number. All are the same, on one node and with an index that is divided over three, except for 209
 in these cases:
 
 | | Elasticsearch | Pudu |
@@ -78,7 +78,6 @@ in these cases:
 | `hard_bounds` of a `histogram` with an `offset` | compares without the `offset`, so one bucket too many or too few | compares where the buckets begin |
 | A `format` for numbers that is none, and no such field | an error | the answer for no values, since another index may have the field as a date |
 | An `order` by something that is not there, and no buckets | nothing | an error, as with buckets |
-| `range` over dates with ends such as `"2024"` in quotes | the year 2024 | 2024 milliseconds after 1970. In `date_range` it is the year |
 | `_score` in `top_hits` | depends on the length of the text, and on how many documents have the field | on how many documents and `nested` objects there are |
 | Aggregations in a `variable_width_histogram` | can be about other documents than those in the bucket | are about those in the bucket |
 | `significant_terms` of a boolean | `key_as_string` is `true` | is `"true"`, as in `terms` |

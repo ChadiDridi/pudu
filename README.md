@@ -7,7 +7,7 @@ Speaks the Elasticsearch API and the Logstash configuration language. No JVM.</p
 
 Elasticsearch, Logstash and Kibana are three servers that together want several gigabytes of
 memory before the first log line arrives. Pudu does the everyday part of their work in a single
-22 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
+27 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
 the application it watches. A pudu is the smallest deer in the world.
 
 - **Store and search**: the Elasticsearch REST API for indexing, search and aggregations, on top of
@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.8). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.9). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -86,8 +86,9 @@ totals, documents, order and every bucket with Elasticsearch 8.17:
 | | Requests | The same | Different |
 | --- | ---: | ---: | --- |
 | Searches, geo, nested, vectors, scripts ([diff.py](bench/diff.py), [diff_types.py](bench/diff_types.py)) | 956 | all | |
-| Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,707 | 244, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
+| Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,742 | 209, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
 | ES\|QL and SQL ([diff_table.py](bench/diff_table.py)) | 1,417 | 1,383 | 34, [explained](docs/SQL.md#what-works) |
+| Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,091 | 2,637, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
 
 Percentiles of many values and large distinct counts are estimates in both and may differ by a few percent.
 
@@ -97,7 +98,7 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | --- | --- |
 | Documents | `_doc`, `_create`, `_update`, `_bulk`, `_mget`, `_delete_by_query`, `_update_by_query`, `_reindex`; versions and optimistic concurrency (`if_seq_no`) |
 | Search | `_search`, `_msearch`, `_count`, scroll, point in time, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, `collapse`, `post_filter`, `knn`, runtime fields |
-| Field types | text, `keyword`, numbers, dates, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias` |
+| [Mappings](docs/MAPPINGS.md) | texts, `keyword`, `wildcard`, `constant_keyword`, numbers, dates in any format, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias`, scripts as fields; `null_value`, `copy_to`, `ignore_malformed` and nearly all other parameters |
 | Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_grid`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
 | ES\|QL and SQL | [`_query` and `_sql`](docs/SQL.md) as of 8.17, with `LOOKUP JOIN`, parameters, cursors, and tables as text or CSV |
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `significant_text`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `geohex_grid`, `ip_prefix`, `variable_width_histogram`, `categorize_text`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler`, `diversified_sampler`, `random_sampler`; [details](docs/AGGREGATIONS.md) |
@@ -116,8 +117,8 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | Web UI | login; search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; backups; alert rules; users, roles and API keys |
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
 
-Unknown options in searches are errors, not silently ignored, so a query never quietly means something else. For
-mappings that is not so yet, see below.
+Unknown options in searches and mappings are errors, not silently ignored, so that nothing quietly means
+something else. The exceptions are the parameters for text analysis, see below, and settings of indices.
 
 ### What is missing
 
@@ -132,8 +133,8 @@ mappings that is not so yet, see below.
 - Text analysis: all full text is split the same way, see below. An `analyzer`, `search_analyzer` or
   `settings.analysis` in a mapping is stored and shown, but **not applied**, so there is no stemming (`fox`
   does not find `foxes`), no synonyms and no stop words. Of `normalizer`, only lowercasing works.
-- The `format` of a date field in a mapping is **not applied** either: dates have to be ISO 8601 or milliseconds,
-  others are stored but cannot be searched. A `date` processor or filter can turn them into such ones.
+- `date_nanos` keeps milliseconds, and `version` fields are sorted like texts. `routing` is accepted and not
+  used.
 - Aggregations: `frequent_item_sets`, `time_series`, `children`, `parent`, and a few options, see
   [there](docs/AGGREGATIONS.md#what-is-missing).
 
@@ -151,7 +152,8 @@ mappings that is not so yet, see below.
   may come in another order.
 - A search ends when its client hangs up. Elasticsearch does the same. Writes are always done to the end.
 - Decimals are kept in 64 bits, totals are always exact, and a value that does not fit the type of
-  its field is stored but not indexed instead of rejecting the document.
+  its field is stored but not indexed instead of rejecting the document. That
+  [can be changed](docs/MAPPINGS.md#values-that-do-not-fit).
 
 ## Configuration
 

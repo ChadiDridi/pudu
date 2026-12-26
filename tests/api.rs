@@ -63,7 +63,10 @@ fn queries() {
     assert_eq!(f(json!({"range": {"level.keyword": {"gte": "f", "lt": "j"}}})), [2]);
     assert_eq!(f(json!({"prefix": {"host.name.keyword": "web"}})), [1, 2, 3]);
     assert_eq!(f(json!({"wildcard": {"host.name.keyword": {"value": "*-1"}}})), [1, 3, 4]);
-    assert_eq!(f(json!({"wildcard": {"message": "Conn*ion"}})), [1, 3]);
+    assert_eq!(f(json!({"wildcard": {"message": "conn*ion"}})), [1, 3]);
+    // The words of a text are in lower case, and a pattern is taken as it is.
+    assert_eq!(f(json!({"wildcard": {"message": "Conn*ion"}})), Vec::<i64>::new());
+    assert_eq!(f(json!({"wildcard": {"message": {"value": "Conn*ion", "case_insensitive": true}}})), [1, 3]);
     assert_eq!(f(json!({"regexp": {"host.name.keyword": "(web|db)-1"}})), [1, 3, 4]);
     assert_eq!(f(json!({"exists": {"field": "ok"}})), [1, 2, 4]);
     assert_eq!(f(json!({"exists": {"field": "message"}})), [1, 2, 3, 4]);
@@ -209,8 +212,13 @@ fn aggregations() {
         json!({"terms": {"field": "level.keyword", "size": 1, "order": {"m": "desc"}}, "aggs": {"m": {"max": {"field": "ms"}}}}),
     );
     assert_eq!((&r["buckets"][0]["key"], &r["sum_other_doc_count"]), (&json!("warn"), &json!(3)));
-    let r = agg(json!({"terms": {"field": "ok", "missing": "none"}}));
-    assert_eq!(r["buckets"][0], json!({"key": 1, "key_as_string": "true", "doc_count": 2}));
+    let r = agg(json!({"terms": {"field": "ok", "missing": "false"}}));
+    let yes = json!({"key": 1, "key_as_string": "true", "doc_count": 2});
+    assert!(r["buckets"].as_array().unwrap().contains(&yes), "{r}");
+    // What stands for a missing value has to be one of the field.
+    let q = json!({"size": 0, "aggs": {"x": {"terms": {"field": "ok", "missing": "none"}}}});
+    let (s, r) = t.req("POST", "/a,b/_search", q);
+    assert_eq!(s, 400, "{r}");
     let r = agg(json!({"terms": {"field": "level.keyword", "include": "w.*|i.*", "order": {"_key": "asc"}}}));
     assert_eq!((&r["buckets"][0]["key"], &r["buckets"][1]["key"]), (&json!("info"), &json!("warn")));
     let r = agg(json!({"date_histogram": {"field": "@timestamp", "calendar_interval": "month"}}));

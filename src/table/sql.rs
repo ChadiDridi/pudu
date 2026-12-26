@@ -803,14 +803,14 @@ impl Parser<'_> {
             "boolean" | "bool" | "bit" => (Ty::Bool, None),
             "tinyint" | "byte" => (Ty::Int, Some("byte")),
             "smallint" | "short" => (Ty::Int, Some("short")),
-            "integer" | "int" => (Ty::Int, None),
-            "bigint" | "long" => (Ty::Long, None),
+            "integer" | "int" => (Ty::Int, Some("integer")),
+            "bigint" | "long" => (Ty::Long, Some("long")),
             "unsigned_long" => (Ty::Unsigned, None),
             "real" | "float4" => (Ty::Double, Some("float")),
             "float" => (Ty::Double, Some("float")),
             "half_float" => (Ty::Double, Some("half_float")),
             "scaled_float" | "decimal" | "numeric" => (Ty::Double, Some("scaled_float")),
-            "double" | "float8" => (Ty::Double, None),
+            "double" | "float8" => (Ty::Double, Some("double")),
             "keyword" => (Ty::Keyword, None),
             "varchar" | "string" | "char" | "longvarchar" | "wvarchar" | "text" => {
                 (Ty::Keyword, Some("text"))

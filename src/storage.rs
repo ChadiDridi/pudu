@@ -26,7 +26,8 @@ use tantivy::{
 use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
-use crate::mapping::{DynamicStrings, Flat, Mapping, Target, SEQ_NO, VERSION};
+use crate::mapping::{self, DynamicStrings, Flat, Mapping, Target, IGNORED, SEQ_NO, VERSION};
+use crate::search::SourceFilter;
 use crate::security::rights::{self, Sight};
 use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
@@ -233,6 +234,11 @@ struct WriteState {
 
 /// The setting with the groups that have the parts of an index.
 const PARTS: &str = "pudu.parts";
+/// The setting that says how fields are read, see `mapping::READS`. Indices of version 0.8 and older
+/// do not have it, and go on as they were.
+const READS: &str = "pudu.reads";
+/// Settings that nobody can change from outside.
+const OWN: [&str; 2] = [PARTS, READS];
 
 /// What is known about an index when it is created.
 struct New {
@@ -382,7 +388,7 @@ impl Idx {
             part = meta["part"].as_u64().map(|p| p as u32);
             mapping = {
                 let mut m = mapping_for(&cfg, meta["name"].as_str().unwrap_or(name), &settings);
-                m.merge_json(&meta["mappings"])?;
+                m.merge_saved(&meta["mappings"])?;
                 m
             };
             index = Index::open_in_dir(&tdir)?;
@@ -594,6 +600,9 @@ impl Idx {
             r.map_err(|e| EsError::bad("document_parsing_exception", e.to_string()))?
         };
         w.meta_dirty |= changed;
+        for p in std::mem::take(&mut flat.ignored) {
+            mapping::push(&mut flat.keyword, IGNORED, OwnedValue::Str(p));
+        }
         flat.number.push((SEQ_NO.into(), OwnedValue::I64(stamp.seq as i64)));
         if stamp.version != 1 {
             flat.number.push((VERSION.into(), OwnedValue::I64(stamp.version as i64)));
@@ -620,7 +629,25 @@ impl Idx {
         };
         let mut out: Vec<_> = std::mem::take(&mut flat.children).into_iter().map(|c| make(c, 256)).collect();
         let mut d = make(flat, source.len() * 2);
-        d.add_bytes(f.source, source.as_bytes());
+        let m = self.mapping.read();
+        match &m.source {
+            None => d.add_bytes(f.source, source.as_bytes()),
+            Some(s) => {
+                let all = Value::Object(parsed);
+                d.add_bytes(f.source, source_part(s, &all).as_bytes());
+                if m.keeps() {
+                    let mut own = Map::new();
+                    crate::search::flat(&all, "", &mut |p, v| {
+                        if m.is_stored(p) {
+                            let l = own.entry(p).or_insert_with(|| json!([]));
+                            l.as_array_mut().into_iter().for_each(|l| l.push(v.clone()));
+                        }
+                    });
+                    d.add_bytes(f.source, Value::Object(own).to_string().as_bytes());
+                }
+            }
+        }
+        drop(m);
         out.push(d);
         Ok(out)
     }
@@ -638,7 +665,11 @@ impl Idx {
         if !fresh {
             writer.delete_term(Term::from_field_text(self.fields.id, id));
             w.pending_bytes += source.len() + id.len() + 64;
-            w.pending.insert(id.to_string(), (Some(source.into()), stamp));
+            let seen = match &self.mapping.read().source {
+                None => source.into(),
+                Some(s) => serde_json::from_str(source).map(|v| source_part(s, &v))?.into(),
+            };
+            w.pending.insert(id.to_string(), (Some(seen), stamp));
         }
         w.queue.wait();
         let last = docs.pop().map(|d| Queued::new(d, source.len(), &w.queue));
@@ -657,6 +688,11 @@ impl Idx {
         w.pending_bytes += id.len() + 64;
         w.pending.insert(id.to_string(), (None, stamp));
         Ok(())
+    }
+
+    /// Whether documents can be shown.
+    pub fn keeps_source(&self) -> bool {
+        self.mapping.read().source != Some(SourceFilter::None)
     }
 
     /// Whether writes are allowed.
@@ -937,6 +973,14 @@ impl Idx {
                 None => None,
             },
         };
+        // Without its other fields a document would come back with only the new ones.
+        if old.as_deref() == Some("") {
+            return Ok(Err(EsError::bad(
+                "document_source_missing_exception",
+                format!("[{id}]: document source missing"),
+            )
+            .into()));
+        }
         if let Some(script) = body.get("script") {
             let bad = |m: String| {
                 EsError::bad("illegal_argument_exception", format!("failed to execute script: {m}"))
@@ -1176,7 +1220,12 @@ impl Idx {
         {
             let mut s = self.settings.write();
             let Some(o) = s.as_object_mut() else { return Ok(()) };
-            for (k, v) in flat_settings(new).as_object().into_iter().flatten().filter(|(k, _)| *k != PARTS) {
+            for (k, v) in flat_settings(new)
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| !OWN.contains(&String::as_str(k)))
+            {
                 if v.is_null() {
                     o.shift_remove(k);
                 } else {
@@ -1188,6 +1237,8 @@ impl Idx {
             let mut cur = self.mapping.write();
             cur.max_fields = m.max_fields;
             cur.reject_malformed = m.reject_malformed;
+            cur.ignore_beyond = m.ignore_beyond;
+            cur.coerce = m.coerce;
         }
         self.changed();
         self.save_meta()
@@ -1341,7 +1392,7 @@ fn meta_json(
 fn part_mapping(cfg: &Config, about: &Value) -> Result<Mapping> {
     let name = about["name"].as_str().unwrap_or_default();
     let mut m = mapping_for(cfg, name, &flat_settings(&about["settings"]));
-    m.merge_json(&about["mappings"])?;
+    m.merge_saved(&about["mappings"])?;
     Ok(m)
 }
 
@@ -1399,6 +1450,13 @@ fn stored_id(s: &Searcher, f: &Fields, a: DocAddress) -> Result<String> {
 fn simple(q: &dyn tantivy::query::Query) -> bool {
     let s = format!("{q:?}");
     !["Scan(", "Rescore(", "Nested(", "Found("].iter().any(|k| s.contains(k))
+}
+
+/// The fields that are kept beside the source, if that does not have everything.
+pub fn kept(s: &Searcher, f: &Fields, a: DocAddress) -> Result<Option<String>> {
+    let d: TantivyDocument = s.doc(a)?;
+    let own = d.get_all(f.source).nth(1).and_then(|v| v.as_bytes().map(<[u8]>::to_vec));
+    Ok(own.map(String::from_utf8).transpose()?)
 }
 
 /// The id and the source of a stored document.
@@ -1508,11 +1566,23 @@ pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Mapping {
     if cfg.storage.dynamic_strings == "keyword" {
         m.strings = DynamicStrings::Keyword;
     }
-    m.reject_malformed = setting(settings, "mapping.ignore_malformed").is_some_and(|v| text(v) == "false");
+    let is = |k: &str, b: &str| setting(settings, k).is_some_and(|v| text(v) == b);
+    m.reject_malformed = is("mapping.ignore_malformed", "false");
+    m.coerce = !is("mapping.coerce", "false");
+    m.ignore_beyond = is("mapping.total_fields.ignore_dynamic_beyond_limit", "true");
+    m.modern = settings.get(READS).and_then(Value::as_u64).is_some_and(|n| n >= mapping::READS);
     if let Some(n) = setting(settings, "mapping.total_fields.limit").and_then(|v| text(v).parse().ok()) {
         m.max_fields = n;
     }
     m
+}
+
+/// What is kept of a document, which is empty if that is nothing.
+fn source_part(s: &SourceFilter, doc: &Value) -> String {
+    match s {
+        SourceFilter::None => String::new(),
+        s => s.apply(doc).to_string(),
+    }
 }
 
 /// In a cluster everything has to come from its log, or the nodes would no longer be the same.
@@ -2249,7 +2319,10 @@ impl Engine {
             settings["hidden"] = json!(true);
         }
         if let Some(o) = settings.as_object_mut() {
-            o.shift_remove(PARTS);
+            OWN.iter().for_each(|k| drop(o.shift_remove(*k)));
+            if entry::reads() > 1 {
+                o.insert(READS.into(), json!(entry::reads()));
+            }
         }
         if let Some(l) = self.divide(name, &settings)? {
             settings[PARTS] = json!(l);
@@ -2261,7 +2334,23 @@ impl Engine {
             }
         }
         if let Some(m) = body.get("mappings") {
-            mapping.merge_json(m).map_err(|e| EsError::bad("mapper_parsing_exception", e.to_string()))?;
+            mapping.merge_new(m).map_err(|e| EsError::bad("mapper_parsing_exception", e.to_string()))?;
+        }
+        // Nothing is sorted in advance here, but a name that is wrong is wrong.
+        let own = body.get("settings").map(flat_settings);
+        let by: Vec<String> = match own.as_ref().and_then(|s| setting(s, "sort.field")) {
+            Some(Value::Array(a)) => a.iter().map(crate::event::display).collect(),
+            Some(v) => crate::event::display(v).split(',').map(|f| f.trim().to_string()).collect(),
+            None => vec![],
+        };
+        for f in by {
+            let why = match mapping.type_name(mapping.real(&f)) {
+                "" | "object" => Some("unknown index sort field"),
+                _ => mapping.sorts(&f, None).err().map(|_| "docvalues not found for index sort field"),
+            };
+            if let Some(m) = why {
+                return Err(EsError::bad("illegal_argument_exception", format!("{m}:[{f}]")).into());
+            }
         }
         let idx = self.add(
             name,
@@ -2543,17 +2632,21 @@ mod tests {
         drop(e);
         // Killed in the middle of the first entry, so `finish` is never called.
         let e = Engine::open(cfg(true)).unwrap();
-        let uuid = entry::run(1, 1000, || e.create("half", &json!({})).unwrap().uuid.clone()).unwrap();
+        let uuid = entry::run(1, 1000, 1, || e.create("half", &json!({})).unwrap().uuid.clone()).unwrap();
         assert_eq!(names(&e), ["before", "half"]);
         drop(e);
         let e = Engine::open(cfg(true)).unwrap();
         assert_eq!(names(&e), ["before"]);
         // The second time it gets done.
-        let i = entry::run(1, 1000, || e.create("half", &json!({})).unwrap()).unwrap();
+        let i = entry::run(1, 1000, 1, || e.create("half", &json!({})).unwrap()).unwrap();
         assert_eq!(i.uuid, uuid);
         e.finish(1).unwrap();
-        drop((i, e));
-        assert_eq!(names(&Engine::open(cfg(true)).unwrap()), ["before", "half"]);
+        // An index is what the version made that wrote the entry, on nodes with a newer one as well.
+        let new = entry::run(2, 1000, 2, || e.create("new", &json!({})).unwrap()).unwrap();
+        assert!(!i.mapping.read().modern && new.mapping.read().modern);
+        e.finish(2).unwrap();
+        drop((i, new, e));
+        assert_eq!(names(&Engine::open(cfg(true)).unwrap()), ["before", "half", "new"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

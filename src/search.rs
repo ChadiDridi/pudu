@@ -19,14 +19,16 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::{BitSet, DocAddress, DocId, Score, Searcher, SegmentOrdinal, SegmentReader, TERMINATED};
 
 use crate::aggs::{self, Key, Partial, Plan, Run};
+use crate::asked::{self, Asked, Of};
 use crate::columns::{self, Col};
 use crate::dates::{self, Zone};
 use crate::docs::{self, Bound, DocHost, Failure, Program, Runtime, Type};
 use crate::error::EsError;
+use crate::fields;
 use crate::formats::Format;
 use crate::geo;
 use crate::halt::{self, Halt};
-use crate::mapping::{FieldType, Mapping, Span, Target};
+use crate::mapping::{FieldType, Mapping, Seen, Span, Target, IGNORED};
 use crate::query::{self, term_word, Ctx, Inner, KNN};
 use crate::scan::{self, Level};
 use crate::shards::read::{Far, Row, Visit};
@@ -177,8 +179,10 @@ struct Sort {
     by: SortBy,
     desc: bool,
     missing_first: bool,
-    /// What documents without a value are sorted as.
-    missing: Option<SortVal>,
+    /// What documents without a value are sorted as, if not first or last.
+    missing: Option<Value>,
+    /// What the field would hold where there is none.
+    unmapped: Type,
     /// Of several values, what counts. Otherwise it is the one that sorts first.
     mode: Option<Mode>,
     format: Option<Format>,
@@ -193,6 +197,7 @@ impl Sort {
             desc,
             missing_first: false,
             missing: None,
+            unmapped: Type::Text,
             mode: None,
             format: None,
             nested: None,
@@ -236,33 +241,62 @@ pub enum SortVal {
     I(i64),
     F(f64),
     S(String),
+    /// Whole numbers that are too large for the others.
+    U(u64),
+    /// Addresses, which are not in the order of their texts.
+    Ip(u128),
+}
+
+impl From<Key> for SortVal {
+    fn from(k: Key) -> SortVal {
+        match k {
+            Key::Null | Key::Many(_) => SortVal::Null,
+            Key::I(i) => SortVal::I(i),
+            Key::U(u) => SortVal::U(u),
+            Key::F(f) => SortVal::F(f64::from_bits(f)),
+            Key::Bool(b) => SortVal::I(b.into()),
+            Key::S(s) => SortVal::S(s),
+            Key::Ip(n) => SortVal::Ip(n),
+        }
+    }
+}
+
+/// Nanoseconds in a millisecond. Fields of `date_nanos` are sorted by milliseconds, but shown as Elasticsearch does.
+const NANOS: i64 = 1_000_000;
+
+impl SortPlan {
+    /// Where the next page begins, in the form that the column has.
+    fn next(&self, ctx: &Ctx<'_>, v: &Value) -> Result<SortVal> {
+        let bad = |m: String| {
+            let name = match &self.sort.by {
+                SortBy::Field(f) | SortBy::Distance(f, ..) | SortBy::Script(f) => f,
+                SortBy::Score => "_score",
+                SortBy::Doc => "_doc",
+            };
+            let m = format!("Failed to parse search_after value for field [{name}]: {m}");
+            EsError::bad("illegal_argument_exception", m)
+        };
+        let number = || fields::java_double(&fields::text(v)).ok_or_else(|| bad(format!("[{v}]")));
+        Ok(match &self.sort.by {
+            _ if v.is_null() => SortVal::Null,
+            // As exact as scores are, or one that was shown would not be found again.
+            SortBy::Score => SortVal::F(f64::from(number()? as f32)),
+            SortBy::Distance(..) => SortVal::F(number()?),
+            SortBy::Doc => SortVal::I(v.as_i64().map_or_else(|| number().map(|f| f as i64), Ok)?),
+            SortBy::Field(_) | SortBy::Script(_) => {
+                let asked = Asked::new(ctx, &self.target, self.sort.unmapped, self.sort.format.as_ref());
+                match asked.next(v).map_err(bad)?.into() {
+                    SortVal::I(ns) if v.is_number() && ns != i64::MAX && ctx.rules(&self.target).nanos => {
+                        SortVal::I(ns.div_euclid(NANOS))
+                    }
+                    v => v,
+                }
+            }
+        })
+    }
 }
 
 impl SortVal {
-    fn parse(v: &Value) -> SortVal {
-        match v {
-            Value::Null => SortVal::Null,
-            Value::Number(n) => n.as_i64().map_or_else(|| SortVal::F(n.as_f64().unwrap_or(0.0)), SortVal::I),
-            Value::String(s) => SortVal::S(s.clone()),
-            v => SortVal::S(v.to_string()),
-        }
-    }
-
-    /// A date in a text becomes the number the column has.
-    fn dated(self, p: &SortPlan) -> Result<SortVal> {
-        let read = |s: &str| match &p.sort.format {
-            Some(Format { date: Ok(f), .. }) => f.read(s, false, Zone::UTC),
-            _ => dates::parse_date(s),
-        };
-        match (&self, &p.target) {
-            (SortVal::S(s), Target::Date(_)) => match read(s) {
-                Some(ms) => Ok(SortVal::I(ms)),
-                None => perr(format!("failed to parse date field [{s}] in search_after")),
-            },
-            _ => Ok(self),
-        }
-    }
-
     fn cmp(&self, o: &SortVal) -> Ordering {
         use SortVal::*;
         match (self, o) {
@@ -270,7 +304,13 @@ impl SortVal {
             (I(a), F(b)) => (*a as f64).total_cmp(b),
             (F(a), I(b)) => a.total_cmp(&(*b as f64)),
             (F(a), F(b)) => a.total_cmp(b),
+            (U(a), U(b)) => a.cmp(b),
+            (I(_), U(_)) => Ordering::Less,
+            (U(_), I(_)) => Ordering::Greater,
+            (U(a), F(b)) => (*a as f64).total_cmp(b),
+            (F(a), U(b)) => a.total_cmp(&(*b as f64)),
             (S(a), S(b)) => a.cmp(b),
+            (Ip(a), Ip(b)) => a.cmp(b),
             (S(_), _) => Ordering::Greater,
             (_, S(_)) => Ordering::Less,
             _ => Ordering::Equal,
@@ -281,6 +321,9 @@ impl SortVal {
         match self {
             SortVal::Null => Value::Null,
             SortVal::I(i) => json!(i),
+            SortVal::U(u) => json!(u),
+            SortVal::Ip(n) => json!(query::ip_text(*n)),
+            SortVal::F(f) if f.is_infinite() => json!(if *f > 0.0 { "Infinity" } else { "-Infinity" }),
             SortVal::F(f) => json!(f),
             SortVal::S(s) => json!(s),
         }
@@ -320,7 +363,7 @@ pub struct Request {
     pub size: usize,
     sort: Vec<Sort>,
     explicit_sort: bool,
-    after: Option<Vec<SortVal>>,
+    after: Option<Vec<Value>>,
     aggs: Vec<aggs::Agg>,
     /// `global` aggregations, which look at all documents and need a run of their own.
     globals: Vec<aggs::Agg>,
@@ -348,8 +391,21 @@ struct Wanted {
     name: String,
     format: Option<Format>,
     unmapped: bool,
-    column: bool,
+    from: Whence,
 }
+
+/// Where the values of a field to show are.
+#[derive(Clone, Copy, PartialEq)]
+enum Whence {
+    Source,
+    /// `docvalue_fields`.
+    Column,
+    /// `stored_fields`: the source again, but only for the fields that ask for it.
+    Stored,
+}
+
+/// The name under which `fields_at` puts what is not in the index.
+const IGNORED_VALUES: &str = "\u{1}ignored";
 
 fn perr<T>(m: impl Into<String>) -> Result<T> {
     Err(EsError::parsing(m).into())
@@ -358,6 +414,16 @@ fn perr<T>(m: impl Into<String>) -> Result<T> {
 impl Request {
     pub fn parse(b: &Value) -> Result<Request> {
         Request::parse_at(b, dates::now_ms())
+    }
+
+    /// Fails if more hits are wanted than there can be at once.
+    pub fn within(&self, most: usize) -> Result<()> {
+        let n = self.from.saturating_add(self.size);
+        if n <= most {
+            return Ok(());
+        }
+        let m = format!("Result window is too large, from + size must be less than or equal to: [{most}] but was [{n}]. See the scroll api for a more efficient way to request large data sets, or use [search_after]. This limit can be set by changing the [index.max_result_window] index level setting.");
+        Err(EsError::bad("illegal_argument_exception", m).into())
     }
 
     /// The same as if it had come at some time, in milliseconds.
@@ -398,10 +464,6 @@ impl Request {
             },
         };
         let (from, size) = (num("from", 0)?, num("size", 10)?);
-        if from.saturating_add(size) > MAX_WINDOW {
-            let m = format!("Result window is too large, from + size must be less than or equal to: [{MAX_WINDOW}]. Use search_after or the scroll API for more");
-            return Err(EsError::bad("illegal_argument_exception", m).into());
-        }
         let mut sort = parse_sort(o.get("sort"))?;
         let explicit_sort = !sort.is_empty();
         if !explicit_sort {
@@ -416,7 +478,7 @@ impl Request {
                         sort.len()
                     ));
                 }
-                Some(a.iter().map(SortVal::parse).collect())
+                Some(a.clone())
             }
             _ => None,
         };
@@ -428,11 +490,23 @@ impl Request {
                         name: name.into(),
                         format: f.get("format").and_then(Value::as_str).map(Format::parse),
                         unmapped: f.get("include_unmapped") == Some(&json!(true)),
-                        column: k == "docvalue_fields",
+                        from: if k == "fields" { Whence::Source } else { Whence::Column },
                     }),
                     None => return perr(format!("[{k}] needs the names of fields")),
                 }
             }
+        }
+        let stored: Option<Vec<&str>> = match o.get("stored_fields") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(vec![s]),
+            Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
+                Some(a.iter().filter_map(Value::as_str).collect())
+            }
+            Some(_) => return perr("[stored_fields] needs the names of fields"),
+        };
+        let stored_source = stored.as_ref().is_none_or(|l| l.contains(&"_source"));
+        for name in stored.into_iter().flatten().filter(|n| !n.starts_with('_')) {
+            fields.push(Wanted { name: name.into(), format: None, unmapped: false, from: Whence::Stored });
         }
         let mut script_fields = Vec::new();
         for (name, f) in o.get("script_fields").and_then(Value::as_object).into_iter().flatten() {
@@ -460,11 +534,11 @@ impl Request {
         };
         let source = match o.get("_source") {
             // Asking for computed fields only is asking for just those.
-            None if !script_fields.is_empty() => SourceFilter::None,
+            None if !script_fields.is_empty() || !stored_source => SourceFilter::None,
             s => SourceFilter::parse(s),
         };
         let (globals, aggs) = match o.get("aggs").or_else(|| o.get("aggregations")) {
-            Some(a) if !a.is_null() => aggs::parse(a, now)?.into_iter().partition(aggs::Agg::is_global),
+            Some(a) if !a.is_null() => aggs::parse(a)?.into_iter().partition(aggs::Agg::is_global),
             _ => (vec![], vec![]),
         };
         let query = query_in(o);
@@ -556,21 +630,29 @@ impl Request {
         self.sort.iter().filter_map(|s| if let SortBy::Field(f) = &s.by { Some(f.as_str()) } else { None })
     }
 
-    /// Like `shown_sort`, with dates written out.
-    pub fn shown_dates(&self, h: &Hit, dates: &std::collections::HashSet<String>) -> Value {
+    /// Like `shown_sort`, with all values as their fields write them.
+    pub fn shown_by<'l>(&self, h: &Hit, look: impl Fn(&str) -> &'l asked::Look) -> Value {
         let vals = h.sort.iter().zip(&self.sort).map(|(v, s)| match (v, &s.by) {
-            (SortVal::I(ms), SortBy::Field(f)) if dates.contains(f) => json!(dates::format_ms(*ms)),
+            (SortVal::I(n), SortBy::Field(f)) => match look(f) {
+                asked::Look::Date(f) => json!(f.write(*n, Zone::UTC)),
+                asked::Look::Bool => json!((*n != 0).to_string()),
+                asked::Look::Plain => v.json(),
+            },
+            (SortVal::F(f), SortBy::Score) => json!(fields::short(*f)),
             _ => v.json(),
         });
         vals.collect()
     }
 
     /// The values a hit was sorted by.
-    pub fn shown_sort(&self, h: &Hit) -> Value {
-        let vals = h.sort.iter().zip(&self.sort).map(|(v, s)| match (v, &s.format) {
+    /// `nanos` says which of them are of a field that counts those.
+    fn shown_sort(&self, h: &Hit, nanos: &[bool]) -> Value {
+        let vals = h.sort.iter().zip(&self.sort).enumerate().map(|(n, (v, s))| match (v, &s.format) {
             (SortVal::I(ms), Some(Format { date: Ok(f), .. })) if matches!(s.by, SortBy::Field(_)) => {
                 json!(f.write(*ms, Zone::UTC))
             }
+            (SortVal::I(ms), _) if nanos.get(n) == Some(&true) => json!(ms.saturating_mul(NANOS)),
+            (SortVal::F(f), _) if s.by == SortBy::Score => json!(fields::short(*f)),
             _ => v.json(),
         });
         vals.collect()
@@ -647,7 +729,7 @@ fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
                         None | Some(Value::Null) => {}
                         Some(Value::String(m)) if m == "_last" => {}
                         Some(Value::String(m)) if m == "_first" => s.missing_first = true,
-                        Some(v) => s.missing = Some(SortVal::parse(v)),
+                        Some(v) => s.missing = Some(v.clone()),
                     }
                     s.mode = match get("mode") {
                         None => None,
@@ -659,6 +741,13 @@ fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
                         Some(m) => return perr(format!("Unknown SortMode [{m}]")),
                     };
                     s.format = get("format").map(Format::parse);
+                    s.unmapped = match get("unmapped_type") {
+                        Some("date" | "date_nanos") => Type::Date,
+                        Some("boolean") => Type::Bool,
+                        Some("double" | "float" | "half_float" | "scaled_float") => Type::Double,
+                        Some("long" | "integer" | "short" | "byte" | "unsigned_long") => Type::Long,
+                        _ => Type::Text,
+                    };
                     s.nested = d.get("nested").cloned();
                     out.push(s);
                 }
@@ -698,8 +787,8 @@ pub struct SortColumn {
     col: Col,
     desc: bool,
     missing: u64,
-    /// Whether that is a value to be shown.
-    given: bool,
+    /// The value that this stands for, if there is one.
+    given: Option<SortVal>,
     mode: Option<Mode>,
     /// Added to the document number for [`SortBy::Doc`].
     base: i64,
@@ -719,6 +808,7 @@ impl SortColumn {
             _ if self.col.is_text() => raw * 2 + 1,
             _ if self.col.is_int() => rank_i(raw as i64),
             _ if self.col.is_float() => rank_f(f64::from_bits(raw)),
+            _ if self.col.is_bool() => raw + 1,
             _ => raw,
         };
         self.turned(r)
@@ -754,6 +844,7 @@ impl SortColumn {
     fn rank_of(&self, v: &SortVal) -> tantivy::Result<u64> {
         let f = |v: &SortVal| match v {
             SortVal::I(i) => *i as f64,
+            SortVal::U(u) => *u as f64,
             SortVal::F(f) => *f,
             _ => 0.0,
         };
@@ -761,16 +852,29 @@ impl SortColumn {
             (SortVal::Null, ..) => return Ok(self.missing),
             (_, SortBy::Score | SortBy::Distance(..), _) => rank_f(f(v)),
             (_, SortBy::Doc, _) => rank_i(f(v) as i64),
+            // No document has a value, so all that counts is what stands for that.
+            (v, _, Col::Empty) => match self.given.as_ref().map(|g| v.cmp(g)) {
+                Some(Ordering::Equal) => 2,
+                Some(Ordering::Greater) => 3,
+                Some(Ordering::Less) | None => 1,
+            },
             (SortVal::S(s), _, Col::S(_, c)) => return self.rank_str(s, c),
+            (SortVal::Ip(n), _, Col::Ips(_, _, l)) => match l.binary_search(n) {
+                Ok(i) => i as u64 * 2 + 1,
+                Err(i) => i as u64 * 2,
+            },
             (SortVal::S(s), _, Col::Sorted(_, l, _)) => match l.binary_search(s) {
                 Ok(i) => i as u64 * 2 + 1,
                 Err(i) => i as u64 * 2,
             },
             (SortVal::I(i), _, c) if c.is_int() => rank_i(*i),
+            (SortVal::U(_), _, c) if c.is_int() => rank_i(i64::MAX),
             (_, _, c) if c.is_float() => rank_f(f(v)),
             (_, _, c) if c.is_int() => rank_i(f(v) as i64),
-            (SortVal::S(s), _, Col::B(_)) => u64::from(s == "true"),
-            (SortVal::I(i), _, Col::B(_)) => u64::from(*i != 0),
+            // Between those and around them there is room for what is no boolean.
+            (SortVal::I(i), _, c) if c.is_bool() => ((*i).clamp(-1, 2) + 1) as u64,
+            (SortVal::I(i), ..) => (*i).max(0) as u64,
+            (SortVal::U(u), ..) => *u,
             _ => f(v) as u64,
         };
         Ok(if self.desc { !r } else { r })
@@ -793,8 +897,8 @@ impl SortColumn {
     }
 
     fn value(&self, rank: u64) -> SortVal {
-        if self.by != SortBy::Score && self.by != SortBy::Doc && rank == self.missing && !self.given {
-            return SortVal::Null;
+        if self.by != SortBy::Score && self.by != SortBy::Doc && rank == self.missing {
+            return self.given.clone().unwrap_or(SortVal::Null);
         }
         let r = if self.desc { !rank } else { rank };
         match (&self.by, &self.col) {
@@ -802,9 +906,10 @@ impl SortColumn {
             (SortBy::Doc, _) => SortVal::I(tantivy::u64_to_i64(r)),
             (_, c) if c.is_float() => SortVal::F(tantivy::u64_to_f64(r)),
             (_, c) if c.is_int() => SortVal::I(tantivy::u64_to_i64(r)),
+            (_, Col::Ips(_, _, l)) => SortVal::Ip(l.get(r as usize / 2).copied().unwrap_or(0)),
             (_, c) if c.is_text() => SortVal::S(self.col.string(r / 2)),
-            (_, Col::B(_)) => SortVal::I(r as i64),
-            _ => SortVal::I(r as i64),
+            (_, c) if c.is_bool() => SortVal::I(r as i64 - 1),
+            _ => Key::unsigned(r).into(),
         }
     }
 }
@@ -829,6 +934,8 @@ struct Main {
 pub struct SortPlan {
     sort: Sort,
     target: Target,
+    /// What stands for no value. `None` for texts, which are first or last then.
+    empty: Option<SortVal>,
     /// Which objects of a `nested` field the values come from.
     nested: Option<Sets>,
     names: tantivy::schema::Field,
@@ -937,6 +1044,9 @@ pub fn open_sort(plans: &[SortPlan], at: At, r: &SegmentReader) -> tantivy::Resu
     for p in plans {
         let s = &p.sort;
         let mut col = Col::open(r, &p.target)?;
+        if let Target::Ip(_) = p.target {
+            col = col.by_address()?;
+        }
         if let (Col::Calc(c), Target::Runtime(b)) = (&col, &p.target) {
             if c.ty() == Type::Text {
                 let highest = s.mode.map_or(s.desc, |m| m == Mode::Max);
@@ -955,14 +1065,13 @@ pub fn open_sort(plans: &[SortPlan], at: At, r: &SegmentReader) -> tantivy::Resu
             col,
             desc: s.desc,
             missing: if s.missing_first { 0 } else { LAST },
-            given: false,
+            given: p.empty.clone(),
             mode: s.mode,
             base: doc_base(at.index, at.rank),
             nested,
         };
-        if let Some(v) = &s.missing {
+        if let Some(v) = &p.empty {
             c.missing = c.rank_of(v)?;
-            c.given = true;
         }
         sort.push(c);
     }
@@ -1300,7 +1409,7 @@ pub enum Total {
 impl Response {
     /// `extra` is put first: `"_scroll_id":"x",` for instance.
     pub fn to_json(&self, extra: &str) -> String {
-        let max = self.max_score.map_or("null".into(), |s| json!(s).to_string());
+        let max = json!(self.max_score.map(fields::score));
         let total = match self.show {
             Total::Object => format!("\"total\":{{\"value\":{},\"relation\":\"eq\"}},", self.total),
             Total::Number => format!("\"total\":{},", self.total),
@@ -1408,8 +1517,8 @@ pub fn frequencies(
             (m.resolve(field), within)
         };
         for (n, k) in out.iter_mut().zip(keys) {
-            let word = if let Key::S(w) = k { w.as_str() } else { "" };
-            let q: Box<dyn Query> = match query::word_term(&p.idx.fields, &target, word) {
+            let word = if let Key::S(_) | Key::Ip(_) = k { k.text() } else { String::new() };
+            let q: Box<dyn Query> = match query::word_term(&p.idx.fields, &target, &word) {
                 Some(t) if within.is_none() => {
                     *n += s.doc_freq(&t)?;
                     continue;
@@ -1542,8 +1651,19 @@ struct Shown<'a> {
     computed: Vec<(String, Arc<Bound>)>,
     scripts: Vec<(String, Program)>,
     env: Option<Arc<docs::Env>>,
-    #[allow(clippy::type_complexity)]
-    open: RefCell<BTreeMap<u32, (Vec<Col>, Vec<DocHost>)>>,
+    /// What `docvalue_fields` asks for.
+    columns: Vec<(String, Target, Option<Format>)>,
+    /// For each field that is sorted by, whether it is a `date_nanos`.
+    nanos: Vec<bool>,
+    open: RefCell<BTreeMap<u32, Opened>>,
+}
+
+/// What it takes to show the documents of a segment.
+struct Opened {
+    computed: Vec<Col>,
+    hosts: Vec<DocHost>,
+    columns: Vec<Col>,
+    ignored: Col,
 }
 
 fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<SortPlan> {
@@ -1567,14 +1687,11 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
             return Err(EsError::bad("illegal_argument_exception", m).into());
         }
     }
+    ctx.sorts(field.map(String::as_str), &target)?;
     match (&s.by, &target) {
         (SortBy::Distance(..), Target::Geo(_) | Target::Unmapped) => {}
         (SortBy::Distance(f, ..), _) => {
             return perr(format!("[_geo_distance] sorting needs a geo_point, not [{f}]"))
-        }
-        (_, Target::Text(p)) => {
-            let m = format!("Fielddata is disabled on [{p}]. Text fields cannot be sorted on, use a keyword field such as [{p}.keyword]");
-            return Err(EsError::bad("illegal_argument_exception", m).into());
         }
         (SortBy::Field(f), Target::Geo(_) | Target::Vector(..) | Target::Range(..)) => {
             let m = format!("can't sort on field [{f}] of this type, see _geo_distance for points");
@@ -1593,6 +1710,29 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         }
         _ => {}
     }
+    let asked = Asked::new(ctx, &target, s.unmapped, s.format.as_ref());
+    // Without a value, a number is the least or the greatest that there is.
+    let least = s.missing_first != s.desc;
+    let empty = match (&s.by, &s.missing) {
+        (SortBy::Score | SortBy::Doc | SortBy::Script(_), _) => None,
+        (SortBy::Distance(..), _) => Some(SortVal::F(f64::INFINITY)),
+        (_, Some(v)) => {
+            let k = asked.sorted_as(v).map_err(|m| EsError::bad("illegal_argument_exception", m))?;
+            Some(match k {
+                Key::I(ns) if ctx.rules(&target).nanos => SortVal::I(ns.div_euclid(NANOS)),
+                k => k.into(),
+            })
+        }
+        _ => match asked.of {
+            Of::Real if least => Some(SortVal::F(f64::NEG_INFINITY)),
+            Of::Real => Some(SortVal::F(f64::INFINITY)),
+            Of::Unsigned if !least => Some(SortVal::U(u64::MAX)),
+            Of::Unsigned => Some(SortVal::I(0)),
+            Of::Date if least && ctx.rules(&target).nanos => Some(SortVal::I(0)),
+            Of::Whole | Of::Date | Of::Bool => Some(SortVal::I(if least { i64::MIN } else { i64::MAX })),
+            Of::Text | Of::Ip | Of::Geo => None,
+        },
+    };
     // Values inside of nested objects are found with or without being told where they are.
     let around = field.and_then(|f| ctx.mapping.nested_around(f).pop());
     let nested = match (&s.nested, around) {
@@ -1622,7 +1762,7 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         }
         _ => None,
     };
-    Ok(SortPlan { sort: s.clone(), target, nested, names, path: ctx.path.clone() })
+    Ok(SortPlan { sort: s.clone(), target, empty, nested, names, path: ctx.path.clone() })
 }
 
 /// Finds the vectors closest to those asked for, for each time that something was asked for.
@@ -1660,7 +1800,7 @@ fn query_of(ctx: &Ctx<'_>, req: &Request) -> Result<(Box<dyn Query>, Vec<Inner>)
 fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Failure) -> Result<Look<'a>> {
     let mut out = Fruit::default();
     let mut shown = BTreeMap::new();
-    let mut info = aggs::Info { now: req.now, only: req.only.clone(), ..Default::default() };
+    let mut info = aggs::Info::new(req.now, req.only.clone());
     for Place { at, idx, searcher: s, part } in &snap.here {
         let (main, q) = {
             let m = idx.mapping.read();
@@ -1686,7 +1826,7 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
             }
             let after = match &req.after {
                 Some(a) => {
-                    Some(a.iter().zip(&sort).map(|(v, p)| v.clone().dated(p)).collect::<Result<Vec<_>>>()?)
+                    Some(a.iter().zip(&sort).map(|(v, p)| p.next(&ctx, v)).collect::<Result<Vec<_>>>()?)
                 }
                 None => None,
             };
@@ -1796,8 +1936,19 @@ pub fn show(snap: &Snapshot, req: &Request, top: Option<usize>, hits: Vec<Hit>) 
     Ok(l)
 }
 
+/// Fails if more hits are wanted than an index gives at once.
+pub fn check_window(snap: &Snapshot, req: &Request) -> Result<()> {
+    for p in &snap.here {
+        let own = |s: &Value| crate::storage::setting(s, "max_result_window").and_then(crate::fields::whole);
+        let most = own(&p.idx.settings.read()).map_or(MAX_WINDOW, |n| n.max(1) as usize);
+        req.within(most)?;
+    }
+    Ok(())
+}
+
 /// Runs a request, whose body has to be given again for other nodes.
 pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
+    check_window(snap, req)?;
     let halt = halt::own().within(req.timeout);
     halt::during(&halt, || run_now(snap, req, body))
 }
@@ -1921,7 +2072,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> 
     let on = on.ok_or_else(|| anyhow::anyhow!("a hit of an index that was not searched"))?;
     let (idx, s) = (on.idx, on.searcher);
     let (id, src) = stored(s, &idx.fields, h.addr)?;
-    let score = h.score.map_or("null".into(), |s| json!(s).to_string());
+    let score = json!(h.score.map(fields::score));
     let mut o = format!("{{\"_index\":{},\"_id\":{},\"_score\":{score}", json!(idx.name), json!(id));
     if req.version || req.seq_no {
         let st = idx.stamp(s, h.addr)?;
@@ -1936,9 +2087,10 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> 
         || !req.fields.is_empty()
         || !on.inner.is_empty()
         || req.source.needs_parsing();
-    let parsed: Option<Value> = if parse { Some(serde_json::from_str(&src)?) } else { None };
+    let parsed: Option<Value> = if parse { Some(source_of(&src)?) } else { None };
     match (&req.source, &parsed) {
         (SourceFilter::None, _) => {}
+        _ if src.is_empty() => {}
         (f, Some(v)) if f.needs_parsing() => {
             let _ = write!(o, ",\"_source\":{}", f.apply(v));
         }
@@ -1948,9 +2100,22 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> 
     }
     let mut fields = Map::new();
     if let (Some(v), false) = (&parsed, req.fields.is_empty()) {
-        on.fields(v, &req.fields.iter().collect::<Vec<_>>(), &mut fields);
+        let of = |p: Whence| req.fields.iter().filter(|w| w.from == p).collect::<Vec<_>>();
+        on.fields(v, &of(Whence::Source), &mut fields);
+        let stored = of(Whence::Stored);
+        if !stored.is_empty() {
+            let own = crate::storage::kept(s, &idx.fields, h.addr)?;
+            let own = own.map(|s| source_of(&s)).transpose()?;
+            on.stored(own.as_ref().unwrap_or(v), &stored, &mut fields);
+        }
     }
-    on.computed(h, &req.fields, &mut fields)?;
+    let ignored = on.computed(h, &req.fields, &mut fields)?;
+    if !ignored.is_empty() {
+        let _ = write!(o, ",\"_ignored\":{}", json!(ignored));
+    }
+    if let Some(l) = fields.shift_remove(IGNORED_VALUES) {
+        let _ = write!(o, ",\"ignored_field_values\":{l}");
+    }
     if let (Some(f), Some(g)) = (&req.collapse, h.group.as_ref().filter(|g| !matches!(g, SortVal::Null))) {
         fields.entry(f.as_str()).or_insert_with(|| json!([g.json()]));
     }
@@ -1971,7 +2136,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> 
         }
     }
     if req.explicit_sort {
-        let _ = write!(o, ",\"sort\":{}", req.shown_sort(h));
+        let _ = write!(o, ",\"sort\":{}", req.shown_sort(h, &on.nanos));
     }
     o.push('}');
     Ok(o)
@@ -2021,7 +2186,8 @@ impl<'a> Shown<'a> {
     ) -> Result<Shown<'a>> {
         check_formats(ctx, &req.fields)?;
         let names = ctx.mapping.runtime.values().chain(&req.runtime);
-        let wanted = names.filter(|r| req.fields.iter().any(|w| glob(&w.name, &r.name)));
+        let asked = req.fields.iter().filter(|w| w.from != Whence::Stored);
+        let wanted = names.filter(|r| asked.clone().any(|w| glob(&w.name, &r.name)));
         let computed: BTreeMap<_, _> = wanted
             .filter_map(|r| match ctx.resolve(&r.name) {
                 Target::Runtime(b) => Some((r.name.clone(), b)),
@@ -2038,12 +2204,18 @@ impl<'a> Shown<'a> {
         Ok(Shown {
             idx,
             searcher,
+            columns: columns_of(ctx, &req.fields, idx)?,
             mapping: if req.fields.is_empty() { Mapping::default() } else { ctx.mapping.clone() },
             query,
             inner: objects,
             computed: computed.into_iter().collect(),
             scripts: req.script_fields.clone(),
             env: (!req.script_fields.is_empty()).then(|| ctx.env()),
+            nanos: req
+                .sort
+                .iter()
+                .map(|s| matches!(&s.by, SortBy::Field(f) if ctx.rules(&ctx.resolve(f)).nanos))
+                .collect(),
             open: RefCell::default(),
         })
     }
@@ -2060,8 +2232,8 @@ impl<'a> Shown<'a> {
         let (id, src) = stored(self.searcher, &self.idx.fields, DocAddress::new(h.addr.segment_ord, root))?;
         for path in m.nested_paths() {
             if Level::open(r, self.idx.fields.names, Some(&path))?.contains(d) {
-                let mut o = self.object_hit(req, h, &path, (root, &id, &serde_json::from_str(&src)?))?;
-                o["sort"] = req.shown_sort(h);
+                let mut o = self.object_hit(req, h, &path, (root, &id, &source_of(&src)?))?;
+                o["sort"] = req.shown_sort(h, &self.nanos);
                 return Ok(Some(o));
             }
         }
@@ -2107,25 +2279,29 @@ impl<'a> Shown<'a> {
         self.fields_at(v, "", wanted, out);
     }
 
+    /// The same for `stored_fields`.
+    fn stored(&self, v: &Value, wanted: &[&Wanted], out: &mut Map<String, Value>) {
+        let mut all = Map::new();
+        self.fields_at(v, "", wanted, &mut all);
+        for (name, l) in all.into_iter().filter(|(name, _)| self.mapping.is_stored(name)) {
+            let to = out.entry(name).or_insert_with(|| json!([]));
+            to.as_array_mut().unwrap().extend(l.as_array().cloned().unwrap_or_default());
+        }
+    }
+
     fn fields_at(&self, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Map<String, Value>) {
         let mut found: Vec<(String, Value)> = Vec::new();
         self.collect(v, path, wanted, &mut found);
         for (p, v) in found {
-            out.entry(p).or_insert_with(|| json!([])).as_array_mut().unwrap().push(v);
-        }
-        for (name, l) in out.iter_mut() {
-            // Columns have their values in order.
-            if let (Some(l), true) =
-                (l.as_array_mut(), wanted.iter().any(|w| w.column && glob(&w.name, name)))
-            {
-                l.sort_by(|a, b| match (a.as_f64(), b.as_f64()) {
-                    (Some(a), Some(b)) => a.total_cmp(&b),
-                    _ => a.as_str().cmp(&b.as_str()),
-                });
-                if l.first().is_some_and(Value::is_string) {
-                    l.dedup();
+            // What is ignored has a place of its own.
+            let (to, p) = match p.strip_prefix(IGNORED_VALUES) {
+                Some(p) => {
+                    let o = out.entry(IGNORED_VALUES).or_insert_with(|| json!({}));
+                    (o.as_object_mut().unwrap(), p.to_string())
                 }
-            }
+                None => (&mut *out, p),
+            };
+            to.entry(p).or_insert_with(|| json!([])).as_array_mut().unwrap().push(v);
         }
     }
 
@@ -2141,17 +2317,11 @@ impl<'a> Shown<'a> {
                     | FieldType::Disabled
             )
         );
-        let date = |w: &Wanted, ms| match &w.format {
+        let date = |w: &Wanted, name: &str, ms| match &w.format {
             Some(Format { date: Ok(f), .. }) => f.write(ms, Zone::UTC),
-            _ => dates::format_ms(ms),
-        };
-        // Only columns are written in the pattern of a number.
-        let number = |w: &Wanted, v: Value| match (&w.format, v.as_f64()) {
-            (Some(Format { number: Ok(f), .. }), Some(n)) if w.column => json!(f.write(n)),
-            _ => v,
+            _ => m.rules(name).format().write(ms, Zone::UTC),
         };
         match v {
-            Value::Null => {}
             Value::Object(o) if !whole => {
                 if m.is_nested(path) {
                     let mut inner = Vec::new();
@@ -2173,73 +2343,91 @@ impl<'a> Shown<'a> {
                     self.collect(v, &p, wanted, out);
                 }
             }
-            Value::Array(a) if !whole || a.iter().any(Value::is_object) => {
+            Value::Array(a) if !whole || a.iter().any(|v| v.is_object() || v.is_null()) => {
                 a.iter().for_each(|v| self.collect(v, path, wanted, out));
             }
             v => {
                 let ty = m.fields.get(path);
                 let mut names = vec![(path.to_string(), ty)];
-                names.extend(m.copies(path).map(|s| (s.clone(), m.fields.get(s))));
-                if matches!(ty, Some(FieldType::Text { keyword: Some(max) }) if v.as_str().is_none_or(|s| s.len() <= *max))
-                {
+                for s in m.copies(path) {
+                    let ty = m.fields.get(s);
+                    names.push((s.clone(), ty));
+                    if matches!(ty, Some(FieldType::Text { keyword: Some(_) })) {
+                        names.push((format!("{s}.keyword"), ty));
+                    }
+                    names.extend(m.sub_fields(s).map(|s| (s.clone(), m.fields.get(s))));
+                }
+                if matches!(ty, Some(FieldType::Text { keyword: Some(_) })) {
                     names.push((format!("{path}.keyword"), ty));
                 }
                 names.extend(m.sub_fields(path).map(|s| (s.clone(), m.fields.get(s))));
                 names.extend(m.aliases().filter(|(_, to)| *to == path).map(|(a, _)| (a.clone(), ty)));
                 for (name, ty) in names {
-                    let Some(w) = wanted.iter().find(|w| glob(&w.name, &name)) else { continue };
-                    if ty.is_none() && !w.unmapped && w.name.contains('*') {
-                        continue;
-                    }
+                    // The last one that asks for it says how.
+                    let known = |w: &Wanted| ty.is_some() || w.unmapped || !w.name.contains('*');
+                    let w = wanted.iter().rev().find(|w| known(w) && glob(&w.name, &name));
+                    let Some(w) = w.filter(|_| !v.is_null() || ty.is_some()) else { continue };
                     let shown = match ty {
-                        Some(FieldType::Disabled) if !w.unmapped => continue,
-                        Some(FieldType::Date) => {
-                            let ms = match v {
-                                Value::Number(n) => {
-                                    n.as_i64().map(|n| if m.in_seconds(path) { n * 1000 } else { n })
-                                }
-                                v => v.as_str().and_then(dates::parse_date),
-                            };
-                            ms.map_or_else(|| v.clone(), |ms| json!(date(w, ms)))
+                        Some(FieldType::Constant(_)) => continue,
+                        Some(FieldType::Disabled) if !w.unmapped && m.type_name(&name) != "binary" => {
+                            continue
                         }
                         Some(FieldType::Range(Span::Date)) if v.is_object() => {
-                            let end = |v: &Value| match v {
-                                Value::Number(n) => n.as_i64(),
-                                v => v.as_str().and_then(dates::parse_date),
+                            let f = m.rules(&name).format();
+                            let end = |v: &Value| {
+                                m.rules(&name).date(v, false).or_else(|| f.exact_math(v.as_str()?, false))
                             };
                             let ends = v.as_object().into_iter().flatten();
-                            ends.map(|(k, v)| (k.clone(), end(v).map_or(v.clone(), |ms| json!(date(w, ms)))))
-                                .collect::<Map<_, _>>()
-                                .into()
+                            ends.map(|(k, v)| {
+                                (k.clone(), end(v).map_or(v.clone(), |ms| json!(date(w, &name, ms))))
+                            })
+                            .collect::<Map<_, _>>()
+                            .into()
+                        }
+                        Some(FieldType::Range(Span::Long | Span::Double)) if v.is_object() && m.modern => {
+                            let ends = v.as_object().into_iter().flatten();
+                            ends.map(|(k, v)| (k.clone(), m.rules(&name).plain_number(v))).collect()
                         }
                         Some(FieldType::Vector(_)) if v.is_array() => {
                             out.extend(v.as_array().into_iter().flatten().map(|x| (name.clone(), x.clone())));
                             continue;
                         }
-                        Some(FieldType::GeoPoint) => {
-                            for (lat, lon) in geo::points(v).unwrap_or_default() {
-                                out.push((name.clone(), json!({"type": "Point", "coordinates": [lon, lat]})));
-                            }
+                        Some(FieldType::GeoPoint)
+                            if v.as_array().is_some_and(|a| !a.first().is_some_and(Value::is_number)) =>
+                        {
+                            v.as_array().into_iter().flatten().for_each(|v| self.collect(v, path, &[w], out));
                             continue;
                         }
-                        Some(FieldType::Text { .. } | FieldType::Keyword { .. }) if !v.is_string() => {
-                            json!(v.to_string())
-                        }
-                        Some(FieldType::Ip) => {
-                            match v.as_str().and_then(|s| s.parse::<std::net::IpAddr>().ok()) {
-                                Some(ip) => json!(ip.to_string()),
-                                None => v.clone(),
+                        _ => match m.seen(&name, v) {
+                            Seen::Nothing if m.modern && w.from == Whence::Source && v == "" => {
+                                out.push((format!("{IGNORED_VALUES}{name}"), v.clone()));
+                                continue;
                             }
-                        }
-                        Some(FieldType::Long) => {
-                            let n = v.as_str().and_then(|s| s.trim().parse::<i64>().ok());
-                            number(w, n.map_or_else(|| v.clone(), |n| json!(n)))
-                        }
-                        Some(FieldType::Double) => {
-                            let n = v.as_str().and_then(|s| s.trim().parse::<f64>().ok());
-                            number(w, n.map_or_else(|| v.clone(), |n| json!(n)))
-                        }
-                        _ => v.clone(),
+                            Seen::Nothing => continue,
+                            Seen::Value(v) => v,
+                            Seen::Date(ms) => {
+                                let ns = v.as_str().filter(|_| m.rules(&name).nanos && w.format.is_none());
+                                let s = date(w, &name, ms);
+                                match ns.and_then(dates::below_ms) {
+                                    Some(more) => json!(s.replacen('Z', &format!("{more}Z"), 1)),
+                                    None => json!(s),
+                                }
+                            }
+                            Seen::Point((lat, lon)) if w.from == Whence::Stored => {
+                                json!(format!("{lat:?}, {lon:?}"))
+                            }
+                            Seen::Point((lat, lon)) => {
+                                json!({"type": "Point", "coordinates": [lon, lat]})
+                            }
+                            Seen::Ignored => {
+                                if m.modern && w.from == Whence::Source {
+                                    out.push((format!("{IGNORED_VALUES}{name}"), v.clone()));
+                                } else if !m.modern {
+                                    out.push((name, v.clone()));
+                                }
+                                continue;
+                            }
+                        },
                     };
                     out.push((name, shown));
                 }
@@ -2248,10 +2436,7 @@ impl<'a> Shown<'a> {
     }
 
     /// Runtime fields and `script_fields`.
-    fn computed(&self, h: &Hit, wanted: &[Wanted], out: &mut Map<String, Value>) -> Result<()> {
-        if self.computed.is_empty() && self.scripts.is_empty() {
-            return Ok(());
-        }
+    fn computed(&self, h: &Hit, wanted: &[Wanted], out: &mut Map<String, Value>) -> Result<Vec<String>> {
         let mut open = self.open.borrow_mut();
         if let Entry::Vacant(e) = open.entry(h.addr.segment_ord) {
             let r = self.searcher.segment_reader(h.addr.segment_ord);
@@ -2263,16 +2448,35 @@ impl<'a> Shown<'a> {
                 .env
                 .iter()
                 .flat_map(|e| self.scripts.iter().map(|(_, p)| DocHost::new(e.clone(), r, Some(p))));
-            e.insert((cols, hosts.collect()));
+            let hosts = hosts.collect();
+            let columns = self.columns.iter().map(|(_, t, _)| Col::open(r, t)).collect::<Result<_, _>>()?;
+            let ignored = Col::open(r, &Target::Keyword(IGNORED.into()))?;
+            e.insert(Opened { computed: cols, hosts, columns, ignored });
         }
-        let (cols, hosts) = &open[&h.addr.segment_ord];
-        for ((name, b), c) in self.computed.iter().zip(cols) {
+        let Opened { computed, hosts, columns, ignored } = &open[&h.addr.segment_ord];
+        for ((name, t, format), c) in self.columns.iter().zip(columns) {
+            let l = shown_column(c, t, &self.mapping, format.as_ref(), h.addr.doc_id);
+            // One way to show a field is enough: that of `fields`, or else the last.
+            let shown = |w: &Wanted| w.from == Whence::Source && glob(&w.name, name);
+            if !l.is_empty() && !(out.contains_key(name) && wanted.iter().any(shown)) {
+                out.insert(name.clone(), Value::Array(l));
+            }
+        }
+        if !wanted.is_empty() {
+            for (name, v) in self.mapping.constants() {
+                if wanted.iter().any(|w| w.from == Whence::Source && glob(&w.name, name)) {
+                    out.insert(name.clone(), json!([v]));
+                }
+            }
+        }
+        for ((name, b), c) in self.computed.iter().zip(computed) {
             let mut l = Vec::new();
             c.each_number(&[h.addr.doc_id], |_, raw| {
-                let f = wanted.iter().find(|w| glob(&w.name, name)).and_then(|w| w.format.as_ref());
+                let mut asked = wanted.iter().rev().filter(|w| w.from != Whence::Stored);
+                let f = asked.find(|w| glob(&w.name, name)).and_then(|w| w.format.as_ref());
                 l.push(match (b.ty, f) {
                     (Type::Date, Some(Format { date: Ok(f), .. })) => json!(f.write(raw as i64, Zone::UTC)),
-                    _ => docs::show(b.ty, raw, c),
+                    _ => docs::show(b, raw, c),
                 });
             });
             if l.is_empty() {
@@ -2287,7 +2491,9 @@ impl<'a> Shown<'a> {
                 out.insert(name.clone(), docs::shown(&v));
             }
         }
-        Ok(())
+        let mut l = Vec::new();
+        ignored.each(&[h.addr.doc_id], |_, ord| l.push(ignored.string(ord)));
+        Ok(l)
     }
 
     /// An object of a `nested` field, in the document `whole`: its number, id and source.
@@ -2299,21 +2505,19 @@ impl<'a> Shown<'a> {
         let around = [self.idx.mapping.read().nested_around(path), vec![path.to_string()]].concat();
         let first = Level::open(r, names, None)?.start(root);
         let (nested, v) = self.object(r, &around, first, root, h.addr.doc_id, source.clone())?;
-        let mut o = json!({"_index": self.idx.name, "_id": id, "_nested": nested, "_score": h.score});
-        if req.source != SourceFilter::None {
+        let mut o = json!({"_index": self.idx.name, "_id": id, "_nested": nested, "_score": h.score.map(fields::score)});
+        if req.source != SourceFilter::None && self.idx.keeps_source() {
             o["_source"] = req.source.within(path, &v);
         }
         let mut fields = Map::new();
         if !req.fields.is_empty() {
-            let (columns, others): (Vec<&Wanted>, Vec<&Wanted>) = req.fields.iter().partition(|w| w.column);
+            let others: Vec<&Wanted> = req.fields.iter().filter(|w| w.from != Whence::Column).collect();
             self.fields_at(&v, path, &others, &mut fields);
-            for (k, v) in v.as_object().into_iter().flatten() {
-                let mut own = Map::new();
-                self.fields_at(v, &format!("{path}.{k}"), &columns, &mut own);
-                fields.extend(own);
-            }
         }
         self.computed(h, &req.fields, &mut fields)?;
+        if let Some(l) = fields.shift_remove(IGNORED_VALUES) {
+            o["ignored_field_values"] = l;
+        }
         if !fields.is_empty() {
             o["fields"] = Value::Object(fields);
         }
@@ -2366,15 +2570,83 @@ impl<'a> Shown<'a> {
                 let h = Hit { index: h.index, rank: h.rank, addr, score, sort, group: None, extra: vec![] };
                 let mut v = i.shown.object_hit(&i.request, &h, &i.path, whole)?;
                 if i.request.explicit_sort {
-                    v["sort"] = i.request.shown_sort(&h);
+                    v["sort"] = i.request.shown_sort(&h, &i.shown.nanos);
                 }
                 hits.push(v);
             }
             let total = json!({"value": found.len(), "relation": "eq"});
-            out.insert(i.name.clone(), json!({"hits": {"total": total, "max_score": max, "hits": hits}}));
+            out.insert(
+                i.name.clone(),
+                json!({"hits": {"total": total, "max_score": max.map(fields::score), "hits": hits}}),
+            );
         }
         Ok(Value::Object(out))
     }
+}
+
+/// A document as it is on disk, where nothing is one that is not kept.
+pub fn source_of(s: &str) -> Result<Value> {
+    Ok(if s.is_empty() { json!({}) } else { serde_json::from_str(s)? })
+}
+
+/// The fields of `docvalue_fields`.
+fn columns_of(ctx: &Ctx<'_>, wanted: &[Wanted], idx: &Idx) -> Result<Vec<(String, Target, Option<Format>)>> {
+    let mut out = Vec::new();
+    let m = ctx.mapping;
+    for w in wanted.iter().filter(|w| w.from == Whence::Column) {
+        let names = match w.name.contains('*') {
+            true => m.list().into_iter().filter(|f| f.3 && glob(&w.name, &f.0)).map(|f| f.0).collect(),
+            false => vec![w.name.clone()],
+        };
+        for name in names {
+            let t = ctx.resolve(&name);
+            let real = m.real(&name);
+            match t {
+                Target::Unmapped if m.type_name(real) == "binary" && !m.rules(real).columns => {}
+                // The column of a range has nothing that could be shown.
+                Target::Runtime(_) | Target::Unmapped | Target::Range(..) => continue,
+                _ => {}
+            }
+            m.sorts(&name, Some(&idx.name)).map_err(|e| EsError::bad("illegal_argument_exception", e))?;
+            out.push((name, t, w.format.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// The values a document has in a column, in order.
+fn shown_column(c: &Col, t: &Target, m: &Mapping, format: Option<&Format>, d: DocId) -> Vec<Value> {
+    let mut out = Vec::new();
+    c.each_number(&[d], |_, raw| {
+        out.push(match (t, format) {
+            (Target::Date(_), Some(Format { date: Ok(f), .. })) => json!(f.write(raw as i64, Zone::UTC)),
+            (Target::Date(p), _) => json!(m.rules(p).format().write(raw as i64, Zone::UTC)),
+            (Target::Long(_) | Target::Double(_), Some(Format { number: Ok(f), .. })) => {
+                json!(f.write(c.as_f64(raw)))
+            }
+            (Target::Geo(_), _) => {
+                let (lat, lon) = geo::unpack(raw as i64);
+                json!(format!("{lat:?}, {lon:?}"))
+            }
+            (Target::Bool(_), _) => json!(raw),
+            _ if c.is_text() => json!(c.string(raw)),
+            _ if c.is_float() => json!(f64::from_bits(raw)),
+            (Target::Double(_), _) => json!(c.as_f64(raw)),
+            _ if c.is_int() => json!(raw as i64),
+            _ => json!(raw),
+        });
+    });
+    // Texts are found in the order of the dictionary, and numbers in that of the document.
+    if !c.is_text() {
+        out.sort_by(|a, b| match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            _ => Ordering::Equal,
+        });
+    }
+    if let Target::Bool(_) = t {
+        out.iter_mut().for_each(|v| *v = json!(*v == 1));
+    }
+    out
 }
 
 /// Fails if a field cannot be shown in the format that is asked for.
@@ -2386,9 +2658,11 @@ fn check_formats(ctx: &Ctx<'_>, wanted: &[Wanted]) -> Result<()> {
             let many = w.name.contains('*');
             match (ty, &f.date, &f.number) {
                 (FieldType::Date | FieldType::Range(Span::Date), Err(m), _) => return bad(m.clone()),
-                (FieldType::Long | FieldType::Double, _, Err(m)) if w.column => return bad(m.clone()),
+                (FieldType::Long | FieldType::Double, _, Err(m)) if w.from == Whence::Column => {
+                    return bad(m.clone())
+                }
                 (FieldType::Date | FieldType::Range(Span::Date), ..) => {}
-                (FieldType::Long | FieldType::Double, ..) if w.column => {}
+                (FieldType::Long | FieldType::Double, ..) if w.from == Whence::Column => {}
                 _ if many => {}
                 _ => return bad(format!("Field [{name}] does not support formats here")),
             }
@@ -2538,34 +2812,55 @@ impl SourceFilter {
     fn within(&self, path: &str, v: &Value) -> Value {
         match self {
             SourceFilter::Some { includes, excludes } => {
-                prune(v, path, includes, excludes, includes.is_empty()).unwrap_or_else(|| json!({}))
+                let f = Sieve { includes, excludes, hollow: excludes.iter().any(|e| e.contains('*')) };
+                f.sift(v, path, includes.is_empty()).unwrap_or_else(|| json!({}))
             }
             _ => v.clone(),
         }
     }
 }
 
-fn prune(v: &Value, path: &str, inc: &[String], exc: &[String], kept: bool) -> Option<Value> {
-    match v {
-        Value::Object(o) => {
-            let mut out = Map::new();
-            for (k, v) in o {
-                let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
-                if exc.iter().any(|e| glob(e, &p)) {
-                    continue;
+/// Takes fields out of a document.
+struct Sieve<'a> {
+    includes: &'a [String],
+    excludes: &'a [String],
+    /// Whether an object that lost all its fields is left behind, as Elasticsearch does it when
+    /// there is a wildcard in what is excluded. It never is in a list.
+    hollow: bool,
+}
+
+impl Sieve<'_> {
+    /// What is left of a value, unless that is nothing. What was empty before stays.
+    fn sift(&self, v: &Value, path: &str, kept: bool) -> Option<Value> {
+        match v {
+            Value::Object(o) => {
+                let (mut out, mut cut) = (Map::new(), false);
+                for (k, v) in o {
+                    let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                    if self.excludes.iter().any(|e| glob(e, &p)) {
+                        cut = true;
+                        continue;
+                    }
+                    let kept = kept || self.includes.iter().any(|i| glob(i, &p));
+                    match (self.sift(v, &p, kept), v) {
+                        (Some(v), _) => drop(out.insert(k.clone(), v)),
+                        (None, Value::Object(_)) if self.hollow && kept => {
+                            out.insert(k.clone(), json!({}));
+                        }
+                        (None, Value::Array(_)) if self.hollow && kept => {
+                            drop(out.insert(k.clone(), json!([])))
+                        }
+                        _ => cut = true,
+                    }
                 }
-                let kept = kept || inc.iter().any(|i| glob(i, &p));
-                if let Some(v) = prune(v, &p, inc, exc, kept) {
-                    out.insert(k.clone(), v);
-                }
+                (!out.is_empty() || kept && !cut).then_some(Value::Object(out))
             }
-            (kept || !out.is_empty()).then_some(Value::Object(out))
+            Value::Array(a) if a.iter().any(|v| v.is_object() || v.is_array()) => {
+                let l: Vec<Value> = a.iter().filter_map(|v| self.sift(v, path, kept)).collect();
+                (!l.is_empty()).then_some(Value::Array(l))
+            }
+            v => kept.then(|| v.clone()),
         }
-        Value::Array(a) if a.iter().any(Value::is_object) => {
-            let l: Vec<Value> = a.iter().filter_map(|v| prune(v, path, inc, exc, kept)).collect();
-            (kept || !l.is_empty()).then_some(Value::Array(l))
-        }
-        v => kept.then(|| v.clone()),
     }
 }
 

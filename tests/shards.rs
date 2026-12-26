@@ -468,8 +468,10 @@ fn grow_and_shrink(change: fn(&mut pudu::config::Cluster), share: usize) {
         let set = |v: Value| l[1].req("PUT", "/_cluster/settings", json!({"persistent": {name: v}}));
         assert_eq!(set(json!("*")).0, 400);
         assert_eq!(set(json!("d")).0, 200);
-        let v = get(&l[2], "/_cluster/settings?flat_settings=true");
-        assert_eq!(v["persistent"][name], "d");
+        // Other nodes carry it out a moment later.
+        wait("the setting to be everywhere", || {
+            get(&l[2], "/_cluster/settings?flat_settings=true")["persistent"][name] == "d"
+        });
         wait("it to be empty", || on(&l[0], "d") == 0);
         settled(&l, 6);
         assert_eq!(all(&l[3], "logs"), (0..630).collect::<Vec<_>>());

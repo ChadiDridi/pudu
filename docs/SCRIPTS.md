@@ -22,7 +22,7 @@ A script can take 5 million steps and build 64 MB. It sees only what its place h
 | `script` query, `script_fields` | `doc`, `params`, `_source` |
 | `script_score`, `function_score` | `doc`, `params`, `_score`, `saturation`, `sigmoid`, `randomScore`, the decay functions, `cosineSimilarity`, `dotProduct`, `l1norm`, `l2norm` |
 | `_script` sort | `doc`, `params`, `_score` |
-| `runtime_mappings`, `runtime` in a mapping | `doc`, `params`, `emit` |
+| `runtime_mappings`, `runtime` in a mapping, `script` of a field in a mapping | `doc`, `params`, `emit` |
 | Aggregations, instead of a `field` or for its values | `doc`, `params`, `_score`, `_value` |
 | `scripted_metric` | `state`, `states`, `doc`, `params` |
 | `bucket_script`, `bucket_selector`, `moving_fn` | `params`, `values`, `MovingFunctions` |
@@ -35,9 +35,11 @@ Scripts stored with `PUT _scripts/{id}` can be used by their id everywhere.
 the document, which is not. `doc['message']` does not work, because full text has no column: use its
 `.keyword` field if it has one.
 
-A runtime field is calculated for every document that is looked at. If it is used often, calculate
+A runtime field is calculated for every document that is looked at, and so is a field with a `script` in the
+mapping, for which Elasticsearch keeps the values. If it is used often, calculate
 it once instead, with the `script` processor or the `ruby` filter.
 
-When a script fails, the whole search fails with the message and the position in the script. The
+When a script fails, the whole search fails with the message and the position in the script. Only a
+[field with a `script`](MAPPINGS.md#scripts) is empty then. The
 scores of vectors with 384 or more dimensions are approximate in scripts (see the README), because
 they are kept with 8 bits per number. With `"index_options": {"type": "flat"}` they are exact.

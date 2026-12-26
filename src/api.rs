@@ -21,6 +21,7 @@ use crate::error::EsError;
 use crate::event::Event;
 use crate::filters::url_decode;
 use crate::halt::Waits;
+use crate::mapping;
 use crate::outputs::url_encode;
 use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
@@ -696,13 +697,21 @@ impl<'a> Call<'a> {
             }
             ("GET", [i, "_doc", id]) => {
                 let (idx, sights) = self.single(app, i)?;
+                self.check_routing(app, i, Some(id))?;
                 let doc = self.docs(app, &[(idx.clone(), id, sights)])?.remove(0);
                 let d = Self::show_doc(&idx, id, doc, &self.source_param())?;
                 with(if d["found"] == true { 200 } else { 404 }, d)
             }
             ("GET", [i, "_source", id]) => {
                 let (idx, sights) = self.single(app, i)?;
+                self.check_routing(app, i, Some(id))?;
                 match self.docs(app, &[(idx, id, sights)])?.remove(0) {
+                    Some(d) if d.source.is_empty() => Err(EsError::new(
+                        404,
+                        "resource_not_found_exception",
+                        format!("Source not found [{i}]/[{id}]"),
+                    )
+                    .into()),
                     Some(d) => raw(200, d.source),
                     None => Err(EsError::new(
                         404,
@@ -1026,6 +1035,7 @@ impl<'a> Call<'a> {
             let snap = self.fixed(app, vec![idx.clone()])?;
             let mut pages = search::Pages::new(&snap, query, left);
             while let Some((_, page)) = pages.next(1000)? {
+                Self::has_sources(&idx.name, &page).inspect_err(|_| snap.close())?;
                 left -= page.len();
                 total += page.len();
                 let op = |d: shards::read::Row| {
@@ -1079,6 +1089,17 @@ impl<'a> Call<'a> {
         self.finish(app, "indices:data/write/update/byquery", r)
     }
 
+    /// Fails if documents that are to be written again are not there.
+    fn has_sources(index: &str, l: &[shards::read::Row]) -> Result<()> {
+        match l.iter().find(|d| d.source.is_empty()) {
+            Some(d) => {
+                let m = format!("[{index}][{}] didn't store _source", d.id);
+                Err(EsError::bad("illegal_argument_exception", m).into())
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Copies documents to another index: to change the mapping, or to run a pipeline on them.
     fn reindex(&self, app: &App) -> Result<Reply> {
         let bad = |m: String| EsError::bad("illegal_argument_exception", m);
@@ -1125,7 +1146,8 @@ impl<'a> Call<'a> {
         ingest::authorize(&app.engine, &self.who, dest, &any)?;
         let snap = self.fixed(app, sources)?;
         let mut pages = search::Pages::new(&snap, query, max);
-        while let Some((_, page)) = pages.next(1000)? {
+        while let Some((name, page)) = pages.next(1000)? {
+            Self::has_sources(name, &page).inspect_err(|_| snap.close())?;
             let mut ops = Vec::with_capacity(page.len());
             for d in page {
                 let (mut id, mut source) = (d.id, d.source);
@@ -1193,6 +1215,26 @@ impl<'a> Call<'a> {
         Ok(())
     }
 
+    /// Whether documents of an index have to come with a `routing`. It says nothing here about
+    /// where they are, but those who ask for it want to hear when it was forgotten.
+    fn needs_routing(app: &App, index: &str) -> bool {
+        let l = app.engine.resolve(index, true).unwrap_or_default();
+        l.first().is_some_and(|i| i.mapping.read().needs_routing())
+    }
+
+    fn no_routing(index: &str, id: Option<&str>) -> EsError {
+        let m = format!("routing is required for [{index}]/[{}]", id.unwrap_or("null"));
+        EsError::bad("routing_missing_exception", m)
+    }
+
+    /// Fails if a document cannot be read or written without a `routing`, and there is none.
+    fn check_routing(&self, app: &App, index: &str, id: Option<&str>) -> Result<()> {
+        if self.param("routing").is_none() && Self::needs_routing(app, index) {
+            return Err(Self::no_routing(index, id).into());
+        }
+        Ok(())
+    }
+
     fn write_doc(&self, app: &App, index: &str, id: Option<&str>, create: bool) -> Result<Reply> {
         let source = self.text()?.trim().to_string();
         self.one(app, index, Op::Index { id: id.map(str::to_string), source, create, check: self.check()? })
@@ -1208,6 +1250,11 @@ impl<'a> Call<'a> {
         if shows && self.who.on(index, rights::index::READ) != Some(None) {
             return Err(access::forbidden(index).into());
         }
+        let id = match &op {
+            Op::Index { id, .. } => id.as_deref(),
+            Op::Update { id, .. } | Op::Delete { id, .. } => Some(id.as_str()),
+        };
+        self.check_routing(app, index, id)?;
         let pipeline = self.param("pipeline").map(Into::into);
         let b = ingest::Batch { index: index.into(), pipeline, ops: vec![op], seen: false };
         let (name, mut l) = ingest::write(&app.engine, &self.who, b, self.refreshes())?;
@@ -1217,7 +1264,7 @@ impl<'a> Call<'a> {
         if shows && (place == name || self.who.on(place, rights::index::READ) == Some(None)) {
             let idx = app.engine.index(place).map(|i| (i, r.id.as_str()));
             if let Some(d) = shards::read::get(&app.engine, idx.as_slice())?.pop().flatten() {
-                j["get"] = json!({"found": true, "_seq_no": d.seq, "_primary_term": 1, "_source": serde_json::from_str::<Value>(&d.source)?});
+                j["get"] = json!({"found": true, "_seq_no": d.seq, "_primary_term": 1, "_source": search::source_of(&d.source)?});
             }
         }
         with(status_of(r.outcome), j)
@@ -1230,6 +1277,8 @@ impl<'a> Call<'a> {
         type Items = Vec<(usize, &'static str, Op)>;
         let mut groups: Vec<((String, Option<String>), Items)> = Vec::new();
         let mut index_of: HashMap<(String, Option<String>), usize> = HashMap::new();
+        let mut routed: HashMap<String, bool> = HashMap::new();
+        let mut lost: Vec<(usize, &'static str, String, Option<String>)> = Vec::new();
         let mut n = 0;
         while let Some(l) = lines.next() {
             let bad = |m: String| EsError::bad("illegal_argument_exception", m);
@@ -1277,6 +1326,25 @@ impl<'a> Call<'a> {
                 }
                 _ => Op::Index { id, source: body()?.to_string(), create: name == "create", check },
             };
+            if s("routing").is_none() && self.param("routing").is_none() {
+                let needed = match routed.get(&index) {
+                    Some(b) => *b,
+                    None => {
+                        let b = self.may(&index).is_some() && Self::needs_routing(app, &index);
+                        routed.insert(index.clone(), b);
+                        b
+                    }
+                };
+                if needed {
+                    let id = match &op {
+                        Op::Index { id, .. } => id.clone(),
+                        Op::Update { id, .. } | Op::Delete { id, .. } => Some(id.clone()),
+                    };
+                    lost.push((n, name, index, id));
+                    n += 1;
+                    continue;
+                }
+            }
             let key = (index, s("pipeline").or_else(|| self.param("pipeline").map(str::to_string)));
             let g = *index_of.entry(key).or_insert_with_key(|k| {
                 groups.push((k.clone(), vec![]));
@@ -1289,7 +1357,11 @@ impl<'a> Call<'a> {
             return Err(EsError::bad("action_request_validation_exception", "no requests added").into());
         }
         let mut items: Vec<Value> = vec![Value::Null; n];
-        let mut errors = false;
+        let mut errors = !lost.is_empty();
+        for (i, action, index, id) in lost {
+            let e = error_json(&Self::no_routing(&index, id.as_deref()));
+            items[i] = json!({action: {"_index": index, "_id": id, "status": 400, "error": e}});
+        }
         let mut batches = Vec::with_capacity(groups.len());
         let mut places = Vec::with_capacity(groups.len());
         for ((index, pipeline), ops) in groups {
@@ -1448,6 +1520,7 @@ impl<'a> Call<'a> {
         let b = limited(&b, sights.as_ref());
         let req = Request::parse(&b)?;
         let mut snap = search::snapshot(&app.engine, list)?;
+        search::check_window(&snap, &req)?;
         snap.keep(ttl)?;
         let addrs = search::all_matches(&snap, &req, &b, MAX_SCROLL)?;
         let id = app.own_id();
@@ -1517,7 +1590,7 @@ impl<'a> Call<'a> {
         };
         let mut d = json!({"_index": idx.name, "_id": id, "_version": doc.version, "_seq_no": doc.seq, "_primary_term": 1, "found": true});
         let f = SourceFilter::parse(source.as_ref());
-        if f != SourceFilter::None {
+        if f != SourceFilter::None && !doc.source.is_empty() {
             d["_source"] = f.apply(&serde_json::from_str(&doc.source)?);
         }
         Ok(d)
@@ -1530,7 +1603,14 @@ impl<'a> Call<'a> {
         let asked = docs.into_iter().chain(ids).map(|d| {
             let index = d["_index"].as_str().or(default).unwrap_or("").to_string();
             let source = d.get("_source").cloned().or_else(|| self.source_param());
-            (self.single(app, &index), index, crate::event::display(&d["_id"]), source)
+            let id = crate::event::display(&d["_id"]);
+            let found = self.single(app, &index).and_then(|f| {
+                if d.get("routing").is_none() {
+                    self.check_routing(app, &index, Some(&id))?;
+                }
+                Ok(f)
+            });
+            (found, index, id, source)
         });
         let asked: Vec<_> = asked.collect();
         let there = asked.iter().filter_map(|(i, _, id, _)| {
@@ -1791,7 +1871,10 @@ impl<'a> Call<'a> {
             ] {
                 all.push((f.into(), ty.into(), true, search, sort));
             }
-            all.extend(m.list().into_iter().map(|(f, t, search, sort)| (f, t, false, search, sort)));
+            let own = |(f, t, search, sort): (String, String, bool, bool)| {
+                (f, mapping::family(&t).to_string(), false, search, sort)
+            };
+            all.extend(m.list().into_iter().map(own));
             for r in m.runtime.values().chain(&extra) {
                 all.retain(|f| f.0 != r.name);
                 all.push((r.name.clone(), r.ty.name().into(), false, true, true));

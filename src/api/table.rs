@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use super::{limited, ok, raw, App, Call, Cursor, Reply};
 use crate::dates::{now_ms, Zone};
 use crate::error::EsError;
+use crate::mapping::family;
 use crate::search::{self, Snapshot};
 use crate::storage::{Idx, Resolved};
 use crate::table::bind::{self, Other, Seen, World};
@@ -44,7 +45,7 @@ fn fields_of(i: &Idx) -> Vec<(String, String)> {
     let inside =
         |f: &str| nested.iter().any(|p| f.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('.')));
     let l = m.list().into_iter().filter(|f| !matches!(f.1.as_str(), "object" | "nested") && !inside(&f.0));
-    let mut l: Vec<(String, String)> = l.map(|f| (f.0, f.1)).collect();
+    let mut l: Vec<(String, String)> = l.map(|f| (f.0, family(&f.1).to_string())).collect();
     for r in m.runtime.values() {
         l.retain(|f| f.0 != r.name);
         l.push((r.name.clone(), r.type_name().into()));
@@ -622,7 +623,8 @@ impl Call<'_> {
                 for i in &list {
                     let m = i.mapping.read();
                     let runtime = m.runtime.values().map(|r| (r.name.clone(), r.type_name().to_string()));
-                    for (f, t) in m.list().into_iter().map(|f| (f.0, f.1)).chain(runtime) {
+                    for (f, t) in m.list().into_iter().map(|f| (f.0, family(&f.1).to_string())).chain(runtime)
+                    {
                         // One name for different things is of no use.
                         all.entry(f)
                             .and_modify(|o| {

@@ -53,7 +53,7 @@ impl Zone {
         match z.offset_from_local_datetime(&to_utc(local).naive_utc()) {
             chrono::LocalResult::Single(o) | chrono::LocalResult::Ambiguous(o, _) => {
                 use chrono::Offset;
-                local - i64::from(o.fix().local_minus_utc()) * 1000
+                local.saturating_sub(i64::from(o.fix().local_minus_utc()) * 1000)
             }
             chrono::LocalResult::None => {
                 // The clocks changed within the last three hours: find the minute.
@@ -128,6 +128,14 @@ pub fn parse_iso(s: &str) -> Option<i64> {
         }
     }
     None
+}
+
+/// The digits of a second that come after the milliseconds.
+pub fn below_ms(s: &str) -> Option<String> {
+    let at = s.rfind(['.', ','])?;
+    let digits: String = s[at + 1..].chars().take_while(char::is_ascii_digit).skip(3).collect();
+    let digits = digits.trim_end_matches('0');
+    (!digits.is_empty()).then(|| digits.to_string())
 }
 
 /// The offset at the end of an ISO-8601 date.

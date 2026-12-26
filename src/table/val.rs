@@ -84,7 +84,7 @@ impl Ty {
     pub fn of(name: &str) -> Ty {
         match name {
             "boolean" => Ty::Bool,
-            "integer" | "short" | "byte" => Ty::Int,
+            "integer" | "short" | "byte" | "token_count" => Ty::Int,
             "long" => Ty::Long,
             "unsigned_long" => Ty::Unsigned,
             "double" | "float" | "half_float" | "scaled_float" => Ty::Double,

@@ -340,10 +340,10 @@ fn only_nodes_talk_to_nodes() {
     let (st, _, b) = l[0].raw("POST", "/_pudu/cluster/node/submit", "x", "");
     assert_eq!((st, b.as_str()), (403, "it has another cluster.secret"));
     let h = "x-pudu-secret: a secret for the tests\r\nx-pudu-node: z\r\n";
-    assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/raft", "x", h).0, 409);
+    assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/raft", "x", h).0, 410);
     let h = "x-pudu-secret: a secret for the tests\r\nx-pudu-node: b\r\nx-pudu-rules: 0\r\n";
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/raft", "x", h).0, 409);
-    let h = "x-pudu-secret: a secret for the tests\r\nx-pudu-node: b\r\nx-pudu-rules: 2;text_keyword\r\n";
+    let h = "x-pudu-secret: a secret for the tests\r\nx-pudu-node: b\r\nx-pudu-rules: 3;text_keyword\r\n";
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/raft", "x", h).0, 400);
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/copy", "[\"snap-../..\", \"\", 0]", h).0, 404);
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/copy", "[\"snap-1\", \"../vote.json\", 0]", h).0, 404);

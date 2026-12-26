@@ -109,6 +109,11 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
     if name.starts_with('_') && name != "_index" || m.runtime.contains_key(name) {
         return None;
     }
+    let real = m.real(name);
+    // There is no index to ask.
+    if m.is_unread(real) && (m.whole_text(real).is_none() || matches!(f, "is_null" | "is_not_null")) {
+        return None;
+    }
     let target = m.resolve(name);
     if let (Target::Text(_), Some((sub, max)), true) =
         (&target, m.whole_text(name), f != "is_null" && f != "is_not_null")
@@ -210,7 +215,12 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
             exact(json!({"bool": {"should": l}}), slot)
         }
         "starts_with" if text && !turned => {
-            exact(json!({"prefix": {name: {"value": lits[0].as_str()?}}}), slot)
+            let start = lits[0].as_str()?;
+            // A query would make it lowercase.
+            if m.lowercase(real) && start != start.to_lowercase() {
+                return None;
+            }
+            exact(json!({"prefix": {name: {"value": start}}}), slot)
         }
         "cidr_match" if matches!(target, Target::Ip(_)) && !turned => {
             let l: Vec<&str> = lits.iter().map(|v| v.as_str()).collect::<Option<_>>()?;

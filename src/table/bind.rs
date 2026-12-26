@@ -620,8 +620,15 @@ impl Binder<'_> {
             }
             let (e, ty) = self.expr(&n.node)?;
             let slot = self.keep(e);
-            self.label(&n.node, slot);
-            let label = self.labels.get(&slot).cloned();
+            // The same field may be there twice, once as another type.
+            let known = self.labels.get(&slot).cloned();
+            let label = match &n.node.kind {
+                Kind::Typed(_, l) => Some(l.to_string()),
+                _ => known.clone(),
+            };
+            if known.is_none() {
+                self.label(&n.node, slot);
+            }
             out.push(Column { label, ..Column::new(&n.name, ty, slot) });
         }
         self.cols = out;
@@ -1157,6 +1164,10 @@ impl Binder<'_> {
         if f == "count" && l.first().is_some_and(|e| matches!(e, Ex::Lit(v) if !v.is_null())) {
             return Ok((none("rows"), Ty::Long));
         }
+        let (f, def) = match aggs::find("count_rows").filter(|_| f == "count" && self.q.sql) {
+            Some(rows) => ("count_rows", rows),
+            None => (f, def),
+        };
         let consts = l.len().saturating_sub(def.args);
         if l.len() < def.args || !(def.consts.0..=def.consts.1).contains(&consts) {
             return self.fail(n.at, format!("error building [{f}]: wrong number of arguments in [{text}]"));

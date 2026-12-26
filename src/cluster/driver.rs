@@ -54,8 +54,11 @@ impl Cluster {
                         let r = raft.handle(from, msg, now)?;
                         answers.push((answer, r));
                     }
-                    Event::Reply { from, reply, fresh } => {
+                    Event::Reply { from, reply, fresh, known } => {
                         busy[from] &= !fresh;
+                        if !known {
+                            raft.unheard(from);
+                        }
                         raft.reply(from, reply, now)?;
                     }
                     Event::Propose { data, waiter } => {
@@ -243,6 +246,7 @@ impl Cluster {
                     }
                 }
             };
+            let mut known = true;
             let reply = match self.post(&self.lines.quick, to, "raft", &[], &msg.encode()) {
                 Ok(a) if a.status == 200 => {
                     self.say(to, "");
@@ -251,6 +255,7 @@ impl Cluster {
                 // It does not know yet that it is in this group.
                 Ok(a) if a.status == 404 && self.group > 0 => None,
                 Ok(a) => {
+                    known = a.status != http::UNKNOWN;
                     self.say(to, &String::from_utf8_lossy(&a.body));
                     None
                 }
@@ -262,7 +267,7 @@ impl Cluster {
             if reply.is_none() {
                 std::thread::sleep(pause.min(Duration::from_millis(500)));
             }
-            if self.events.send(Event::Reply { from: to, reply, fresh }).is_err() {
+            if self.events.send(Event::Reply { from: to, reply, fresh, known }).is_err() {
                 return;
             }
         }

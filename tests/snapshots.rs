@@ -720,3 +720,34 @@ fn from_one_server_to_a_divided_cluster() {
     let s = c[0].ok("GET", "/a/_settings", Value::Null);
     assert_eq!(s["a"]["settings"]["index"]["number_of_shards"], "3", "{s}");
 }
+
+/// How the files of an index are to be read comes with them, and nobody can choose otherwise.
+#[test]
+fn mappings_come_along() {
+    let t = server();
+    let m = json!({"_source": {"excludes": ["secret"]}, "properties": {
+        "secret": {"type": "keyword"}, "no": {"type": "keyword", "index": false, "doc_values": false}, "day": {"type": "date", "format": "dd/MM/yyyy"}}});
+    t.ok("PUT", "/a", json!({ "mappings": m }));
+    t.bulk("a", &[json!({"n": 1, "secret": "x", "no": "y", "day": "05/03/2024"})]);
+    snap(&t, "one", Value::Null);
+    t.ok("DELETE", "/a", Value::Null);
+    let b = json!({"index_settings": {"pudu.reads": 1, "index.pudu.reads": 1}, "ignore_index_settings": ["pudu.*", "index.pudu.reads", "*"]});
+    restore(&t, "one", b);
+    assert_eq!(t.find("a", json!({"term": {"secret": "x"}})), [1]);
+    assert_eq!(t.find("a", json!({"term": {"day": "05/03/2024"}})), [1]);
+    let (st, r) = t.req("POST", "/a/_search", json!({"query": {"term": {"no": "y"}}}));
+    assert_eq!(st, 400, "{r}");
+
+    // The nodes of a cluster write the documents again, which takes all of them.
+    let c = Nodes::with(3, divided);
+    let ok = std::process::Command::new("cp")
+        .arg("-r")
+        .arg(t.dir.join("backup"))
+        .arg(c.dir.join("backup"))
+        .status();
+    assert!(ok.unwrap().success());
+    register(&c[0]);
+    let (st, r) = c[0].req("POST", &format!("{FS}/one/_restore?wait_for_completion=true"), Value::Null);
+    assert!(st >= 400 && r.to_string().contains("_source"), "{st} {r}");
+    assert_eq!(c[0].req("GET", "/a", Value::Null).0, 404);
+}

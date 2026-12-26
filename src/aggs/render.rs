@@ -1,6 +1,7 @@
 //! Turning merged results into the answer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -8,14 +9,16 @@ use rustc_hash::FxHashMap;
 use serde_json::{json, Map, Value};
 
 use super::pipes::{parents, siblings};
-use super::run::{compare, merge, Bucket, Corners, Key, Partial, Stats};
+use super::run::{compare, merge, Bucket, Corners, Partial, Stats};
 use super::sums::{gather, t_test, Cluster, Together};
 use super::{
     auto_limit, category, metric, plain, Agg, Cut, Grid, Input, Kind, Metric, Part, Pick, Rise, Rounding,
     Step, AUTO, MAX_BUCKETS,
 };
-use crate::dates::{self, Zone};
+use crate::asked::{java_text, Key, Look};
+use crate::dates::Zone;
 use crate::error::EsError;
+use crate::fields;
 use crate::formats::{DateFormat, Decimal, Format};
 use crate::geo;
 use crate::halt;
@@ -27,12 +30,61 @@ use crate::shards::read::Visit;
 #[derive(Default)]
 pub struct Info {
     pub now: i64,
-    /// Fields that hold dates.
-    pub dates: HashSet<String>,
+    /// How the values are written that some input of the request gives, by its address. With whether
+    /// the index knew the field.
+    looks: HashMap<usize, (bool, Look)>,
+    /// The same for fields that `top_metrics` names.
+    names: HashMap<String, (bool, Look)>,
+    /// Aggregations with values that only the field could read, by their address.
+    kinds: HashMap<usize, (bool, Kind)>,
     /// How many documents the search matched.
     pub total: u64,
     /// What may be seen, if not all of it.
     pub only: Option<Value>,
+}
+
+fn address<T>(of: &T) -> usize {
+    std::ptr::from_ref(of) as usize
+}
+
+/// Of several indices, the first one that has the field says how its values look. But dates are
+/// written as such if they are only numbers in another one.
+fn note<K: Hash + Eq>(all: &mut HashMap<K, (bool, Look)>, k: K, known: bool, look: Look) {
+    let better = |old: &(bool, Look)| {
+        known && (!old.0 || matches!((&old.1, &look), (Look::Plain, Look::Bool | Look::Date(_))))
+    };
+    if all.get(&k).is_none_or(better) {
+        all.insert(k, (known, look));
+    }
+}
+
+impl Info {
+    pub fn new(now: i64, only: Option<Value>) -> Info {
+        Info { now, only, ..Info::default() }
+    }
+
+    pub(super) fn look(&mut self, input: &Input, known: bool, look: Look) {
+        note(&mut self.looks, address(input), known, look);
+    }
+
+    pub(super) fn name(&mut self, field: &str, known: bool, look: Look) {
+        note(&mut self.names, field.to_string(), known, look);
+    }
+
+    pub(super) fn settle(&mut self, a: &Agg, known: bool, kind: Kind) {
+        if self.kinds.get(&address(a)).is_none_or(|old| known && !old.0) {
+            self.kinds.insert(address(a), (known, kind));
+        }
+    }
+
+    fn kind<'k>(&'k self, a: &'k Agg) -> &'k Kind {
+        self.kinds.get(&address(a)).map_or(&a.kind, |k| &k.1)
+    }
+
+    /// How the values of a field that `top_metrics` names are written.
+    pub fn named(&self, field: &str) -> &Look {
+        self.names.get(field).map_or(&Look::Plain, |l| &l.1)
+    }
 }
 
 /// Where to ask about what other nodes found.
@@ -274,6 +326,7 @@ fn rate(kind: &Kind, s: &Stats, around: Around) -> f64 {
 #[derive(Clone, Copy)]
 enum Written<'a> {
     No,
+    Bool,
     Date(&'a DateFormat),
     Number(&'a Decimal),
 }
@@ -283,6 +336,7 @@ impl Written<'_> {
         match self {
             _ if !v.is_finite() => None,
             Written::No => None,
+            Written::Bool => Some(json!(v != 0.0)),
             Written::Date(f) => Some(json!(f.write(v as i64, Zone::UTC))),
             Written::Number(f) => Some(json!(f.write(v))),
         }
@@ -293,7 +347,7 @@ impl Written<'_> {
         for k in keys {
             let text = match (o.get(*k), self) {
                 (Some(Value::String(v)), Written::Number(f)) => v.parse().ok().map(|v| json!(f.write(v))),
-                (v, _) => v.and_then(Value::as_f64).and_then(|v| self.of(v)),
+                (v, _) => v.and_then(Value::as_f64).and_then(|v| self.of(v)).map(|v| json!(plain(&v))),
             };
             if let Some(t) = text {
                 o[format!("{k}_as_string")] = t;
@@ -440,14 +494,11 @@ fn int(k: &Key) -> i64 {
 /// `key` and, where it says more, `key_as_string`.
 fn head(k: &Key, written: Written<'_>) -> Value {
     match (k, written) {
-        (Key::I(ms), Written::Date(f)) => json!({"key": ms, "key_as_string": f.write(*ms, Zone::UTC)}),
-        (Key::I(_) | Key::F(_), Written::Number(f)) => {
-            let v = k.json();
-            let text = v.as_f64().map(|n| f.write(n));
-            json!({"key": v, "key_as_string": text})
-        }
         (Key::Bool(b), _) => json!({"key": u8::from(*b), "key_as_string": b.to_string()}),
-        (k, _) => json!({"key": k.json()}),
+        (k, w) => match k.number().and_then(|n| w.of(n)) {
+            Some(text) => json!({"key": k.json(), "key_as_string": plain(&text)}),
+            None => json!({"key": k.json()}),
+        },
     }
 }
 
@@ -535,11 +586,14 @@ fn sorted(
 
 impl<'a> State<'a, '_> {
     /// How the numbers of a field are written.
-    fn written<'f>(&self, field: &str, input: &'f Input) -> Written<'f> {
-        static ISO: std::sync::LazyLock<DateFormat> = std::sync::LazyLock::new(DateFormat::default);
-        match (&input.format, self.info.dates.contains(field)) {
-            (Some(Format { date: Ok(f), .. }), true) => Written::Date(f),
-            (_, true) => Written::Date(&ISO),
+    fn written<'f>(&self, input: &'f Input) -> Written<'f>
+    where
+        'a: 'f,
+    {
+        match (&input.format, self.info.looks.get(&address(input)).map(|l| &l.1)) {
+            (Some(Format { date: Ok(f), .. }), Some(Look::Date(_))) => Written::Date(f),
+            (_, Some(Look::Date(f))) => Written::Date(f),
+            (_, Some(Look::Bool)) => Written::Bool,
             (Some(Format { number: Ok(f), .. }), _) => Written::Number(f),
             _ => Written::No,
         }
@@ -582,7 +636,7 @@ impl<'a> State<'a, '_> {
     }
 
     fn metric(&mut self, a: &Agg, p: Partial) -> Result<Value> {
-        let written = self.written(a.kind.field().unwrap_or(""), &a.input);
+        let written = self.written(&a.input);
         let single = |v: Option<f64>| {
             let v = v.filter(|v| v.is_finite());
             let mut o = json!({ "value": v });
@@ -639,7 +693,7 @@ impl<'a> State<'a, '_> {
             (Partial::Texts(t), Kind::Text { spread, .. }) => {
                 let some = |v: Value| if t.count == 0 { Value::Null } else { v };
                 let mut o = json!({
-                    "count": t.count, "min_length": some(json!(t.min)), "max_length": some(json!(t.max)),
+                    "count": t.count, "min_length": some(json!(if t.max == 0 { 0 } else { t.min })), "max_length": some(json!(t.max)),
                     "avg_length": some(json!(t.total as f64 / t.count as f64)), "entropy": t.entropy(),
                 });
                 if *spread && t.count == 0 {
@@ -684,13 +738,13 @@ impl<'a> State<'a, '_> {
                 req.sort_hits(&mut hits);
                 if let Kind::TopMetrics { fields, .. } = &a.kind {
                     let top = hits.iter().take(req.size).map(|h| {
-                        let shown = |f: &String, v: &Value| match v.as_i64() {
-                            Some(ms) if self.info.dates.contains(f) => json!(dates::format_ms(ms)),
+                        let shown = |f: &String, v: &Value| match (v.as_i64(), self.info.named(f)) {
+                            (Some(ms), Look::Date(f)) => json!(f.write(ms, Zone::UTC)),
                             _ => v.clone(),
                         };
                         let m: Map<String, Value> =
                             fields.iter().zip(&h.extra).map(|(f, v)| (f.clone(), shown(f, v))).collect();
-                        json!({"sort": req.shown_dates(h, &self.info.dates), "metrics": m})
+                        json!({"sort": req.shown_by(h, |f| self.info.named(f)), "metrics": m})
                     });
                     return Ok(json!({"top": top.collect::<Vec<_>>()}));
                 }
@@ -713,7 +767,7 @@ impl<'a> State<'a, '_> {
                 }
                 let shown: Vec<Value> = shown.into_values().collect();
                 // How many there are is filled in by the bucket around.
-                json!({"hits": {"total": {"value": 0, "relation": "eq"}, "max_score": max, "hits": shown}})
+                json!({"hits": {"total": {"value": 0, "relation": "eq"}, "max_score": max.map(fields::score), "hits": shown}})
             }
             (Partial::States(s), Kind::Scripted(scripts)) => {
                 let states = V::list(s.iter().map(V::from).collect());
@@ -737,7 +791,7 @@ impl<'a> State<'a, '_> {
             Partial::Stats(s) if matches!(a.kind, Kind::Rate { .. }) => {
                 let v = rate(&a.kind, &s, Around { docs: count, span: self.span });
                 let mut o = json!({"value": finite(v)});
-                self.written(a.kind.field().unwrap_or(""), &a.input).add(&mut o, &["value"]);
+                self.written(&a.input).add(&mut o, &["value"]);
                 return Ok(o);
             }
             p => {
@@ -749,10 +803,9 @@ impl<'a> State<'a, '_> {
             }
         };
         let info = self.info;
-        let written = self.written(a.kind.field().unwrap_or(""), &a.input);
-        let is_date = |f: &str| info.dates.contains(f);
+        let written = self.written(&a.input);
         let around = self.span;
-        Ok(match &a.kind {
+        Ok(match info.kind(a) {
             Kind::Terms { field, size, order, min_doc_count, pick, versus, errors, .. } => {
                 let max = if let Pick::Rare(n) = pick { *n } else { u64::MAX };
                 let fits = |c: u64| c >= *min_doc_count && c <= max;
@@ -816,16 +869,18 @@ impl<'a> State<'a, '_> {
                         self.span = Some(span(&r, *t));
                     }
                     let shown = keys.iter().zip(parts).map(|(k, p)| {
-                        let date = is_date(&p.field) || matches!(p.cut, Cut::Date(_));
                         let zone = if let Cut::Date(r) = p.cut { r.zone } else { Zone::UTC };
                         // In a list of several there is no room for two forms of a value.
-                        match (k, &p.input.format) {
-                            (Key::I(ms), Some(Format { date: Ok(f), .. })) if date => {
+                        match (k, self.written(&p.input), &p.input.format) {
+                            (Key::I(ms), _, Some(Format { date: Ok(f), .. }))
+                                if matches!(p.cut, Cut::Date(_)) =>
+                            {
                                 json!(f.write(*ms, zone))
                             }
-                            (Key::I(ms), None) if date && !composite => json!(dates::format_ms(*ms)),
-                            (Key::I(_) | Key::F(_), Some(Format { number: Ok(f), .. })) if !date => {
-                                json!(k.json().as_f64().map(|v| f.write(v)))
+                            // Pages go on from numbers, unless it was asked for something else.
+                            (_, Written::Date(_), None) if *composite => k.json(),
+                            (_, w @ (Written::Date(_) | Written::Number(_)), _) => {
+                                k.number().and_then(|n| w.of(n)).unwrap_or_else(|| k.json())
                             }
                             _ => k.json(),
                         }
@@ -835,7 +890,11 @@ impl<'a> State<'a, '_> {
                         let named = parts.iter().map(|p| p.name.clone()).zip(shown);
                         json!({"key": named.collect::<Map<_, _>>()})
                     } else {
-                        let text: Vec<String> = shown.iter().map(plain).collect();
+                        let text = keys.iter().zip(&shown).map(|(k, v)| match (k, v) {
+                            (Key::F(f), Value::Number(_)) => java_text(f64::from_bits(*f)),
+                            (_, v) => plain(v),
+                        });
+                        let text: Vec<String> = text.collect();
                         json!({"key": shown, "key_as_string": text.join("|")})
                     };
                     let mut o = self.bucket(a, head, b)?;
@@ -883,11 +942,11 @@ impl<'a> State<'a, '_> {
                 for (k, b) in sorted(v.collect(), &a.subs, order, of_time) {
                     self.span = of_time(&k);
                     let k = int(&k);
-                    let s = match written {
-                        Written::Date(f) => f.write(k, rounding.zone),
-                        _ => rounding.zone.format_ms(k),
+                    let head = match written {
+                        Written::Date(f) => json!({"key_as_string": f.write(k, rounding.zone), "key": k}),
+                        w => head(&Key::I(k), w),
                     };
-                    buckets.push(self.bucket(a, json!({"key_as_string": s, "key": k}), b)?);
+                    buckets.push(self.bucket(a, head, b)?);
                 }
                 self.span = around;
                 parents(&a.pipes, &mut buckets)?;
@@ -941,28 +1000,25 @@ impl<'a> State<'a, '_> {
                 parents(&a.pipes, &mut buckets)?;
                 shape(buckets, *keyed)
             }
-            Kind::Range { field, ranges, date, keyed, zone, .. } => {
-                let date = *date || self.info.dates.contains(field);
-                let iso = DateFormat::default();
-                let show = |v: f64| match (&a.input.format, written) {
-                    (Some(Format { date: Ok(f), .. }), _) if date => Some(f.write(v as i64, *zone)),
-                    _ if date => Some(iso.write(v as i64, *zone)),
-                    (_, Written::Number(f)) => Some(f.write(v)),
-                    _ => None,
+            Kind::Range { ranges, keyed, zone, .. } => {
+                let show = |v: f64| match written {
+                    Written::Date(f) => Some(json!(f.write(v as i64, *zone))),
+                    w => w.of(v),
                 };
                 let name = |v: &Option<f64>| match v {
                     None => "*".to_string(),
-                    Some(v) => show(*v).unwrap_or_else(|| format!("{v:?}")),
+                    Some(v) if v.is_infinite() => "*".to_string(),
+                    Some(v) => show(*v).map_or_else(|| java_text(*v), |s| plain(&s)),
                 };
                 let mut buckets = Vec::new();
                 for (i, (key, lo, hi)) in ranges.iter().enumerate() {
                     let key = key.clone().unwrap_or_else(|| format!("{}-{}", name(lo), name(hi)));
                     let mut head = json!({"key": key});
                     for (n, v) in [("from", lo), ("to", hi)] {
-                        if let Some(v) = v {
+                        if let Some(v) = v.as_ref().filter(|v| v.is_finite()) {
                             head[n] = json!(v);
                             if let Some(t) = show(*v) {
-                                head[format!("{n}_as_string")] = json!(t);
+                                head[format!("{n}_as_string")] = t;
                             }
                         }
                     }
@@ -1123,14 +1179,14 @@ impl<'a> State<'a, '_> {
             let starts: Vec<i64> = v.iter().step_by(size as usize).map(|x| x.0).collect();
             v = together(v, &|i, _| starts[i / size as usize]);
         }
-        let written = self.written(a.kind.field().unwrap_or(""), &a.input);
+        let written = self.written(&a.input);
         let mut buckets = Vec::new();
         for (k, b) in v {
-            let s = match written {
-                Written::Date(f) => f.write(k, *zone),
-                _ => zone.format_ms(k),
+            let head = match written {
+                Written::Date(f) => json!({"key_as_string": f.write(k, *zone), "key": k}),
+                w => head(&Key::I(k), w),
             };
-            buckets.push(self.bucket(a, json!({"key_as_string": s, "key": k}), b)?);
+            buckets.push(self.bucket(a, head, b)?);
         }
         parents(&a.pipes, &mut buckets)?;
         Ok(json!({"buckets": buckets, "interval": format!("{size}{}", AUTO[unit].2)}))
@@ -1180,7 +1236,7 @@ impl<'a> State<'a, '_> {
         let mut buckets = Vec::new();
         for (c, subs) in list.into_iter().zip(subs) {
             let mut head = json!({"min": c.min, "key": c.center(), "max": c.max});
-            self.written(a.kind.field().unwrap_or(""), &a.input).add(&mut head, &["min", "key", "max"]);
+            self.written(&a.input).add(&mut head, &["min", "key", "max"]);
             buckets.push(self.bucket(a, head, Bucket { count: c.count, subs })?);
         }
         parents(&a.pipes, &mut buckets)?;

@@ -15,6 +15,8 @@ const NODE: &str = "x-pudu-node";
 const RULES: &str = "x-pudu-rules";
 const GROUP: &str = "x-pudu-group";
 pub(super) const ROLE: &str = "x-pudu-role";
+/// The answer to a node that is not in the configuration of this one.
+pub(super) const UNKNOWN: u16 = 410;
 /// Bytes of a file per answer.
 const PIECE: u64 = 8 << 20;
 /// The parameter of a request that the node which gets it has to answer.
@@ -88,7 +90,10 @@ impl Cluster {
             return Err((403, "it has another cluster.secret".into()));
         }
         let Some(from) = self.id(get(NODE)).filter(|i| *i != self.me) else {
-            return Err((409, format!("{} is not one of the other nodes in its configuration", get(NODE))));
+            return Err((
+                UNKNOWN,
+                format!("{} is not one of the other nodes in its configuration", get(NODE)),
+            ));
         };
         if get(RULES) != self.rules {
             let m = "storage.dynamic_strings or the version is not the same on both nodes";

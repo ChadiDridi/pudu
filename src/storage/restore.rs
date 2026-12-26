@@ -219,7 +219,7 @@ impl Engine {
             settings[PARTS] = json!(l);
         }
         let mut mapping = mapping_for(&self.cfg, name, &settings);
-        mapping.merge_json(&i["mappings"])?;
+        mapping.merge_own(&i["mappings"])?;
         let created = i["created"].as_i64().unwrap_or_else(dates::now_ms);
         self.add(
             name,
