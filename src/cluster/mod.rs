@@ -134,6 +134,16 @@ impl Lines {
     }
 }
 
+/// Whether a node knows all writes that were acknowledged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fresh {
+    Yes,
+    /// It is too far behind.
+    Late,
+    /// There is no leader that could tell.
+    Alone,
+}
+
 /// What makes one group of nodes differ from another.
 pub struct Setup {
     /// 0 for all nodes, with everything that is not divided.
@@ -486,7 +496,11 @@ impl Cluster {
                 return Ok(l);
             }
             if self.changed.wait_until(&mut s, end).timed_out() {
-                return Err(unavailable("the cluster has no leader: too few of its nodes are there"));
+                let who = match self.group {
+                    0 => "the cluster".to_string(),
+                    g => format!("group {g} of the cluster"),
+                };
+                return Err(unavailable(format!("{who} has no leader: too few of its nodes are there")));
             }
         }
     }
@@ -521,12 +535,11 @@ impl Cluster {
     /// Makes all nodes carry out a change. Returns what came of it when most nodes have it, and
     /// it is done here.
     pub fn submit(&self, change: Change) -> Result<Answer> {
-        self.submit_data(&change.encode())
+        self.submit_data(&change.encode(), Instant::now() + PATIENCE)
     }
 
-    /// The same for a change that is written down already.
-    pub fn submit_data(&self, data: &[u8]) -> Result<Answer> {
-        let end = Instant::now() + PATIENCE;
+    /// The same for a change that is written down already, with a time to give up.
+    pub fn submit_data(&self, data: &[u8], end: Instant) -> Result<Answer> {
         loop {
             let leader = self.leader(end)?;
             let done = if leader == self.me {
@@ -600,6 +613,12 @@ impl Cluster {
         let to = self.id(node).context("unknown node")?;
         let a = self.post_to(group, &self.lines.slow, to, what, &[], body)?;
         Ok((a.status, a.body))
+    }
+
+    /// Asks a node for something about a group that it knows at once.
+    pub fn ask_soon(&self, group: u32, node: &str, what: &str) -> Option<Vec<u8>> {
+        let a = self.post_to(group, &self.lines.fast, self.id(node)?, what, &[], b"").ok()?;
+        (a.status == 200).then_some(a.body)
     }
 
     /// Whether a node answers at all, and soon.
@@ -687,20 +706,25 @@ impl Cluster {
     /// `false` when it is too far behind, so that the leader should answer. While there is no
     /// leader, what is here has to do.
     pub fn fresh(&self) -> bool {
+        self.catch_up() != Fresh::Late
+    }
+
+    pub fn catch_up(&self) -> Fresh {
         for _ in 0..10 {
             let leader = self.shared.lock().leader;
             let index = match leader {
-                None => return true,
+                None => return Fresh::Alone,
                 Some(l) if l == self.me => self.told(),
                 Some(l) => self.told_by(l),
             };
             if let Some(i) = index {
-                return self.wait_for(i, Instant::now() + Duration::from_secs(1));
+                let there = self.wait_for(i, Instant::now() + Duration::from_secs(1));
+                return if there { Fresh::Yes } else { Fresh::Late };
             }
             // It is just beginning to lead, or gone.
             std::thread::sleep(Duration::from_millis(20));
         }
-        true
+        Fresh::Alone
     }
 
     /// Waits until this node knows everything that was decided before. Unlike with `fresh`, a
@@ -715,8 +739,22 @@ impl Cluster {
         index.is_some_and(|i| self.wait_for(i, Instant::now() + Duration::from_secs(5)))
     }
 
-    /// What there is to know about the cluster, from its leader if there is one.
+    /// What there is to know about the cluster, from its leader if there is one, and about the
+    /// groups in it.
     pub fn about(&self) -> Value {
+        let mut v = self.about_all();
+        if let Some((status, groups)) = self.shards().and_then(|s| s.state()) {
+            v["groups"] = groups;
+            // Without a leader, or with a node missing, it stays as bad as it is.
+            let bad = |s: &str| ["green", "yellow", "red"].iter().position(|x| *x == s);
+            if bad(status) > v["status"].as_str().and_then(bad) {
+                v["status"] = json!(status);
+            }
+        }
+        v
+    }
+
+    fn about_all(&self) -> Value {
         let leader = self.shared.lock().leader;
         if let Some(l) = leader.filter(|l| *l != self.me) {
             let r = Request {

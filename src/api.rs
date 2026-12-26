@@ -1780,6 +1780,32 @@ impl<'a> Call<'a> {
                     ("shards", (e.all().len() * up).to_string()),
                 ]]
             }
+            ["shards", x @ ..] => {
+                let l = self.indices(app, x.first().unwrap_or(&""))?;
+                let (divided, whole): (Vec<_>, Vec<_>) = l.into_iter().partition(|i| i.groups().is_some());
+                let mut v = Vec::new();
+                let row = |r: Map<String, Value>| {
+                    let get = |k: &str| r.get(k).filter(|v| !v.is_null()).map(crate::event::display);
+                    ["index", "shard", "prirep", "state", "docs", "store", "node"]
+                        .map(|k| match (k, get(k)) {
+                            ("store", Some(b)) if self.param("bytes") != Some("b") => {
+                                (k, human(b.parse().unwrap_or(0)))
+                            }
+                            (k, v) => (k, v.unwrap_or_default()),
+                        })
+                        .to_vec()
+                };
+                for i in whole {
+                    let s = i.stats();
+                    let r = json!({"index": i.name, "shard": 0, "prirep": "p", "state": "STARTED",
+                                   "docs": s.docs, "store": s.bytes, "node": app.node()});
+                    v.extend(r.as_object().cloned().map(row));
+                }
+                if !divided.is_empty() {
+                    v.extend(shards::read::shards(e)?.copies(&divided)?.into_iter().map(row));
+                }
+                v
+            }
             ["count", x @ ..] => {
                 let s = search::snapshot(e, self.indices(app, x.first().unwrap_or(&"*"))?)?;
                 vec![vec![("count", search::count(&s, &json!({"match_all": {}}), None)?.0.to_string())]]
@@ -1815,14 +1841,13 @@ impl<'a> Call<'a> {
                     v["nodes"].as_array().into_iter().flatten().map(row).collect()
                 }
             },
-            [] => {
-                return Ok(Reply {
-                    status: 200,
-                    ctype: "text/plain",
-                    body: b"/_cat/aliases\n/_cat/count\n/_cat/health\n/_cat/indices\n/_cat/nodes\n".to_vec(),
-                    csp: false,
-                })
-            }
+            [] => return Ok(Reply {
+                status: 200,
+                ctype: "text/plain",
+                body: b"/_cat/aliases\n/_cat/count\n/_cat/health\n/_cat/indices\n/_cat/nodes\n/_cat/shards\n"
+                    .to_vec(),
+                csp: false,
+            }),
             _ => return Err(not_found().into()),
         };
         if self.param("format") == Some("json") {

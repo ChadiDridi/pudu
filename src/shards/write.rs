@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::Shards;
 use crate::cluster::wire::{Answer, Change, Docs, Learn, PartAnswer, PartWork, Work, Written};
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, PATIENCE};
 use crate::error::EsError;
 use crate::storage::{is_whole, part_of, Done, Idx, Op};
 
@@ -19,8 +19,8 @@ use crate::storage::{is_whole, part_of, Done, Idx, Op};
 const ROUNDS: usize = 5;
 /// Documents that can go to any part are not spread in smaller pieces than this.
 const PIECE: usize = 500;
-/// A group without a leader gets no such documents for this long.
-const DOWN: Duration = Duration::from_secs(5);
+/// How long they wait for a group to have a leader before they go to another one.
+const SOON: Duration = Duration::from_secs(2);
 
 /// Some of the documents of a request that belong to one part of an index.
 struct Piece {
@@ -53,6 +53,16 @@ impl Results {
 
 pub(super) fn unavailable(m: impl Into<String>) -> EsError {
     EsError::new(503, "unavailable_shards_exception", m)
+}
+
+/// Whether a write failed because there was no leader to send it to.
+fn never_sent(e: &EsError) -> bool {
+    e.kind == "master_not_discovered_exception"
+}
+
+/// Whether any part of the index can have this.
+fn is_free(o: &Op) -> bool {
+    matches!(o, Op::Index { id: None, .. })
 }
 
 /// Runs something for each of some things at the same time.
@@ -99,7 +109,8 @@ impl Shards {
                 continue;
             }
             results.0.insert(n, (idx.name.clone(), d.ops.iter().map(|_| None).collect()));
-            self.split(&idx, &groups, n, d, &mut pieces);
+            let ops = d.ops.into_iter().enumerate().map(|(k, op)| (op, (n, k))).collect();
+            self.split(&idx, &groups, ops, d.refresh, &mut pieces);
         }
         if !whole.is_empty() {
             let Answer::Docs(l) = hub.submit(Change::Docs(whole))? else {
@@ -137,14 +148,20 @@ impl Shards {
         hub.submit(Change::Docs(missing)).map(|_| ())
     }
 
-    /// Gives each document to the part it belongs to.
-    fn split(&self, idx: &Arc<Idx>, groups: &[u32], n: usize, d: Docs, out: &mut Vec<Piece>) {
+    /// Gives each document to the part it belongs to. They come with their places in the request.
+    fn split(
+        &self,
+        idx: &Arc<Idx>,
+        groups: &[u32],
+        ops: Vec<(Op, (usize, usize))>,
+        refresh: bool,
+        out: &mut Vec<Piece>,
+    ) {
         let parts = groups.len() as u32;
-        let anywhere = d.ops.iter().filter(|o| matches!(o, Op::Index { id: None, .. })).count();
+        let anywhere = ops.iter().filter(|o| is_free(&o.0)).count();
         let mut free: Vec<u32> = {
             let down = self.down.lock();
-            let up = |p: &u32| down.get(&groups[*p as usize]).is_none_or(|t| t.elapsed() > DOWN);
-            (0..parts).filter(up).collect()
+            (0..parts).filter(|p| !down.contains(&groups[*p as usize])).collect()
         };
         if free.is_empty() {
             free = (0..parts).collect();
@@ -152,7 +169,7 @@ impl Shards {
         let chunks = (anywhere / PIECE).clamp(1, free.len());
         let begin = self.turn.fetch_add(chunks, Ordering::Relaxed);
         let mut count = 0;
-        for (k, op) in d.ops.into_iter().enumerate() {
+        for (op, from) in ops {
             let part = match &op {
                 Op::Index { id: None, .. } => {
                     count += 1;
@@ -174,15 +191,17 @@ impl Shards {
                 });
                 out.len() - 1
             });
-            out[i].refresh |= d.refresh;
+            out[i].refresh |= refresh;
             out[i].ops.push(op);
-            out[i].from.push((n, k));
+            out[i].from.push(from);
         }
     }
 
     /// Writes until everything has a result.
     fn write(&self, hub: &Cluster, mut pieces: Vec<Piece>, out: &mut Results) {
-        for round in 1.. {
+        let end = Instant::now() + PATIENCE;
+        let mut rounds = 1;
+        loop {
             let mut by: BTreeMap<u32, Vec<Piece>> = BTreeMap::new();
             for p in pieces.drain(..) {
                 if self.engine.index(&p.idx.name).is_some_and(|i| i.uuid == p.idx.uuid) {
@@ -195,10 +214,19 @@ impl Shards {
             if by.is_empty() {
                 return;
             }
-            let done = parallel(by.into_iter().collect(), |(g, l)| self.send(g, l, round >= ROUNDS));
+            let done = parallel(by.into_iter().collect(), |(g, l)| {
+                let elsewhere = |p: &Piece| p.idx.spread().0 > 1 && p.ops.iter().any(is_free);
+                let soon = l.iter().any(elsewhere) && !self.down.lock().contains(&g);
+                self.send(g, l, rounds >= ROUNDS, if soon { end.min(Instant::now() + SOON) } else { end })
+            });
             let mut learn: BTreeMap<String, Learn> = BTreeMap::new();
             for (mut p, a) in done.into_iter().flatten() {
                 match a {
+                    PartAnswer::Failed(e) if never_sent(&e) && Instant::now() < end => {
+                        self.down.lock().insert(p.group);
+                        let ops = p.ops.into_iter().zip(p.from).collect();
+                        self.split(&p.idx, &p.idx.groups().unwrap_or_default(), ops, p.refresh, &mut pieces);
+                    }
                     PartAnswer::Failed(e) => out.fail(p, &e),
                     PartAnswer::Count(_) => out.fail(p, &unavailable("a bug made this write fail")),
                     PartAnswer::Stale => pieces.push(p),
@@ -225,6 +253,7 @@ impl Shards {
                 }
             }
             if !learn.is_empty() {
+                rounds += 1;
                 if let Err(e) = hub.submit(Change::Learn(learn.into_values().collect())) {
                     let e = EsError::of(&e);
                     pieces.drain(..).for_each(|p| out.fail(p, &e));
@@ -234,12 +263,12 @@ impl Shards {
     }
 
     /// Gives a group what belongs to it.
-    fn send(&self, group: u32, mut l: Vec<Piece>, last: bool) -> Vec<(Piece, PartAnswer)> {
+    fn send(&self, group: u32, mut l: Vec<Piece>, last: bool, end: Instant) -> Vec<(Piece, PartAnswer)> {
         let work = l.iter_mut().map(|p| {
             let ops = std::mem::take(&mut p.ops);
             self.work_for(&p.idx, group, p.part, Work::Write { ops, refresh: p.refresh, last })
         });
-        let (work, done) = self.carry_out(group, work.collect());
+        let (work, done) = self.carry_out(group, work.collect(), end);
         for (p, w) in l.iter_mut().zip(work) {
             if let Work::Write { ops, .. } = w.work {
                 p.ops = ops;
@@ -262,9 +291,9 @@ impl Shards {
     }
 
     /// Lets a group do some work. Gives the work back, with an answer for each piece of it.
-    fn carry_out(&self, group: u32, work: Vec<PartWork>) -> (Vec<PartWork>, Vec<PartAnswer>) {
+    fn carry_out(&self, group: u32, work: Vec<PartWork>, end: Instant) -> (Vec<PartWork>, Vec<PartAnswer>) {
         let change = Change::Parts(work);
-        let r = self.submit(group, &change);
+        let r = self.submit(group, &change, end);
         let Change::Parts(work) = change else { unreachable!() };
         let done = match r {
             Ok(l) if l.len() == work.len() => l,
@@ -298,7 +327,7 @@ impl Shards {
         for _ in 0..2 {
             let done = parallel(std::mem::take(&mut todo).into_iter().collect(), |(g, at)| {
                 let work = at.iter().map(|(n, p)| self.work_for(&l[*n], g, *p, work())).collect();
-                (g, at, self.carry_out(g, work).1)
+                (g, at, self.carry_out(g, work, Instant::now() + PATIENCE).1)
             });
             for (g, at, done) in done {
                 for ((n, p), a) in at.into_iter().zip(done) {
@@ -313,61 +342,59 @@ impl Shards {
     }
 
     /// Lets a group carry something out.
-    pub(super) fn submit(&self, group: u32, change: &Change) -> Result<Vec<PartAnswer>> {
+    fn submit(&self, group: u32, change: &Change, end: Instant) -> Result<Vec<PartAnswer>> {
         let hub = self.hub.upgrade().ok_or_else(|| unavailable("this node is shutting down"))?;
-        let r = match self.local(group) {
-            Some(c) => c.submit_data(&change.encode()),
-            None => {
-                let end = Instant::now() + crate::cluster::PATIENCE;
-                loop {
-                    let Some(leader) = self.leader(&hub, group, end) else {
-                        break Err(unavailable(format!("group {group} has no leader")).into());
-                    };
-                    if let Some(r) = hub.submit_to_group(group, &leader, change)? {
-                        break Ok(r);
+        let nobody =
+            || EsError::new(503, "master_not_discovered_exception", format!("group {group} has no leader"));
+        let a = match self.used(group) {
+            Some(u) => u.cluster.submit_data(&change.encode(), end)?,
+            None => loop {
+                let known = self.leaders.lock().get(&group).cloned();
+                let leader = known.or_else(|| self.find_leader(&hub, group));
+                // It may be this node, although it is about to leave.
+                let own = leader.as_ref().filter(|l| *l == hub.name()).and_then(|_| self.local(group));
+                if let Some(c) = own {
+                    break c.submit_data(&change.encode(), end)?;
+                }
+                if let Some(leader) = leader {
+                    if let Some(a) = hub.submit_to_group(group, &leader, change)? {
+                        break a;
                     }
                     self.leaders.lock().remove(&group);
-                    if Instant::now() > end {
-                        break Err(unavailable(format!("group {group} has no lasting leader")).into());
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
                 }
-            }
+                if Instant::now() > end {
+                    return Err(nobody().into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            },
         };
-        match r {
-            Ok(Answer::Parts(l)) => {
-                self.down.lock().remove(&group);
-                Ok(l)
-            }
-            Ok(_) => anyhow::bail!("a bug made this fail, see the logs of the nodes"),
-            Err(e) => {
-                self.down.lock().insert(group, Instant::now());
-                Err(e)
-            }
+        match a {
+            Answer::Parts(l) => Ok(l),
+            _ => anyhow::bail!("a bug made this fail, see the logs of the nodes"),
         }
     }
 
-    /// The node that leads a group this one is not in.
-    fn leader(&self, hub: &Cluster, group: u32, end: Instant) -> Option<String> {
-        if let Some(l) = self.leaders.lock().get(&group) {
-            return Some(l.clone());
+    /// Asks the nodes of a group which of them leads.
+    fn find_leader(&self, hub: &Cluster, group: u32) -> Option<String> {
+        if let Some(c) = self.local(group).filter(|c| c.leads()) {
+            return Some(c.name().to_string());
         }
-        loop {
-            let plan = self.plan().unwrap_or_default();
-            if let Some(g) = plan.groups.get(&group) {
-                for n in g.target.data.iter().chain(&g.target.witness) {
-                    let Ok((200, name)) = hub.ask_group(group, n, "leader", b"") else { continue };
-                    let name = String::from_utf8(name).unwrap_or_default();
-                    if hub.id(&name).is_some() {
-                        self.leaders.lock().insert(group, name.clone());
-                        return Some(name);
-                    }
-                }
+        let plan = self.plan().unwrap_or_default();
+        let g = plan.groups.get(&group)?;
+        let others = g.target.data.iter().chain(&g.target.witness).filter(|n| *n != hub.name());
+        let mut leader = others.filter_map(|n| String::from_utf8(hub.ask_soon(group, n, "leader")?).ok());
+        let leader = leader.find(|n| hub.id(n).is_some())?;
+        self.leaders.lock().insert(group, leader.clone());
+        Some(leader)
+    }
+
+    /// Looks whether groups that had no leader have one now.
+    pub(super) fn look_again(&self, hub: &Cluster) {
+        let l: Vec<u32> = self.down.lock().iter().copied().collect();
+        for g in l {
+            if self.find_leader(hub, g).is_some() {
+                self.down.lock().remove(&g);
             }
-            if Instant::now() > end {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }

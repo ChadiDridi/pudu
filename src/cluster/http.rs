@@ -119,6 +119,10 @@ impl Cluster {
                 Some(s) => Ok(s.shape().to_string().into_bytes()),
                 None => Err((404, "has no groups".into())),
             },
+            "groups" => match self.shards() {
+                Some(s) => Ok(s.mine().to_string().into_bytes()),
+                None => Err((404, "has no groups".into())),
+            },
             "read" => {
                 let s = self.shards().cloned().ok_or((404, "has no groups".to_string()))?;
                 let r = tokio::task::spawn_blocking(move || s.answer(&body)).await;

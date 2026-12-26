@@ -14,7 +14,7 @@ use super::write::{parallel, unavailable};
 use super::Shards;
 use crate::aggs::Key;
 use crate::cluster::wire::{known, pack, unpack};
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, Fresh};
 use crate::error::EsError;
 use crate::search::{self, Fruit, Hit, Near, Request, Snapshot};
 use crate::storage::{part_of, Doc, Engine, Idx};
@@ -43,6 +43,8 @@ pub struct Question {
     group: u32,
     on: On,
     what: What,
+    /// Answer even if there is no leader that knows whether something newer was written.
+    alone: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -478,27 +480,50 @@ impl Shards {
     /// Asks one of the nodes that have the data of a group. Returns which one it was.
     fn ask(&self, group: u32, node: Option<&str>, on: On, what: What) -> Result<(String, Answer), EsError> {
         let hub = self.hub.upgrade().ok_or_else(|| unavailable("this node is shutting down"))?;
-        let nodes = match node {
-            Some(n) => vec![n.to_string()],
-            None => self.copies_of(&hub, group),
-        };
-        let q = Question { group, on, what };
-        let mut why = format!("no node with data of group {group} answers");
+        let mut q = Question { group, on, what, alone: false };
+        if let Some(n) = node {
+            return self.ask_all(&hub, vec![n.to_string()], &q);
+        }
+        let begin = Instant::now();
+        loop {
+            let nodes = self.copies_of(&hub, group);
+            let r = self.ask_all(&hub, nodes, &q);
+            if r.is_ok() {
+                self.alone.lock().remove(&group);
+            }
+            let Err(e) = r else { return r };
+            if e.status != 503 || q.alone {
+                return Err(e);
+            }
+            // There may be another leader in a moment. If not, something old is better than nothing.
+            let long = |t: &Instant| t.elapsed() < Duration::from_secs(30);
+            if begin.elapsed() > Duration::from_secs(3) || self.alone.lock().get(&group).is_some_and(long) {
+                self.alone.lock().insert(group, Instant::now());
+                q.alone = true;
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Asks one node after the other until one answers.
+    fn ask_all(&self, hub: &Cluster, nodes: Vec<String>, q: &Question) -> Result<(String, Answer), EsError> {
+        let mut why = format!("no node with data of group {} answers", q.group);
         let mut bytes = None;
         let several = nodes.len() > 1;
         for n in nodes {
             if n == hub.name() {
-                match self.serve(&hub, &q) {
+                match self.serve(hub, q) {
                     Ok(a) => return a.map(|a| (n, a)).map_err(|(s, k, r)| EsError::new(s, known(&k), r)),
                     Err(m) => why = format!("{n}: {m}"),
                 }
                 continue;
             }
-            if several && !self.is_there(&hub, &n) {
+            if several && !self.is_there(hub, &n) {
                 why = format!("{n} does not answer");
                 continue;
             }
-            let bytes = bytes.get_or_insert_with(|| pack(postcard::to_stdvec(&q).unwrap_or_default()));
+            let bytes = bytes.get_or_insert_with(|| pack(postcard::to_stdvec(q).unwrap_or_default()));
             match hub.ask_group(0, &n, "read", bytes) {
                 Ok((200, b)) => {
                     self.seen.lock().insert(n.clone(), Ok(Instant::now()));
@@ -563,15 +588,19 @@ impl Shards {
         };
         let (here, kept) = match &q.on {
             On::Now { need, parts, keep } => {
-                let c = self.local(q.group).filter(|c| !c.is_witness());
-                let c = c.ok_or("it does not have the data of this group")?;
+                let used = self.used(q.group).filter(|u| !u.cluster.is_witness());
+                let used = used.ok_or("it does not have the data of this group")?;
+                let c = &used.cluster;
                 let engine = c.engine().ok_or("it does not have the data of this group")?;
                 if !hub.wait_for(*need, Instant::now() + Duration::from_secs(2)) {
                     return Err("it does not know all indices yet".into());
                 }
-                // One that is still empty would find nothing.
-                if !c.fresh() || c.applied() == 0 {
-                    return Err("it does not have all data yet".into());
+                match c.catch_up() {
+                    Fresh::Alone if !q.alone => return Err(format!("group {} has no leader", q.group)),
+                    // One that is still empty would find nothing.
+                    Fresh::Alone if c.applied() > 0 => {}
+                    Fresh::Yes => {}
+                    _ => return Err("it does not have all data yet".into()),
                 }
                 let mut l = Snapshot::default();
                 for p in parts {

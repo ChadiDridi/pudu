@@ -24,7 +24,7 @@ memmap2 = "0.9"
 mimalloc = { version = "0.1.52", default-features = false, features = ["extended", "no_thp"] }
 indexmap = "2"
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
-parking_lot = "0.12"
+parking_lot = { version = "0.12", features = ["arc_lock"] }
 regex = "1"
 regex-syntax = "0.8"
 rustc-hash = "2"

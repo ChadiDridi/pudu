@@ -18,7 +18,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::lock_api::ArcRwLockReadGuard;
+use parking_lot::{Mutex, RawRwLock, RwLock};
 use serde_json::{json, Value};
 
 use crate::cluster::raft::Members;
@@ -31,6 +32,7 @@ use crate::storage::Engine;
 
 pub mod plan;
 pub mod read;
+mod state;
 mod write;
 
 use plan::Plan;
@@ -39,6 +41,14 @@ use plan::Plan;
 pub struct Local {
     pub cluster: Arc<Cluster>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Held by requests, so that a group is not left in the middle of one.
+    used: Arc<RwLock<()>>,
+}
+
+/// A group on this node that stays as long as this is held.
+pub(super) struct Used {
+    pub cluster: Arc<Cluster>,
+    _guard: ArcRwLockReadGuard<RawRwLock, ()>,
 }
 
 pub struct Shards {
@@ -49,17 +59,21 @@ pub struct Shards {
     here: RwLock<BTreeMap<u32, Local>>,
     /// Who led a group when it was last asked.
     leaders: Mutex<HashMap<u32, String>>,
-    /// Groups that did not answer, and since when.
-    down: Mutex<HashMap<u32, Instant>>,
+    /// Groups without a leader.
+    down: Mutex<HashSet<u32>>,
     /// What the parts of a group know about their index, as far as this node knows.
     known: Mutex<HashMap<(u32, String), u64>>,
     /// Where the next documents go that can go anywhere.
     turn: AtomicUsize,
+    /// Groups that had no leader when they were last asked something.
+    alone: Mutex<HashMap<u32, Instant>>,
     /// When a node last answered, or last did not.
     seen: Mutex<HashMap<String, Result<Instant, Instant>>>,
     /// What other nodes will ask about again.
     kept: Mutex<HashMap<String, read::Kept>>,
     said: Mutex<HashMap<u32, String>>,
+    /// How all groups were doing a moment ago.
+    state: Mutex<Option<(Instant, &'static str, Value)>>,
 }
 
 /// Says in the directory of a group what this node does there.
@@ -79,9 +93,11 @@ impl Shards {
             down: Default::default(),
             known: Default::default(),
             turn: AtomicUsize::new(entry::random() as usize >> 1),
+            alone: Default::default(),
             seen: Default::default(),
             kept: Default::default(),
             said: Default::default(),
+            state: Default::default(),
         });
         for (g, dir) in s.directories()? {
             // It was about to be deleted.
@@ -116,6 +132,16 @@ impl Shards {
 
     pub fn local(&self, group: u32) -> Option<Arc<Cluster>> {
         self.here.read().get(&group).map(|l| l.cluster.clone())
+    }
+
+    /// The same for a request that needs it for a while. Not if this node is to leave the group, or
+    /// has left it without having noticed.
+    fn used(&self, group: u32) -> Option<Used> {
+        let me = &self.cfg.name;
+        self.plan().filter(|p| p.groups.get(&group).is_some_and(|g| g.target.has(me)))?;
+        let l = self.here.read();
+        let l = l.get(&group)?;
+        Some(Used { cluster: l.cluster.clone(), _guard: l.used.try_read_arc()? })
     }
 
     /// The groups this node has data of.
@@ -161,6 +187,9 @@ impl Shards {
             }
             let l: Vec<(u32, Arc<Cluster>)> =
                 self.here.read().iter().map(|(g, l)| (*g, l.cluster.clone())).collect();
+            if ticks.is_multiple_of(5) {
+                self.look_again(&hub);
+            }
             if let Some((g, why)) = l.iter().find_map(|(g, c)| Some((g, c.broken()?))) {
                 hub.give_up(format!("group {g}: {why}"));
             }
@@ -295,7 +324,8 @@ impl Shards {
         if let Some(g) = group {
             cluster.aim(g.target.clone());
         }
-        self.here.write().insert(g, Local { cluster, threads: Mutex::new(threads) });
+        let l = Local { cluster, threads: Mutex::new(threads), used: Default::default() };
+        self.here.write().insert(g, l);
         Ok(())
     }
 
@@ -317,6 +347,8 @@ impl Shards {
     /// Stops to take part in a group, and forgets what it had. What it promised to others stays.
     fn retire(&self, g: u32) -> Result<()> {
         let Some(l) = self.here.write().remove(&g) else { return Ok(()) };
+        // Requests that began before this was decided. They do not take long, or fail.
+        drop(l.used.try_write_for(Duration::from_secs(5)));
         l.end();
         l.cluster.engine().iter().for_each(|e| e.abandon());
         self.known.lock().retain(|k, _| k.0 != g);
