@@ -424,10 +424,18 @@ fn most_nodes_are_lost() {
 
 #[test]
 fn grows_and_shrinks() {
-    let mut l = Nodes::down(4, |c| {
-        let c = c.cluster.as_mut().unwrap();
-        (c.copies, c.shards) = (Some(2), Some(6));
-    });
+    grow_and_shrink(|c| (c.copies, c.shards) = (Some(2), Some(6)), 3);
+}
+
+#[test]
+fn grows_and_shrinks_with_one_copy() {
+    grow_and_shrink(|c| (c.copies, c.shards) = (Some(1), Some(6)), 1);
+}
+
+/// The new node should have at least `share` of six groups.
+fn grow_and_shrink(change: fn(&mut pudu::config::Cluster), share: usize) {
+    let mut l = Nodes::down(4, |_| {});
+    l.shape = Some(change);
     l.size = 3;
     (0..3).for_each(|i| l.start(i));
     l.whole();
@@ -449,12 +457,23 @@ fn grows_and_shrinks() {
     }
     l.start(3);
     l.whole();
-    wait("the new node to get its share", || on(&l[0], "d") >= 3);
+    wait("the new node to get its share", || on(&l[0], "d") >= share);
     settled(&l, 6);
     for t in l.up() {
         assert_eq!(all(t, "logs"), (0..630).collect::<Vec<_>>());
     }
-    // It leaves again.
+    // It leaves again. The only copy of something has to go first.
+    if share == 1 {
+        let name = "cluster.routing.allocation.exclude._name";
+        let set = |v: Value| l[1].req("PUT", "/_cluster/settings", json!({"persistent": {name: v}}));
+        assert_eq!(set(json!("*")).0, 400);
+        assert_eq!(set(json!("d")).0, 200);
+        let v = get(&l[2], "/_cluster/settings?flat_settings=true");
+        assert_eq!(v["persistent"][name], "d");
+        wait("it to be empty", || on(&l[0], "d") == 0);
+        settled(&l, 6);
+        assert_eq!(all(&l[3], "logs"), (0..630).collect::<Vec<_>>());
+    }
     l.size = 3;
     for i in 0..3 {
         l.stop(i);

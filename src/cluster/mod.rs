@@ -264,7 +264,7 @@ impl Cluster {
             engine: Some(engine.clone()),
         };
         // Settings that must be the same everywhere.
-        let rules = format!("1;{}", engine.cfg.storage.dynamic_strings);
+        let rules = format!("2;{}", engine.cfg.storage.dynamic_strings);
         Cluster::open(setup, cfg, lines, rules, Some(app), Weak::new())
     }
 
@@ -713,6 +713,16 @@ impl Cluster {
     }
 
     pub fn catch_up(&self) -> Fresh {
+        self.catch_up_within(Duration::from_secs(1))
+    }
+
+    /// The same for a write. It can wait for longer, which also keeps clients from sending more than
+    /// this node can take.
+    pub fn is_fit_to_write(&self) -> bool {
+        self.catch_up_within(PATIENCE) != Fresh::Late
+    }
+
+    fn catch_up_within(&self, patience: Duration) -> Fresh {
         for _ in 0..10 {
             let leader = self.shared.lock().leader;
             let index = match leader {
@@ -721,7 +731,7 @@ impl Cluster {
                 Some(l) => self.told_by(l),
             };
             if let Some(i) = index {
-                let there = self.wait_for(i, Instant::now() + Duration::from_secs(1));
+                let there = self.wait_for(i, Instant::now() + patience);
                 return if there { Fresh::Yes } else { Fresh::Late };
             }
             // It is just beginning to lead, or gone.

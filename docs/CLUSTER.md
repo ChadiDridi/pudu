@@ -1,18 +1,23 @@
 # Several nodes
 
-One node is enough for most of what Pudu is made for, and it is the fastest way to write. Several
-nodes are for when a machine may fail without anybody noticing, or when one is not enough to answer
-all searches.
+One node is enough for most of what Pudu is made for, and it is the simplest. Several nodes are for
+when a machine may fail without anybody noticing, or when one is not enough to answer all searches, to
+keep all data, or to write it fast enough.
 
-**Every node holds all data.** There are no shards: a cluster does not hold more than its smallest
-disk, and it does not write faster than one node. What it gives you:
+There are two ways to spread the data:
+
+- **Every node has everything.** This is what you get without further settings. It is simple, every
+  node can answer every search alone, and nothing is lost as long as one disk is left. But the cluster
+  holds no more than its smallest disk, and it does not write faster than one node.
+- **[Indices are divided](#divide-the-indices)** into parts, and each part is on as many nodes as you
+  say. Every further node then makes the cluster hold more and write faster.
 
 | Nodes | May fail while writes go on | |
 | --- | --- | --- |
 | 1 | 0 | |
 | 2 | 0 | A second copy. If one node is away, the other answers searches but takes no writes. |
-| **3** | **1** | What you usually want. The third can be a small machine, but needs as much disk. |
-| 5 | 2 | |
+| **3** | **1** | What you usually want. |
+| 5 | 2 | With divided indices, that takes 4 or 5 copies. With 2 or 3 it is 1. |
 
 ## Set it up
 
@@ -76,19 +81,82 @@ output.elasticsearch:
 - [Alerts](ALERTS.md), lifecycle policies and retention are the work of the leader. If it fails just
   after sending a message, the next one may send it once more.
 
+## Divide the indices
+
+```toml
+[cluster]
+copies = 2      # how many nodes have each document
+shards = 3      # into how many parts an index is divided at most; by default as many as there are nodes
+```
+
+Both have to be the same on all nodes. With three nodes and two copies, each node has two thirds of
+the data:
+
+| 300,000 log lines, 1 CPU per node | Documents/s | Searches/s | Disk per node | Memory, at most |
+| --- | ---: | ---: | ---: | ---: |
+| 1 node                      | 47,000 | 530 | 48 MB | 44 MB |
+| 3 nodes, everything on each | 36,000 | 1,050 | 67 MB | 53 MB |
+| 3 nodes, `copies = 1`       | 87,000 | 620 | 23 MB | 66 MB |
+| 3 nodes, `copies = 2`       | 43,000 | 780 | 52 MB | 95 MB |
+| 6 nodes, `copies = 2`       | 77,000 | 820 | 27 MB | 89 MB |
+
+These are averages of two runs of [bench/cluster_speed.py](../bench/cluster_speed.py) with all nodes on one
+laptop, so only compare them with each other. The disk includes a log of the last changes, which is
+small next to more data.
+
+So divide when the data does not fit on one node, or when you have enough nodes to write faster: with two
+copies, that begins with more than three, because every document is written twice. If all of it fits and
+you search a lot, let every node have everything. A search of a divided index is work for several nodes.
+
+**How many copies?**
+
+- `copies = 1`: nothing is there twice. While a node is away, its part is missing, and if its disk
+  dies, that part is lost.
+- `copies = 2` is what you usually want. With three nodes or more, each part gets a third node that
+  has no data of it and only keeps the last changes, to decide who is right when the other two cannot
+  see each other. One node may fail.
+- `copies = 3` still has everything when two disks die at once, but only one node may fail without
+  anybody noticing.
+
+What to know:
+
+- **New indices are divided, old ones stay as they are**: whole, on every node. Copy one with
+  `_reindex` to divide it. Indices whose names begin with a dot, such as those of Kibana, are always
+  whole.
+- An index has as many parts as `number_of_shards` says, and at most `cluster.shards`. Filebeat asks for
+  1, so each of its indices ends up in one part, and the next one in another. To write one index faster,
+  set `setup.template.settings: {index.number_of_shards: 3}` there. `number_of_replicas` changes nothing.
+- More parts than nodes only help if nodes will be added: the number of parts of an index never changes,
+  and a part is on one node or on another. Each part that is written to needs memory of its own.
+- While a node is missing that has the only copy of something, searches answer with what there is, and
+  say so in `_shards.failed`, like Elasticsearch. Ask with `allow_partial_search_results=false` to get an
+  error instead. New documents without an `_id` go to the parts that are there.
+- A bulk request may be done in part, because its documents go to several groups of nodes. The answer
+  says so for every document.
+- Every part counts words by itself, so scores differ a little from those of an undivided index, and
+  `knn` finds `k` candidates in each part, as in Elasticsearch. Everything else is the same: of the
+  620 requests in [bench/](../bench), only the two with `knn` queries find something else than on a single
+  server.
+- A scroll or point in time ends if a node fails that keeps a part of it.
+- A new node, or one less, moves parts by itself, see [below](#change-it).
+
+`GET /_cat/shards?v` shows where the parts are.
+
 ## Look at it
 
 `GET /_pudu/cluster`, `GET /_cat/nodes?v`, or the page *Manage* of the web UI. `GET /_cluster/health`
 is `green` when all nodes are there, `yellow` when some are missing, and `red` when there is no
-leader, so nothing can be written.
+leader, so nothing can be written. With divided indices it is `red` as well when a part has no leader,
+and `yellow` while a copy is missing or on its way.
 
 ## When something is wrong
 
 **A node was away.** Start it again. It gets what it missed, from the log or, if that was more than
 `log_mb`, as a copy of everything. The copy needs as much free disk space as the data takes.
 
-**A disk is lost.** Start the node with an empty data directory. It copies everything. Do not do this
-with several nodes at once: those that are left must be more than half of them.
+**A disk is lost.** Start the node with an empty data directory, and with the same name. It copies
+what it should have. Do not do this with several nodes at once: those that are left must be more than
+half of them. With divided indices, wait until the status is `green` before the next one.
 
 **A disk is full.** The node stops by itself, because it cannot do what the others did. The others go
 on. It has to be started again when there is space, so let systemd or Docker restart it.
@@ -97,13 +165,42 @@ on. It has to be started again when there is space, so let systemd or Docker res
 highest `applied` in `GET /_pudu/cluster`, delete the directory `cluster` in its data directory, and
 delete the whole data directories of the others. Then start all of them.
 
+**A part of divided indices has lost too many nodes for good.** `GET /_pudu/cluster` shows a group as
+`red`, although all machines that still exist are running. It does not go on by itself, because the
+missing nodes might know something that the others do not. If they will never come back, say so for each
+red group, with the button on the page *Manage* or with
+
+```sh
+curl -XPOST 'localhost:9200/_pudu/cluster/groups/2/restart?accept_data_loss=true'
+```
+
+Another group takes its place, with the newest data that any running node still has. `data_from` in the
+answer says which node that was, or `null` if nothing was left. The indices stay, without what is lost.
+
 ## Change it
 
 **Another node.** Start the new one with an empty data directory and the new list of nodes. Then
 restart the others with the new list, one after the other, and wait for a leader in between. Add or
 remove only one node at a time.
 
-**A new version of Pudu.** Restart one node after the other, and wait for `green` in between.
+With divided indices, start the new node last. It then gets its share, and the status is `green` when
+that is done. Before a node goes, let it give its parts to the others:
+
+```sh
+curl -XPUT localhost:9200/_cluster/settings -H 'Content-Type: application/json' \
+  -d '{"persistent": {"cluster.routing.allocation.exclude._name": "c"}}'
+```
+
+Take it out of the configurations when `GET /_pudu/cluster` does not show it in any group any more and
+everything is `green`. With `copies = 1`, its data would be lost otherwise. Then set the same to `null`,
+or a new node of that name will not get anything.
+
+**Other copies or parts.** Change `cluster.copies` on all nodes, one after the other. Copies are made or
+deleted when all of them have the same settings. More `shards` are for new indices only.
+
+**A new version of Pudu.** Restart one node after the other, and wait for `green` in between. From 0.2 to
+0.3 do not wait for `green`: old and new nodes do not talk to each other, so the first new one is alone
+until most of the others are new as well. Writes wait for a moment then.
 
 ## Settings
 
@@ -125,14 +222,22 @@ counts an entry as decided when most nodes have it on disk. Each node then carri
 one after the other. Ids, times and random numbers come from the entry, so all nodes end up with the
 same documents, down to their `_seq_no`.
 
+The parts of divided indices belong to `cluster.shards` groups of nodes. Each group is such a cluster of
+its own, with a leader and a log, and has one part of every index. Names, settings and mappings are still
+known to all nodes. The node that gets a request sends each document to the leader of its group, and
+asks one node of each group when something is searched. A node that lost its disk does not vote until
+it has everything again, so it cannot confirm what it forgot.
+
 This was tested in three ways:
 
 - The decision making alone, in simulated clusters whose messages get lost, repeated and delayed and
   whose nodes crash and lose their disks: tens of thousands of random runs
   ([raft.rs](../src/cluster/raft.rs)).
-- Whole nodes in one process ([tests/cluster.rs](../tests/cluster.rs)).
+- Whole nodes in one process ([tests/cluster.rs](../tests/cluster.rs) and
+  [tests/shards.rs](../tests/shards.rs)).
 - Separate processes that are killed and frozen at random while they are written to, with a
   comparison of every document on every node at the end
   ([bench/cluster_crash.py](../bench/cluster_crash.py)).
 
-What is not tested: real power cuts, and clusters of more than five nodes.
+What is not tested: real power cuts, crashes in clusters of more than five nodes, and large amounts of
+data. The largest divided index so far had 300,000 documents.

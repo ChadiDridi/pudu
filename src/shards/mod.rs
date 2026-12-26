@@ -17,7 +17,7 @@ use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use parking_lot::lock_api::ArcRwLockReadGuard;
 use parking_lot::{Mutex, RawRwLock, RwLock};
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ use crate::cluster::{leave, Cluster, Setup};
 use crate::config;
 use crate::entry;
 use crate::error::EsError;
-use crate::storage::Engine;
+use crate::storage::{glob, Engine};
 
 pub mod plan;
 pub mod read;
@@ -76,6 +76,9 @@ pub struct Shards {
     /// How all groups were doing a moment ago.
     state: Mutex<Option<(Instant, &'static str, Value)>>,
 }
+
+/// Where the state says which nodes should have no parts, because they are to leave.
+pub const EXCLUDE: (&str, &str) = ("settings", "cluster.routing.allocation.exclude._name");
 
 /// Says in the directory of a group what this node does there.
 const ROLE: &str = "role";
@@ -279,11 +282,26 @@ impl Shards {
         })
     }
 
+    /// The nodes that can have parts, if `without` should have none. An error if they are too few.
+    pub fn nodes_without(&self, without: &str) -> Result<Vec<String>, EsError> {
+        let patterns: Vec<&str> = without.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+        let all = self.cfg.nodes.keys();
+        let l: Vec<String> = all.filter(|n| !patterns.iter().any(|p| glob(p, n))).cloned().collect();
+        let copies = self.cfg.copies.unwrap_or(1);
+        if l.len() < copies {
+            let m = format!("without [{without}] there are not enough nodes for {copies} copies");
+            return Err(EsError::bad("illegal_argument_exception", m));
+        }
+        Ok(l)
+    }
+
     /// The leader changes the plan when all nodes are there and want the same.
     fn make_plan(&self, hub: &Cluster, old: &Plan) -> Result<()> {
         let nodes: Vec<String> = self.cfg.nodes.keys().cloned().collect();
+        let without = self.engine.state_get(EXCLUDE.0, EXCLUDE.1);
+        let some = self.nodes_without(without.as_ref().and_then(Value::as_str).unwrap_or(""));
         let new = match self.cfg.copies {
-            Some(n) => plan::place(&nodes, self.cfg.parts(), n, old),
+            Some(n) => plan::place(&some.map_err(|e| anyhow!(e.reason))?, self.cfg.parts(), n, old),
             None if old.copies == 0 => return Ok(()),
             None => Plan { copies: 0, version: old.version + 1, ..old.clone() },
         };

@@ -7,7 +7,7 @@ Speaks the Elasticsearch API and the Logstash configuration language. No JVM.</p
 
 Elasticsearch, Logstash and Kibana are three servers that together want several gigabytes of
 memory before the first log line arrives. Pudu does the everyday part of their work in a single
-21 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
+22 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
 the application it watches. A pudu is the smallest deer in the world.
 
 - **Store and search**: the Elasticsearch REST API for indexing, search and aggregations, on top of
@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.2). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.3). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -73,8 +73,8 @@ containers limited to 4 CPUs and 4 GB, second run after a warm-up:
 
 On 1 CPU, Pudu loads 27,000 documents per second in a container of 128 MB, using 63 MB.
 
-These numbers are from version 0.1. Side by side on the same data, 0.2 is about as fast and needs
-as much memory. In a [cluster](docs/CLUSTER.md), every node does all of the work.
+These numbers are from version 0.1. Side by side on the same data, 0.2 was about as fast and needed
+as much memory. For several nodes, see [there](docs/CLUSTER.md#divide-the-indices).
 
 Single searches took between the same time (phrases) and a tenth (rare words) of what
 Elasticsearch needed. The numbers for each query, the method and its limits are in
@@ -103,7 +103,7 @@ distinct counts are estimates in both and may differ by a few percent.
 | Logstash filters | `cidr`, `clone`, `csv`, `date`, `dissect`, `drop`, `fingerprint`, `geoip`, `grok`, `json`, `kv`, `mutate`, `prune`, `ruby` ([a subset](docs/PIPELINES.md#ruby)), `split`, `syslog_pri`, `translate`, `truncate`, `urldecode`, `useragent` |
 | Logstash outputs | `elasticsearch` (this server or others), `email`, `file`, `http`, `kafka`, `null`, `redis`, `stdout`, `syslog`, `tcp`, `udp` |
 | Alerts | [rules on searches](docs/ALERTS.md), messages by webhook, Slack and mail |
-| Several nodes | [full copies](docs/CLUSTER.md) that take over when a node fails; no sharding |
+| Several nodes | [full copies or divided indices](docs/CLUSTER.md), and others take over when a node fails |
 | Security | HTTPS, client certificates, TLS for inputs and outputs, users with roles |
 | Web UI | search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; alert rules |
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
@@ -112,8 +112,6 @@ Unknown options are errors, not silently ignored, so a query never quietly means
 
 ### What is missing
 
-- **Sharding.** Every node of a [cluster](docs/CLUSTER.md) holds all data, so the smallest disk is the
-  limit, and writes do not get faster with more nodes.
 - Snapshots to other storage. Stop the server, or use a file system that can do it, and copy the data
   directory.
 - SQL and ES|QL.
@@ -213,6 +211,7 @@ bench/diff.py http://127.0.0.1:9201 http://127.0.0.1:9202 /tmp/docs.ndjson
 bench/diff_types.py http://127.0.0.1:9201 http://127.0.0.1:9202
 bench/crash.py target/release/pudu   # kill -9 while writing: is anything lost?
 bench/cluster_crash.py target/release/pudu   # the same with a cluster: are all nodes equal?
+bench/cluster_speed.py target/release/pudu /tmp/docs.ndjson 3 2   # 3 nodes, 2 copies
 ```
 
 The UI in [ui/](ui) is plain JavaScript without a build step and is compiled into the binary.

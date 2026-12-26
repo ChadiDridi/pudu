@@ -762,7 +762,7 @@ impl Node {
                     seen.iter().enumerate().filter(|(_, s)| !**s).for_each(|(i, _)| hit(i, MISSING));
                 } else if !dense.is_empty() {
                     let Slots { keys, counts, .. } = slots;
-                    col.each(docs, |i, v| {
+                    let mut count = |v: u64| {
                         let slot = &mut dense[v as usize];
                         if *slot == UNSET {
                             *slot = keys.len() as u32;
@@ -770,11 +770,19 @@ impl Node {
                             counts.push(0);
                         }
                         counts[*slot as usize] += 1;
-                        if nest {
+                        *slot
+                    };
+                    // Two loops, because this is where most of the time goes.
+                    if nest {
+                        col.each(docs, |i, v| {
+                            out.push(count(v));
                             out_docs.push(docs[i]);
-                            out.push(*slot);
-                        }
-                    });
+                        });
+                    } else {
+                        col.each(docs, |_, v| {
+                            count(v);
+                        });
+                    }
                 } else {
                     col.each(docs, hit);
                 }

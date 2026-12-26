@@ -9,8 +9,10 @@ use serde_json::{json, Map, Value};
 
 use super::{memory, ok, raw, settings_of, with, App, Call, Reply, ES_VERSION};
 use crate::dates::now_ms;
+use crate::entry;
 use crate::error::EsError;
 use crate::lifecycle;
+use crate::shards::EXCLUDE;
 use crate::storage::{self, deep_merge, flat_settings, glob, mapping_for};
 
 /// Finished searches that wait to be picked up take at most this much memory.
@@ -146,6 +148,25 @@ pub fn filter_path(v: Value, spec: &str) -> Value {
 }
 
 impl Call<'_> {
+    /// The nodes that a request wants to have no parts of indices. That is the only setting of the
+    /// cluster that can be changed.
+    pub(super) fn exclude(&self) -> Result<Option<String>> {
+        let b = self.json()?;
+        let mut out = None;
+        for kind in ["persistent", "transient"] {
+            for (k, v) in
+                flat_settings(&b[kind]).as_object().into_iter().flatten().filter(|(k, _)| !k.is_empty())
+            {
+                if k != EXCLUDE.1 || !(v.is_string() || v.is_null()) {
+                    let m = format!("[{k}] cannot be changed, only {}. See pudu.toml", EXCLUDE.1);
+                    return Err(EsError::bad("illegal_argument_exception", m).into());
+                }
+                out = Some(v.as_str().filter(|v| !v.is_empty()).map(Into::into));
+            }
+        }
+        out.ok_or_else(|| EsError::bad("action_request_validation_exception", "no settings to update").into())
+    }
+
     /// Requests that are only here for the sake of other programs. `None` if it is not one.
     pub(super) fn compat(&self, app: &App, m: &str, p: &[&str]) -> Option<Result<Reply>> {
         let e = &app.engine;
@@ -153,6 +174,13 @@ impl Call<'_> {
             ("GET", ["_cluster", "health", rest @ ..]) => self.health(app, rest.first().copied()),
             ("GET", ["_cluster", "settings"]) => {
                 let mut v = json!({"persistent": {}, "transient": {}});
+                if let Some(x) = e.state_get(EXCLUDE.0, EXCLUDE.1) {
+                    v["persistent"] = if self.flag("flat_settings") {
+                        json!({EXCLUDE.1: x})
+                    } else {
+                        json!({"cluster": {"routing": {"allocation": {"exclude": {"_name": x}}}}})
+                    };
+                }
                 if self.flag("include_defaults") {
                     let mb = e.cfg.storage.max_body_mb;
                     v["defaults"] = if self.flag("flat_settings") {
@@ -170,6 +198,11 @@ impl Call<'_> {
                 }
                 ok(v)
             }
+            // Checked before all nodes get it.
+            ("PUT", ["_cluster", "settings"]) if entry::index() > 0 => self.exclude().and_then(|x| {
+                e.state_put(EXCLUDE.0, EXCLUDE.1, x.clone().map(Value::String))?;
+                ok(json!({"acknowledged": true, "persistent": {EXCLUDE.1: x}, "transient": {}}))
+            }),
             ("PUT", ["_cluster", "settings"]) => Err(EsError::bad(
                 "illegal_argument_exception",
                 "cluster settings cannot be changed, see pudu.toml",

@@ -343,7 +343,7 @@ fn only_nodes_talk_to_nodes() {
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/raft", "x", h).0, 409);
     let h = "x-pudu-secret: a secret for the tests\r\nx-pudu-node: b\r\nx-pudu-rules: 0\r\n";
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/raft", "x", h).0, 409);
-    let h = "x-pudu-secret: a secret for the tests\r\nx-pudu-node: b\r\nx-pudu-rules: 1;text_keyword\r\n";
+    let h = "x-pudu-secret: a secret for the tests\r\nx-pudu-node: b\r\nx-pudu-rules: 2;text_keyword\r\n";
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/raft", "x", h).0, 400);
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/copy", "[\"snap-../..\", \"\", 0]", h).0, 404);
     assert_eq!(l[0].raw("POST", "/_pudu/cluster/node/copy", "[\"snap-1\", \"../vote.json\", 0]", h).0, 404);

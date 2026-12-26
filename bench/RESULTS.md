@@ -89,6 +89,14 @@ columns with each other, not with the tables above.
 
 The program itself has doubled in size.
 
+## Version 0.3
+
+Version 0.3 adds divided indices. On one CPU with 300,000 documents, a single server loads as fast as
+version 0.2 (47,000 and 48,000 documents per second), needs as much memory and disk, and counts the values
+of a field (`terms`) about a fifth faster. For clusters with and without divided indices, see
+[docs/CLUSTER.md](../docs/CLUSTER.md#divide-the-indices); the numbers come from
+[cluster_speed.py](cluster_speed.py). There is no comparison with a cluster of Elasticsearch.
+
 ## What this does not show
 
 - The data is synthetic, fits into memory, and one laptop is one sample. Differences of a few

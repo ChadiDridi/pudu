@@ -14,6 +14,7 @@ pub struct Nodes {
     pub dir: PathBuf,
     pub urls: BTreeMap<String, String>,
     pub change: fn(&mut Config),
+    pub shape: Option<fn(&mut Cluster)>,
     /// How many nodes are in the configuration of those that are started.
     pub size: usize,
     pub n: Vec<Option<T>>,
@@ -35,7 +36,7 @@ impl Nodes {
     pub fn down(n: usize, change: fn(&mut Config)) -> Nodes {
         let url = |n: &&str| (n.to_string(), format!("http://127.0.0.1:{}", free_port()));
         let urls = NAMES[..n].iter().map(url).collect();
-        Nodes { dir: dir(), urls, change, size: n, n: (0..n).map(|_| None).collect() }
+        Nodes { dir: dir(), urls, change, shape: None, size: n, n: (0..n).map(|_| None).collect() }
     }
 
     pub fn data(&self, i: usize) -> PathBuf {
@@ -60,6 +61,7 @@ impl Nodes {
             ..Default::default()
         };
         (self.change)(&mut cfg);
+        self.shape.iter().for_each(|f| f(cfg.cluster.as_mut().unwrap()));
         self.n[i] = Some(T::with(cfg, self.dir.join(format!("{}-unused", NAMES[i]))));
     }
 

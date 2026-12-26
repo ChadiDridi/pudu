@@ -63,13 +63,16 @@ allowed_hosts = []
 # max_age = "30d"
 # max_size_mb = 2000
 
-# Several servers with the same data, see docs/CLUSTER.md.
+# Several servers that work together, see docs/CLUSTER.md.
 # [cluster]
 # name = "a"                         # which of the nodes this is
 # secret = "..."                     # at least 16 characters, the same on all nodes
 # ca = "/etc/pudu/ca.pem"            # trust only this authority
 # timeout_ms = 2000                  # without a sign of the leader for so long, there is an election
 # log_mb = 256                       # changes that are kept for nodes that were away
+# copies = 2                         # divide new indices, with each document on so many nodes;
+#                                    # without this, every node has everything
+# shards = 3                         # into how many parts at most, by default as many as nodes
 # [cluster.nodes]
 # a = "https://10.0.0.1:9200"
 # b = "https://10.0.0.2:9200"

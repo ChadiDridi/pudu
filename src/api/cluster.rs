@@ -146,6 +146,19 @@ impl Call<'_> {
             (_, ["_pudu", "cluster", ..]) => return Some(Err(not_found().into())),
             _ => {}
         }
+        if let ("PUT", ["_cluster", "settings"]) = (m, p) {
+            let r = self.exclude().and_then(|x| match c.shards().filter(|s| s.is_on()) {
+                Some(s) => Ok(s.nodes_without(&x.unwrap_or_default())?),
+                None => Err(EsError::bad(
+                    "illegal_argument_exception",
+                    "every node has everything, see cluster.copies in docs/CLUSTER.md",
+                )
+                .into()),
+            });
+            if let Err(e) = r {
+                return Some(Err(e));
+            }
+        }
         if self.is_shared(m, p) {
             return Some(self.share(app, c, m, p));
         }
@@ -191,7 +204,8 @@ impl Call<'_> {
             "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
             | "_async_search" => true,
             "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
-            "_monitoring" | "_cluster" | "_tasks" => true,
+            "_monitoring" | "_tasks" => true,
+            "_cluster" => p != ["_cluster", "settings"],
             "_ingest" => p.last() == Some(&"_simulate"),
             "_index_template" => p.get(1).is_some_and(|p| p.starts_with("_simulate")),
             "_scripts" => p.last() == Some(&"_execute"),

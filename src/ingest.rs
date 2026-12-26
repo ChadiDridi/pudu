@@ -49,7 +49,7 @@ pub struct Batch {
 /// Runs the pipelines and writes what they leave. The results are in the order of the batches.
 pub fn write_all(engine: &Engine, batches: Vec<Batch>, refresh: bool) -> Result<Vec<Written>> {
     // The pipelines may have been changed through another node.
-    if engine.cluster().is_some_and(|c| !c.fresh()) {
+    if engine.cluster().is_some_and(|c| !c.is_fit_to_write()) {
         let m = "this node does not have all data yet";
         return Err(EsError::new(503, "unavailable_shards_exception", m).into());
     }
