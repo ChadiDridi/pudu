@@ -1238,13 +1238,17 @@ impl Idx {
                 // One that the server had begun by itself took some of the segments. It is done now,
                 // or about to write down which ones there are.
                 Err(e) if left > 0 && merged_already(&e) => std::thread::sleep(Duration::from_millis(50)),
-                r => return r,
+                // What it made of them is still to be merged.
+                Ok(false) => {}
+                r => return r.map(|_| ()),
             }
         }
         Ok(())
     }
 
-    fn merge_all(&self) -> Result<()> {
+    /// False if others merged some of the segments meanwhile.
+    fn merge_all(&self) -> Result<bool> {
+        let mut own = true;
         let mut segments = {
             let mut w = self.write.lock();
             self.ensure_writer(&mut w)?;
@@ -1267,6 +1271,7 @@ impl Idx {
                 let there: Vec<SegmentId> = self.index.searchable_segment_ids()?;
                 let group: Vec<SegmentId> =
                     group.iter().map(|s| s.id()).filter(|s| there.contains(s)).collect();
+                own &= group.len() == n;
                 if group.is_empty() {
                     continue;
                 }
@@ -1279,7 +1284,7 @@ impl Idx {
         self.ensure_writer(&mut w)?;
         w.writer.as_ref().unwrap().garbage_collect_files().wait()?;
         self.reader.reload()?;
-        Ok(())
+        Ok(own)
     }
 
     /// Not part of what a wildcard means.
