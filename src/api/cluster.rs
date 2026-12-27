@@ -190,7 +190,9 @@ impl Call<'_> {
                      is only for when they will not come back. If that is so, add ?accept_data_loss=true";
             return Err(bad(m).into());
         }
-        ok(s.restart(g)?)
+        let without = self.param("without").unwrap_or_default();
+        let without: Vec<&str> = without.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+        ok(s.restart(g, &without)?)
     }
 
     /// Whether every node has to carry out a request. That is so for all that are not known to

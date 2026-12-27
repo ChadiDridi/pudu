@@ -17,29 +17,53 @@ use crate::cluster::raft::{Entry, Log, Vote};
 use crate::cluster::wire::Change;
 use crate::error::EsError;
 
+/// How long a node may take to say what it has.
+const PATIENCE: Duration = Duration::from_secs(10);
+
 fn refuse(status: u16, why: String) -> anyhow::Error {
     let kind = if status == 503 { "unavailable_shards_exception" } else { "illegal_argument_exception" };
     EsError::new(status, kind, why).into()
 }
 
 impl Shards {
-    /// Lets another group go on with the most that any node still has of a group.
-    pub fn restart(&self, g: u32) -> Result<Value> {
+    /// Lets another group go on with the most that any node still has of a group. `without` are the nodes that
+    /// will not come back: whatever they have is given up.
+    pub fn restart(&self, g: u32, without: &[&str]) -> Result<Value> {
         let hub = self.hub.upgrade().context("stopping")?;
-        // Maybe there is just an election.
-        let end = Instant::now() + Duration::from_millis((4 * self.cfg.timeout_ms).max(2000));
+        if let Some(n) = without.iter().find(|n| !self.cfg.nodes.contains_key(**n)) {
+            return Err(refuse(400, format!("there is no node [{n}]")));
+        }
+        // Maybe there is just an election, or a node that has not begun with all of its groups.
+        let begin = Instant::now();
+        let least = Duration::from_millis((4 * self.cfg.timeout_ms).max(2000));
         let (plan, all) = loop {
             hub.fresh();
             let plan = self.plan().unwrap_or_default();
-            if !plan.groups.contains_key(&g) {
+            let Some(group) = plan.groups.get(&g) else {
                 return Err(refuse(404, format!("there is no group {g}")));
-            }
+            };
             let all = self.everywhere(&hub);
             if all.iter().any(|(_, a)| a[g.to_string()]["leads"] == true) {
                 return Err(refuse(400, format!("group {g} has a leader, so it needs no help")));
             }
-            if Instant::now() > end {
+            // Those that may have more than all others, if one could only ask them.
+            let silent = |(n, a): &&(String, Value)| {
+                let knows = |g: &u32| a.get(g.to_string()).is_some();
+                let has = !group.target.data.contains(n) || group.was.iter().chain([&g]).any(knows);
+                !without.contains(&n.as_str()) && !(a.is_object() && has)
+            };
+            let silent: Vec<&str> = all.iter().filter(silent).map(|(n, _)| n.as_str()).collect();
+            let time = begin.elapsed();
+            if silent.is_empty() && time > least {
                 break (plan, all);
+            }
+            if time > least.max(PATIENCE) {
+                let l = silent.join(",");
+                let why = format!(
+                    "no answer about group {g} from [{l}], which may have the newest of its data. Wait until they \
+                     are there, or add &without={l} if they will not come back"
+                );
+                return Err(refuse(503, why));
             }
             std::thread::sleep(Duration::from_millis(200));
         };

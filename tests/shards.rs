@@ -18,6 +18,25 @@ fn docs(from: i64, n: i64) -> Vec<Value> {
     (from..from + n).map(|n| json!({"n": n, "text": format!("document {n}"), "g": n % 3})).collect()
 }
 
+/// Writes documents again until it is sure that they are there, as shippers do. On a busy machine there may be
+/// no leader for a moment while nodes are missing.
+fn send(t: &T, docs: &[Value]) {
+    let one = |d: &Value| format!("{{\"index\":{{\"_id\":\"{}\"}}}}\n{d}\n", d["n"]);
+    let b = json!(docs.iter().map(one).collect::<String>());
+    wait("the documents to be written", || {
+        let (status, r) = t.req("POST", "/logs/_bulk?refresh=true", b.clone());
+        let retry = |s: &Value| s == 503;
+        let l = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+        assert!(
+            status == 503
+                || l.iter()
+                    .all(|i| i["index"]["status"].as_u64() < Some(300) || retry(&i["index"]["status"])),
+            "{r}"
+        );
+        status == 200 && r["errors"] == false
+    });
+}
+
 fn get(t: &T, p: &str) -> Value {
     t.ok("GET", p, Value::Null)
 }
@@ -360,6 +379,14 @@ fn a_part_is_lost() {
     let (status, v) = l[0].req("POST", &restart(well), Value::Null);
     assert!(status == 400 && v.to_string().contains("needs no help"), "{v}");
     assert_eq!(l[0].req("POST", &restart(9), Value::Null).0, 404);
+    // One that is silent may have what is missed, so somebody has to say that it is lost.
+    l.stop(1);
+    let (status, v) = l[2].req("POST", &restart(g), Value::Null);
+    assert!(status == 503 && v.to_string().contains("add &without=b if"), "{status} {v}");
+    assert_eq!(l[2].req("POST", &format!("{}&without=x", restart(g)), Value::Null).0, 400);
+    assert_eq!(red(&l), [g]);
+    l.start(1);
+    wait("it to be there", || here(&l[1])["leader"].is_string());
     let v = l[2].ok("POST", &restart(g), Value::Null);
     assert_eq!((&v["group"], &v["instead_of"], &v["data_from"]), (&json!(4), &json!(g), &Value::Null));
     settled(&l, 3);
@@ -375,6 +402,32 @@ fn a_part_is_lost() {
     l.whole();
     settled(&l, 3);
     assert_eq!(all(&l[1], "x"), (0..300).collect::<Vec<_>>());
+}
+
+#[test]
+fn two_nodes_do_not_come_back() {
+    let mut l = Nodes::with(5, two);
+    settled(&l, 5);
+    assert_eq!(numbered(&l[0], "x", 0..300)["errors"], false);
+    let groups = get(&l[0], "/_pudu/cluster")["groups"].clone();
+    let data = groups[0]["nodes"].as_array().unwrap().iter().filter(|n| n["role"] == "data");
+    let data: Vec<usize> = data.map(|n| NAMES.iter().position(|x| n["name"] == *x).unwrap()).collect();
+    let (i, k) = (data[0], data[1]);
+    l.stop(i);
+    l.stop(k);
+    // Of these two, one comes back with an empty disk.
+    std::fs::remove_dir_all(l.data(i)).unwrap();
+    l.start(i);
+    let other = (0..5).find(|n| ![i, k].contains(n)).unwrap();
+    wait("something to be missed", || here(&l[i])["leader"].is_string() && !red(&l).is_empty());
+    let (status, v) = l[other].req("POST", &restart(red(&l)[0]), Value::Null);
+    assert!(status == 503 && v.to_string().contains(&format!("&without={} if", NAMES[k])), "{status} {v}");
+    for g in red(&l) {
+        l[other].ok("POST", &format!("{}&without={}", restart(g), NAMES[k]), Value::Null);
+    }
+    wait("nothing to be missed", || red(&l).is_empty());
+    assert_eq!(numbered(&l[other], "x", 0..300)["errors"], false);
+    assert_eq!(all(&l[i], "x"), (0..300).collect::<Vec<_>>());
 }
 
 #[test]
@@ -453,7 +506,7 @@ fn grow_and_shrink(change: fn(&mut pudu::config::Cluster), share: usize) {
         l.stop(i);
         l.start(i);
         wait("it to be there", || get(&l[i], "/_cluster/health")["number_of_nodes"].as_u64() >= Some(3));
-        l[i].bulk("logs", &docs(600 + 10 * i as i64, 10));
+        send(&l[i], &docs(600 + 10 * i as i64, 10));
     }
     l.start(3);
     l.whole();

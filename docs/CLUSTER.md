@@ -171,10 +171,12 @@ missing nodes might know something that the others do not. If they will never co
 red group, with the button on the page *Manage* or with
 
 ```sh
-curl -XPOST 'localhost:9200/_pudu/cluster/groups/2/restart?accept_data_loss=true'
+curl -XPOST 'localhost:9200/_pudu/cluster/groups/2/restart?accept_data_loss=true&without=c'
 ```
 
-Another group takes its place, with the newest data that any running node still has. `data_from` in the
+`without` names the nodes that are lost, with commas between several. If another one does not answer, or has not
+started completely, nothing happens and the error says which one it is, because it may be the one that
+has the data. Otherwise another group takes its place, with the newest data that any running node still has. `data_from` in the
 answer says which node that was, or `null` if nothing was left. The indices stay, without what is lost.
 
 ## Change it

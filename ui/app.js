@@ -518,8 +518,10 @@ const PARTS = { green: '✓ Complete', yellow: '▲ A copy is missing or not up 
 function groups(c) {
   const list = (g, role) => g.nodes.filter((n) => n.role === role && !n.leaving).map((n) => `${n.name}${n.leader ? ' (leads)' : ''}${n.ready ? '' : ' ▲'}`).join(', ') || '–';
   const restart = async (g) => {
-    if (prompt(`This gives up what only the missing nodes of group ${g.group} have, for good. Do it only if they will not come back. Type the number of the group to confirm.`) !== String(g.group)) return;
-    await api('POST', `/_pudu/cluster/groups/${g.group}/restart?accept_data_loss=true`);
+    const away = c.nodes.filter((n) => n.up === false).map((n) => n.name);
+    const who = away.length ? `These nodes are away: ${away.join(', ')}. What only they have of group ${g.group} is given up, for good.` : `What is missing of group ${g.group} is given up, for good.`;
+    if (prompt(`${who} Do it only if it will not come back. Type the number of the group to confirm.`) !== String(g.group)) return;
+    await api('POST', `/_pudu/cluster/groups/${g.group}/restart?accept_data_loss=true&without=${encodeURIComponent(away.join(','))}`);
     route();
   };
   return h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Parts of indices')),

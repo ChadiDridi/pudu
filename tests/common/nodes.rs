@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::*;
 
-pub const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+pub const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 
 pub struct Nodes {
     pub dir: PathBuf,
