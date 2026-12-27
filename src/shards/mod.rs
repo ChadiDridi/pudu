@@ -31,6 +31,7 @@ use crate::error::EsError;
 use crate::halt::Halt;
 use crate::storage::{glob, Engine};
 
+pub mod abroad;
 pub mod plan;
 pub mod read;
 mod rescue;

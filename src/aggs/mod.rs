@@ -59,6 +59,8 @@ const MAX_BUCKETS: usize = 65_536;
 #[derive(Clone)]
 pub struct Agg {
     pub name: String,
+    /// What it is called in a request.
+    ty: String,
     kind: Kind,
     /// Where values come from besides a field.
     input: Input,
@@ -669,7 +671,7 @@ fn parse_level(v: &Value, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>)> {
         for p in &sub_pipes {
             p.check(|n| subs.iter().any(|a| a.name == n) || sub_pipes.iter().any(|p| p.name == n), ordered)?;
         }
-        aggs.push(Agg { name: name.clone(), kind, input, subs, pipes: sub_pipes, meta });
+        aggs.push(Agg { name: name.clone(), ty: ty.into(), kind, input, subs, pipes: sub_pipes, meta });
     }
     for p in pipes.iter().filter(|_| depth == 0) {
         p.check(|n| aggs.iter().any(|a| a.name == n) || pipes.iter().any(|p| p.name == n), false)?;
@@ -681,6 +683,7 @@ fn parse_level(v: &Value, depth: usize) -> Result<(Vec<Agg>, Vec<Pipe>)> {
         // Sibling pipelines at the top level hang off a hidden root; see `finish`.
         aggs.push(Agg {
             name: String::new(),
+            ty: String::new(),
             kind: Kind::Filters { queries: vec![], other: None, keyed: true },
             input: Input::default(),
             subs: vec![],

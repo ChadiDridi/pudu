@@ -110,7 +110,7 @@ impl Call<'_> {
             return Ok(vec![]);
         }
         let may = |n: &str| self.who.on(n, VIEW).and_then(|_| self.who.on(n, READ));
-        let Resolved { mut list, sights } = app.engine.look(&expr, false, false, &may)?;
+        let Resolved { mut list, sights, .. } = app.engine.look(&expr, false, false, &may)?;
         if sights.is_some() {
             let m = format!("policy [{}] would show more of [{expr}] than this user may see", p.name);
             return Err(EsError::new(403, "security_exception", m).into());

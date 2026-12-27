@@ -22,8 +22,9 @@ use crate::event::Event;
 use crate::filters::url_decode;
 use crate::halt::Waits;
 use crate::mapping;
-use crate::outputs::url_encode;
+pub use crate::outputs::url_encode;
 use crate::query::slice::{slices, Slice};
+use crate::remote::Clusters;
 use crate::room::Taken;
 use crate::search::scroll::Scroll;
 use crate::search::{self, Request, Snapshot, SourceFilter};
@@ -42,6 +43,7 @@ mod enrich;
 mod explain;
 mod facts;
 mod lookup;
+mod remote;
 mod security;
 mod snapshot;
 mod table;
@@ -66,6 +68,7 @@ struct Pit {
     snap: Arc<Snapshot>,
     /// What may be seen in it.
     sights: Option<Value>,
+    clusters: Option<Clusters>,
 }
 
 struct Cursor<T> {
@@ -89,6 +92,9 @@ pub struct App {
     kept: Mutex<HashMap<String, compat::Kept>>,
     /// The rest of what SQL found, see `table::Rest`.
     tables: Mutex<HashMap<String, Cursor<table::Paged>>>,
+    /// What is kept for searches of other clusters.
+    guests: Mutex<HashMap<String, Cursor<crate::shards::abroad::Guest>>>,
+    running: crate::shards::abroad::Running,
     /// The last run of each alert rule.
     lasts: Mutex<crate::alerts::Lasts>,
     /// Held while the state of a rule is read, changed and stored.
@@ -97,6 +103,8 @@ pub struct App {
     slots: tokio::sync::Semaphore,
     /// In a cluster, writes may have to wait for other nodes. Some slots are left for the rest.
     writes: tokio::sync::Semaphore,
+    /// For other clusters. They may wait for this one while it waits for them.
+    visits: tokio::sync::Semaphore,
     /// Kilobytes of request bodies that may be in memory at once.
     bodies: tokio::sync::Semaphore,
     bodies_kb: u32,
@@ -126,10 +134,13 @@ impl App {
             tasks: Mutex::default(),
             kept: Mutex::default(),
             tables: Mutex::default(),
+            guests: Mutex::default(),
+            running: Default::default(),
             lasts: Mutex::default(),
             alerting: Mutex::default(),
             slots: tokio::sync::Semaphore::new(16),
             writes: tokio::sync::Semaphore::new(12),
+            visits: tokio::sync::Semaphore::new(16),
             bodies: tokio::sync::Semaphore::new(bodies_kb as usize),
             bodies_kb,
             lobby: tokio::sync::Semaphore::new(4 << 10),
@@ -199,6 +210,7 @@ impl App {
         self.pits.lock().retain(|_, c| c.expires > now);
         self.kept.lock().retain(|_, k| k.expires > now);
         self.tables.lock().retain(|_, c| c.expires > now);
+        self.guests.lock().retain(|_, c| c.expires > now);
         crate::query::slice::tidy();
     }
 }
@@ -253,18 +265,7 @@ fn gone(id: &str) -> EsError {
 }
 
 fn error_json(e: &EsError) -> Value {
-    let mut v = json!({"type": e.kind, "reason": e.reason});
-    if e.kind == "index_not_found_exception" {
-        let name = e.reason.split(['[', ']']).nth(1).unwrap_or_default();
-        v["resource.type"] = json!("index_or_alias");
-        v["resource.id"] = json!(name);
-        v["index_uuid"] = json!("_na_");
-        v["index"] = json!(name);
-    }
-    for (k, x) in e.more.iter().flat_map(|m| m.iter()) {
-        v[k] = x.clone();
-    }
-    v
+    e.json()
 }
 
 fn to_es(e: &anyhow::Error) -> EsError {
@@ -356,7 +357,8 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
             _ => None,
         };
         // Those who are not known yet must not keep others from their work.
-        let _slot = if at_the_door { None } else { Some(app.slots.acquire().await) };
+        let slots = if parts.uri.path().starts_with(crate::remote::PATH) { &app.visits } else { &app.slots };
+        let _slot = if at_the_door { None } else { Some(slots.acquire().await) };
         let len = get(header::CONTENT_LENGTH).and_then(|l| l.parse().ok()).unwrap_or(1 << 20);
         // Logs shrink to a tenth when compressed.
         let factor = if get(header::CONTENT_ENCODING).is_some() { 10 } else { 1 };
@@ -447,6 +449,7 @@ async fn handle(State(app): State<Arc<App>>, req: HttpRequest<Body>) -> HttpResp
 /// Whether something that is not a GET only looks, going by its path.
 fn only_reads(path: &str) -> bool {
     path.starts_with("/_query")
+        || path.starts_with(crate::remote::PATH)
         || path.starts_with("/_sql")
         || path.split('/').any(|p| {
             matches!(
@@ -722,10 +725,11 @@ impl<'a> Call<'a> {
             }
             ("POST", [i, "_pit"]) => {
                 let ttl = self.ttl("keep_alive")?;
-                let Resolved { list, sights } = self.look(app, i)?;
+                let Resolved { list, sights, clusters } = self.look(app, i)?;
                 let mut snap = search::snapshot(e, list)?;
                 snap.keep(ttl)?;
-                let (n, state) = (snap.len(), Pit { snap: Arc::new(snap), sights });
+                let clusters = clusters.map(Clusters::present).filter(Clusters::is_abroad);
+                let (n, state) = (snap.len(), Pit { snap: Arc::new(snap), sights, clusters });
                 let id = app.own_id();
                 let mut p = app.pits.lock();
                 if p.len() >= MAX_CURSORS {
@@ -813,6 +817,8 @@ impl<'a> Call<'a> {
 
             ("GET", ["_cat", rest @ ..]) => self.cat(app, rest),
             ("GET", ["_pudu", "status"]) => self.status(app),
+            ("POST", ["_pudu", "remote"]) => self.guest(app, None),
+            ("POST", ["_pudu", "remote", id]) => self.guest(app, Some(id)),
             ("GET", ["_pudu", "node"]) => ok(facts::about(app, self.param("sizes").is_some())),
             ("GET", ["_pudu", "node", "segments", l]) => ok(facts::segments_here(e, &self.indices(app, l)?)),
             ("POST", ["_pudu", "lifecycle"]) => {
@@ -1029,7 +1035,7 @@ impl<'a> Call<'a> {
         name: &str,
         may: &dyn Fn(&str) -> Option<rights::Sight>,
     ) -> Result<(Arc<Idx>, Option<Value>)> {
-        let Resolved { mut list, sights } = app.engine.look(name, false, false, may)?;
+        let Resolved { mut list, sights, .. } = app.engine.look(name, false, false, may)?;
         match list.len() {
             1 => Ok((list.pop().unwrap(), sights)),
             0 => Err(EsError::index_not_found(name).into()),
@@ -1106,7 +1112,7 @@ impl<'a> Call<'a> {
     /// All that was written to some indices until now, to be read page by page.
     fn fixed(&self, app: &App, l: Vec<Arc<Idx>>) -> Result<Snapshot> {
         for i in &l {
-            if i.groups().is_none() {
+            if i.groups().is_none() && i.abroad.is_none() {
                 i.refresh()?;
             }
         }
@@ -1150,7 +1156,7 @@ impl<'a> Call<'a> {
         };
         let t = Instant::now();
         let mut n = 0;
-        let Resolved { list, sights } = self.look(app, index)?;
+        let Resolved { list, sights, .. } = self.look(app, index)?;
         let b = json!({ "query": q });
         let q = limited(&b, sights.as_ref());
         for idx in list {
@@ -1188,7 +1194,7 @@ impl<'a> Call<'a> {
         };
         let (mut total, mut updated, mut deleted, mut noops, mut conflicts) = (0, 0, 0, 0, 0);
         let mut failures = vec![];
-        let Resolved { list, sights } = self.look(app, index)?;
+        let Resolved { list, sights, .. } = self.look(app, index)?;
         let seen = json!({ "query": sliced(query, b.get("slice"))? });
         let seen = limited(&seen, sights.as_ref());
         let query = &seen["query"];
@@ -1302,7 +1308,8 @@ impl<'a> Call<'a> {
         let max = b["max_docs"].as_u64().map_or(usize::MAX, |n| n as usize);
         let (mut created, mut updated, mut noops, mut conflicts, mut failures) = (0, 0, 0, 0, vec![]);
         let filter = SourceFilter::parse(b["source"].get("_source"));
-        let Resolved { list: sources, sights } = self.look(app, &from)?;
+        let Resolved { list: sources, sights, clusters } = self.look(app, &from)?;
+        clusters.map_or(Ok(()), |c| c.complete())?;
         let seen = json!({ "query": sliced(query, b["source"].get("slice"))? });
         let seen = limited(&seen, sights.as_ref());
         let query = &seen["query"];
@@ -1633,17 +1640,29 @@ impl<'a> Call<'a> {
 
     /// The names in `indices_boost` can be patterns and aliases. For each index that is searched, the first one that
     /// stands for it counts.
-    fn weighed<'b>(&self, app: &App, b: &'b Value, snap: &Snapshot) -> Result<Cow<'b, Value>> {
+    fn weighed<'b>(
+        &self,
+        app: &App,
+        b: &'b Value,
+        snap: &Snapshot,
+        clusters: Option<&Clusters>,
+    ) -> Result<Cow<'b, Value>> {
         let Some(l) = b.get("indices_boost").and_then(Value::as_array).filter(|l| !l.is_empty()) else {
             return Ok(Cow::Borrowed(b));
         };
         let mut out: Vec<(&str, &Value)> = Vec::new();
         for (name, much) in l.iter().filter_map(Value::as_object).flatten() {
+            if remote::is_abroad(name) {
+                return Err(EsError::abroad(name).into());
+            }
             let found = self.around(app, None, name)?;
-            if found.list.is_empty() && !name.contains('*') && !self.flag("ignore_unavailable") {
+            // The same name can be that of an index in another cluster.
+            let there = |i: &str| remote::is_abroad(i) && clusters.is_some_and(|c| c.means(name, i));
+            let none = found.list.is_empty() && !snap.indices().any(there);
+            if none && !name.contains('*') && !self.flag("ignore_unavailable") {
                 return Err(EsError::index_not_found(name).into());
             }
-            for i in snap.indices().filter(|i| found.list.iter().any(|f| f.name == **i)) {
+            for i in snap.indices().filter(|i| there(i) || found.list.iter().any(|f| f.name == **i)) {
                 if !out.iter().any(|x| x.0 == i) {
                     out.push((i, much));
                 }
@@ -1680,7 +1699,7 @@ impl<'a> Call<'a> {
         if let Some(id) = b["pit"]["id"].as_str() {
             let ttl = Some(&b["pit"]["keep_alive"]).filter(|t| !t.is_null());
             let ttl = ttl.map(|t| alive("keep_alive", &crate::fields::text(t))).transpose()?;
-            let (snap, sights) = {
+            let (snap, sights, clusters) = {
                 let mut p = app.pits.lock();
                 let Some(c) = p.get_mut(id).filter(|c| c.owner == self.who.mark()) else {
                     return Err(gone(id).into());
@@ -1688,14 +1707,15 @@ impl<'a> Call<'a> {
                 c.ttl = ttl.unwrap_or(c.ttl);
                 c.expires = Instant::now() + c.ttl;
                 c.state.snap.last(c.ttl);
-                (c.state.snap.clone(), c.state.sights.clone())
+                (c.state.snap.clone(), c.state.sights.clone(), c.state.clusters.clone())
             };
             Request::parse(b)?;
-            let b = &*self.weighed(app, b, &snap)?;
+            let b = &*self.weighed(app, b, &snap, clusters.as_ref())?;
             let b = &*self.limited(b, &snap, sights.as_ref());
             let mut r = search::run(&snap, &Request::parse(b)?, b)?;
-            self.partial(&r.shards)?;
+            self.partial(&r.shards, clusters.as_ref())?;
             r.show = show;
+            r.clusters = clusters;
             if self.flag("typed_keys") {
                 r.with_types(&snap, b);
             }
@@ -1703,16 +1723,17 @@ impl<'a> Call<'a> {
         }
         // What is wrong with the request comes first.
         let mut req = Request::parse(b)?;
-        let Resolved { list, sights } = self.look(app, index)?;
+        let Resolved { list, sights, clusters } = self.look(app, index)?;
         let snap = search::snapshot(&app.engine, list)?;
-        let weighed = self.weighed(app, b, &snap)?;
+        let weighed = self.weighed(app, b, &snap, clusters.as_ref())?;
         let b = &*self.limited(&weighed, &snap, sights.as_ref());
         if sights.is_some() || matches!(weighed, Cow::Owned(_)) {
             req = Request::parse(b)?;
         }
         let mut r = search::run(&snap, &req, b)?;
-        self.partial(&r.shards)?;
+        self.partial(&r.shards, clusters.as_ref())?;
         r.show = show;
+        r.clusters = clusters.filter(Clusters::is_abroad);
         if snap.is_empty() {
             r.aggs = None;
         }
@@ -1723,7 +1744,8 @@ impl<'a> Call<'a> {
     }
 
     /// Whether an answer may be shown when some parts of indices could not be searched.
-    fn partial(&self, s: &search::Shards) -> Result<()> {
+    fn partial(&self, s: &search::Shards, clusters: Option<&Clusters>) -> Result<()> {
+        clusters.map_or(Ok(()), |c| c.needed(s))?;
         match s.failure() {
             Some(e) if self.param("allow_partial_search_results") == Some("false") => Err(e.clone().into()),
             _ => Ok(()),
@@ -1825,14 +1847,16 @@ impl<'a> Call<'a> {
         }
         // What is wrong with the request comes first.
         Request::parse(b)?;
-        let Resolved { list, sights } = self.look(app, index)?;
+        let Resolved { list, sights, clusters } = self.look(app, index)?;
         let mut snap = search::snapshot(&app.engine, list)?;
-        let b = self.weighed(app, b, &snap)?;
+        let b = self.weighed(app, b, &snap, clusters.as_ref())?;
         let b = self.limited(&b, &snap, sights.as_ref());
         snap.keep(ttl)?;
         let snap = Arc::new(snap);
         let (scroll, mut r) = Scroll::new(snap.clone(), &b).inspect_err(|_| snap.close())?;
+        self.partial(&r.shards, clusters.as_ref()).inspect_err(|_| snap.close())?;
         r.show = self.total(&b);
+        r.clusters = clusters.filter(Clusters::is_abroad);
         if self.flag("typed_keys") {
             r.with_types(&snap, &b);
         }
@@ -1882,11 +1906,17 @@ impl<'a> Call<'a> {
             return Err(EsError::parsing(format!("request does not support [{k}]")).into());
         }
         let q = json!({"query": b.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
-        let Resolved { list, sights } = self.look(app, index)?;
+        let Resolved { list, sights, clusters } = self.look(app, index)?;
         let q = limited(&q, sights.as_ref());
         let snap = search::snapshot(&app.engine, list)?;
         let (n, shards) = search::count(&snap, &q["query"], b.get("runtime_mappings"))?;
-        ok(json!({"count": n, "_shards": shards.json()}))
+        clusters.as_ref().map_or(Ok(()), |c| c.needed(&shards))?;
+        let mut o = json!({"count": n, "_shards": shards.json()});
+        // It would not be seen that this is not all.
+        if let Some(c) = clusters.filter(|c| c.failure().is_some() || shards.is_partial()) {
+            o["_clusters"] = c.json(&shards, 0);
+        }
+        ok(o)
     }
 
     fn show_doc(
@@ -2171,19 +2201,21 @@ impl<'a> Call<'a> {
             (_, Value::String(s)) => vec![s.clone()],
             _ => vec!["*".into()],
         };
-        let mut l = self.look(app, expr)?.list;
+        let Resolved { list: mut l, clusters, .. } = self.look(app, expr)?;
+        if let Some(c) = clusters.as_ref().filter(|_| l.is_empty()) {
+            c.complete()?;
+        }
         if let Some(q) = b.get("index_filter") {
             // Only what may have something to show. Whoever may see the names of fields but no documents is
             // not told which of them match, so those indices stay.
-            let read = |n: &str| self.who.on(n, rights::index::READ);
-            let Resolved { list: ask, sights } = app.engine.look(expr, true, true, &read)?;
+            let Resolved { list: ask, sights, .. } = self.look_to_read(app, expr)?;
             let ask: Vec<_> = ask.into_iter().filter(|a| l.iter().any(|i| i.name == a.name)).collect();
             let snap = search::snapshot(&app.engine, ask.clone())?;
             let q = json!({ "query": q });
             let q = limited(&q, sights.as_ref());
-            let (n, _) = search::count_each(&snap, &q["query"], b.get("runtime_mappings"))?;
-            let none: Vec<&str> =
-                ask.iter().zip(&n).filter(|x| *x.1 == 0).map(|x| x.0.name.as_str()).collect();
+            let (n, shards) = search::count_each(&snap, &q["query"], b.get("runtime_mappings"))?;
+            let empty = ask.iter().zip(&n).filter(|x| *x.1 == 0).map(|x| x.0.name.as_str());
+            let none: Vec<&str> = empty.filter(|n| !shards.is_unsure(n)).collect();
             l.retain(|i| !none.contains(&i.name.as_str()));
         }
         let types: Vec<&str> =
@@ -2275,7 +2307,14 @@ impl<'a> Call<'a> {
             }
             fields.insert(f, o.into());
         }
-        ok(json!({"indices": l.iter().map(|i| &i.name).collect::<Vec<_>>(), "fields": fields}))
+        let mut o = json!({"indices": l.iter().map(|i| &i.name).collect::<Vec<_>>(), "fields": fields});
+        let failures = clusters.map(|c| c.failures()).unwrap_or_default();
+        if !failures.is_empty() {
+            let names = |f: &Value| f["indices"].as_array().map_or(0, Vec::len);
+            o["failed_indices"] = json!(failures.iter().map(names).sum::<usize>());
+            o["failures"] = json!(failures);
+        }
+        ok(o)
     }
 
     fn stats(&self, app: &App, expr: &str) -> Result<Reply> {

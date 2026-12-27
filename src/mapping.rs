@@ -1932,13 +1932,13 @@ impl Mapping {
     }
 
     /// Whether a field can be sorted and aggregated on, or why not.
-    pub fn sorts(&self, name: &str, index: Option<&str>) -> Result<(), String> {
-        let place = index.map_or(String::new(), |i| format!(" in [{i}]"));
+    pub fn sorts(&self, name: &str) -> Result<(), String> {
         let name = self.real(name);
         match self.fields.get(name) {
             Some(FieldType::Text { .. }) if matches!(self.column(name), Target::Words(..)) => Ok(()),
             Some(FieldType::Text { .. }) if self.type_name(name) == "text" => {
-                let m = format!("Fielddata is disabled on [{name}]{place}. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.");
+                let index = &self.index;
+                let m = format!("Fielddata is disabled on [{name}] in [{index}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.");
                 Err(match self.analyzed {
                     true => format!("{m} Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."),
                     false => m,

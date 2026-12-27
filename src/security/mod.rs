@@ -105,6 +105,30 @@ pub struct Who {
     limits: Option<Vec<Value>>,
 }
 
+/// The roles that somebody has at another cluster, as JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Roles {
+    own: Vec<String>,
+    limits: Option<Vec<String>>,
+}
+
+impl Roles {
+    /// Whether there is nothing that they allow.
+    pub fn is_nothing(&self) -> bool {
+        self.own.is_empty() || self.limits.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    pub fn rights(&self) -> Rights {
+        let read =
+            |l: &[String]| -> Vec<Value> { l.iter().filter_map(|r| serde_json::from_str(r).ok()).collect() };
+        let own = sum(&read(&self.own));
+        match &self.limits {
+            Some(l) => own.within(sum(&read(l))),
+            None => own,
+        }
+    }
+}
+
 /// The rights that some roles have together.
 fn sum(defs: &[Value]) -> Rights {
     let mut r = Rights::default();
@@ -160,6 +184,16 @@ impl Who {
 
     pub fn defs(&self) -> &[Value] {
         &self.defs
+    }
+
+    /// The roles that this has at another cluster, and those that cut them down. `None` if they do not matter,
+    /// because everything is allowed that this server may do there.
+    pub fn abroad(&self, cluster: &str) -> Option<Roles> {
+        let l = |l: &[Value]| rights::abroad(l, cluster).iter().map(Value::to_string).collect();
+        match self.all {
+            true => None,
+            false => Some(Roles { own: l(&self.defs), limits: self.limits.as_deref().map(l) }),
+        }
     }
 
     pub fn is_system(&self) -> bool {

@@ -565,6 +565,11 @@ impl Cluster {
         self.levels.all(self.me)
     }
 
+    /// Whether searches can go on without indices that cannot do what is asked. All nodes have to know how.
+    pub fn may_leave_out(&self) -> bool {
+        self.levels.now(self.me) >= levels::PARTIAL
+    }
+
     /// Makes all nodes carry out a change. Returns what came of it when most nodes have it, and
     /// it is done here.
     pub fn submit(&self, change: Change) -> Result<Answer> {

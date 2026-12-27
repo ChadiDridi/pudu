@@ -37,7 +37,8 @@ pub struct Stamp {
 pub struct Wal {
     dir: PathBuf,
     pub generation: u64,
-    file: File,
+    /// Without it, nothing can be written.
+    file: Option<File>,
     pub len: u64,
     unsynced: bool,
     buf: Vec<u8>,
@@ -72,14 +73,21 @@ impl Wal {
             .open(&p)
             .with_context(|| format!("{p:?}"))?;
         let len = file.metadata()?.len();
+        let file = Some(file);
         Ok(Wal { dir: dir.to_path_buf(), generation: newest, file, len, unsynced: false, buf: Vec::new() })
+    }
+
+    /// One that keeps nothing.
+    pub fn nowhere() -> Wal {
+        Wal { dir: PathBuf::new(), generation: 0, file: None, len: 0, unsynced: false, buf: Vec::new() }
     }
 
     /// Reads all records. What is after the last complete batch was never acknowledged, and is cut
     /// off. Batches end with a mark, but in version 0.1 each record was one.
     pub fn replay(&mut self) -> Result<Vec<Record>> {
-        self.file.seek(SeekFrom::Start(0))?;
-        let mut r = BufReader::new(&self.file);
+        let Some(file) = &mut self.file else { return Ok(vec![]) };
+        file.seek(SeekFrom::Start(0))?;
+        let mut r = BufReader::new(&*file);
         let mut out = Vec::new();
         let mut good = 0u64;
         // The end of the last batch: records and bytes.
@@ -117,7 +125,7 @@ impl Wal {
         good = whole.1;
         if good < self.len {
             eprintln!("warning: {:?}: dropped {} bytes of an incomplete write", self.dir, self.len - good);
-            self.file.set_len(good)?;
+            file.set_len(good)?;
             self.len = good;
         }
         Ok(out)
@@ -154,13 +162,13 @@ impl Wal {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let r =
-            self.file.write_all(&self.buf).and_then(|()| if sync { self.file.sync_data() } else { Ok(()) });
+        let file = self.file.as_mut().context("there is no write-ahead log")?;
+        let r = file.write_all(&self.buf).and_then(|()| if sync { file.sync_data() } else { Ok(()) });
         let n = self.buf.len() as u64;
         self.buf.clear();
         self.buf.shrink_to(1 << 20);
         if let Err(e) = r {
-            let _ = self.file.set_len(self.len);
+            let _ = file.set_len(self.len);
             return Err(e).context("cannot write to the write-ahead log");
         }
         self.len += n;
@@ -170,7 +178,7 @@ impl Wal {
 
     pub fn sync(&mut self) -> Result<()> {
         if self.unsynced {
-            self.file.sync_data()?;
+            self.file.iter().try_for_each(File::sync_data)?;
             self.unsynced = false;
         }
         Ok(())

@@ -3,6 +3,7 @@
 //! Hits are found many at a time and wait here until they are shown. Then the search runs again, for those that come
 //! after the last one.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,6 +16,7 @@ use serde_json::{json, Map, Value};
 use tantivy::query::{EnableScoring, Query};
 use tantivy::{DocAddress, DocId, DocSet, Searcher, TERMINATED};
 
+use super::partial::{self, Broken};
 use super::{
     check_slices, doc_base, most, run_some, showing, texts, Fruit, Hit, Main, Request, Response, Shards,
 };
@@ -70,6 +72,8 @@ pub struct Scroll {
     last: Option<Edge>,
     /// Every page has them.
     suggest: Suggested,
+    /// The indices that could not do what was asked.
+    broken: Broken,
     /// Whether nothing comes after the last hit.
     done: bool,
 }
@@ -117,7 +121,14 @@ impl Scroll {
         let find = CHUNK.0.max(size + 1);
         o.insert("size".into(), json!(find));
         let first = Value::Object(o.clone());
-        let (r, left) = run_some(&snap, &Request::parse_at(&first, req.now)?, &first, size)?;
+        let asked = Request::parse_at(&first, req.now)?;
+        let ((r, left), broken) =
+            partial::run(&snap, (&asked, &first), |req, body| run_some(&snap, req, body, size))?;
+        // The other pages do without the same indices.
+        if let Cow::Owned(Value::Object(b)) = broken.body(&first) {
+            o = b;
+        }
+        let r = r.without(&snap, broken.clone())?;
         complete(&r.shards)?;
         ONCE.iter().for_each(|k| drop(o.shift_remove(*k)));
         let body = Value::Object(o.clone());
@@ -137,6 +148,7 @@ impl Scroll {
             left,
             last,
             suggest: r.suggest.clone(),
+            broken,
             done,
         };
         Ok((s, r))
@@ -149,12 +161,12 @@ impl Scroll {
             self.find()?;
         }
         let page: Vec<Hit> = self.left.iter().take(self.size).cloned().collect();
-        let failure = Failure::new(self.req.only.is_some());
+        let failure = Failure::new(self.req.hides());
         let shown = showing(&self.snap, &self.req, &page, &failure)?;
         let mut visit = self.snap.far.as_ref().map(Far::visit);
         let (hits, taken) = texts(&self.snap, &self.req, &self.body, &mut visit, &shown, &page)?;
         failure.check()?;
-        let shards = Shards::new(&self.snap, visit.as_ref())?;
+        let shards = Shards::new(&self.snap, visit.as_ref())?.without(&self.snap, self.broken.clone())?;
         complete(&shards)?;
         self.left.drain(..page.len());
         Ok(Response {
@@ -168,6 +180,7 @@ impl Scroll {
             aggs: None,
             suggest: self.suggest.clone(),
             typed: false,
+            clusters: None,
             taken,
         })
     }
@@ -195,7 +208,7 @@ impl Scroll {
 
 /// Nobody would see that something is missing in the middle of many pages.
 fn complete(s: &Shards) -> Result<()> {
-    s.failure().map_or(Ok(()), |e| Err(e.clone().into()))
+    s.lost().map_or(Ok(()), |e| Err(e.clone().into()))
 }
 
 impl Request {

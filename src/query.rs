@@ -27,7 +27,7 @@ use crate::geo;
 use crate::mapping::{Mapping, Span, Target, CHILD};
 use crate::qstring::{self, Ast, Leaf};
 use crate::scan::{Check, Found, Join, Judge, Judged, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
-use crate::score::{Boosted, Constant, Every, Nothing};
+use crate::score::{Bool, Boosted, Constant, Every, Nothing};
 use crate::search::{Request, MAX_WINDOW};
 use crate::storage::{analyzer, glob, Fields};
 use crate::vector;
@@ -82,6 +82,11 @@ pub struct Ctx<'a> {
 
 /// The only key of a query that says which documents of which index may be seen.
 const ONLY: &str = "pudu_only";
+/// The same if some of these indices are left out. Nodes before 0.15 would not find anything in the others then, so it
+/// has a name that they do not know.
+const SOME: &str = "pudu_some";
+/// What may be seen of all indices that are not named in the limits. This is only there if that is everything.
+const REST: &str = "*";
 
 /// A query for those who do not see everything. For each index there is the filter for its documents,
 /// or `null` if all of them may be seen. Of others, nothing is. It has to be the outermost query.
@@ -89,29 +94,79 @@ pub fn limited(query: Value, sights: &Value) -> Value {
     json!({ONLY: {"indices": sights, "query": query}})
 }
 
+/// What `limited` or `leave_out` made.
+fn outer(q: &Value) -> Option<&Value> {
+    let o = q.as_object()?;
+    o.get(SOME).or_else(|| o.get(ONLY))
+}
+
+/// Remembers something in there.
+fn remember(q: &mut Value, k: &str, v: Value) {
+    let name = if q.get(SOME).is_some() { SOME } else { ONLY };
+    q[name][k] = v;
+}
+
+/// Whether a node of another version refused what `leave_out` made.
+pub fn is_unknown(e: &EsError) -> bool {
+    e.reason.contains(SOME)
+}
+
 /// The parts of what `limited` made: what may be seen, and the query. What is broken shows nothing.
 pub fn limits(q: &Value) -> (Option<&Value>, &Value) {
-    match q.as_object().and_then(|o| o.get(ONLY)) {
+    match outer(q) {
         Some(o) => (Some(&o["indices"]), &o["query"]),
         None => (None, q),
     }
 }
 
+/// The same query without some of the indices. They do not even have to understand it.
+pub fn leave_out<'a>(q: &Value, gone: impl Iterator<Item = &'a str>) -> Value {
+    let (only, inner) = limits(q);
+    let mut l = match only {
+        Some(o) => o.as_object().cloned().unwrap_or_default(),
+        None => Map::from_iter([(REST.to_string(), Value::Null)]),
+    };
+    l.extend(gone.map(|n| (n.to_string(), json!(false))));
+    let mut out = json!({SOME: {"indices": l, "query": inner}});
+    for k in ["none", "open"] {
+        if let Some(v) = outer(q).and_then(|o| o.get(k)) {
+            remember(&mut out, k, v.clone());
+        }
+    }
+    out
+}
+
+/// The indices that `leave_out` left out.
+pub fn left_out(q: &Value) -> impl Iterator<Item = &str> {
+    let l = limits(q).0.and_then(Value::as_object).into_iter().flatten();
+    l.filter(|(_, v)| **v == Value::Bool(false)).map(|(n, _)| n.as_str())
+}
+
+/// Whether an index is among them, given what `limits` has.
+pub fn is_left_out(only: Option<&Value>, index: &str) -> bool {
+    only.and_then(|o| o.get(index)) == Some(&Value::Bool(false))
+}
+
+/// Whether there are limits because somebody may not see everything.
+pub fn hides(only: Option<&Value>) -> bool {
+    only.is_some_and(|o| o.get(REST).is_none())
+}
+
 /// Remembers in what `limited` made that there was no query, which is not the same as one for everything if a search
 /// asks for suggestions.
 pub fn without_query(q: &mut Value) {
-    q[ONLY]["none"] = json!(true);
+    remember(q, "none", json!(true));
 }
 
 /// Remembers in what `limited` made the indices of which the asker could see everything, if they used another name for
 /// them. What suggestions tell about the words of these is no secret then.
 pub fn with_open(q: &mut Value, open: Vec<String>) {
-    q[ONLY]["open"] = json!(open);
+    remember(q, "open", json!(open));
 }
 
 /// The indices that `with_open` remembered.
 pub fn opened(q: &Value) -> Vec<String> {
-    let l = q.get(ONLY).and_then(|o| o["open"].as_array());
+    let l = outer(q).and_then(|o| o["open"].as_array());
     l.into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect()
 }
 
@@ -119,7 +174,7 @@ pub fn opened(q: &Value) -> Vec<String> {
 pub fn has_none(q: Option<&Value>) -> bool {
     match q {
         None | Some(Value::Null) => true,
-        Some(q) => q.get(ONLY).is_some_and(|o| o.get("none") == Some(&json!(true))),
+        Some(q) => outer(q).is_some_and(|o| o.get("none") == Some(&json!(true))),
     }
 }
 
@@ -454,9 +509,17 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// What the limits say about this index.
+    fn limit(&self) -> Option<&'a Value> {
+        let only = self.only?;
+        only.get(&self.mapping.index).or_else(|| only.get(REST))
+    }
+
     /// What may be seen of this index. `None` if that is everything.
     fn sight(&self) -> Result<Option<Q>> {
-        let Some(only) = self.only else { return Ok(None) };
+        if self.only.is_none() {
+            return Ok(None);
+        }
         let ctx = Ctx {
             // Neither a field that the request makes up nor one that somebody added to the mapping may take
             // the place of a real one here.
@@ -472,16 +535,16 @@ impl<'a> Ctx<'a> {
             only: None,
             ..self.clone()
         };
-        match only.get(&self.mapping.index) {
+        match self.limit() {
             Some(Value::Null) => Ok(None),
+            None | Some(Value::Bool(false)) => Ok(Some(none())),
             Some(f) => ctx.parse(f).map(Some),
-            None => Ok(Some(none())),
         }
     }
 
     /// Whether there may be documents in this index that must not be seen.
     pub fn is_limited(&self) -> bool {
-        self.only.is_some_and(|o| !matches!(o.get(&self.mapping.index), Some(Value::Null)))
+        self.only.is_some() && self.limit() != Some(&Value::Null)
     }
 
     /// The same for whole documents, where a mistake in the filter was or will be told elsewhere.
@@ -493,16 +556,18 @@ impl<'a> Ctx<'a> {
     /// Leaves out what may not be seen. Changes no scores.
     pub fn visible(&self, q: Q) -> Result<Q> {
         Ok(match self.sight()? {
-            Some(f) => self
-                .fewer(q, |q| vec![(Occur::Must, q), (Occur::Must, Box::new(ConstScoreQuery::new(f, 0.0)))]),
+            Some(f) => {
+                // Not a `BooleanQuery`: what matches every document counts nothing in there.
+                self.fewer(q, |q| Box::new(Bool { must: vec![q], filter: vec![f], ..Bool::default() }))
+            }
             None => q,
         })
     }
 
     /// Leaves out some of what a query finds. Whoever asks for its reasons does not read about that.
-    fn fewer(&self, q: Q, with: impl FnOnce(Q) -> Vec<(Occur, Q)>) -> Q {
+    fn fewer(&self, q: Q, with: impl FnOnce(Q) -> Q) -> Q {
         let query = self.tell.then(|| q.box_clone());
-        let only = Box::new(BooleanQuery::new(with(q)));
+        let only = with(q);
         match query {
             Some(query) => Box::new(why::About { only, query, one: false }),
             None => only,
@@ -600,7 +665,7 @@ impl<'a> Ctx<'a> {
         }
         let t = Term::from_field_text(self.fields.names, CHILD);
         let child = Box::new(TermQuery::new(t, IndexRecordOption::Basic));
-        self.fewer(q, |q| vec![(Occur::Must, q), (Occur::MustNot, child)])
+        self.fewer(q, |q| Box::new(BooleanQuery::new(vec![(Occur::Must, q), (Occur::MustNot, child)])))
     }
 
     fn parse_at(&self, v: &Value, depth: usize) -> Result<Q> {
@@ -702,7 +767,7 @@ impl<'a> Ctx<'a> {
 
     /// Whether there are documents that may not be seen.
     fn hides(&self) -> bool {
-        self.only.is_some_and(|o| o.get(&self.mapping.index) != Some(&Value::Null))
+        self.is_limited()
     }
 
     /// Why a query finds nothing, if that is known.
@@ -1691,7 +1756,8 @@ impl<'a> Ctx<'a> {
             if matches!(self.resolve(&f), Target::Unmapped) {
                 return Ok(vec![]);
             }
-            return perr(format!("[knn] queries are only supported on [dense_vector] fields, not on [{f}]"));
+            let m = "failed to create query: [knn] queries are only supported on [dense_vector] fields";
+            return Err(EsError::bad("query_shard_exception", m).into());
         };
         let q = vector::Query::new(
             vector::parse(&b["query_vector"]).map_err(|e| EsError::parsing(e.to_string()))?,
@@ -1998,7 +2064,7 @@ impl<'a> Ctx<'a> {
             Target::Unmapped => binary(),
             _ => name,
         };
-        let r = name.map_or(Ok(()), |f| self.mapping.sorts(f, None));
+        let r = name.map_or(Ok(()), |f| self.mapping.sorts(f));
         r.map_err(|m| EsError::bad("illegal_argument_exception", m).into())
     }
 

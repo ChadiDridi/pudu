@@ -63,6 +63,14 @@ impl Here<'_> {
             e if e.kind == "index_not_found_exception" && !names.contains(',') => unknown(names),
             e => e,
         })?;
+        // Nobody would see that something is missing in a table.
+        match r.clusters.as_ref().and_then(|c| c.failure()) {
+            Some(e) if e.kind == "index_not_found_exception" && r.list.is_empty() => {
+                return Err(unknown(names))
+            }
+            Some(e) => return Err(e.clone()),
+            None => {}
+        }
         if r.list.is_empty() {
             return Err(unknown(names));
         }
@@ -106,7 +114,7 @@ impl Here<'_> {
 
     /// All rows of an index that is small enough.
     fn rows(&self, name: &str, on: &[String]) -> Result<Other, EsError> {
-        let Resolved { list, sights } = self.look(name)?;
+        let Resolved { list, sights, .. } = self.look(name)?;
         let mut types: BTreeMap<String, Ty> = BTreeMap::new();
         for i in &list {
             for (f, t) in fields_of(i) {
@@ -432,13 +440,15 @@ impl Call<'_> {
         from: Option<Resolved>,
         filter: Option<&Value>,
     ) -> Result<(Option<Snapshot>, Value)> {
-        let Some(Resolved { list, sights }) = from else { return Ok((None, Value::Null)) };
+        let Some(Resolved { list, sights, .. }) = from else { return Ok((None, Value::Null)) };
         let mut b = json!({});
         if let Some(q) = filter.filter(|q| !q.is_null()) {
             b["query"] = q.clone();
         }
         app.inline_all(&mut b)?;
-        self.look_up(app, &mut b, || Ok(Resolved { list: list.clone(), sights: sights.clone() }))?;
+        self.look_up(app, &mut b, || {
+            Ok(Resolved { list: list.clone(), sights: sights.clone(), clusters: None })
+        })?;
         let b: Cow<'_, Value> = limited(&b, sights.as_ref());
         Ok((Some(search::snapshot(&app.engine, list)?), b["query"].clone()))
     }
@@ -688,7 +698,13 @@ impl Call<'_> {
             Said::Columns(table) => {
                 // Nothing is known about an index that is not there.
                 let list = match self.look(app, table) {
-                    Ok(r) => r.list,
+                    Ok(r) => {
+                        let why = r.clusters.as_ref().and_then(|c| c.failure());
+                        if let Some(e) = why.filter(|e| e.kind != "index_not_found_exception") {
+                            return Err(e.clone().into());
+                        }
+                        r.list
+                    }
                     Err(e) if EsError::of(&e).kind == "index_not_found_exception" => vec![],
                     Err(e) => return Err(e),
                 };

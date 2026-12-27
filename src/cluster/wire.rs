@@ -330,11 +330,19 @@ pub fn pack(b: Vec<u8>) -> Vec<u8> {
 }
 
 pub fn unpack(b: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    unpack_most(b, usize::MAX)
+}
+
+/// The same, if it does not get larger than that.
+pub fn unpack_most(b: &[u8], most: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
     match b.split_first() {
         Some((0, rest)) => Ok(rest.into()),
         Some((1, rest)) if rest.len() > 4 => {
             let (z, n) = rest.split_at(rest.len() - 4);
             let n = u32::from_le_bytes(n.try_into().unwrap()) as usize;
+            if n > most {
+                bail!("the message is too large");
+            }
             Ok(zstd::bulk::decompress(z, n)?.into())
         }
         _ => bail!("the message cannot be unpacked"),

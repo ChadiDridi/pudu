@@ -133,6 +133,8 @@ fn need(m: &str, p: &[&str]) -> Need {
         (_, ["_snapshot", ..]) => Cluster(c::MANAGE),
         ("GET", ["_pudu", "snapshots"]) => Cluster(c::SNAPS_READ),
 
+        // What a key may see is up to its roles, see `shards::abroad`.
+        ("POST", ["_pudu", "remote"] | ["_pudu", "remote", _]) => Nobody,
         ("GET", ["_pudu", "status" | "cluster" | "node"]) => Cluster(c::MONITOR),
         ("POST", ["_pudu", "lifecycle"]) => Cluster(c::ILM),
         ("GET", ["_pudu", "saved", ..]) => Nobody,
@@ -199,6 +201,18 @@ impl Call<'_> {
 
     /// The indices that an expression in the request stands for, as far as they are allowed.
     pub(super) fn look(&self, app: &App, expr: &str) -> Result<Resolved> {
+        if super::remote::is_abroad(expr) {
+            let r = self.look_abroad(app, expr, false)?;
+            if r.list.is_empty() && self.param("allow_no_indices") == Some("false") {
+                return Err(EsError::index_not_found(expr).into());
+            }
+            return Ok(r);
+        }
+        self.look_here(app, expr)
+    }
+
+    /// The same for the indices of this cluster.
+    pub(super) fn look_here(&self, app: &App, expr: &str) -> Result<Resolved> {
         let may = |n: &str| self.may(n);
         // Without a name, what is not about documents is about the hidden ones too.
         if expr.is_empty() {

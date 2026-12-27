@@ -113,6 +113,8 @@ the rest of the machine responsive.
 - Snapshots of Elasticsearch cannot be read, and Elasticsearch cannot read these. Use `_reindex` or an
   `elasticsearch` output to move data.
 - One thing is done at a time. While a snapshot is made, another one is refused with status 503.
+- When another node comes to lead the cluster, the snapshot that is being made ends with "was aborted" and
+  has to be started again. For a policy, the new leader does that by itself.
 - When a snapshot is broken off, what it copied stays for a day, so that the next one is quicker.
   `POST /_snapshot/backup/_cleanup` or the next deletion removes it after that.
 - Every piece of data has a checksum, which is compared when it is restored. A damaged piece is an

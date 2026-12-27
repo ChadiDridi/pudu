@@ -106,6 +106,14 @@ session_hours = 12
 # b = "https://10.0.0.2:9200"
 # c = "https://10.0.0.3:9200"
 
+# Other servers or clusters whose indices can be searched from here, see docs/REMOTE.md.
+# [remote.berlin]
+# url = "https://berlin.example.com:9200"   # or a list, with several of its nodes
+# api_key = "..."                    # made there; or user and password
+# ca = "/etc/pudu/berlin-ca.pem"     # trust only this authority
+# skip_unavailable = true            # false: searches fail if it does not answer
+# timeout_secs = 300                 # for one answer
+
 # Snapshots, see docs/SNAPSHOTS.md. Repositories may only be in these directories. In a cluster,
 # all nodes have to see the same directory there.
 [snapshots]

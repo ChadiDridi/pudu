@@ -318,7 +318,10 @@ impl Call<'_> {
             }
         };
         if pit.is_some() && expr.is_empty() {
-            return Ok(Resolved { list: vec![], sights: None });
+            return Ok(Resolved { list: vec![], sights: None, clusters: None });
+        }
+        if super::remote::is_abroad(&expr) {
+            return self.look_abroad(app, &expr, true);
         }
         app.engine.look(&expr, true, self.wants_hidden() || pit.is_some(), &read)
     }

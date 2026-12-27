@@ -725,7 +725,7 @@ impl Call<'_> {
             }
             "segments" => self.cat_segments(app, expr)?,
             "count" => {
-                let Resolved { list, sights } = self.look(app, name.unwrap_or("*"))?;
+                let Resolved { list, sights, .. } = self.look(app, name.unwrap_or("*"))?;
                 let s = search::snapshot(e, list)?;
                 let q = limited(&Value::Null, sights.as_ref())["query"].clone();
                 let q = if q.is_null() { json!({"match_all": {}}) } else { q };

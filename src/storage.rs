@@ -31,6 +31,7 @@ use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
 use crate::mapping::{self, DynamicStrings, Flat, Mapping, Target, IGNORED, SEQ_NO, VERSION};
+use crate::remote::{Clusters, Remote};
 use crate::room::Room;
 use crate::search::SourceFilter;
 use crate::security::rights::{self, Sight};
@@ -38,6 +39,7 @@ use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
 use crate::{dates, enrich, entry, error::EsError, security};
 
+pub mod abroad;
 pub mod restore;
 
 /// Tantivy fields, the same in every index. See `mapping` for what goes where.
@@ -347,14 +349,20 @@ pub struct Idx {
     pub created: i64,
     /// Which part of an index this is. It then has the uuid of the index as its name.
     pub part: Option<u32>,
+    /// If it is in another cluster. Then this only knows what its fields are.
+    pub abroad: Option<abroad::Abroad>,
     /// The last entry of the cluster log that changed the settings or the mapping.
     version: AtomicU64,
+    /// Another one whenever the settings or the mapping change, see `abroad::turn`.
+    turn: AtomicU64,
+    /// What `mark` said, and when.
+    told: Mutex<Option<(u64, String)>>,
     dir: PathBuf,
     pub fields: Fields,
     index: Index,
     reader: IndexReader,
-    pub mapping: RwLock<Mapping>,
-    pub settings: RwLock<Value>,
+    pub mapping: Arc<RwLock<Mapping>>,
+    pub settings: Arc<RwLock<Value>>,
     write: Mutex<WriteState>,
     dirty: AtomicBool,
     last_commit: Mutex<Instant>,
@@ -495,6 +503,9 @@ impl Idx {
         let base = part.map(|_| Arc::new(mapping.clone()));
         Ok(Idx {
             part,
+            abroad: None,
+            turn: AtomicU64::new(abroad::turn()),
+            told: Mutex::default(),
             version: AtomicU64::new(version),
             blocked: AtomicBool::new(is_on(setting(&settings, "blocks.write"))),
             stamps: Default::default(),
@@ -505,8 +516,8 @@ impl Idx {
             fields,
             index,
             reader,
-            mapping: RwLock::new(mapping),
-            settings: RwLock::new(settings),
+            mapping: Arc::new(RwLock::new(mapping)),
+            settings: Arc::new(RwLock::new(settings)),
             dirty: AtomicBool::new(replay),
             write: Mutex::new(WriteState {
                 writer: None,
@@ -543,6 +554,12 @@ impl Idx {
 
     fn changed(&self) {
         self.version.fetch_max(entry::index(), Ordering::AcqRel);
+        self.turned();
+    }
+
+    /// To be called after a change to the settings or the mapping.
+    fn turned(&self) {
+        self.turn.store(abroad::turn(), Ordering::Release);
     }
 
     /// Everything a part has to know about its index.
@@ -576,6 +593,9 @@ impl Idx {
     /// How many parts the index has, and on how many nodes each of them is. One that is not divided
     /// counts as one part, however many nodes have it.
     pub fn spread(&self) -> (usize, usize) {
+        if let Some(a) = &self.abroad {
+            return (a.places, 1);
+        }
         let copies = self.cfg.cluster.as_ref().and_then(|c| c.copies);
         self.groups().map_or((1, 1), |g| (g.len(), copies.unwrap_or(1)))
     }
@@ -685,6 +705,9 @@ impl Idx {
             })?
         };
         w.meta_dirty |= changed;
+        if changed {
+            self.turned();
+        }
         for p in std::mem::take(&mut flat.ignored) {
             mapping::push(&mut flat.keyword, IGNORED, OwnedValue::Str(p));
         }
@@ -828,6 +851,7 @@ impl Idx {
         w.base = Some(Arc::new(m.clone()));
         *self.settings.write() = s;
         *self.mapping.write() = m;
+        self.turned();
         self.version.store(version, Ordering::Release);
         self.save_meta()
     }
@@ -1770,6 +1794,8 @@ pub struct Resolved {
     pub list: Vec<Arc<Idx>>,
     /// What may be seen of each of them, for `query::limited`. `None` if that is everything.
     pub sights: Option<Value>,
+    /// The other clusters that it is about.
+    pub clusters: Option<Clusters>,
 }
 
 /// Everything that is not an index: templates, aliases, ingest pipelines, saved UI objects.
@@ -1796,6 +1822,9 @@ pub struct Engine {
     pub room: Arc<Room>,
     /// What enrich policies copied, as far as it was looked into here.
     pub copies: enrich::Copies,
+    pub guises: abroad::Guises,
+    /// The other clusters that can be searched from here.
+    pub remotes: Vec<Arc<Remote>>,
     pub pipelines: crate::ingest::Known,
     /// In a cluster, the state is written once for each entry of the log, when all of it is done.
     changed: AtomicBool,
@@ -1974,9 +2003,15 @@ impl Engine {
             let about = state.sections.entry("cluster".into()).or_default();
             about.entry("indices".into()).or_insert_with(|| uuids(&indices));
         }
+        let remotes = Remote::all(&cfg);
+        for r in &remotes {
+            r.check().with_context(|| format!("remote cluster [{}]", r.name))?;
+        }
         let e = Engine {
             room: Room::new(cfg.storage.search_memory()),
             copies: Default::default(),
+            guises: Default::default(),
+            remotes,
             pipelines: Default::default(),
             cfg,
             server: Default::default(),
@@ -2258,7 +2293,7 @@ impl Engine {
             // The indices behind a data stream are hidden, the stream is not.
             let behind = self.shown_streams("*", hidden);
             let list = map.values().filter(|i| shown(i) || behind.contains(&i.name)).cloned().collect();
-            return Ok(Resolved { list, sights: None });
+            return Ok(Resolved { list, sights: None, clusters: None });
         }
         let aliases = self.aliases();
         let streams = self.streams();
@@ -2317,11 +2352,11 @@ impl Engine {
             list.push(i);
         }
         let limited = sights.values().any(|s| !s.is_null());
-        Ok(Resolved { list, sights: limited.then(|| sights.into()) })
+        Ok(Resolved { list, sights: limited.then(|| sights.into()), clusters: None })
     }
 
     /// The indices behind each data stream, and whether it is hidden.
-    fn streams(&self) -> BTreeMap<String, (Vec<String>, bool)> {
+    pub fn streams(&self) -> BTreeMap<String, (Vec<String>, bool)> {
         let st = self.state.read();
         let all = st.sections.get("data_stream").into_iter().flatten();
         all.map(|(n, d)| (n.clone(), (names(&d["indices"]), d["hidden"] == true))).collect()
@@ -2568,7 +2603,7 @@ impl Engine {
         for f in by {
             let why = match mapping.type_name(mapping.real(&f)) {
                 "" | "object" => Some("unknown index sort field"),
-                _ => mapping.sorts(&f, None).err().map(|_| "docvalues not found for index sort field"),
+                _ => mapping.sorts(&f).err().map(|_| "docvalues not found for index sort field"),
             };
             if let Some(m) = why {
                 return Err(EsError::bad("illegal_argument_exception", format!("{m}:[{f}]")).into());

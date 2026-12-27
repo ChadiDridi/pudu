@@ -96,7 +96,7 @@ impl Call<'_> {
             ["_sql"] | ["_sql", "close"] if self.body.windows(8).any(|w| w == b"\"cursor\"") => {
                 text(&body()["cursor"])
             }
-            ["_tasks", id] => vec![id.to_string()],
+            ["_tasks", id] | ["_pudu", "remote", id] => vec![id.to_string()],
             [.., "_search" | "_async_search"] if self.body.windows(5).any(|w| w == b"\"pit\"") => {
                 text(&body()["pit"]["id"])
             }
@@ -220,7 +220,7 @@ impl Call<'_> {
             "_scripts" => p.last() == Some(&"_execute"),
             "_ilm" => p.last() == Some(&"retry"),
             "_enrich" => p.last() == Some(&"_execute"),
-            "_pudu" => matches!(p, ["_pudu", "lifecycle"] | ["_pudu", "alert", "_test"]),
+            "_pudu" => matches!(p, ["_pudu", "lifecycle" | "remote", ..] | ["_pudu", "alert", "_test"]),
             _ => false,
         };
         !alone

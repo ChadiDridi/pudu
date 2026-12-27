@@ -51,6 +51,13 @@ impl Failure {
         self.0.lock().get_or_insert(e);
     }
 
+    /// Like `check`, and forgets about it.
+    pub fn take(&self) -> Result<()> {
+        let r = self.check();
+        *self.0.lock() = None;
+        r
+    }
+
     pub fn is_set(&self) -> bool {
         self.0.lock().is_some()
     }

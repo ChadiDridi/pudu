@@ -33,12 +33,14 @@ pub mod index {
     /// Create an index by writing to it.
     pub const AUTO: Set = 1 << 11;
     pub const LIFECYCLE: Set = 1 << 12;
-    pub const ALL: Set = (1 << 13) - 1;
+    /// Read from another cluster, which takes `READ` as well.
+    pub const ABROAD: Set = 1 << 13;
+    pub const ALL: Set = (1 << 14) - 1;
 
     pub const NAMES: [(&str, Set); 20] = [
         ("all", ALL),
         ("read", READ),
-        ("read_cross_cluster", READ),
+        ("read_cross_cluster", ABROAD),
         ("write", INDEX | UPDATE | CREATE | DELETE),
         ("index", INDEX | UPDATE | CREATE),
         ("create", INDEX | CREATE),
@@ -192,6 +194,7 @@ pub fn any(mut l: Vec<Sight>) -> Option<Sight> {
 /// A document is seen if both see it.
 pub fn both(a: Sight, b: Sight) -> Sight {
     match (a, b) {
+        (Some(a), Some(b)) if a == b => Some(a),
         (Some(a), Some(b)) => Some(json!({"bool": {"filter": [a, b]}})),
         (a, b) => a.or(b),
     }
@@ -231,6 +234,30 @@ fn nothing(v: &Value) -> bool {
     v.is_null() || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(Map::is_empty)
 }
 
+fn without_clusters(g: &Value) -> Value {
+    let mut g = g.clone();
+    if let Some(o) = g.as_object_mut() {
+        o.shift_remove("clusters");
+    }
+    g
+}
+
+/// What some roles say about the indices of another cluster, as roles for that one. Those who may do everything here
+/// may do there what this server may.
+pub fn abroad(roles: &[Value], cluster: &str) -> Vec<Value> {
+    let everything = || json!({"names": ["*"], "privileges": ["all"], "allow_restricted_indices": true});
+    let meant =
+        |g: &&Value| texts(&g["clusters"], "clusters").is_ok_and(|l| l.iter().any(|c| glob(c, cluster)));
+    let one = |r: &Value| match Rights::parse(r) {
+        Ok(r) if r.is_all() => vec![everything()],
+        Ok(_) => {
+            r["remote_indices"].as_array().into_iter().flatten().filter(meant).map(without_clusters).collect()
+        }
+        Err(_) => vec![],
+    };
+    roles.iter().map(one).filter(|l: &Vec<Value>| !l.is_empty()).map(|l| json!({"indices": l})).collect()
+}
+
 impl Rights {
     /// Reads the definition of a role. What it asks for and is not done here is an error, because it may
     /// be meant to keep something secret.
@@ -242,11 +269,20 @@ impl Rights {
         };
         for (k, v) in o {
             let known = matches!(k.as_str(), "cluster" | "indices" | "index" | "metadata" | "description")
+                || k == "remote_indices"
                 // Kibana asks for these, and does without.
                 || matches!(k.as_str(), "applications" | "transient_metadata" | "enabled" | "_reserved");
             if !known && !nothing(v) {
                 return Err(bad(format!("role option [{k}] is not supported")));
             }
+        }
+        for g in role["remote_indices"].as_array().into_iter().flatten() {
+            let clusters = texts(&g["clusters"], "clusters")?;
+            if clusters.is_empty() {
+                return Err(bad("[remote_indices.clusters] is missing".into()));
+            }
+            // The rest is like what a role says about the indices here.
+            Rights::parse(&json!({"indices": [without_clusters(g)]}))?;
         }
         let mut grants = Vec::new();
         for g in [&role["indices"], &role["index"]].into_iter().filter_map(Value::as_array).flatten() {

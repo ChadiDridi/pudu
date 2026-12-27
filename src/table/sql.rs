@@ -237,8 +237,18 @@ impl Parser<'_> {
         }
     }
 
-    /// The name of an index, or a pattern.
+    /// The name of an index, or a pattern. That of its cluster can stand in front of it.
     fn table(&mut self) -> Res<String> {
+        let n = self.table_part()?;
+        let quoted = |t: &Tok| matches!(t, Tok::Quoted(_));
+        if n.ends_with(':') && quoted(self.l.peek()?) || !n.contains(':') && self.l.op(":")? {
+            let colon = if n.ends_with(':') { "" } else { ":" };
+            return Ok(format!("{n}{colon}{}", self.table_part()?));
+        }
+        Ok(n)
+    }
+
+    fn table_part(&mut self) -> Res<String> {
         if let Tok::Quoted(_) = self.l.peek()? {
             if let (Tok::Quoted(s), _) = self.l.take()? {
                 return Ok(s);

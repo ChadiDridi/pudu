@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::ast::{place, Span};
 use super::val::{Ty, Val};
 use crate::enrich::{Points, Ranges};
+use crate::error::EsError;
 
 pub type Slot = u32;
 
@@ -277,7 +278,46 @@ pub struct Plan {
     pub scan: Option<Scan>,
 }
 
+/// More columns than any query has.
+const MOST_SLOTS: Slot = 100_000;
+
 impl Plan {
+    /// Fails if this is no plan that was made here, but something that only looks like one.
+    pub fn check(&self) -> Result<(), EsError> {
+        let mut all: FxHashSet<Slot> = self.fields.iter().map(|f| f.slot).collect();
+        all.extend(self.out.iter().map(|c| c.slot));
+        for s in &self.steps {
+            match s {
+                Step::Filter(l) => l.iter().for_each(|e| e.uses(&mut all)),
+                Step::Eval(l) => l.iter().for_each(|(s, e)| {
+                    all.insert(*s);
+                    e.uses(&mut all);
+                }),
+                Step::Dissect { input, outs, .. } => {
+                    input.uses(&mut all);
+                    all.extend(outs.iter().map(|o| o.1));
+                }
+                Step::Grok { input, outs, .. } => {
+                    input.uses(&mut all);
+                    all.extend(outs.iter().map(|o| o.1));
+                }
+                Step::Expand { from, to } => all.extend([from, to]),
+                Step::Sort { keys, .. } => all.extend(keys.iter().map(|k| k.slot)),
+                Step::Limit(_) => {}
+                Step::Stats { keys, aggs } => {
+                    all.extend(keys.iter().flat_map(|k| [k.0, k.1]));
+                    all.extend(aggs.iter().flat_map(|a| a.args.iter().copied().chain([a.to]).chain(a.only)));
+                }
+                Step::Join { on, outs, .. } => all.extend(on.iter().chain(outs)),
+                Step::Enrich { on, outs, .. } => all.extend(outs.iter().chain([on])),
+            }
+        }
+        match all.into_iter().all(|s| s < MOST_SLOTS) {
+            true => Ok(()),
+            false => Err(EsError::parsing("the plan has too many columns")),
+        }
+    }
+
     /// Line, column and text of something.
     pub fn place(&self, at: u32) -> (usize, usize, &str) {
         let s = self.places.get(at as usize).copied().unwrap_or_default();

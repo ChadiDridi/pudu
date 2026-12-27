@@ -21,6 +21,9 @@ pub struct Config {
     pub smtp: Option<Smtp>,
     pub snapshots: Snapshots,
     pub cluster: Option<Cluster>,
+    /// Other servers and clusters whose indices can be searched from here, by the name that is put in front of
+    /// those of their indices.
+    pub remote: BTreeMap<String, Remote>,
 }
 
 impl Default for Config {
@@ -36,6 +39,7 @@ impl Default for Config {
             smtp: None,
             snapshots: Snapshots::default(),
             cluster: None,
+            remote: BTreeMap::new(),
         }
     }
 }
@@ -179,6 +183,79 @@ fn two_seconds() -> u64 {
 
 fn log_size() -> u64 {
     256
+}
+
+/// How to reach another server or cluster, and who this one is there.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    /// The address of one of its nodes, such as `https://logs.example.com:9200`, or a list of several.
+    pub url: Several,
+    /// An API key of that cluster, as it is given in `encoded` when it is made.
+    pub api_key: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    /// Trust only this authority, instead of the public ones.
+    pub ca: Option<PathBuf>,
+    /// Take any certificate.
+    #[serde(default)]
+    pub insecure: bool,
+    /// A search leaves it out if it does not answer, and says so. Without this, the search fails.
+    #[serde(default = "yes")]
+    pub skip_unavailable: bool,
+    /// How long one answer may take.
+    #[serde(default = "five_minutes")]
+    pub timeout_secs: u64,
+}
+
+fn five_minutes() -> u64 {
+    300
+}
+
+/// One of something, or a list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Several {
+    One(String),
+    All(Vec<String>),
+}
+
+impl Several {
+    pub fn list(&self) -> &[String] {
+        match self {
+            Several::One(s) => std::slice::from_ref(s),
+            Several::All(l) => l,
+        }
+    }
+}
+
+impl Remote {
+    fn check(&self, name: &str) -> Result<()> {
+        let good = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        anyhow::ensure!(
+            !name.is_empty() && name.len() <= 100 && name.chars().all(good) && !name.starts_with('-'),
+            "remote.{name}: the name can only have letters, digits, - and _"
+        );
+        let l = self.url.list();
+        anyhow::ensure!(!l.is_empty(), "remote.{name}.url is missing");
+        for u in l {
+            let host = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"));
+            anyhow::ensure!(
+                host.is_some_and(|h| !h.is_empty() && !h.starts_with('/') && !h.contains('@')),
+                "remote.{name}.url: {u:?} is not like https://host:9200"
+            );
+        }
+        anyhow::ensure!(
+            self.user.is_some() == self.password.is_some(),
+            "remote.{name}: user and password belong together"
+        );
+        anyhow::ensure!(
+            self.api_key.is_none() || self.user.is_none(),
+            "remote.{name}: either an api_key or a user is needed, not both"
+        );
+        anyhow::ensure!(self.timeout_secs > 0, "remote.{name}.timeout_secs must be at least 1");
+        Ok(())
+    }
 }
 
 /// A server that takes mail from alerts.
@@ -551,6 +628,7 @@ impl Config {
             "tls.cert and tls.key belong together, and tls.client_ca needs both"
         );
         self.auth.check()?;
+        self.remote.iter().try_for_each(|(n, r)| r.check(n))?;
         if let Some(c) = &self.cluster {
             anyhow::ensure!(c.secret.len() >= 16, "cluster.secret must be at least 16 characters long");
             anyhow::ensure!(

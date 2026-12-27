@@ -66,6 +66,10 @@ impl Parser<'_> {
         }
         self.0.pos += n;
         self.0.last = self.0.pos;
+        // `cluster:"index"`
+        if s[..n].ends_with(':') && s[n..].starts_with('"') {
+            return Ok(format!("{}{}", &s[..n], self.0.string_value()?));
+        }
         Ok(s[..n].into())
     }
 

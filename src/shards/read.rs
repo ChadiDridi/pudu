@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::DocAddress;
 
+use super::abroad::Open;
 use super::write::{parallel, unavailable};
 use super::Shards;
 use crate::aggs::Key;
@@ -18,7 +19,8 @@ use crate::cluster::wire::{known, pack, unpack};
 use crate::cluster::{Cluster, Fresh};
 use crate::error::EsError;
 use crate::halt::{self, Halt};
-use crate::search::{self, Fruit, Got, Hit, Near, Request, Snapshot};
+use crate::search::partial::Broken;
+use crate::search::{self, whole, Fruit, Got, Hit, Near, OfOne, Request, Snapshot};
 use crate::storage::{part_of, Doc, Engine, Idx};
 use crate::table::plan::Plan;
 use crate::table::read::{self as table, Part as Rows};
@@ -54,17 +56,19 @@ pub struct Question {
 }
 
 #[derive(Serialize, Deserialize)]
-enum On {
+pub(crate) enum On {
     /// The parts as they are now, but not before the node knows everything about indices up to this
     /// entry. They are kept for some milliseconds, if that is not 0.
     Now { need: u64, parts: Vec<Part>, keep: u64 },
     /// What was kept, for so much longer.
     Kept { id: String, keep: u64 },
+    /// The same as `Now`, for another cluster: the names of indices begin with what this one is called there.
+    Named { need: u64, parts: Vec<Part>, keep: u64, name: String },
 }
 
 /// A search body is sent as text, with the time that it was received.
 #[derive(Serialize, Deserialize)]
-enum What {
+pub(crate) enum What {
     Nothing,
     /// The vectors that are closest.
     Near(String, i64),
@@ -99,17 +103,19 @@ enum What {
     Table(Box<Plan>, String),
     /// What the suggesters of a search find.
     Suggest(String, i64),
+    /// Whether these are places of documents that a query finds, or just of documents.
+    Seen(Vec<(usize, DocAddress)>, Option<String>),
 }
 
 #[derive(Serialize, Deserialize)]
-struct Answer {
+pub(crate) struct Answer {
     /// The name under which the parts are kept.
-    kept: Option<String>,
-    found: Found,
+    pub kept: Option<String>,
+    pub found: Found,
 }
 
 #[derive(Serialize, Deserialize)]
-enum Found {
+pub enum Found {
     Nothing,
     Near(Vec<Vec<Near>>),
     /// What was found, how many documents there are, and the hits as text.
@@ -123,6 +129,10 @@ enum Found {
     Stats(Vec<(usize, Stat)>),
     Table(Rows),
     Suggest(Vec<Option<Got>>),
+    Seen(Vec<bool>),
+    /// Those of several nodes.
+    Suggests(Vec<Vec<Option<Got>>>),
+    Tables(Vec<Rows>),
 }
 
 /// A document as it is stored.
@@ -198,11 +208,12 @@ pub mod text {
 
 type Outcome = Result<Answer, (u16, String, String)>;
 
-/// Parts of indices on other nodes, or in other groups on this one.
+/// Parts of indices on other nodes, in other groups on this one, or in other clusters.
 pub struct Far {
-    shards: Arc<Shards>,
     need: u64,
     groups: Vec<Group>,
+    /// What other clusters call this one, if this is for one of them.
+    name: Option<String>,
     /// For how many milliseconds the nodes keep what they have, each time that they are asked.
     keep: AtomicU64,
     /// When all groups were last asked to keep what they have.
@@ -210,10 +221,38 @@ pub struct Far {
 }
 
 struct Group {
-    number: u32,
+    home: Home,
     parts: Vec<Part>,
     /// The node that keeps them, and under which name.
     kept: Option<(String, String)>,
+}
+
+/// Who knows about the parts of a group.
+enum Home {
+    /// The nodes of a group with this number.
+    Nodes(Arc<Shards>, u32),
+    /// Another cluster, and the first place of each index.
+    Abroad(Arc<Open>, Vec<(usize, String)>),
+}
+
+/// The name of who answered, the answer, and how many places are missing in it and why.
+pub(super) type Heard = Result<(String, Answer, Option<(usize, EsError)>), EsError>;
+
+impl Group {
+    fn ask(&self, node: Option<&str>, on: On, what: What) -> Heard {
+        match &self.home {
+            Home::Nodes(s, number) => s.ask(*number, node, on, what).map(|(n, a)| (n, a, None)),
+            Home::Abroad(o, first) => o.ask(first, node, on, what),
+        }
+    }
+
+    /// The name of the cluster that it is.
+    fn abroad(&self) -> Option<&Open> {
+        match &self.home {
+            Home::Abroad(o, _) => Some(o),
+            Home::Nodes(..) => None,
+        }
+    }
 }
 
 impl Far {
@@ -225,13 +264,63 @@ impl Far {
         for (first, i) in l {
             for (n, g) in i.groups().unwrap_or_default().into_iter().enumerate() {
                 let part = Part { at: first + n, name: i.name.clone(), uuid: i.uuid.clone() };
-                match groups.iter_mut().find(|x| x.number == g) {
+                match groups.iter_mut().find(|x| matches!(x.home, Home::Nodes(_, n) if n == g)) {
                     Some(x) => x.parts.push(part),
-                    None => groups.push(Group { number: g, parts: vec![part], kept: None }),
+                    None => {
+                        let home = Home::Nodes(shards.clone(), g);
+                        groups.push(Group { home, parts: vec![part], kept: None });
+                    }
                 }
             }
         }
-        Ok(Far { shards, need, groups, keep: AtomicU64::new(0), touched: Mutex::new(Instant::now()) })
+        Ok(Far { need, groups, ..Far::empty() })
+    }
+
+    pub fn empty() -> Far {
+        let touched = Mutex::new(Instant::now());
+        Far { need: 0, groups: vec![], name: None, keep: AtomicU64::new(0), touched }
+    }
+
+    /// Adds indices of other clusters, given with their first places.
+    pub fn abroad(&mut self, l: &[(usize, Arc<Idx>)]) {
+        for (at, i) in l {
+            let Some(a) = &i.abroad else { continue };
+            let same = |g: &Group| matches!(&g.home, Home::Abroad(o, _) if Arc::ptr_eq(o, &a.from));
+            let n = match self.groups.iter_mut().position(|g| same(g)) {
+                Some(n) => n,
+                None => {
+                    let home = Home::Abroad(a.from.clone(), vec![]);
+                    self.groups.push(Group { home, parts: vec![], kept: None });
+                    self.groups.len() - 1
+                }
+            };
+            let g = &mut self.groups[n];
+            if let Home::Abroad(_, first) = &mut g.home {
+                first.push((*at, i.uuid.clone()));
+            }
+            let part = |n| Part { at: at + n, name: i.name.clone(), uuid: i.uuid.clone() };
+            g.parts.extend((0..a.places).map(part));
+        }
+    }
+
+    /// The same for another cluster that knows this one by a name.
+    pub fn known_as(self, name: &str) -> Far {
+        Far { name: Some(name.into()), ..self }
+    }
+
+    /// Goes on with what a visit made others keep.
+    pub fn hold(&mut self, kept: Vec<Option<(String, String)>>) {
+        self.groups.iter_mut().zip(kept).for_each(|(g, k)| g.kept = k.or(g.kept.take()));
+        self.keep.fetch_max(MOMENT.as_millis() as u64, Relaxed);
+    }
+
+    /// Asks for the parts of a group as they are now.
+    fn now(&self, g: &Group, keep: u64) -> On {
+        let (need, parts) = (self.need, g.parts.clone());
+        match &self.name {
+            Some(n) => On::Named { need, parts, keep, name: n.clone() },
+            None => On::Now { need, parts, keep },
+        }
     }
 
     pub fn has(&self, at: usize) -> bool {
@@ -240,9 +329,9 @@ impl Far {
 
     /// The nodes can forget about what they kept.
     pub fn close(&self) {
-        let l = self.groups.iter().filter_map(|g| Some((g.number, g.kept.as_ref()?)));
+        let l = self.groups.iter().filter_map(|g| Some((g, g.kept.as_ref()?)));
         parallel(l.collect(), |(g, (node, id))| {
-            let _ = self.shards.ask(g, Some(node), On::Kept { id: id.clone(), keep: 0 }, What::Nothing);
+            let _ = g.ask(Some(node), On::Kept { id: id.clone(), keep: 0 }, What::Nothing);
         });
     }
 
@@ -251,12 +340,11 @@ impl Far {
         let all: Vec<usize> = (0..self.groups.len()).collect();
         let me = &*self;
         let l = parallel(all, |g| {
-            let on =
-                On::Now { need: me.need, parts: me.groups[g].parts.clone(), keep: ttl.as_millis() as u64 };
-            me.shards.ask(me.groups[g].number, None, on, What::Nothing)
+            let g = &me.groups[g];
+            g.ask(None, me.now(g, ttl.as_millis() as u64), What::Nothing)
         });
         for (g, a) in self.groups.iter_mut().zip(l) {
-            let (node, a) = a?;
+            let (node, a, _) = a?;
             g.kept = a.kept.map(|k| (node, k));
         }
         self.keep.store(ttl.as_millis() as u64, Relaxed);
@@ -281,10 +369,10 @@ impl Far {
     fn touch_all(&self) {
         *self.touched.lock() = Instant::now();
         let keep = self.keep.load(Relaxed);
-        let l = self.groups.iter().filter_map(|g| Some((g.number, g.kept.as_ref()?)));
+        let l = self.groups.iter().filter_map(|g| Some((g, g.kept.as_ref()?)));
         parallel(l.collect(), |(g, (node, id))| {
             let on = On::Kept { id: id.clone(), keep };
-            let _ = self.shards.ask(g, Some(node), on, What::Nothing);
+            let _ = g.ask(Some(node), on, What::Nothing);
         });
     }
 
@@ -295,6 +383,9 @@ impl Far {
             far: self,
             kept: self.groups.iter().map(|g| g.kept.clone()).collect(),
             failed: vec![None; self.groups.len()],
+            partly: vec![None; self.groups.len()],
+            took: vec![0; self.groups.len()],
+            late: vec![false; self.groups.len()],
             shown: HashMap::new(),
             docs: 0,
         }
@@ -311,6 +402,12 @@ pub struct Visit<'a> {
     kept: Vec<Option<(String, String)>>,
     /// Why there is nothing from a group.
     failed: Vec<Option<EsError>>,
+    /// How many places another cluster could not ask, and why.
+    partly: Vec<Option<(usize, EsError)>>,
+    /// For how many milliseconds a group was waited for.
+    took: Vec<u128>,
+    /// Whether the time was over for a group.
+    late: Vec<bool>,
     /// Hits that came as text already.
     shown: HashMap<(usize, DocAddress), String>,
     /// How many documents there are in all parts.
@@ -331,25 +428,68 @@ impl Visit<'_> {
                     let keep = moment.max(me.far.keep.load(Relaxed));
                     (Some(node.as_str()), On::Kept { id: id.clone(), keep })
                 }
-                None => (None, On::Now { need: me.far.need, parts: group.parts.clone(), keep: moment }),
+                None => (None, me.far.now(group, moment)),
             };
-            (g, me.far.shards.ask(group.number, node, on, what))
+            let begin = Instant::now();
+            (g, group.ask(node, on, what), begin.elapsed().as_millis())
         });
         let mut out = Vec::new();
-        for (g, a) in answers {
+        let mut broken = Broken::default();
+        for (g, a, took) in answers {
+            self.took[g] += took;
+            if let Some(b) = a.as_ref().err().and_then(Broken::read) {
+                broken.extend(b);
+                continue;
+            }
             match a {
-                Ok((node, a)) => {
+                Ok((node, a, missing)) => {
+                    self.partly[g] = missing.or(self.partly[g].take());
                     if let (Some(id), None) = (a.kept, &self.kept[g]) {
                         self.kept[g] = Some((node, id));
                     }
                     out.push((g, a.found));
                 }
                 // The request is wrong, and not the node.
-                Err(e) if e.status < 500 && e.status != 404 => return Err(e.into()),
+                Err(e) if e.status < 500 && !matches!(e.status, 403 | 404) => return Err(e.into()),
+                // Nothing may be missing from this one.
+                Err(e) if self.far.groups[g].abroad().is_some_and(|o| !o.remote.may_miss()) => {
+                    return Err(e.into())
+                }
                 Err(e) => self.failed[g] = Some(e),
             }
         }
+        broken.check()?;
         Ok(out)
+    }
+
+    /// Where the parts are kept.
+    pub fn held(&self) -> Vec<Option<(String, String)>> {
+        self.kept.clone()
+    }
+
+    /// Whether nothing at all came from another cluster, which a search can do without.
+    fn is_left_out(&self, g: usize) -> bool {
+        // Something that was kept for the next page is another matter.
+        self.failed[g].is_some() && self.far.groups[g].abroad().is_some() && self.kept[g].is_none()
+    }
+
+    /// What became of the places in other clusters.
+    pub fn others(&self) -> Vec<(String, OfOne)> {
+        let one = |(n, g): (usize, &Group)| {
+            let (total, why) = (g.parts.len(), self.failed[n].clone());
+            let mut o = OfOne { total, late: self.late[n], took: Some(self.took[n]), ..Default::default() };
+            match why {
+                Some(e) if self.is_left_out(n) => o.missing = Some(e),
+                Some(e) => (o.failed, o.why) = (total, Some(e)),
+                None => {
+                    if let Some((k, e)) = &self.partly[n] {
+                        (o.failed, o.why) = (*k, Some(e.clone()));
+                    }
+                }
+            }
+            Some((g.abroad()?.remote.name.clone(), o))
+        };
+        self.far.groups.iter().enumerate().filter_map(one).collect()
     }
 
     fn all(&mut self, what: impl Fn() -> What, again: bool) -> Result<Vec<(usize, Found)>> {
@@ -357,17 +497,23 @@ impl Visit<'_> {
         self.ask(l, again)
     }
 
-    /// How many parts could not be asked, and why the first of them could not.
+    /// How many parts could not be asked, and why the first of them could not. Without those of clusters that were
+    /// left out.
     pub fn failures(&self) -> Option<(usize, EsError)> {
-        let l = self.failed.iter().zip(&self.far.groups);
-        let l: Vec<_> = l.filter_map(|(e, g)| Some((g.parts.len(), e.as_ref()?))).collect();
+        let one = |(n, g): (usize, &Group)| match &self.failed[n] {
+            Some(_) if self.is_left_out(n) => None,
+            Some(e) => Some((g.parts.len(), e)),
+            None => self.partly[n].as_ref().map(|(k, e)| (*k, e)),
+        };
+        let l: Vec<_> = self.far.groups.iter().enumerate().filter_map(one).collect();
         Some((l.iter().map(|x| x.0).sum(), l.first()?.1.clone()))
     }
 
-    /// The same as an error, for what makes no sense with something missing.
+    /// Fails if anything is missing, for what makes no sense then.
     pub fn complete(&self) -> Result<()> {
-        match self.failures() {
-            Some((_, e)) => Err(e.into()),
+        let partly = self.partly.iter().flatten().map(|p| &p.1);
+        match self.failed.iter().flatten().chain(partly).next() {
+            Some(e) => Err(e.clone().into()),
             None => Ok(()),
         }
     }
@@ -392,9 +538,10 @@ impl Visit<'_> {
         let what = || What::Search { body: body.into(), now, near: near.to_vec(), show };
         let l = self.all(what, more || size > 0 && !show)?;
         let mut out = Vec::new();
-        for (_, f) in l {
+        for (g, f) in l {
             if let Found::Search(f, docs, texts) = f {
                 self.docs += docs;
+                self.late[g] |= f.is_late();
                 self.shown.extend(f.hits.iter().zip(texts).map(|(h, t)| ((h.index, h.addr), t)));
                 out.push(f);
             }
@@ -405,8 +552,22 @@ impl Visit<'_> {
     /// What the suggesters of a search find in each group.
     pub fn suggest(&mut self, body: &str, now: i64) -> Result<Vec<Vec<Option<Got>>>> {
         let l = self.all(|| What::Suggest(body.into(), now), true)?;
-        let own = |(_, f)| if let Found::Suggest(l) = f { Some(l) } else { None };
-        Ok(l.into_iter().filter_map(own).collect())
+        let own = |(_, f)| match f {
+            Found::Suggest(l) => vec![l],
+            Found::Suggests(l) => l,
+            _ => vec![],
+        };
+        Ok(l.into_iter().flat_map(own).collect())
+    }
+
+    /// Whether each of these is the place of a document that a query finds, or just of a document.
+    pub fn finds(&mut self, q: Option<&Value>, l: Vec<(usize, DocAddress)>) -> Result<Vec<Option<bool>>> {
+        let q = q.map(Value::to_string);
+        let what = |l| What::Seen(l, q.clone());
+        let take = |f| if let Found::Seen(l) = f { l.into_iter().map(Some).collect() } else { vec![] };
+        let out = self.each(l.into_iter().map(|x| (x.0, x)).collect(), what, true, take)?;
+        self.complete()?;
+        Ok(out)
     }
 
     /// How many documents there are, as of the last search.
@@ -519,7 +680,12 @@ impl Visit<'_> {
         let q = q.to_string();
         let l = self.all(|| What::Table(plan.clone().into(), q.clone()), false)?;
         self.complete()?;
-        Ok(l.into_iter().filter_map(|(_, f)| if let Found::Table(p) = f { Some(p) } else { None }).collect())
+        let own = |(_, f)| match f {
+            Found::Table(p) => vec![p],
+            Found::Tables(l) => l,
+            _ => vec![],
+        };
+        Ok(l.into_iter().flat_map(own).collect())
     }
 
     /// How large each part is. Parts of groups that do not answer are missing.
@@ -659,12 +825,13 @@ impl Shards {
 
     /// Answers a question. An error means that another node should.
     fn serve(&self, hub: &Cluster, q: &Question) -> Result<Outcome, String> {
+        let abroad = if let On::Named { name, .. } = &q.on { Some(name) } else { None };
         let fail = |e: anyhow::Error| {
-            let e = EsError::of(&e);
+            let e = Broken::told(&e, hub.may_leave_out());
             Ok(Err((e.status, e.kind.to_string(), e.reason)))
         };
         let (here, kept) = match &q.on {
-            On::Now { need, parts, keep } => {
+            On::Now { need, parts, keep } | On::Named { need, parts, keep, .. } => {
                 let used = self.used(q.group).filter(|u| !u.cluster.is_witness());
                 let used = used.ok_or("it does not have the data of this group")?;
                 let c = &used.cluster;
@@ -692,6 +859,11 @@ impl Shards {
                         },
                     };
                     let number = idx.groups().and_then(|l| l.iter().position(|g| *g == q.group)).unwrap_or(0);
+                    let idx = match abroad.map(|n| idx.under(&format!("{n}:{}", idx.name), &self.engine)) {
+                        Some(Ok(i)) => i,
+                        Some(Err(e)) => return fail(e),
+                        None => idx,
+                    };
                     l.add((p.at, number), idx, part, s);
                 }
                 let l = Arc::new(l);
@@ -738,10 +910,13 @@ fn find(snap: &Snapshot, what: &What) -> Result<Found> {
         What::Nothing => Found::Nothing,
         What::Near(body, now) => Found::Near(search::nearest(snap, &parse(body, *now)?)?),
         What::Search { body, now, near, show } => {
+            let near_here = near.iter().flatten().filter(|n| snap.place(n.at).is_some());
+            whole::exist(snap, near_here.map(Near::place))?;
             let (f, texts) = search::run_part(snap, &parse(body, *now)?, near, *show)?;
             Found::Search(f, search::documents(snap)?, texts)
         }
         What::Show { body, now, top, hits } => {
+            whole::exist(snap, hits.iter().map(|h| (h.index, h.addr)))?;
             Found::Texts(search::show(snap, &parse(body, *now)?, *top, hits.clone())?)
         }
         What::Terms(field, keys, among, now) => {
@@ -758,7 +933,12 @@ fn find(snap: &Snapshot, what: &What) -> Result<Found> {
             Some(p) => search::written(p, &serde_json::from_str(q)?, *max)?,
             None => vec![],
         }),
+        What::Seen(l, q) => {
+            let q: Option<Value> = q.as_deref().map(serde_json::from_str).transpose()?;
+            Found::Seen(whole::finds(snap, q.as_ref(), l)?)
+        }
         What::Read(l) => {
+            whole::exist(snap, l.iter().copied())?;
             let row = |(at, a): &(usize, DocAddress)| snap.place(*at).map(|p| p.row(*a)).transpose();
             Found::Rows(l.iter().map(row).collect::<Result<_>>()?)
         }

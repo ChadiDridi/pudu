@@ -181,8 +181,17 @@ fn numeric(kind: &Kind) -> bool {
     }
 }
 
-fn check(ctx: &Ctx<'_>, kind: &Kind, name: Option<&str>, t: &Target) -> Result<()> {
+fn check(ctx: &Ctx<'_>, a: &Agg, name: Option<&str>, t: &Target) -> Result<()> {
+    let kind = &a.kind;
     let bad = |m: String| Err(EsError::bad("illegal_argument_exception", m).into());
+    let unfit = || {
+        let (name, ty) = match t {
+            Target::Index(_) => ("_index", "constant_keyword"),
+            Target::Runtime(b) => (&*b.name, b.ty.name()),
+            t => t.field().map_or(("", ""), |p| (p, ctx.mapping.type_name(p))),
+        };
+        bad(format!("Field [{name}] of type [{ty}] is not supported for aggregation [{}]", a.ty))
+    };
     let geo = matches!(
         kind,
         Kind::Cells { .. } | Kind::Bounds { .. } | Kind::Centroid { .. } | Kind::Range { from: Some(_), .. }
@@ -225,25 +234,19 @@ fn check(ctx: &Ctx<'_>, kind: &Kind, name: Option<&str>, t: &Target) -> Result<(
         _ => true,
     };
     if !fits && !matches!(t, Target::Text(_)) {
-        return bad(format!("Field {t:?} is not supported for this aggregation"));
+        return unfit();
     }
     ctx.sorts(name, t)?;
-    let named = |p: &str| match t {
-        Target::Index(_) => ("_index".to_string(), "constant_keyword".to_string()),
-        _ => (p.to_string(), ctx.mapping.type_name(p).to_string()),
-    };
     match t {
         Target::Unmapped => Ok(()),
         Target::Geo(_) if matches!(kind, Kind::Cardinality { .. }) => Ok(()),
-        Target::Geo(p)
+        Target::Geo(_)
             if !geo
                 && !matches!(kind, Kind::Missing { .. } | Kind::Metric { op: super::Metric::Count, .. }) =>
         {
-            bad(format!("Field [{p}] of type [geo_point] is not supported for this aggregation"))
+            unfit()
         }
-        Target::Vector(p, _) if !matches!(kind, Kind::Missing { .. }) => {
-            bad(format!("Field [{p}] of type [dense_vector] is not supported for aggregations"))
-        }
+        Target::Vector(..) if !matches!(kind, Kind::Missing { .. }) => unfit(),
         Target::Range(..)
             if matches!(
                 kind,
@@ -254,22 +257,15 @@ fn check(ctx: &Ctx<'_>, kind: &Kind, name: Option<&str>, t: &Target) -> Result<(
         {
             Ok(())
         }
-        Target::Range(p, _) => {
-            bad(format!("Field [{p}] is a range, which is not supported for aggregations"))
-        }
-        Target::Runtime(b) if geo && b.ty != Type::Geo => bad(format!("[{}] does not give points", b.name)),
+        Target::Range(..) => unfit(),
+        Target::Runtime(b) if geo && b.ty != Type::Geo => unfit(),
         Target::Runtime(b) if b.ty == Type::Text && numeric(kind) && name.is_some_and(|n| n == b.name) => {
-            bad(format!("Field [{}] of type [{}] is not supported for this aggregation", b.name, b.ty.name()))
+            unfit()
         }
         Target::Geo(_) | Target::Runtime(_) => Ok(()),
-        t if geo => bad(format!("this aggregation needs a geo_point, not {t:?}")),
-        Target::Keyword(p) | Target::Words(p, _) | Target::Ip(p) | Target::Index(p) if numeric(kind) => {
-            let (name, ty) = named(p);
-            bad(format!("Field [{name}] of type [{ty}] is not supported for this aggregation"))
-        }
-        t if matches!(kind, Kind::IpRange { .. }) && !matches!(t, Target::Ip(_)) => {
-            bad(format!("Field {t:?} is not supported for aggregation [ip_range]"))
-        }
+        _ if geo => unfit(),
+        Target::Keyword(_) | Target::Words(..) | Target::Ip(_) | Target::Index(_) if numeric(kind) => unfit(),
+        t if matches!(kind, Kind::IpRange { .. }) && !matches!(t, Target::Ip(_)) => unfit(),
         _ => Ok(()),
     }
 }
@@ -278,7 +274,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
     let mut out = Vec::new();
     for a in aggs {
         let target = a.kind.field().map_or(Target::Unmapped, |f| target(ctx, f, &a.input));
-        check(ctx, &a.kind, a.kind.field(), &target)?;
+        check(ctx, a, a.kind.field(), &target)?;
         check_format(&a.kind, a.input.format.as_ref(), &target)?;
         let said = |m: String| anyhow::Error::from(EsError::bad("illegal_argument_exception", m));
         let holds = a.kind.holds();
@@ -377,7 +373,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
                     let m = format!("[geo_line] cannot use {t:?} as its [{}]", p.name);
                     return Err(EsError::bad("illegal_argument_exception", m).into());
                 }
-                t => check(ctx, &a.kind, Some(&p.field), t)?,
+                t => check(ctx, a, Some(&p.field), t)?,
             }
             check_format(&a.kind, p.input.format.as_ref(), &t)?;
             let holds = match p.cut {
@@ -410,7 +406,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
         if let Kind::TopMetrics { fields, request } = &a.kind {
             for f in fields {
                 let t = ctx.column(f);
-                check(ctx, &a.kind, Some(f), &t)?;
+                check(ctx, a, Some(f), &t)?;
                 info.name(f, !matches!(t, Target::Unmapped), Look::of(ctx, &t));
                 parts.push(t);
             }

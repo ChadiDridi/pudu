@@ -4,8 +4,11 @@ Elasticsearch and to Pudu, and compares hits, order, scores, names, groups and r
 
     diff_options.py http://127.0.0.1:19420 http://127.0.0.1:19430 [how many]
 
-SEED=n makes other searches, SHOW=n shows that many differences of each kind (3).
+SEED=n makes other searches, SHOW=n shows that many differences of each kind (3). With TYPES=1, all of them are about two
+indices, where some fields of the second one have another type. It cannot do some of what is asked then, which has to be
+noticed in both.
 """
+import copy
 import json
 import os
 import random
@@ -21,13 +24,24 @@ MANY = int(sys.argv[3]) if len(sys.argv) > 3 else 1500
 SHOW = int(os.environ.get("SHOW", "3"))
 rnd = random.Random(int(os.environ.get("SEED", "1")))
 WORDS = "red blue green quick slow fox dog bird house river stone cloud paper glass".split()
-A, B = "opt_a", "opt_b"
+TYPES = bool(os.environ.get("TYPES"))
+A, B = (f"typ{os.environ.get('SEED', '1')}_a", f"typ{os.environ.get('SEED', '1')}_b") if TYPES else ("opt_a", "opt_b")
 MAPPING = {
     "t": {"type": "text"}, "u": {"type": "text", "analyzer": "english"}, "k": {"type": "keyword"},
     "g": {"type": "keyword"}, "n": {"type": "long"}, "x": {"type": "double"}, "d": {"type": "date"},
     "b": {"type": "boolean"}, "ip": {"type": "ip"}, "need": {"type": "long"},
     "l": {"type": "nested", "properties": {"w": {"type": "keyword"}, "n": {"type": "long"}}},
 }
+OTHER = {
+    "t": ["long", "keyword", "date"], "u": ["keyword", "long"], "k": ["long", "text", "ip"], "g": ["text", "long", "ip"],
+    "n": ["keyword", "text", "date"], "x": ["keyword", "integer", "text"], "d": ["long", "keyword"],
+    "ip": ["keyword", "long"], "need": ["keyword"],
+}
+ODD = copy.deepcopy(MAPPING)
+if TYPES:
+    for f in rnd.sample(list(OTHER), rnd.randint(1, 4)):
+        ODD[f] = {"type": rnd.choice(OTHER[f])}
+    print("types:", {k: v["type"] for k, v in ODD.items() if v != MAPPING[k]})
 
 
 def words(least, most):
@@ -51,8 +65,11 @@ def load():
         l = [json.dumps({"index": {"_id": str(n)}}) + "\n" + json.dumps(doc(n)) for n in range(first, first + many)]
         for url in (es, pudu):
             call(url, "DELETE", f"/{index}")
-            shards = {"number_of_shards": 1, "number_of_replicas": 0}
-            s, r = call(url, "PUT", f"/{index}", {"settings": shards, "mappings": {"properties": MAPPING}})
+            settings = {"number_of_shards": 1, "number_of_replicas": 0}
+            if TYPES:
+                settings["index.mapping.ignore_malformed"] = True
+            mapping = {"properties": MAPPING if index == A else ODD}
+            s, r = call(url, "PUT", f"/{index}", {"settings": settings, "mappings": mapping})
             assert s == 200, r
             s, r = call(url, "POST", f"/{index}/_bulk?refresh=true", ("\n".join(l) + "\n").encode())
             assert s == 200 and not r["errors"], r
@@ -136,7 +153,7 @@ def query(depth=0):
 
 def request():
     b = {"query": query(), "size": rnd.randint(1, 30), "_source": False}
-    kinds, path = [], f"/{A}/_search"
+    kinds, path = [], f"/{A},{B}/_search" if TYPES else f"/{A}/_search"
 
     def on(kind, chance):
         if rnd.random() < chance:
@@ -149,7 +166,7 @@ def request():
         # These are forgotten too for the `organic` query of `pinned`.
         while '"pinned"' in json.dumps(b["query"]):
             b["query"] = query()
-        b["indices_boost"] = [{rnd.choice([A, B, "opt_*"]): rnd.choice([0.5, 2, 10])}]
+        b["indices_boost"] = [{rnd.choice([A, B, A[:-1] + "*"]): rnd.choice([0.5, 2, 10])}]
     if on("sort", 0.25):
         b["sort"] = [{rnd.choice(["n", "x", "g", "ip", "_score"]): rnd.choice(["asc", "desc"])}, {"n": "desc"}]
         b["track_scores"] = rnd.random() < 0.5
@@ -159,6 +176,12 @@ def request():
             "rescore_query_weight": rnd.choice([0.7, 1, 3]),
             "score_mode": rnd.choice(["total", "multiply", "avg", "max", "min"])}}
         b["rescore"] = one() if rnd.random() < 0.7 else [one(), one()]
+    if TYPES and on("aggs", 0.4):
+        kind, more = rnd.choice([
+            ("terms", {"order": {"_key": "asc"}}), ("histogram", {"interval": 10}), ("min", {}), ("sum", {}),
+            ("date_histogram", {"calendar_interval": "month"}), ("cardinality", {}), ("value_count", {}), ("stats", {}),
+        ])
+        b["aggs"] = {"r": {kind: {"field": rnd.choice(["n", "x", "d", "g", "k", "ip", "t"]), **more}}}
     if on("post_filter", 0.2):
         b["post_filter"] = query(1)
         b["aggs"] = {"g": {"terms": {"field": "g", "order": {"_key": "asc"}}}}
@@ -227,6 +250,9 @@ def tidy(r):
             x["words"] = Counter()
             parts(h["_explanation"], x["words"])
         out["hits"].append(x)
+    if TYPES and "_shards" in r:
+        l = r["_shards"].get("failures", [])
+        out["failed"] = [r["_shards"]["failed"], sorted((f["index"], f["reason"]["type"]) for f in l)]
     if "aggregations" in r:
         out["aggs"] = r["aggregations"]
     return out
@@ -260,7 +286,7 @@ def where(a, b, said):
         return "one of them refuses it"
     if "error" in a:
         return None
-    for k in ("total", "max", "aggs", "pages"):
+    for k in ("failed", "total", "max", "aggs", "pages"):
         if not near(a.get(k), b.get(k)):
             return k
     if len(a["hits"]) != len(b["hits"]):
@@ -294,6 +320,9 @@ for w, l in by.items():
         print("  ", path, json.dumps(b))
         if "error" in x or "error" in y:
             print("     E", json.dumps(raw_x)[:300], "\n     P", json.dumps(raw_y)[:300])
+            continue
+        if w in ("failed", "total", "max", "aggs"):
+            print("     E", json.dumps(x.get(w))[:300], "\n     P", json.dumps(y.get(w))[:300])
             continue
         for h, i in zip(x["hits"], y["hits"]):
             if not near(h, i):

@@ -34,6 +34,7 @@ use crate::mapping::{FieldType, Mapping, Seen, Span, Target, IGNORED};
 use crate::query::slice::{self, Slice};
 use crate::query::why::{self, Why};
 use crate::query::{self, term_word, Ctx, Inner, KNN};
+use crate::remote::Clusters;
 use crate::room::{Room, Taken};
 use crate::scan::{self, Level};
 use crate::score::{Boosted, Q};
@@ -43,13 +44,16 @@ use crate::table;
 
 mod collapse;
 mod named;
+pub mod partial;
 mod rescore;
 pub mod scroll;
 mod suggest;
+pub mod whole;
 
 use collapse::Collapse;
 pub use named::SCORES as NAMED_SCORES;
 use named::{Named, Names};
+use partial::Broken;
 use rescore::Rescore;
 use scroll::{Edge, EDGE};
 pub use suggest::Got;
@@ -97,6 +101,8 @@ pub struct Snapshot {
     node: String,
     /// For the hits that are shown.
     room: Arc<Room>,
+    /// Whether it can go on without indices that cannot do what is asked.
+    lenient: bool,
 }
 
 impl Snapshot {
@@ -109,14 +115,19 @@ impl Snapshot {
 pub fn snapshot(e: &Engine, indices: Vec<Arc<Idx>>) -> Result<Snapshot> {
     let mut s = Snapshot::on(e);
     let (mut divided, mut end) = (Vec::new(), 0);
+    let mut foreign = Vec::new();
     for i in indices {
         let at = end;
-        end += match i.groups() {
-            Some(g) => {
+        end += match (i.groups(), &i.abroad) {
+            (_, Some(a)) => {
+                foreign.push((at, i.clone()));
+                a.places
+            }
+            (Some(g), _) => {
                 divided.push((at, i.clone()));
                 g.len()
             }
-            None => 1,
+            (None, None) => 1,
         };
         s.names.push((i.name.clone(), end));
         s.here.push(Place { at, searcher: i.searcher()?, idx: i, part: None, number: 0 });
@@ -124,13 +135,22 @@ pub fn snapshot(e: &Engine, indices: Vec<Arc<Idx>>) -> Result<Snapshot> {
     if !divided.is_empty() {
         s.far = Some(Far::new(e, &divided)?);
     }
+    if !foreign.is_empty() {
+        s.far.get_or_insert_with(Far::empty).abroad(&foreign);
+    }
     Ok(s)
 }
 
 impl Snapshot {
+    /// What is on this node, without the indices that these limits leave out.
+    fn asked<'a, 'o>(&'a self, only: Option<&'o Value>) -> impl Iterator<Item = &'a Place> + use<'a, 'o> {
+        self.here.iter().filter(move |p| !query::is_left_out(only, &p.idx.name))
+    }
+
     /// Without any index.
     pub fn on(e: &Engine) -> Snapshot {
-        Snapshot { node: e.node_id(), room: e.room.clone(), ..Snapshot::default() }
+        let lenient = e.cluster().is_none_or(|c| c.may_leave_out());
+        Snapshot { node: e.node_id(), room: e.room.clone(), lenient, ..Snapshot::default() }
     }
 
     /// Adds a part of an index on this node, with its number and which part it is.
@@ -402,7 +422,7 @@ impl Hit {
 /// One of the vectors closest to the one asked for.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Near {
-    at: usize,
+    pub at: usize,
     segment: u32,
     doc: DocId,
     score: Score,
@@ -509,6 +529,11 @@ fn perr<T>(m: impl Into<String>) -> Result<T> {
 }
 
 impl Request {
+    /// Whether some documents are hidden from those who ask.
+    fn hides(&self) -> bool {
+        query::hides(self.only.as_ref())
+    }
+
     pub fn parse(b: &Value) -> Result<Request> {
         Request::parse_at(b, dates::now_ms())
     }
@@ -1178,7 +1203,17 @@ pub struct Fruit {
     late: bool,
 }
 
+impl Near {
+    pub fn place(&self) -> (usize, DocAddress) {
+        (self.at, DocAddress::new(self.segment, self.doc))
+    }
+}
+
 impl Fruit {
+    pub fn is_late(&self) -> bool {
+        self.late
+    }
+
     fn add(&mut self, f: Fruit) {
         self.count += f.count;
         self.late |= f.late;
@@ -1570,6 +1605,8 @@ pub struct Response {
     pub suggest: Suggested,
     /// Whether the names of suggestions say what kind they are of.
     pub typed: bool,
+    /// The clusters that it was about, if there were others.
+    pub clusters: Option<Clusters>,
     /// What these need.
     pub taken: Taken,
 }
@@ -1579,11 +1616,52 @@ pub struct Response {
 pub struct Shards {
     total: usize,
     failed: Option<(usize, EsError)>,
+    /// The same for each other cluster.
+    others: Vec<(String, OfOne)>,
+    /// The indices that could not do what was asked, and how many places each of them has.
+    broken: Vec<(usize, String, EsError)>,
+    /// What this server is called.
+    node: String,
+}
+
+/// What became of the places of one cluster.
+#[derive(Clone, Default)]
+pub struct OfOne {
+    pub total: usize,
+    pub failed: usize,
+    pub why: Option<EsError>,
+    /// What is told about each index that could not do it.
+    pub told: Vec<Value>,
+    /// It was left out as a whole, for this reason.
+    pub missing: Option<EsError>,
+    pub took: Option<u128>,
+    /// The time was over before all was looked at.
+    pub late: bool,
 }
 
 impl Shards {
+    /// Those of another cluster, or of this one.
+    pub fn of(&self, cluster: Option<&str>) -> OfOne {
+        if let Some(c) = cluster {
+            return self.others.iter().find(|o| o.0 == c).map(|o| o.1.clone()).unwrap_or_default();
+        }
+        let own = self.broken.iter().filter(|b| cluster_of(&b.1).is_none());
+        let sum = |f: fn(&OfOne) -> usize| {
+            self.others.iter().filter(|o| o.1.missing.is_none()).map(|o| f(&o.1)).sum::<usize>()
+        };
+        let failed = self.failed().saturating_sub(sum(|o| o.failed));
+        let gone = self.failed.as_ref().map(|f| &f.1).filter(|_| failed > 0);
+        let told = own.map(|b| self.told(&b.1, &b.2)).collect();
+        let total = self.total.saturating_sub(sum(|o| o.total));
+        OfOne { total, failed, why: gone.cloned(), told, ..Default::default() }
+    }
+
     fn new(snap: &Snapshot, visit: Option<&Visit<'_>>) -> Result<Shards> {
-        let s = Shards { total: snap.len(), failed: visit.and_then(Visit::failures) };
+        let others = visit.map(Visit::others).unwrap_or_default();
+        // Clusters that were left out are not counted.
+        let left: usize = others.iter().filter(|o| o.1.missing.is_some()).map(|o| o.1.total).sum();
+        let failed = visit.and_then(Visit::failures);
+        let s = Shards { total: snap.len() - left, failed, others, broken: vec![], node: snap.node.clone() };
         match s.failed {
             // Then there is nothing to show.
             Some((n, e)) if n == s.total => Err(e.into()),
@@ -1591,21 +1669,89 @@ impl Shards {
         }
     }
 
+    fn told(&self, index: &str, e: &EsError) -> Value {
+        let mut why = e.json();
+        if e.kind == "query_shard_exception" {
+            why["index"] = json!(index);
+        }
+        json!({"shard": 0, "index": index, "node": self.node, "reason": why})
+    }
+
+    /// The same if some of the indices could not do it.
+    fn without(mut self, snap: &Snapshot, broken: Broken) -> Result<Shards> {
+        for (name, e) in broken.0 {
+            let Some(n) = snap.names.iter().position(|x| x.0 == name) else { continue };
+            let places = snap.names[n].1 - n.checked_sub(1).map_or(0, |n| snap.names[n].1);
+            let told = self.told(&name, &e);
+            let of = cluster_of(&name).and_then(|c| self.others.iter_mut().find(|o| o.0 == c));
+            if let Some((_, o)) = of {
+                if o.missing.is_some() {
+                    continue;
+                }
+                o.failed = (o.failed + places).min(o.total);
+                o.told.push(told);
+            }
+            self.broken.push((places, name, e));
+        }
+        // A cluster where no index can do it is left out as a whole.
+        for (c, o) in &mut self.others {
+            let why = self.broken.iter().find(|b| cluster_of(&b.1) == Some(c));
+            if let (None, true, Some(b)) = (&o.missing, o.failed == o.total, why) {
+                o.missing = Some(b.2.clone());
+                self.total -= o.total;
+                self.broken.retain(|b| cluster_of(&b.1) != Some(c));
+            }
+        }
+        match self.failure() {
+            Some(e) if self.failed() >= self.total => Err(e.clone().into()),
+            _ => Ok(self),
+        }
+    }
+
+    /// Whether something is missing, or a whole cluster was left out.
+    pub fn is_partial(&self) -> bool {
+        self.failure().is_some() || self.others.iter().any(|o| o.1.missing.is_some())
+    }
+
     /// Why something is missing.
     pub fn failure(&self) -> Option<&EsError> {
+        self.lost().or(self.broken.first().map(|b| &b.2))
+    }
+
+    /// Why there are places that could not be searched although they could do it.
+    pub fn lost(&self) -> Option<&EsError> {
         self.failed.as_ref().map(|f| &f.1)
     }
 
+    /// Whether there may be more in an index than what was found.
+    pub fn is_unsure(&self, index: &str) -> bool {
+        self.failed.is_some()
+            || self.broken.iter().any(|b| b.1 == index)
+            || self.others.iter().any(|o| o.1.missing.is_some() && cluster_of(index) == Some(&o.0))
+    }
+
+    fn failed(&self) -> usize {
+        let n = self.failed.as_ref().map_or(0, |f| f.0) + self.broken.iter().map(|b| b.0).sum::<usize>();
+        n.min(self.total)
+    }
+
     pub fn json(&self) -> Value {
-        let failed = self.failed.as_ref().map_or(0, |f| f.0);
+        let failed = self.failed();
         let mut o =
             json!({"total": self.total, "successful": self.total - failed, "skipped": 0, "failed": failed});
-        if let Some(e) = self.failure() {
-            o["failures"] =
-                json!([{"shard": 0, "index": null, "reason": {"type": e.kind, "reason": e.reason}}]);
+        let mut l: Vec<Value> = Vec::new();
+        l.extend(self.broken.iter().map(|(_, name, e)| self.told(name, e)));
+        l.extend(self.lost().map(|e| json!({"shard": 0, "index": null, "reason": e.json()})));
+        if !l.is_empty() {
+            o["failures"] = json!(l);
         }
         o
     }
+}
+
+/// The cluster in the name of an index.
+fn cluster_of(index: &str) -> Option<&str> {
+    index.split_once(':').map(|x| x.0)
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -1618,6 +1764,12 @@ pub enum Total {
 }
 
 impl Response {
+    /// Says that some indices were left out.
+    fn without(mut self, snap: &Snapshot, broken: Broken) -> Result<Response> {
+        self.shards = self.shards.without(snap, broken)?;
+        Ok(self)
+    }
+
     /// Puts the types of aggregations and suggestions in front of their names.
     pub fn with_types(&mut self, snap: &Snapshot, body: &Value) {
         self.typed = true;
@@ -1669,9 +1821,15 @@ impl Response {
         let mut s = String::with_capacity(long + extra.len() + 300);
         let _ = write!(
             s,
-            "{{{extra}\"took\":{},\"timed_out\":{},\"_shards\":{},\"hits\":{{{total}\"max_score\":{max},\"hits\":[",
-            self.took, self.late, self.shards.json()
+            "{{{extra}\"took\":{},\"timed_out\":{},\"_shards\":{},",
+            self.took,
+            self.late,
+            self.shards.json()
         );
+        if let Some(c) = &self.clusters {
+            let _ = write!(s, "\"_clusters\":{},", c.json(&self.shards, self.took));
+        }
+        let _ = write!(s, "\"hits\":{{{total}\"max_score\":{max},\"hits\":[");
         // Each is given back as soon as it is there, because all of them can be a lot.
         for (n, h) in self.hits.into_iter().enumerate() {
             s.extend((n > 0).then_some(','));
@@ -1703,35 +1861,46 @@ fn sets(q: &dyn Query, s: &Searcher) -> Result<Sets> {
 
 /// How many documents match a query, in each place on this node.
 pub fn counts(snap: &Snapshot, q: &Value, runtime: Option<&Value>, now: i64) -> Result<Vec<(usize, u64)>> {
-    let failure = Failure::new(query::limits(q).0.is_some());
+    let (only, q) = query::limits(q);
     let runtime = Runtime::parse_all(runtime)?;
-    let mut out = Vec::with_capacity(snap.here.len());
-    for p in &snap.here {
+    let count = |p: &Place| {
+        let failure = Failure::new(query::hides(only));
         let q = {
             let m = p.idx.mapping.read();
             let mut ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &runtime, now, failure.clone());
-            let (only, q) = query::limits(q);
             ctx.only = only;
             ctx.visible(ctx.parse(q)?)?
         };
-        out.push((p.at, q.count(&p.searcher)? as u64));
+        let n = q.count(&p.searcher)? as u64;
         halt::check()?;
         failure.check()?;
+        Ok(n)
+    };
+    let mut out = Vec::with_capacity(snap.here.len());
+    let mut broken = Broken::default();
+    for p in snap.asked(only) {
+        match count(p) {
+            Ok(n) => out.push((p.at, n)),
+            Err(e) => broken.add(&p.idx.name, e)?,
+        }
     }
+    broken.check()?;
     Ok(out)
 }
 
 /// How many documents match a query, in each index.
 pub fn count_each(snap: &Snapshot, q: &Value, runtime: Option<&Value>) -> Result<(Vec<u64>, Shards)> {
     let now = dates::now_ms();
-    let mut l = counts(snap, q, runtime, now)?;
-    let mut visit = snap.far.as_ref().map(Far::visit);
-    if let Some(v) = &mut visit {
-        l.extend(v.count(q, runtime, now, false)?);
-    }
+    let ((l, visit), broken) = partial::ask(snap, q, |q| {
+        let mut visit = snap.far.as_ref().map(Far::visit);
+        let far = visit.as_mut().map_or(Ok(vec![]), |v| v.count(q, runtime, now, false));
+        let (mut l, far) = partial::both(counts(snap, q, runtime, now), far)?;
+        l.extend(far);
+        Ok((l, visit))
+    })?;
     let mut out = vec![0; snap.names.len()];
     l.into_iter().for_each(|(at, n)| out[snap.index_of(at)] += n);
-    Ok((out, Shards::new(snap, visit.as_ref())?))
+    Ok((out, Shards::new(snap, visit.as_ref())?.without(snap, broken)?))
 }
 
 pub fn count(snap: &Snapshot, q: &Value, runtime: Option<&Value>) -> Result<(u64, Shards)> {
@@ -1764,10 +1933,10 @@ pub fn frequencies(
     now: i64,
 ) -> Result<Vec<u64>> {
     let mut out = vec![0; keys.len()];
-    for p in &snap.here {
+    for p in snap.asked(among.and_then(|q| query::limits(q).0)) {
         let s = &p.searcher;
         let (target, within) = {
-            let failure = Failure::new(among.is_some_and(|q| query::limits(q).0.is_some()));
+            let failure = Failure::new(among.is_some_and(|q| query::hides(query::limits(q).0)));
             let m = p.idx.mapping.read();
             let mut ctx = Ctx::new(p.idx.fields, &m, s, &[], now, failure.clone());
             let within = match among {
@@ -1816,7 +1985,7 @@ pub fn frequencies(
 
 /// A query for one index, and where to look for the errors of its scripts after it ran.
 pub fn query_for(idx: &Idx, s: &Searcher, q: &Value) -> Result<(Box<dyn Query>, Failure)> {
-    let failure = Failure::new(query::limits(q).0.is_some());
+    let failure = Failure::new(query::hides(query::limits(q).0));
     let m = idx.mapping.read();
     let mut ctx = Ctx::new(idx.fields, &m, s, &[], dates::now_ms(), failure.clone());
     let (only, q) = query::limits(q);
@@ -2073,20 +2242,26 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
 
 /// Finds the vectors closest to those asked for, for each time that something was asked for.
 pub fn nearest(snap: &Snapshot, req: &Request) -> Result<Vec<Vec<Near>>> {
-    let failure = Failure::new(req.only.is_some());
+    let failure = Failure::new(req.hides());
     let mut out = Vec::with_capacity(req.knn.len());
+    let mut broken = Broken::default();
     for b in &req.knn {
         let k = req.neighbors(b);
         let mut all = Vec::new();
-        for p in &snap.here {
+        for p in snap.asked(req.only.as_ref()) {
             let m = p.idx.mapping.read();
             let ctx = ctx_of(&p.idx, &m, &p.searcher, req, &failure);
-            let near = ctx.nearest(b, k, 0)?.into_iter();
-            all.extend(near.map(|(segment, doc, score)| Near { at: p.at, segment, doc, score }));
+            match ctx.nearest(b, k, 0).and_then(|l| failure.take().map(|_| l)) {
+                Ok(l) => {
+                    let near = l.into_iter();
+                    all.extend(near.map(|(segment, doc, score)| Near { at: p.at, segment, doc, score }));
+                }
+                Err(e) => broken.add(&p.idx.name, e)?,
+            }
         }
         out.push(all);
     }
-    failure.check()?;
+    broken.check()?;
     Ok(req.closest(out))
 }
 
@@ -2133,139 +2308,155 @@ fn name_vectors(hits: &mut [Hit], near: &[Vec<Near>], knn: &[Value]) {
 }
 
 fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Failure) -> Result<Look<'a>> {
-    let mut out = Fruit::default();
-    let mut shown = BTreeMap::new();
-    let mut info = aggs::Info::new(req.now, req.only.clone());
-    for p @ Place { at, idx, searcher: s, part, .. } in &snap.here {
-        let (main, q, again) = {
-            let m = idx.mapping.read();
-            let ctx = ctx_of(idx, &m, s, req, failure);
-            let Asks { query: mut q, post, again, inner, names } = asks(&ctx, req)?;
-            let reasons = req.tell.then(|| Reasons::new(snap, p, req, &q, &again));
-            if !near.is_empty() {
-                let own = near.iter().zip(&req.knn).map(|(l, b)| {
-                    let boost = b.get("boost").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                    // This has none of the vectors of a divided index, only its fields.
-                    let own = l.iter().filter(|n| n.at == *at && !snap.is_far(*at));
-                    Box::new(ctx.found(own.map(|n| (n.segment, n.doc, n.score * boost)).collect()))
-                        as Box<dyn Query>
-                });
-                q = Box::new(BooleanQuery::union(std::iter::once(q).chain(own).collect()));
-            }
-            if let Some((_, b)) = req.boosts.iter().find(|b| b.0 == idx.name) {
-                q = Box::new(Boosted(q, *b));
-            }
-            if let Some((part, still)) = &req.slice {
-                q = ctx.only_slice(q, part, *still)?;
-            }
-            let post = post.map(|p| sets(&*p, s)).transpose()?;
-            let mut sort = Vec::new();
-            for s in &req.sort {
-                sort.push(plan_sort(&ctx, s, idx.fields.names)?);
-            }
-            let (after, edge) = match &req.after {
-                Some(After::Values(a)) => {
-                    let a = a.iter().zip(&sort).map(|(v, p)| p.next(&ctx, v)).collect::<Result<Vec<_>>>()?;
-                    (Some(a), None)
-                }
-                Some(After::Hit(e)) => (Some(e.sort.clone()), Some((e.index, e.rank, e.doc))),
-                None => (None, None),
-            };
-            let plans = aggs::plan(&req.aggs, &ctx, &mut info)?;
-            if !req.globals.is_empty() {
-                let plans = aggs::plan(&req.globals, &ctx, &mut info)?;
-                let all = Main {
-                    index: *at,
-                    ranks: vec![],
-                    sort: vec![],
-                    top: 0,
-                    after: None,
-                    edge: None,
-                    aggs: Arc::new(plans),
-                    min_score: None,
-                    post: None,
-                    collapse: None,
-                    halt: halt::own(),
-                    track_scores: false,
-                };
-                let f = s.search(&ctx.visible(ctx.whole(Box::new(AllQuery)))?, &all);
-                halt::check()?;
-                let f = f?;
-                out.late |= f.late;
-                aggs::merge(&mut out.globals, f.aggs);
-            }
-            let main = Main {
-                index: *at,
-                ranks: part.as_ref().unwrap_or(idx).ranks(s)?,
-                sort,
-                top: req.top(),
-                after,
-                edge,
-                aggs: Arc::new(plans),
-                min_score: req.min_score,
-                post,
-                collapse: match req.collapse.as_ref().map(|c| &c.field) {
-                    Some(f) => match ctx.resolve(f) {
-                        Target::Text(_)
-                        | Target::Geo(_)
-                        | Target::Vector(..)
-                        | Target::Completion(_)
-                        | Target::Range(..) => {
-                            let ty = ctx.mapping.type_name(ctx.mapping.real(f));
-                            let m =
-                                format!("collapse is not supported for the field [{f}] of the type [{ty}]");
-                            return Err(EsError::bad("illegal_argument_exception", m).into());
-                        }
-                        t => Some(t),
-                    },
-                    None => None,
-                },
-                halt: halt::own(),
-                track_scores: req.track_scores,
-            };
-            let mut own = Shown::new(&ctx, (*at, idx, s), req, q.box_clone(), (inner, names))?;
-            own.name(req.names);
-            own.explain(reasons);
-            shown.insert(*at, own);
-            (main, ctx.visible(q)?, again)
-        };
-        if req.size == 0 && req.aggs.is_empty() && req.min_score.is_none() && main.post.is_none() {
-            let n = q.count(s)? as u64;
-            match halt::own().is_over() {
-                true => out.late = true,
-                false => out.count += n,
-            }
-            continue;
-        }
-        if main.edge.is_some() && req.in_order() {
-            // Nothing behind these can come before them.
-            if out.hits.len() < req.top() {
-                out.add(scroll::ahead(&main, &*q, s)?);
-            }
-            continue;
-        }
-        let f = s.search(&q, &main);
-        halt::check()?;
-        let mut f = f?;
-        if !again.is_empty() {
-            f.sort(req);
-            f.hits.truncate(req.top());
-            for (r, q) in req.rescore.iter().zip(&again) {
-                r.run(&mut f.hits, &**q, s)?;
-            }
-            f.best = None;
-        }
-        name_vectors(&mut f.hits, near, &req.knn);
-        out.add(f);
-        // With many indices this can be a lot of hits, of which few are needed.
-        if out.hits.len() > 2 * req.top() + 1000 {
-            out.sort(req);
-            out.hits.truncate(req.top());
+    let info = aggs::Info::new(req.now, req.only.clone());
+    let mut l = Look { fruit: Fruit::default(), shown: BTreeMap::new(), info };
+    let mut broken = Broken::default();
+    for p in snap.asked(req.only.as_ref()) {
+        if let Err(e) = look_at(p, snap, req, near, failure, &mut l).and_then(|_| failure.take()) {
+            broken.add(&p.idx.name, e)?;
         }
     }
     halt::check()?;
+    broken.check()?;
     failure.check()?;
-    Ok(Look { fruit: out, shown, info })
+    Ok(l)
+}
+
+/// Adds what is found in one place.
+fn look_at<'a>(
+    p: &'a Place,
+    snap: &'a Snapshot,
+    req: &Request,
+    near: &[Vec<Near>],
+    failure: &Failure,
+    Look { fruit: out, shown, info }: &mut Look<'a>,
+) -> Result<()> {
+    let Place { at, idx, searcher: s, part, .. } = p;
+    let (main, q, again) = {
+        let m = idx.mapping.read();
+        let ctx = ctx_of(idx, &m, s, req, failure);
+        let Asks { query: mut q, post, again, inner, names } = asks(&ctx, req)?;
+        let reasons = req.tell.then(|| Reasons::new(snap, p, req, &q, &again));
+        if !near.is_empty() {
+            let own = near.iter().zip(&req.knn).map(|(l, b)| {
+                let boost = b.get("boost").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                // This has none of the vectors of a divided index, only its fields.
+                let own = l.iter().filter(|n| n.at == *at && !snap.is_far(*at));
+                Box::new(ctx.found(own.map(|n| (n.segment, n.doc, n.score * boost)).collect()))
+                    as Box<dyn Query>
+            });
+            q = Box::new(BooleanQuery::union(std::iter::once(q).chain(own).collect()));
+        }
+        if let Some((_, b)) = req.boosts.iter().find(|b| b.0 == idx.name) {
+            q = Box::new(Boosted(q, *b));
+        }
+        if let Some((part, still)) = &req.slice {
+            q = ctx.only_slice(q, part, *still)?;
+        }
+        let post = post.map(|p| sets(&*p, s)).transpose()?;
+        let mut sort = Vec::new();
+        for s in &req.sort {
+            sort.push(plan_sort(&ctx, s, idx.fields.names)?);
+        }
+        let (after, edge) = match &req.after {
+            Some(After::Values(a)) => {
+                let a = a.iter().zip(&sort).map(|(v, p)| p.next(&ctx, v)).collect::<Result<Vec<_>>>()?;
+                (Some(a), None)
+            }
+            Some(After::Hit(e)) => (Some(e.sort.clone()), Some((e.index, e.rank, e.doc))),
+            None => (None, None),
+        };
+        let plans = aggs::plan(&req.aggs, &ctx, info)?;
+        if !req.globals.is_empty() {
+            let plans = aggs::plan(&req.globals, &ctx, info)?;
+            let all = Main {
+                index: *at,
+                ranks: vec![],
+                sort: vec![],
+                top: 0,
+                after: None,
+                edge: None,
+                aggs: Arc::new(plans),
+                min_score: None,
+                post: None,
+                collapse: None,
+                halt: halt::own(),
+                track_scores: false,
+            };
+            let f = s.search(&ctx.visible(ctx.whole(Box::new(AllQuery)))?, &all);
+            halt::check()?;
+            let f = f?;
+            out.late |= f.late;
+            aggs::merge(&mut out.globals, f.aggs);
+        }
+        let main = Main {
+            index: *at,
+            ranks: part.as_ref().unwrap_or(idx).ranks(s)?,
+            sort,
+            top: req.top(),
+            after,
+            edge,
+            aggs: Arc::new(plans),
+            min_score: req.min_score,
+            post,
+            collapse: match req.collapse.as_ref().map(|c| &c.field) {
+                Some(f) => match ctx.resolve(f) {
+                    Target::Text(_)
+                    | Target::Geo(_)
+                    | Target::Vector(..)
+                    | Target::Completion(_)
+                    | Target::Range(..) => {
+                        let ty = ctx.mapping.type_name(ctx.mapping.real(f));
+                        let m = format!("collapse is not supported for the field [{f}] of the type [{ty}]");
+                        return Err(EsError::bad("illegal_argument_exception", m).into());
+                    }
+                    t => Some(t),
+                },
+                None => None,
+            },
+            halt: halt::own(),
+            track_scores: req.track_scores,
+        };
+        let mut own = Shown::new(&ctx, (*at, idx, s), req, q.box_clone(), (inner, names))?;
+        own.name(req.names);
+        own.explain(reasons);
+        shown.insert(*at, own);
+        (main, ctx.visible(q)?, again)
+    };
+    if req.size == 0 && req.aggs.is_empty() && req.min_score.is_none() && main.post.is_none() {
+        let n = q.count(s)? as u64;
+        match halt::own().is_over() {
+            true => out.late = true,
+            false => out.count += n,
+        }
+        return Ok(());
+    }
+    if main.edge.is_some() && req.in_order() {
+        // Nothing behind these can come before them.
+        if out.hits.len() < req.top() {
+            out.add(scroll::ahead(&main, &*q, s)?);
+        }
+        return Ok(());
+    }
+    let f = s.search(&q, &main);
+    halt::check()?;
+    let mut f = f?;
+    if !again.is_empty() {
+        f.sort(req);
+        f.hits.truncate(req.top());
+        for (r, q) in req.rescore.iter().zip(&again) {
+            r.run(&mut f.hits, &**q, s)?;
+        }
+        f.best = None;
+    }
+    name_vectors(&mut f.hits, near, &req.knn);
+    out.add(f);
+    // With many indices this can be a lot of hits, of which few are needed.
+    if out.hits.len() > 2 * req.top() + 1000 {
+        out.sort(req);
+        out.hits.truncate(req.top());
+    }
+    Ok(())
 }
 
 /// Searches what is on this node for another one. The hits are the best ones, in order, and shown
@@ -2276,7 +2467,7 @@ pub fn run_part(
     near: &[Vec<Near>],
     show: bool,
 ) -> Result<(Fruit, Vec<String>)> {
-    let failure = Failure::new(req.only.is_some());
+    let failure = Failure::new(req.hides());
     let halt = halt::own().within(req.timeout);
     let Look { mut fruit, shown, .. } = halt::during(&halt, || look(snap, req, near, &failure))?;
     fruit.sort(req);
@@ -2300,7 +2491,7 @@ pub fn show(snap: &Snapshot, req: &Request, top: Option<usize>, hits: Vec<Hit>) 
         let l = Renderer::new(snap, r, req)?.render(hits, &mut snap.room.start())?;
         return Ok(l.into_iter().map(|v| v.to_string()).collect());
     }
-    let failure = Failure::new(req.only.is_some());
+    let failure = Failure::new(req.hides());
     let shown = showing(snap, req, &hits, &failure)?;
     let mut taken = snap.room.start();
     let one = |h: &Hit| render_hit(shown.get(&h.index), req, h, &mut taken);
@@ -2377,7 +2568,7 @@ fn check_slices(snap: &Snapshot, req: &Request) -> Result<()> {
 fn check_window(snap: &Snapshot, req: &Request) -> Result<()> {
     check_slices(snap, req)?;
     if let Some(Collapse { field, .. }) = &req.collapse {
-        let failure = Failure::new(req.only.is_some());
+        let failure = Failure::new(req.hides());
         let unknown = |p: &Place| {
             let m = p.idx.mapping.read();
             matches!(ctx_of(&p.idx, &m, &p.searcher, req, &failure).resolve(field), Target::Unmapped)
@@ -2401,13 +2592,17 @@ fn check_window(snap: &Snapshot, req: &Request) -> Result<()> {
 
 /// Runs a request, whose body has to be given again for other nodes.
 pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
-    check_window(snap, req)?;
-    let halt = halt::own().within(req.timeout);
-    halt::during(&halt, || run_now(snap, req, body))
+    let (r, broken) = run_telling(snap, req, body)?;
+    r.without(snap, broken)
 }
 
-fn run_now(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
-    Ok(run_some(snap, req, body, req.size)?.0)
+/// The same, with the indices that could not do it, which the answer does not know about.
+fn run_telling(snap: &Snapshot, req: &Request, body: &Value) -> Result<(Response, Broken)> {
+    check_window(snap, req)?;
+    let halt = halt::own().within(req.timeout);
+    let go = || partial::run(snap, (req, body), |req, body| run_some(snap, req, body, req.size));
+    let (r, broken) = halt::during(&halt, go)?;
+    Ok((r.0, broken))
 }
 
 /// A body without its suggestions, which are a question of their own for other nodes.
@@ -2450,7 +2645,7 @@ fn options(
     hits: &[Hit],
     taken: &mut Taken,
 ) -> Result<Vec<Option<String>>> {
-    let failure = Failure::new(req.only.is_some());
+    let failure = Failure::new(req.hides());
     let shown = showing(snap, req, hits, &failure)?;
     let mut far = match visit {
         Some(v) => {
@@ -2494,6 +2689,7 @@ fn run_suggest(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response>
         aggs: None,
         suggest,
         typed: false,
+        clusters: None,
         taken,
     })
 }
@@ -2505,7 +2701,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
     }
     let halt = halt::own();
     let t0 = Instant::now();
-    let failure = Failure::new(req.only.is_some());
+    let failure = Failure::new(req.hides());
     let mut near = if req.knn.is_empty() { vec![] } else { nearest(snap, req)? };
     let mut visit = None;
     let (mut out, shown, mut info, text);
@@ -2541,7 +2737,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
                     let here = look(snap, req, &near, &failure);
                     (here, others.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                 });
-                (Look { fruit: out, shown, info }, l) = (both.0?, both.1?);
+                (Look { fruit: out, shown, info }, l) = partial::both(both.0, both.1)?;
             }
             l.into_iter().for_each(|f| out.add(f));
             visit = Some(v);
@@ -2557,9 +2753,10 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
     let own = shown.iter().filter(|x| !snap.is_far(*x.0));
     own.map(|x| x.1).try_for_each(|s| s.prepare(&page))?;
     let (mut hits, mut taken) = texts(snap, req, &text, &mut visit, &shown, &page)?;
-    if let Some(c) = &req.collapse {
-        c.expand(snap, (req, body), &page, &mut hits, &mut taken)?;
-    }
+    let broken = match &req.collapse {
+        Some(c) => c.expand(snap, (req, body), &page, &mut hits, &mut taken)?,
+        None => Broken::default(),
+    };
     let mut aggs = None;
     for (defs, parts, total) in [(&req.aggs, out.aggs, out.count), (&req.globals, out.globals, 0)] {
         if !defs.is_empty() {
@@ -2579,12 +2776,13 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
         took: t0.elapsed().as_millis(),
         total: out.count,
         late: out.late,
-        shards: Shards::new(snap, visit.as_ref())?,
+        shards: Shards::new(snap, visit.as_ref())?.without(snap, broken)?,
         max_score,
         hits,
         aggs: aggs.map(Value::Object),
         suggest,
         typed: false,
+        clusters: None,
         taken,
     };
     Ok((r, left))
@@ -2637,6 +2835,9 @@ impl Request {
     }
 }
 
+/// Where Elasticsearch says that indices are if nothing else is known.
+pub const TIER: &str = "data_content";
+
 fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken) -> Result<String> {
     let on = on.ok_or_else(|| anyhow::anyhow!("a hit of an index that was not searched"))?;
     let (idx, s) = (on.idx, on.searcher);
@@ -2688,6 +2889,20 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
         }
     }
     let ignored = on.computed(h, &req.fields, &mut fields)?;
+    for w in req.fields.iter().filter(|w| w.name.starts_with('_') && w.from != Whence::Stored) {
+        let v = match (w.name.as_str(), w.from == Whence::Source) {
+            ("_index", _) => json!(idx.name),
+            ("_version", _) => json!(idx.stamp(s, h.addr)?.version),
+            ("_id", true) => json!(id),
+            ("_tier", true) => json!(TIER),
+            ("_ignored", _) if !ignored.is_empty() => {
+                fields.insert(w.name.clone(), json!(ignored));
+                continue;
+            }
+            _ => continue,
+        };
+        fields.insert(w.name.clone(), json!([v]));
+    }
     if !ignored.is_empty() {
         let _ = write!(o, ",\"_ignored\":{}", json!(ignored));
     }
@@ -2754,9 +2969,9 @@ pub struct Renderer<'a> {
 impl<'a> Renderer<'a> {
     /// `main` is the request around it, whose query matched the hits.
     pub fn new(snap: &'a Snapshot, request: Arc<Request>, main: &Request) -> Result<Renderer<'a>> {
-        let failure = Failure::new(main.only.is_some());
+        let failure = Failure::new(main.hides());
         let mut shown = BTreeMap::new();
-        for p in &snap.here {
+        for p in snap.asked(main.only.as_ref()) {
             let m = p.idx.mapping.read();
             let ctx = ctx_of(&p.idx, &m, &p.searcher, main, &failure);
             let Asks { query, names, again, .. } = asks(&ctx, main)?;
@@ -2821,7 +3036,7 @@ impl<'a> Shown<'a> {
             at,
             idx,
             searcher,
-            columns: columns_of(ctx, &req.fields, idx)?,
+            columns: columns_of(ctx, &req.fields)?,
             mapping: if req.fields.is_empty() && req.highlight.is_none() {
                 Mapping::default()
             } else {
@@ -3346,7 +3561,7 @@ pub fn source_of(s: &str) -> Result<Value> {
 }
 
 /// The fields of `docvalue_fields`.
-fn columns_of(ctx: &Ctx<'_>, wanted: &[Wanted], idx: &Idx) -> Result<Vec<(String, Target, Option<Format>)>> {
+fn columns_of(ctx: &Ctx<'_>, wanted: &[Wanted]) -> Result<Vec<(String, Target, Option<Format>)>> {
     let mut out = Vec::new();
     let m = ctx.mapping;
     for w in wanted.iter().filter(|w| w.from == Whence::Column) {
@@ -3363,7 +3578,7 @@ fn columns_of(ctx: &Ctx<'_>, wanted: &[Wanted], idx: &Idx) -> Result<Vec<(String
                 Target::Runtime(_) | Target::Unmapped | Target::Range(..) => continue,
                 _ => {}
             }
-            m.sorts(&name, Some(&idx.name)).map_err(|e| EsError::bad("illegal_argument_exception", e))?;
+            m.sorts(&name).map_err(|e| EsError::bad("illegal_argument_exception", e))?;
             out.push((name, t, w.format.clone()));
         }
     }
@@ -3450,7 +3665,7 @@ fn object_at(v: &Value, path: &str, n: usize) -> Value {
 /// Every match on this node: no window limit. Only versions before 0.12 ask for it.
 pub fn all_hits(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
-    let failure = Failure::new(req.only.is_some());
+    let failure = Failure::new(req.hides());
     for p in &snap.here {
         let (q, sort) = {
             let m = p.idx.mapping.read();

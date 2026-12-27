@@ -36,6 +36,22 @@ fn snap(t: &T, name: &str, body: Value) -> Value {
     r["snapshot"].clone()
 }
 
+/// The same in a cluster. On a busy machine another node may come to lead it in between, which ends what was
+/// begun. Then nothing is left of it, and it can be made again.
+fn snap_there(t: &T, name: &str) -> Value {
+    for _ in 0..5 {
+        let (st, v) = t.req("PUT", &format!("{FS}/{name}?wait_for_completion=true"), Value::Null);
+        if st == 200 {
+            assert_eq!(v["snapshot"]["state"], "SUCCESS", "{v}");
+            return v["snapshot"].clone();
+        }
+        assert!(v["error"]["reason"].as_str().unwrap().ends_with("was aborted"), "{v}");
+        let (_, l) = t.req("GET", &format!("{FS}/{name}"), Value::Null);
+        assert_eq!(l["error"]["type"], "snapshot_missing_exception", "{l}");
+    }
+    panic!("the leader changed five times");
+}
+
 fn restore(t: &T, name: &str, body: Value) -> Value {
     t.ok("POST", &format!("{FS}/{name}/_restore?wait_for_completion=true"), body)["snapshot"].clone()
 }
@@ -633,7 +649,7 @@ fn in_a_cluster() {
     c[other].ok("POST", "/a/_delete_by_query?refresh=true", json!({"query": {"range": {"n": {"lt": 100}}}}));
     c[other].ok("PUT", "/_ingest/pipeline/p", json!({"processors": []}));
     let before = all(&c[other], "a");
-    let s = snap(&c[other], "one", Value::Null);
+    let s = snap_there(&c[other], "one");
     assert_eq!(s["pudu"]["docs"], 1400);
     for i in 0..3 {
         assert_eq!(c[i].ok("GET", &format!("{FS}/_all"), Value::Null)["snapshots"][0]["uuid"], s["uuid"]);
@@ -650,7 +666,7 @@ fn in_a_cluster() {
     // Without its leader, another node goes on.
     c.stop(leader);
     c.leader();
-    snap(&c[other], "two", Value::Null);
+    snap_there(&c[other], "two");
     c[other].ok("DELETE", "/a", Value::Null);
     restore(&c[other], "two", Value::Null);
     assert_eq!(c[other].ok("GET", "/a/_count", Value::Null)["count"], 1401);

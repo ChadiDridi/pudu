@@ -44,7 +44,7 @@ impl Call<'_> {
         let Some(q) = b.get("query").filter(|q| !q.is_null()) else {
             return Err(invalid("query is missing"));
         };
-        let Resolved { mut list, sights } = self.look(app, index)?;
+        let Resolved { mut list, sights, .. } = self.look(app, index)?;
         let Some(idx) = list.pop().filter(|_| list.is_empty()) else {
             return Err(EsError::index_not_found(index).into());
         };
@@ -58,7 +58,7 @@ impl Call<'_> {
         let b = limited(&b, sights.as_ref());
         let snap = search::snapshot(&app.engine, vec![idx.clone()])?;
         let r = search::run(&snap, &Request::parse(&b)?, &b)?;
-        self.partial(&r.shards)?;
+        self.partial(&r.shards, None)?;
         let hit = r.hits.first().map(|h| serde_json::from_str::<Value>(h)).transpose()?;
         // It can be gone by now.
         let Some(mut hit) = hit else {
@@ -100,7 +100,7 @@ impl Call<'_> {
             Some(Value::Null) | None => return Err(invalid("query cannot be null")),
             Some(q) => q,
         };
-        let Resolved { list, sights } = self.look(app, index)?;
+        let Resolved { list, sights, .. } = self.look(app, index)?;
         let n: usize = list.iter().map(|i| i.spread().0).sum();
         let mut valid = true;
         let mut each = Vec::new();
@@ -140,13 +140,13 @@ impl Call<'_> {
             return Err(EsError::bad("parse_exception", m).into());
         }
         let a = Wanted::parse(&self.json()?)?;
-        let Resolved { mut list, sights } = self.look(app, index)?;
+        let Resolved { mut list, sights, .. } = self.look(app, index)?;
         if let Some(q) = &a.filter {
             let snap = search::snapshot(&app.engine, list.clone())?;
             let q = json!({ "query": q });
-            let (n, _) = search::count_each(&snap, &limited(&q, sights.as_ref())["query"], None)?;
+            let (n, shards) = search::count_each(&snap, &limited(&q, sights.as_ref())["query"], None)?;
             let mut n = n.into_iter();
-            list.retain(|_| n.next() != Some(0));
+            list.retain(|i| n.next() != Some(0) || shards.is_unsure(&i.name));
         }
         let shards: usize = list.iter().map(|i| i.spread().0).sum();
         // Values of different types cannot be looked for together.
@@ -165,7 +165,7 @@ impl Call<'_> {
             let b = a.search(size);
             let b = limited(&b, sights.as_ref());
             let r = search::run(&snap, &Request::parse(&b)?, &b)?;
-            self.partial(&r.shards)?;
+            self.partial(&r.shards, None)?;
             complete &= !r.late;
             let found = r.aggs.unwrap_or_default();
             for t in found["terms"]["buckets"].as_array().into_iter().flatten() {

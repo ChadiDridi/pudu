@@ -4,7 +4,8 @@ use anyhow::Result;
 use serde_json::{json, Map, Value};
 
 use super::named::SCORES;
-use super::{run, Hit, Request, Snapshot, SortVal, MAX_WINDOW};
+use super::partial::Broken;
+use super::{run_telling, Hit, Request, Snapshot, SortVal, MAX_WINDOW};
 use crate::error::{token, EsError};
 use crate::fields::text;
 use crate::query::{limited, INNER_HITS};
@@ -71,6 +72,7 @@ impl Collapse {
     }
 
     /// Puts the others with the same value into the hits, which are texts. The request is given with its body.
+    /// Returns the indices that could not be asked for the others.
     pub fn expand(
         &self,
         snap: &Snapshot,
@@ -78,9 +80,10 @@ impl Collapse {
         page: &[Hit],
         hits: &mut [String],
         taken: &mut Taken,
-    ) -> Result<()> {
+    ) -> Result<Broken> {
+        let mut broken = Broken::default();
         if self.inner.is_empty() || page.len() != hits.len() {
-            return Ok(());
+            return Ok(broken);
         }
         for (h, text) in page.iter().zip(hits) {
             let mut b = Map::new();
@@ -88,7 +91,10 @@ impl Collapse {
                 Some(g) => b.insert("filter".into(), json!([{"term": {&self.field: g.json()}}])),
                 None => b.insert("must_not".into(), json!([{"exists": {"field": self.field}}])),
             };
-            b.insert("must".into(), req.query.clone());
+            // Without a query, nothing counts.
+            if !crate::query::has_none(of.get("query")) || of.get("knn").is_some() {
+                b.insert("must".into(), req.query.clone());
+            }
             if let Some(f) = &req.post_filter {
                 let l = b.entry("filter").or_insert_with(|| json!([]));
                 l.as_array_mut().unwrap().push(f.clone());
@@ -103,14 +109,15 @@ impl Collapse {
                     body.extend(of.get(k).map(|v| (k.to_string(), v.clone())));
                 }
                 let body = Value::Object(body);
-                let r = run(snap, &Request::parse_at(&body, req.now)?, &body)?;
+                let (r, not) = run_telling(snap, &Request::parse_at(&body, req.now)?, &body)?;
+                broken.extend(not);
                 found.insert(name.clone(), r.inner()?);
             }
             let before = text.len();
             put(text, found)?;
             taken.add(text.len().saturating_sub(before))?;
         }
-        Ok(())
+        Ok(broken)
     }
 }
 

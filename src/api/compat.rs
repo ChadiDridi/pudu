@@ -230,25 +230,12 @@ impl Call<'_> {
             // Kibana sends its own measurements, which Elasticsearch ignores too unless told not to.
             ("POST", ["_monitoring", "bulk"]) => ok(json!({"took": 0, "ignored": true, "errors": false})),
             ("GET", [_, "_ccr", "info"]) => ok(json!({"follower_indices": []})),
-            ("GET", ["_rollup", "data", _] | [_, "_rollup", "data"] | ["_remote", "info"]) => ok(json!({})),
+            ("GET", ["_rollup", "data", _] | [_, "_rollup", "data"]) => ok(json!({})),
+            ("GET", ["_remote", "info"]) => ok(super::remote::info(app)),
+            ("GET", ["_resolve", "index", x]) if super::remote::is_abroad(x) => self.resolve_abroad(app, x),
             ("GET", ["_ml", "anomaly_detectors", ..]) => ok(json!({"count": 0, "jobs": []})),
             ("GET", ["_resolve", "index", x]) => self.resolve_index(app, x),
-            ("GET", ["_resolve", "cluster", rest @ ..]) => {
-                let some = match rest.first() {
-                    Some(x) => match e.look(x, true, false, &|n| self.may(n)) {
-                        Ok(l) => !l.list.is_empty(),
-                        Err(e) => return Some(Err(e)),
-                    },
-                    None => false,
-                };
-                ok(json!({"(local)": {
-                    "connected": true, "skip_unavailable": false, "matching_indices": some,
-                    "version": {
-                        "number": ES_VERSION, "build_flavor": "default", "minimum_wire_compatibility_version": "7.17.0",
-                        "minimum_index_compatibility_version": "7.0.0"
-                    }
-                }}))
-            }
+            ("GET", ["_resolve", "cluster", rest @ ..]) => self.resolve_cluster(app, rest.first().copied()),
             ("POST", ["_index_template", "_simulate", rest @ ..]) => {
                 self.simulate_template(app, rest.first())
             }
@@ -441,10 +428,20 @@ impl Call<'_> {
 
     /// The names of indices, aliases and data streams that fit, and that somebody may know about.
     pub(super) fn resolved(&self, app: &App, expr: &str) -> Value {
+        self.resolved_for(app, expr, self.wants_hidden(), &|n| self.shows(n))
+    }
+
+    /// The same for somebody who may see some names.
+    pub(super) fn resolved_for(
+        &self,
+        app: &App,
+        expr: &str,
+        hidden: bool,
+        shows: &dyn Fn(&str) -> bool,
+    ) -> Value {
         let e = &app.engine;
-        let hidden = self.wants_hidden();
         let fits = |n: &str, hide: bool| {
-            let shown = self.shows(n) || e.stream_of(n).is_some_and(|s| self.shows(&s));
+            let shown = shows(n) || e.stream_of(n).is_some_and(|s| shows(&s));
             shown
                 && expr.split(',').fold(false, |hit, p| match p.strip_prefix('-') {
                     Some(p) => hit && !glob(p, n),
@@ -455,7 +452,7 @@ impl Call<'_> {
         };
         let mut of: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let aliases = e.aliases();
-        for (a, t) in aliases.iter().filter(|(a, _)| self.shows(a)) {
+        for (a, t) in aliases.iter().filter(|(a, _)| shows(a)) {
             t.keys().for_each(|i| of.entry(i.clone()).or_default().push(a.clone()));
         }
         let mut indices = Vec::new();

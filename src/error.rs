@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+
+use crate::search::partial::Broken;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EsError {
@@ -35,6 +37,10 @@ impl EsError {
         if let Some(e) = e.downcast_ref::<EsError>() {
             return e.clone();
         }
+        // Where that matters, somebody looked at all of them before.
+        if let Some((_, e)) = e.downcast_ref::<Broken>().and_then(|b| b.0.first()) {
+            return e.clone();
+        }
         if let Some(tantivy::TantivyError::InvalidArgument(m)) = e.downcast_ref() {
             return EsError::bad("illegal_argument_exception", m.clone());
         }
@@ -43,7 +49,33 @@ impl EsError {
     }
 
     pub fn index_not_found(name: &str) -> Self {
+        // No index here has a `:` in its name, so one of another cluster is meant.
+        if name.contains(':') && !name.starts_with('<') {
+            return Self::abroad(name);
+        }
         Self::new(404, "index_not_found_exception", format!("no such index [{name}]"))
+    }
+
+    /// Something that can only be done with the indices of this cluster.
+    pub fn abroad(names: &str) -> Self {
+        let m = "Cross-cluster calls are not supported in this context but remote indices were requested";
+        Self::bad("illegal_argument_exception", format!("{m}: [{names}]"))
+    }
+
+    /// The type, the reason and what else is known.
+    pub fn json(&self) -> Value {
+        let mut v = json!({"type": self.kind, "reason": self.reason});
+        if self.kind == "index_not_found_exception" {
+            let name = self.reason.split(['[', ']']).nth(1).unwrap_or_default();
+            v["resource.type"] = json!("index_or_alias");
+            v["resource.id"] = json!(name);
+            v["index_uuid"] = json!("_na_");
+            v["index"] = json!(name);
+        }
+        for (k, x) in self.more.iter().flat_map(|m| m.iter()) {
+            v[k] = x.clone();
+        }
+        v
     }
 }
 

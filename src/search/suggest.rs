@@ -280,11 +280,11 @@ impl<'c, 'a> Source<'c, 'a> {
 /// Looks for suggestions in what is on this node. For each of them there is what was found, or nothing if no index
 /// here has something for it, and why the first of these has not.
 pub(super) fn look(snap: &Snapshot, req: &Request) -> Result<Vec<(Option<Got>, Option<anyhow::Error>)>> {
-    let failure = Failure::new(req.only.is_some());
+    let failure = Failure::new(req.hides());
     let mut out = Vec::with_capacity(req.suggest.list.len());
     for a in &req.suggest.list {
         let (mut all, mut why): (Option<Got>, _) = (None, None);
-        for p @ Place { at, idx, searcher, .. } in &snap.here {
+        for p @ Place { at, idx, searcher, .. } in snap.asked(req.only.as_ref()) {
             let m = idx.mapping.read();
             let ctx = ctx_of(idx, &m, searcher, req, &failure);
             // Those with the parts of this index answer for it, but the words of the text are the same everywhere.

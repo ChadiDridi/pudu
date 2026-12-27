@@ -105,7 +105,7 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
         "_score" => return Origin::Score,
         "_index" => return Origin::Same(Val::str(&m.index)),
         "_index_mode" => return Origin::Same(Val::str("standard")),
-        "_tier" => return Origin::Same(Val::str("data_content")),
+        "_tier" => return Origin::Same(Val::str(crate::search::TIER)),
         "_ignored" => return Origin::Nothing,
         "_version" => return Origin::Version,
         // Only asked for by the server itself.

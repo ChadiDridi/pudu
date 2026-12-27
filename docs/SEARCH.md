@@ -131,6 +131,20 @@ answers that are put together at the same time share a quarter of the memory of 
 same goes for `_msearch`, `_mget`, `top_hits` and `inner_hits`. Pages of a scroll with a smaller `size`, or only the
 fields that are needed with `_source`, are the way out.
 
+## Several indices that differ
+
+A search over several indices can be about a field that is a number in one of them and a text in another. If an index
+cannot answer because of that, the others do, as in Elasticsearch. `_shards` then says which one failed and why, and
+scrolls, `_count` and `_msearch` do the same. Only if no index can answer, the search is an error. With
+`allow_partial_search_results=false` it always is one.
+
+SQL, ES|QL, `_reindex`, `_update_by_query` and `_delete_by_query` do not go on with a part of the indices.
+[Other clusters](REMOTE.md) can be searched as well.
+
+`TYPES=1` makes [diff_options.py](../bench/diff_options.py) ask for two indices with different types: of 2,400 random
+searches, 2,289 had the same hits, numbers and failed indices as in Elasticsearch, and the others are explained below or
+[with the types](MAPPINGS.md#where-the-answers-differ).
+
 ## Where the answers differ
 
 [diff_options.py](../bench/diff_options.py) asks Elasticsearch 8.17.4 and Pudu random searches that combine these options
@@ -147,6 +161,22 @@ the first two reasons in this table. It leaves out most of what is known to diff
 | `explain` with a `rescore` by `min` or `max` | knows whether a hit was looked at again | assumes that it was if both scores fit |
 | Several `knn` at once, and vectors with 8 bits | finds other neighbours, because it does not compare all | the closest ones |
 | `profile` | where the time went | is accepted and shows nothing |
+| Sorting by a field that some of the indices do not have | these indices count as failed | their hits come last, unless `missing` says otherwise |
+| Sorting by a field that has another type in another index | an error, also for `long` and `double` | works |
+| Aggregations over a number here and a date there | show numbers or dates, whichever index is first | show both |
+| `inner_hits` of `collapse` that some of the indices cannot search | are left out without a word | `_shards` tells about it |
+| An index that cannot answer, but where another part of the query finds nothing anyway | may not be noticed | counts as failed |
+| `terminate_after` | stops early | is accepted, and everything is looked at |
+| `track_total_hits` with a number | counts up to there | always counts all |
+
+## Changes in version 0.15
+
+- **`match_all`, `range` and others that match every document of a part of the index counted 0 instead of 1** behind an
+  alias or role with a filter, and in a `slice`. That could change the order of hits.
+- A search over several indices failed as a whole if one of them could not answer. Now it gives what the others have, see
+  [above](#several-indices-that-differ). Programs that must not miss anything should look at `_shards.failed`.
+- `fields` can have `_index`, `_id`, `_version`, `_tier` and `_ignored`.
+- Aggregations that do not work with the type of a field say so in the words of Elasticsearch.
 
 ## Changes in version 0.13
 

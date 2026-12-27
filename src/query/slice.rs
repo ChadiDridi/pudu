@@ -11,7 +11,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use tantivy::index::SegmentId;
-use tantivy::query::{BooleanQuery, ConstScorer, EnableScoring, Explanation, Occur, Query, Scorer, Weight};
+use tantivy::query::{ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED};
 
@@ -21,7 +21,7 @@ use crate::error::{token, EsError};
 use crate::halt;
 use crate::mapping::Target;
 use crate::scan::Scan;
-use crate::score::Q;
+use crate::score::{Bool, Q};
 
 /// The query for it. It is only for Pudu itself.
 pub const SLICE: &str = "pudu_slice";
@@ -100,7 +100,7 @@ impl Ctx<'_> {
     /// The part of `q` that a slice is about.
     pub fn only_slice(&self, q: Q, s: &Slice, still: bool) -> Result<Q> {
         let part = self.slice(&s.query(still)[SLICE])?;
-        Ok(Box::new(BooleanQuery::new(vec![(Occur::Must, q), (Occur::Must, part)])))
+        Ok(Box::new(Bool { must: vec![q], filter: vec![part], ..Bool::default() }))
     }
 
     pub fn slice(&self, b: &Value) -> Result<Q> {

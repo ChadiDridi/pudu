@@ -44,6 +44,7 @@ curl -u admin -XPUT localhost:9200/_security/user/ann -H 'Content-Type: applicat
 | On indices | |
 | --- | --- |
 | `read` | search, count, read documents |
+| `read_cross_cluster` | the same for requests that come [from another cluster](REMOTE.md#who-may-do-it), together with `read` |
 | `create_doc` | add new documents, never replace one |
 | `create`, `index`, `write` | also replace; also update; also delete |
 | `delete` | delete documents |
@@ -68,6 +69,8 @@ Names of indices can contain `*`, and are also those of aliases and data streams
 may read what is behind it. A request for a pattern such as `*` is about what somebody may see of it. A
 request that names something else is refused. What enrich policies copied (`.enrich-*`) is only open to roles that
 name it.
+
+`remote_indices` in a role is about the indices of [other clusters](REMOTE.md#who-may-do-it).
 
 **What this means for you:**
 
