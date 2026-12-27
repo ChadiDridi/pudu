@@ -210,8 +210,9 @@ From 0.15 on, this only counts for requests from [other clusters](REMOTE.md). Wh
 over several indices of which one cannot answer are errors, as they were before.
 
 What a new version brings may only work when all nodes have it. With 0.13 that is so for fields of the type `completion`
-and for [enrich policies](ENRICH.md): both are refused until every node of the cluster was seen with 0.13. Do not add an
-older node after that.
+and for [enrich policies](ENRICH.md): both are refused until every node of the cluster was seen with 0.13. With 0.16 it is
+so for `rank_feature`, `rank_features` and `sparse_vector`, and an index that is made before that sorts
+[versions](MAPPINGS.md#versions) like texts. Do not add an older node after that.
 
 ## Settings
 
