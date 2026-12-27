@@ -256,7 +256,13 @@ fn put(app: &App, job: &Job, uuid: &str, ops: Vec<Op>) -> Result<()> {
     let index = format!("{DIRECT}{uuid}");
     let mut left = ops;
     for n in 0.. {
-        let b = Batch { index: index.clone(), pipeline: Some("_none".into()), ops: again(&left), seen: true };
+        let b = Batch {
+            index: index.clone(),
+            pipeline: Some("_none".into()),
+            ops: again(&left),
+            seen: true,
+            alias: false,
+        };
         let r = write(&app.engine, &Who::system(), b, false);
         // With their versions, it does no harm to write documents twice.
         let error = match r {

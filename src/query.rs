@@ -822,7 +822,11 @@ impl<'a> Ctx<'a> {
                 };
                 let format = match m.get("format").and_then(Value::as_str).map(DateFormat::parse) {
                     None => None,
-                    Some(Ok(f)) => Some(f),
+                    // In the language of the field.
+                    Some(Ok(d)) => Some(match &self.rules(&self.resolve(f)).date {
+                        Some(own) => d.speaking(own.names()),
+                        None => d,
+                    }),
                     Some(Err(m)) => return Err(EsError::bad("illegal_argument_exception", m).into()),
                 };
                 let format = format.as_ref();

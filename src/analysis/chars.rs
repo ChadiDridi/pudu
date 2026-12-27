@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use fancy_regex::Regex;
+use super::java::Regex;
 
 /// A text, and how to get from a place in it to the place in the original, in bytes.
 #[derive(Default)]
@@ -80,7 +80,7 @@ pub fn pattern(re: Regex, with: super::Replacement) -> CharFilter {
     Arc::new(move |s| {
         let (mut w, mut at) = (Rewrite::default(), 0);
         // A pattern that takes too long finds nothing more.
-        for c in re.captures_iter(s).map_while(Result::ok) {
+        for c in super::java::finds(&re, s).map_while(Result::ok) {
             let m = c.get(0).expect("the whole match");
             w.copy(&s[at..m.start()]);
             w.swap(m.end() - m.start(), &with.fill(&c));

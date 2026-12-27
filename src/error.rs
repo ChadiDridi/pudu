@@ -2,18 +2,24 @@
 
 use std::fmt;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EsError {
     pub status: u16,
     pub kind: &'static str,
     pub reason: String,
+    /// What else is told about it, such as `caused_by`. Other nodes are not told.
+    pub more: Option<Box<Map<String, Value>>>,
 }
 
 impl EsError {
     pub fn new(status: u16, kind: &'static str, reason: impl Into<String>) -> Self {
-        EsError { status, kind, reason: reason.into() }
+        EsError { status, kind, reason: reason.into(), more: None }
+    }
+
+    pub fn with(self, more: Map<String, Value>) -> Self {
+        EsError { more: (!more.is_empty()).then(|| Box::new(more)), ..self }
     }
 
     pub fn bad(kind: &'static str, reason: impl Into<String>) -> Self {

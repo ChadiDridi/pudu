@@ -185,6 +185,66 @@ and `JSON`. What does not: classes, lambdas, splat arguments, global variables, 
 
 ## Ingest pipelines
 
-Processors can have an `if` and an `on_failure`. `script` runs [Painless](SCRIPTS.md) with `ctx`.
-A pipeline may change `_index` to send a document elsewhere, and may call others with `pipeline`.
-`enrich` adds what [other indices know](ENRICH.md).
+They work as in Elasticsearch 8.17: 110,000 documents were sent through 1,800 pipelines on both
+([bench/diff_ingest.py](../bench/diff_ingest.py)), and what is different is [listed below](#what-is-different).
+
+| For | Processors |
+| --- | --- |
+| Fields | `set`, `append`, `remove`, `rename`, `convert`, `dot_expander`, `foreach`, `script` ([Painless](SCRIPTS.md)) |
+| Texts | `lowercase`, `uppercase`, `trim`, `gsub`, `split`, `join`, `sort`, `html_strip`, `urldecode`, `bytes`, `fingerprint`, `redact` |
+| Lines of logs | `grok`, `dissect`, `csv`, `json`, `kv`, `date`, `user_agent`, `uri_parts` |
+| Networks | `geoip` and `ip_location` ([needs a file](#geoip)), `network_direction`, `community_id`, `registered_domain` |
+| More data | [`enrich`](ENRICH.md) |
+| Where to and whether | `pipeline`, `reroute`, `date_index_name`, `drop`, `fail`, `terminate` |
+
+All of them take `if`, `tag`, `description`, `ignore_failure` and `on_failure`. Values with `{{field}}` are
+Mustache templates. `POST /_ingest/pipeline/_simulate?verbose` shows a document after each step.
+
+**When something fails.** The `on_failure` of a processor runs in its place, and the pipeline goes on. The
+`on_failure` of the pipeline runs once, and then the pipeline ends. Without either, the document is refused. In both,
+`{{_ingest.on_failure_message}}`, `_processor_type`, `_processor_tag` and `_pipeline` tell what happened.
+
+**Which documents.** `index.default_pipeline` is for requests without `pipeline`, `index.final_pipeline` comes after
+it, always. New documents go through both. So does the whole document that a single `_update` makes, while an
+`update` in `_bulk` only sends documents through them that did not exist. That is what Elasticsearch does.
+
+**To another index.** `reroute`, or a pipeline that sets `_index`. After `reroute`, the default pipeline of the
+other index runs too, and the final pipeline is always that of the last index. Whoever writes needs the right to
+write there.
+
+**Patterns.** `grok` has the patterns of Logstash, the old ones and with `"ecs_compatibility": "v1"` those with
+names of the Elastic Common Schema. `GET /_ingest/processor/grok` lists them. `gsub`, `split` and the others take
+regular expressions of Java.
+
+**Dates.** All patterns of Java, in 58 languages (`"locale": "de"`), and the names `ISO8601`, `UNIX`, `UNIX_MS`
+and `TAI64N`.
+
+**Limits.** A document that needs more than 192 MB of memory, 1,000 levels or a minute in its pipelines fails, so
+that a mistake in one of them does not stop the server. Scripts [have their own](SCRIPTS.md).
+Each run of a script reads the whole document, so for long lists write the loop into the script and do not put the
+script into `foreach`.
+
+### What is different
+
+- `attachment`, `inference`, `circle`, `geo_grid` and `set_security_user` are missing.
+- Mistakes that Elasticsearch finds with the first document are found when the pipeline is stored: unknown methods
+  in scripts and unknown formats of dates.
+- The texts of some errors, above all those of JSON and regular expressions that cannot be read.
+- `_routing` can be set, but does nothing.
+
+### Pipelines from before 0.14
+
+Up to 0.13, processors were more forgiving than in Elasticsearch. Now they are not, so look at your pipelines
+when you update, best with `_simulate`:
+
+- A value of the wrong type is a failure. `lowercase` does not make a text of a number, and `convert` does not make
+  a number of `true`. `bytes` needs a unit.
+- The `on_failure` of a pipeline ends it. Before, it ran in place of the processor, and the rest went on.
+- `separator` of `split` is a regular expression, so `|` has to be written `\\|`. Empty parts at the end are left out.
+- `date` writes times in the `timezone` it was given, and `ISO8601` needs the `T`.
+- `rename` fails if the new field is there already.
+- `_update` goes through the default and the final pipeline. Before, it went through none.
+
+Pipelines that are stored stay, and unknown options in them are ignored as before. One with something in it that
+cannot work fails for each document and says why. To store it again, it has to be right.
+While nodes of both versions run, pipelines are checked as the older ones do it.

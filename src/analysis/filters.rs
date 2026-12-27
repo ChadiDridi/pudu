@@ -4,7 +4,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, LazyLock};
 
-use fancy_regex::Regex;
+use super::java::Regex;
 
 use super::tokenizers::{is_digit, units, Class};
 use super::{Replacement, Token, Words, END};
@@ -289,7 +289,7 @@ pub fn pattern(re: Regex, with: Replacement, all: bool) -> Filter {
     text(move |s| {
         let (mut out, mut at) = (String::new(), 0);
         let most = if all { usize::MAX } else { 1 };
-        for c in re.captures_iter(s).map_while(Result::ok).take(most) {
+        for c in super::java::finds(&re, s).map_while(Result::ok).take(most) {
             let m = c.get(0).expect("the whole match");
             out.push_str(&s[at..m.start()]);
             out.push_str(&with.fill(&c));
@@ -312,7 +312,7 @@ pub fn captures(patterns: Vec<Regex>, original: bool) -> Filter {
             let mut found: Vec<(usize, usize, usize)> = Vec::new();
             for (i, re) in patterns.iter().enumerate() {
                 let mut own = Vec::new();
-                for c in re.captures_iter(s).map_while(Result::ok) {
+                for c in super::java::finds(re, s).map_while(Result::ok) {
                     let groups = c.iter().skip(1).flatten().map(|m| (m.start(), m.end()));
                     own.extend(groups.filter(|(a, b)| a < b && !(original && *a == 0 && *b == s.len())));
                 }

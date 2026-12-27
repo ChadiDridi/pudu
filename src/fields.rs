@@ -11,7 +11,7 @@ use tantivy::schema::OwnedValue;
 use crate::analysis::{Analysis, Normalizer, TextField};
 use crate::complete::{self, Complete};
 use crate::dates::Zone;
-use crate::formats::{DateFormat, USUAL, USUAL_NANOS};
+use crate::formats::{DateFormat, Names, USUAL, USUAL_NANOS};
 use crate::geo;
 
 /// What a field of numbers can hold.
@@ -455,7 +455,10 @@ impl Rules {
             coerce: flag("coerce"),
             ignore_malformed: flag("ignore_malformed"),
             null: None,
-            date: text("format").and_then(|f| DateFormat::parse(f).ok()).map(Arc::new),
+            date: text("format").and_then(|f| DateFormat::parse(f).ok()).map(|f| {
+                let names = text("locale").filter(|_| f.has_names()).and_then(Names::find);
+                Arc::new(names.map_or(f.clone(), |n| f.speaking(n)))
+            }),
             seconds: false,
             nanos: ty == "date_nanos",
             index: flag("index") != Some(false),
@@ -1086,7 +1089,7 @@ fn meta(path: &str, v: &Value) -> Result<()> {
 /// The codes of ISO 639-1, and the older ones that Java still knows.
 const LANGUAGES: &str = "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik in io is it iu iw ja ji jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu";
 
-/// Names of days and months are English ones here, which only matters where a format has them.
+/// Languages matter only where a format has names of days and months.
 fn locale(l: &str, def: &Map<String, Value>) -> Result<()> {
     let mut parts = l.split(['_', '-']);
     let language = parts.next().unwrap_or_default();
@@ -1102,9 +1105,13 @@ fn locale(l: &str, def: &Map<String, Value>) -> Result<()> {
     }
     let format = def.get("format").and_then(Value::as_str).and_then(|f| DateFormat::parse(f).ok());
     let names = format.is_some_and(|f| f.has_names());
-    if names && !matches!(language, "" | "en" | "ROOT") {
+    let known = match crate::entry::level() < 5 {
+        true => language == "en",
+        false => Names::find(language).is_some(),
+    };
+    if names && !known && !matches!(language, "" | "ROOT") {
         bail!(
-            "[locale] [{l}] is not supported with this [format]: names of days and months are English ones"
+            "[locale] [{l}] is not supported with this [format]: its names of days and months are not known"
         );
     }
     Ok(())
@@ -1156,7 +1163,12 @@ mod tests {
         assert!(bad(json!({"type": "date", "format": "dd/MM/yyyy", "null_value": "2020-01-01"}))
             .contains("failed to parse date field"));
         assert!(bad(json!({"type": "text", "fields": {"a": {"type": "long", "x": 1}}})).contains("[f.a]"));
-        assert!(bad(json!({"type": "date", "format": "d MMM", "locale": "de"})).contains("English"));
+        assert!(bad(json!({"type": "date", "format": "d MMM", "locale": "wa"})).contains("not known"));
+        ok(json!({"type": "date", "format": "d MMMM yyyy", "locale": "de"}));
+        let def = json!({"type": "date", "format": "d MMMM yyyy", "locale": "de-AT"});
+        let r = Rules::new(def.as_object().unwrap());
+        assert_eq!(r.date(&json!("3 Mai 2024"), true), Some(1714694400000));
+        assert_eq!(r.date(&json!("3 May 2024"), true), None);
         ok(json!({"type": "date", "format": "dd/MM/yyyy", "locale": "de_DE", "null_value": "01/01/2020"}));
         ok(json!({"type": "keyword", "ignore_above": "5", "index": "false", "meta": {"unit": "ms"}}));
         // Types that others know, and this does not.

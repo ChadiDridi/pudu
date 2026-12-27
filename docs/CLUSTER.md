@@ -140,14 +140,14 @@ What to know:
 - A scroll or point in time ends if a node fails that keeps a part of it.
 - A new node, or one less, moves parts by itself, see [below](#change-it).
 
-`GET /_cat/shards?v` shows where the parts are.
+`GET /_cat/shards?v` shows where the parts are, and [other tables](MONITORING.md) how big they are.
 
 ## Look at it
 
 `GET /_pudu/cluster`, `GET /_cat/nodes?v`, or the page *Manage* of the web UI. `GET /_cluster/health`
 is `green` when all nodes are there, `yellow` when some are missing, and `red` when there is no
 leader, so nothing can be written. With divided indices it is `red` as well when a part has no leader,
-and `yellow` while a copy is missing or on its way.
+and `yellow` while a copy is missing or on its way. Scripts [can wait for it](MONITORING.md#health).
 
 ## When something is wrong
 

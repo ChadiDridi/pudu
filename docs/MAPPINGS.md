@@ -55,7 +55,7 @@ its own, how requests are read and answers are written: in queries, sorting, agg
 - A number without quotes in a query is milliseconds, whatever the format says. With quotes, it is read in the
   format. Elasticsearch does the same.
 - `date_nanos` keeps milliseconds. The other digits are only in the document and what is shown of it.
-- Names of days and months are English ones. A format that has them and another `locale` is an error.
+- `locale` says in which language names of days and months are. There are 58, others are an error.
 - In SQL and ES|QL, a date is written as ISO 8601 (`'2026-05-01'`), also if the field has another format.
 
 ### Scripts

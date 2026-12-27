@@ -95,11 +95,12 @@ fn need(m: &str, p: &[&str]) -> Need {
         ("POST", ["_reindex"]) => Indices(&[READ]),
         ("POST", ["_aliases"]) => Body,
 
-        ("GET", ["_cat", "indices" | "shards", ..]) => Indices(&[MONITOR]),
+        ("GET", ["_cat", "indices" | "shards" | "segments" | "recovery", ..]) => Indices(&[MONITOR]),
         ("GET", ["_cat", "count", ..]) => Indices(&[READ]),
         ("GET", ["_cat", "aliases", ..]) => Indices(&[VIEW]),
         ("GET", ["_cat", "snapshots" | "repositories", ..]) => Cluster(c::SNAPS_READ),
-        ("GET", ["_cat", "health" | "nodes"]) => Cluster(c::MONITOR),
+        ("GET", ["_cat", "templates" | "component_templates", ..]) => Cluster(c::TEMPLATES | c::MONITOR),
+        ("GET", ["_cat", ..]) => Cluster(c::MONITOR),
         ("GET", ["_cluster", "health", _]) => Indices(&[MONITOR | VIEW]),
         ("GET", ["_cluster", ..] | ["_nodes", ..]) => Cluster(c::MONITOR),
         ("PUT", ["_cluster", "settings"]) => Cluster(c::MANAGE),
@@ -132,7 +133,7 @@ fn need(m: &str, p: &[&str]) -> Need {
         (_, ["_snapshot", ..]) => Cluster(c::MANAGE),
         ("GET", ["_pudu", "snapshots"]) => Cluster(c::SNAPS_READ),
 
-        ("GET", ["_pudu", "status" | "cluster"]) => Cluster(c::MONITOR),
+        ("GET", ["_pudu", "status" | "cluster" | "node"]) => Cluster(c::MONITOR),
         ("POST", ["_pudu", "lifecycle"]) => Cluster(c::ILM),
         ("GET", ["_pudu", "saved", ..]) => Nobody,
         (_, ["_pudu", "saved" | "import", ..]) => Cluster(c::SAVED),

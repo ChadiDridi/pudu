@@ -252,7 +252,7 @@ impl<'a> In<'a> {
 
     fn error(&mut self) -> Result<EsError> {
         let status = self.num()? as u16;
-        Ok(EsError { status, kind: known(&self.str()?), reason: self.str()? })
+        Ok(EsError::new(status, known(&self.str()?), self.str()?))
     }
 
     fn check(&mut self) -> Result<Check> {

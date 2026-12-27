@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 
+use super::facts::{self, Counts};
 use super::{memory, ok, raw, settings_of, with, App, Call, Reply, ES_VERSION};
 use crate::dates::now_ms;
 use crate::entry;
@@ -14,7 +15,7 @@ use crate::error::EsError;
 use crate::lifecycle;
 use crate::security::rights::index;
 use crate::shards::EXCLUDE;
-use crate::storage::{self, deep_merge, flat_settings, glob, mapping_for};
+use crate::storage::{self, deep_merge, flat_settings, glob, mapping_for, Idx};
 
 /// Finished searches that wait to be picked up take at most this much memory.
 const KEPT_BYTES: usize = 32 << 20;
@@ -272,58 +273,129 @@ impl Call<'_> {
         Ok(Reply { body: v.to_string().into_bytes(), ..r })
     }
 
+    /// The state of the cluster, or of some indices. It can wait until that is good enough.
     fn health(&self, app: &App, expr: Option<&str>) -> Result<Reply> {
-        let n = match expr {
-            Some(x) => self.indices(app, x)?.len(),
-            None => app.engine.all().len(),
+        let bad = |m: String| EsError::bad("illegal_argument_exception", m);
+        let level = self.param("level").unwrap_or("cluster");
+        if !matches!(level, "cluster" | "indices" | "shards") {
+            let m = "level parameter must be one of [cluster] or [indices] or [shards] but was";
+            return Err(bad(format!("{m} [{level}]")).into());
+        }
+        let colors = ["green", "yellow", "red"];
+        let color = |s: &str| colors.iter().position(|c| s.eq_ignore_ascii_case(c));
+        let wanted = match self.param("wait_for_status") {
+            Some(s) => Some(color(s).ok_or_else(|| bad(format!("unknown cluster health status [{s}]")))?),
+            None => None,
         };
-        let (status, up, all) = app.health();
-        ok(json!({
-            "cluster_name": "pudu", "status": status, "timed_out": false, "number_of_nodes": up,
-            "number_of_data_nodes": up, "active_primary_shards": n, "active_shards": n * up,
-            "relocating_shards": 0, "initializing_shards": 0, "unassigned_shards": n * (all - up),
-            "unassigned_primary_shards": 0, "delayed_unassigned_shards": 0, "number_of_pending_tasks": 0,
-            "number_of_in_flight_fetch": 0, "task_max_waiting_in_queue_millis": 0,
-            "active_shards_percent_as_number": 100.0 * up as f64 / all as f64
-        }))
+        let nodes = self.param("wait_for_nodes").map(few).transpose()?;
+        let copies = match self.param("wait_for_active_shards") {
+            None => None,
+            Some("all") => Some(usize::MAX),
+            Some(n) => Some(n.parse().map_err(|_| bad(format!("cannot parse ActiveShardCount[{n}]")))?),
+        };
+        let time = match self.param("timeout") {
+            None => Duration::from_secs(30),
+            Some("0") => Duration::ZERO,
+            Some(t) => super::alive("timeout", t)?,
+        };
+        let end = Instant::now() + time;
+        loop {
+            let found = match expr {
+                None => Some(app.engine.all()),
+                Some(x) => match self.indices(app, x) {
+                    Ok(l) => Some(l),
+                    Err(e) if EsError::of(&e).kind == "index_not_found_exception" => None,
+                    Err(e) => return Err(e),
+                },
+            };
+            let about = app.engine.cluster().map(|c| c.about());
+            let (mut status, up, _) = facts::health(about.as_ref());
+            let there = found.is_some();
+            let l = found.unwrap_or_default();
+            let counts = facts::count(&l, about.as_ref());
+            let sum = facts::sum(&counts);
+            if !there {
+                status = "red".into();
+            } else if expr.is_some() && about.as_ref().is_none_or(|a| a["leader"].is_string()) {
+                status = sum.status().into();
+            }
+            let enough = there
+                && wanted.is_none_or(|w| color(&status).is_some_and(|c| c <= w))
+                && nodes.as_ref().is_none_or(|n| n(up))
+                && copies.is_none_or(|n| if n == usize::MAX { sum.missing == 0 } else { sum.active >= n });
+            let late = !enough && Instant::now() >= end;
+            if !enough && !late {
+                crate::halt::check()?;
+                std::thread::sleep(Duration::from_millis(100).min(end - Instant::now().min(end)));
+                continue;
+            }
+            let mut v = json!({
+                "cluster_name": "pudu", "status": status, "timed_out": late, "number_of_nodes": up,
+                "number_of_data_nodes": up, "active_primary_shards": sum.first, "active_shards": sum.active,
+                "relocating_shards": 0, "initializing_shards": 0, "unassigned_shards": sum.missing,
+                "unassigned_primary_shards": sum.missing_first, "delayed_unassigned_shards": 0,
+                "number_of_pending_tasks": 0, "number_of_in_flight_fetch": 0,
+                "task_max_waiting_in_queue_millis": 0, "active_shards_percent_as_number": sum.percent()
+            });
+            if level != "cluster" {
+                let each =
+                    l.iter().zip(&counts).map(|(i, c)| (i.name.clone(), of_index(i, c, level == "shards")));
+                v["indices"] = Value::Object(each.collect());
+            }
+            return super::with(if late { 408 } else { 200 }, v);
+        }
     }
 
+    /// What the nodes are, and with `stats` also how they are doing.
     fn nodes(&self, app: &App) -> Result<Reply> {
-        let node = |name: &str, addr: &str| {
-            let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
-            json!({
-                "name": name, "ip": host, "host": host, "version": ES_VERSION, "build_flavor": "default",
-                "roles": ["data", "ingest", "master"], "http": {"publish_address": addr}
-            })
-        };
-        let e = &app.engine;
-        let mut nodes = Map::new();
-        let mut all = 1;
+        let stats = self.path.iter().skip(1).any(|p| p == "stats");
+        let l = if stats { facts::everywhere(app, true) } else { facts::known(app) };
         // This request does not count.
-        let busy = e.server.busy().saturating_sub(1);
-        match e.cluster() {
-            None => {
-                let mut n = node("pudu", &e.cfg.listen);
-                n["process"] = json!({"mem": {"resident_in_bytes": memory().0}});
-                n["indices"] = json!({"search": {"query_current": busy}});
-                nodes.insert(e.cluster_uuid(), n);
+        let busy = app.engine.server.busy().saturating_sub(1);
+        let all = l.len();
+        let node = |f: facts::Facts| {
+            let host = f.address().0;
+            let mut v = json!({
+                "name": f.name, "ip": host, "host": host, "version": ES_VERSION, "build_flavor": "default",
+                "roles": ["data", "ingest", "master"], "http": {"publish_address": f.addr}
+            });
+            if f.here {
+                v["process"] = json!({"mem": {"resident_in_bytes": memory().0}});
+                v["indices"] = json!({"search": {"query_current": busy}});
             }
-            Some(c) => {
-                let v = c.about();
-                let l = v["nodes"].as_array().cloned().unwrap_or_default();
-                all = l.len();
-                for n in l.iter().filter(|n| n["up"] != false) {
-                    let s = |k: &str| n[k].as_str().unwrap_or_default();
-                    let addr = s("url").split("://").last().unwrap_or_default();
-                    let mut o = node(s("name"), addr);
-                    // The others know that of themselves.
-                    if s("name") == c.name() {
-                        o["indices"] = json!({"search": {"query_current": busy}});
-                    }
-                    nodes.insert(s("name").to_string(), o);
-                }
+            let a = &f.about;
+            if a.is_object() {
+                let n = |p: &str| a.pointer(p).cloned().unwrap_or_default();
+                let left = |all: &str, free: &str| {
+                    Some(a.pointer(all)?.as_u64()?.saturating_sub(a.pointer(free)?.as_u64()?))
+                };
+                v["timestamp"] = json!(now_ms());
+                v["process"] = json!({
+                    "timestamp": now_ms(), "open_file_descriptors": n("/files/open"),
+                    "max_file_descriptors": n("/files/limit"),
+                    "mem": {"resident_in_bytes": n("/memory/resident"), "private_in_bytes": n("/memory/private")}
+                });
+                let ram = left("/ram/total", "/ram/free");
+                let load = |i: usize| a["load"][i].clone();
+                v["os"] = json!({
+                    "timestamp": now_ms(),
+                    "cpu": {"percent": a["cpu"], "load_average": {"1m": load(0), "5m": load(1), "15m": load(2)}},
+                    "mem": {"total_in_bytes": n("/ram/total"), "free_in_bytes": n("/ram/free"), "used_in_bytes": ram}
+                });
+                let (total, free) = (n("/disk/total"), n("/disk/free"));
+                let disk =
+                    json!({"total_in_bytes": total, "free_in_bytes": free, "available_in_bytes": free});
+                v["fs"] = json!({"timestamp": now_ms(), "total": disk});
+                v["indices"]["docs"] = json!({"count": n("/indices/docs")});
+                v["indices"]["store"] = json!({"size_in_bytes": n("/indices/bytes")});
+                v["indices"]["search"] =
+                    json!({"query_current": if f.here { json!(busy) } else { n("/busy") }});
             }
-        }
+            v
+        };
+        let is_there = |f: &facts::Facts| f.up || f.here;
+        let nodes: Map<String, Value> =
+            l.into_iter().filter(is_there).map(|f| (f.id.clone(), node(f))).collect();
         ok(json!({
             "_nodes": {"total": all, "successful": nodes.len(), "failed": all - nodes.len()},
             "cluster_name": "pudu", "nodes": nodes
@@ -563,6 +635,51 @@ impl Kept {
         }
         format!("{{{head},\"response\":{}}}", self.body)
     }
+}
+
+/// The state of one index, and of each of its parts.
+fn of_index(i: &Idx, parts: &[Counts], each: bool) -> Value {
+    let c = facts::sum(&[parts.to_vec()]);
+    let mut v = json!({
+        "status": c.status(), "number_of_shards": parts.len(), "number_of_replicas": i.spread().1 - 1,
+        "active_primary_shards": c.first, "active_shards": c.active, "relocating_shards": 0,
+        "initializing_shards": 0, "unassigned_shards": c.missing, "unassigned_primary_shards": c.missing_first
+    });
+    if each {
+        let part = |(n, c): (usize, &Counts)| {
+            let v = json!({
+                "status": c.status(), "primary_active": c.first == 1, "active_shards": c.active,
+                "relocating_shards": 0, "initializing_shards": 0, "unassigned_shards": c.missing,
+                "unassigned_primary_shards": c.missing_first
+            });
+            (n.to_string(), v)
+        };
+        v["shards"] = Value::Object(parts.iter().enumerate().map(part).collect());
+    }
+    v
+}
+
+/// How many nodes there have to be: `3`, `>=2`, `<5` or `ge(2)`.
+fn few(s: &str) -> Result<impl Fn(usize) -> bool> {
+    let ops = [(">=", "ge("), ("<=", "le("), (">", "gt("), ("<", "lt(")];
+    let found = ops.iter().position(|(a, b)| s.starts_with(a) || s.starts_with(b));
+    let number = match found {
+        Some(o) => {
+            s.strip_prefix(ops[o].0).or_else(|| s.strip_prefix(ops[o].1)?.strip_suffix(')')).unwrap_or("")
+        }
+        None => s,
+    };
+    let n: usize = number
+        .trim()
+        .parse()
+        .map_err(|_| EsError::bad("number_format_exception", format!("For input string: \"{number}\"")))?;
+    Ok(move |up: usize| match found {
+        Some(0) => up >= n,
+        Some(1) => up <= n,
+        Some(2) => up > n,
+        Some(3) => up < n,
+        _ => up == n,
+    })
 }
 
 #[cfg(test)]

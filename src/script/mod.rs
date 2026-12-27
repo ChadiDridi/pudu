@@ -381,6 +381,20 @@ impl V {
         }
     }
 
+    /// What Java calls it.
+    fn class(&self) -> &'static str {
+        match self {
+            V::Bool(_) => "java.lang.Boolean",
+            V::Int(i) if i32::try_from(*i).is_ok() => "java.lang.Integer",
+            V::Int(_) => "java.lang.Long",
+            V::Float(_) => "java.lang.Double",
+            V::Str(_) => "java.lang.String",
+            V::List(_) => "java.util.ArrayList",
+            V::Map(_) => "java.util.HashMap",
+            v => v.kind(),
+        }
+    }
+
     pub fn num(&self) -> Option<f64> {
         match self {
             V::Int(i) => Some(*i as f64),
@@ -1236,6 +1250,10 @@ impl Run<'_> {
                 let a = self.eval(a)?;
                 match &a {
                     V::Map(_) => self.put(&a, &V::from(&**n), v)?,
+                    // Only conditions of pipelines have it so.
+                    V::Obj("ctx", _) => {
+                        return Err("Mutating ingest documents in conditionals is not supported".into());
+                    }
                     a => return Err(format!("cannot set [{n}] of {}", a.kind()).into()),
                 }
             }
@@ -1327,7 +1345,11 @@ impl Run<'_> {
     fn prop(&mut self, a: V, name: &str) -> Res {
         match &a {
             V::Map(m) => return Ok(m.borrow().get(name).cloned().unwrap_or(V::Null)),
-            V::Null => return Err(format!("cannot access [{name}] of null").into()),
+            V::List(l) if name == "length" => return Ok(V::Int(l.borrow().len() as i64)),
+            V::Field(_, l) if name == "length" => return Ok(V::Int(l.len() as i64)),
+            V::Null => {
+                return Err(format!("cannot access method/field [{name}] from a null def reference").into());
+            }
             V::Obj(k, id) => {
                 return Ok(match statics::enum_method(k, *id, name, &[])? {
                     Some(v) => v,
@@ -1336,7 +1358,14 @@ impl Run<'_> {
             }
             _ => {}
         }
-        self.method(a, name, vec![], None)
+        let class = a.class();
+        self.method(a, name, vec![], None).map_err(|e| match e {
+            // It says how a method was called, but this looks like a field.
+            Stop::Error(m) if m == format!("dynamic method [{class}, {name}/0] not found") => {
+                format!("dynamic getter [{class}, {name}] not found").into()
+            }
+            e => e,
+        })
     }
 
     fn bin(&mut self, op: Op, a: V, b: V) -> Res {

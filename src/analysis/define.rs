@@ -301,11 +301,8 @@ fn tokenizer(kind: &str, p: &Params, limits: &Limits) -> Result<Tokenizer> {
                 &p.text("pattern").unwrap_or(r"\W+".into()),
                 &p.text("flags").unwrap_or_default(),
             )?;
-            if group >= re.captures_len() as i64 {
-                bail!(
-                    "invalid group specified: pattern only has: {} capturing groups",
-                    re.captures_len() - 1
-                );
+            if group >= re.groups() as i64 {
+                bail!("invalid group specified: pattern only has: {} capturing groups", re.groups() - 1);
             }
             tokenizers::pattern(re, usize::try_from(group).ok())
         }
@@ -401,7 +398,7 @@ fn char_filter(kind: &str, p: &Params) -> Result<CharFilter> {
                 format!("pattern is missing for [{}] char filter of type 'pattern_replace'", p.name)
             })?;
             let re = java::regex(&re, &p.text("flags").unwrap_or_default())?;
-            let with = Replacement::new(&p.text("replacement").unwrap_or_default(), re.captures_len() - 1)?;
+            let with = Replacement::new(&p.text("replacement").unwrap_or_default(), re.groups() - 1)?;
             chars::pattern(re, with)
         }
         _ => bail!("Unknown char_filter type [{kind}] for [{}]", p.name),
@@ -596,8 +593,8 @@ fn filter(kind: &str, p: &Params, named: bool, parts: &Parts, chain: &Chain) -> 
                     bail!("cannot specify both `keywords_pattern` and `keywords` or `keywords_path`")
                 }
                 (Some(re), None) => {
-                    let re = java::regex(&format!("^(?:{re})$"), "")?;
-                    each(move |t| t.keyword |= re.is_match(&t.text).unwrap_or(false))
+                    let re = java::regex(&format!(r"\A(?:{re})\z"), "")?;
+                    each(move |t| t.keyword |= re.on(&t.text).is_match(&t.text).unwrap_or(false))
                 }
                 (None, Some(l)) => languages::mark(Set::new(l, p.on("ignore_case", false)?)),
                 (None, None) => bail!(
@@ -760,7 +757,7 @@ fn filter(kind: &str, p: &Params, named: bool, parts: &Parts, chain: &Chain) -> 
                 format!("pattern is missing for [{}] token filter of type 'pattern_replace'", p.name)
             })?;
             let re = java::regex(&re, &p.text("flags").unwrap_or_default())?;
-            let with = Replacement::new(&p.text("replacement").unwrap_or_default(), re.captures_len() - 1)?;
+            let with = Replacement::new(&p.text("replacement").unwrap_or_default(), re.groups() - 1)?;
             filters::pattern(re, with, p.on("all", true)?)
         }
         "word_delimiter" | "word_delimiter_graph" => {

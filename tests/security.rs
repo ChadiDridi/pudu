@@ -2064,3 +2064,63 @@ fn what_policies_copy() {
     assert_eq!(root.req("PUT", "/_pudu/enrich/teams", b.clone()).0, 404);
     assert!(matches!(whole.req("PUT", "/_pudu/enrich/teams", b).0, 403 | 404));
 }
+
+#[test]
+fn what_pipelines_and_tables_tell() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    let p = json!({"processors": [{"convert": {"field": "word", "type": "integer"}}]});
+    root.ok("PUT", "/_ingest/pipeline/numbers", p);
+    let away = json!({"processors": [{"reroute": {"if": "ctx.to != null", "destination": "{{to}}"}}]});
+    root.ok("PUT", "/_ingest/pipeline/away", away);
+    for i in ["mine", "secret"] {
+        root.ok("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"n": 1, "word": "hidden-word"}));
+    }
+
+    // Who may write but not read is told that it failed, not what is in the document.
+    root.ok("PUT", "/mine/_settings", json!({"index": {"default_pipeline": "numbers"}}));
+    add(&t, "blind", can(&["mine"], &["write"]));
+    add(&t, "sees", can(&["mine"], &["write", "read"]));
+    let up = || json!({"doc": {"n": 2}});
+    let (st, e) = of(&t, "blind").req("POST", "/mine/_update/1", up());
+    assert!(st == 400 && !e.to_string().contains("hidden-"), "{st} {e}");
+    let (st, e) = of(&t, "sees").req("POST", "/mine/_update/1", up());
+    assert!(st == 400 && e.to_string().contains("hidden-word"), "{st} {e}");
+
+    // An update does not bring documents to where somebody may not write.
+    root.ok("PUT", "/mine/_settings", json!({"index": {"default_pipeline": "away"}}));
+    let u = of(&t, "sees");
+    u.ok("POST", "/mine/_update/1", up());
+    let (st, e) = u.req("POST", "/mine/_update/1", json!({"doc": {"to": "secret"}}));
+    assert_eq!((st, &e["error"]["type"]), (403, &json!("security_exception")), "{e}");
+    // One among many does not go through pipelines, only what is new does, and it stays in its index.
+    let b = "{\"update\":{\"_id\":\"1\"}}\n{\"doc\":{\"to\":\"secret\"}}\n\
+             {\"update\":{\"_id\":\"9\"}}\n{\"doc\":{\"to\":\"secret\"},\"doc_as_upsert\":true}\n";
+    let r = u.ok("POST", "/mine/_bulk", json!(b));
+    let one = |i: usize| (&r["items"][i]["update"]["status"], &r["items"][i]["update"]["_index"]);
+    assert_eq!((one(0), one(1)), ((&json!(200), &json!("mine")), (&json!(201), &json!("mine"))), "{r}");
+    root.ok("POST", "/_refresh", Value::Null);
+    assert_eq!(root.ok("GET", "/secret/_count", Value::Null)["count"], 1);
+
+    // Tables show the indices of whoever asks, and the machine only to those who watch it.
+    add(&t, "looks", can(&["mine"], &["monitor"]));
+    let u = of(&t, "looks");
+    for table in ["indices", "shards", "segments"] {
+        let (st, b) = u.raw("GET", &format!("/_cat/{table}?h=index"), Value::Null);
+        assert!(st == 200 && b.contains("mine") && !b.contains("secret"), "{table}: {st} {b}");
+        u.no("GET", &format!("/_cat/{table}/secret"), Value::Null);
+    }
+    let all =
+        ["nodes", "allocation", "master", "thread_pool", "tasks", "templates", "repositories", "snapshots"];
+    for table in all {
+        u.no("GET", &format!("/_cat/{table}"), Value::Null);
+    }
+    for p in ["/_pudu/node", "/_pudu/node/segments/mine", "/_nodes/stats", "/_cluster/health"] {
+        u.no("GET", p, Value::Null);
+    }
+    add(&t, "watches", json!({"cluster": ["monitor"]}));
+    let u = of(&t, "watches");
+    for p in ["/_cat/nodes", "/_cat/allocation", "/_cat/templates", "/_pudu/node", "/_nodes/stats"] {
+        assert_eq!(u.raw("GET", p, Value::Null).0, 200, "{p}");
+    }
+}

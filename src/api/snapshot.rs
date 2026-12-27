@@ -218,7 +218,7 @@ impl Call<'_> {
     }
 
     /// Snapshots, those that are being made last.
-    fn found(&self, app: &App, repos: &str, expr: &str) -> Result<Vec<Value>> {
+    pub(super) fn found(&self, app: &App, repos: &str, expr: &str) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         for r in Self::meant(app, repos)? {
             let running = app.jobs.running().filter(|j| j.kind == "create" && j.repository == r);
@@ -320,38 +320,6 @@ impl Call<'_> {
 
     fn running(&self, app: &App, repo: &str) -> Result<Reply> {
         self.status_of(app, repo, "_current")
-    }
-
-    /// `_cat/snapshots` and `_cat/repositories`.
-    pub(super) fn cat_snapshots(&self, app: &App, rest: &[&str]) -> Result<Vec<Vec<(&'static str, String)>>> {
-        if rest[0] == "repositories" {
-            let l = app.engine.state_list(REPOSITORIES).into_iter();
-            return Ok(l
-                .map(|(n, d)| vec![("id", n), ("type", d["type"].as_str().unwrap_or("").into())])
-                .collect());
-        }
-        let row = |s: Value| {
-            let text = |k: &str| s[k].as_str().unwrap_or("-").to_string();
-            let n = |k: &str| s["shards"][k].to_string();
-            let (from, to) = (s["start_time_in_millis"].as_i64(), s["end_time_in_millis"].as_i64());
-            let clock = |t: Option<i64>| t.map_or("-".into(), |t| format_ms(t)[11..19].to_string());
-            let epoch = |t: Option<i64>| (t.unwrap_or(0) / 1000).to_string();
-            vec![
-                ("id", text("snapshot")),
-                ("repository", text("repository")),
-                ("status", text("state")),
-                ("start_epoch", epoch(from)),
-                ("start_time", clock(from)),
-                ("end_epoch", epoch(to)),
-                ("end_time", clock(to)),
-                ("duration", format!("{}ms", s["duration_in_millis"])),
-                ("indices", s["indices"].as_array().map_or(0, Vec::len).to_string()),
-                ("successful_shards", n("successful")),
-                ("failed_shards", n("failed")),
-                ("total_shards", n("total")),
-            ]
-        };
-        Ok(self.found(app, rest.get(1).unwrap_or(&"_all"), "_all")?.into_iter().map(row).collect())
     }
 
     fn slm(&self, app: &App, m: &str, p: &[&str]) -> Result<Reply> {

@@ -1,16 +1,77 @@
 //! Patterns as they are written for Java, as those for this crate's regular expressions.
 
 use anyhow::{bail, Context, Result};
-use fancy_regex::{Regex, RegexBuilder};
+use fancy_regex::{Captures, RegexBuilder};
 
 /// How often a pattern may go back in a text before it is given up.
 const BACK: usize = 200_000;
+
+/// A pattern. What Java takes for the end of a line or of a word is not what this crate does, and saying it
+/// exactly is slow. Most texts need no such care.
+#[derive(Clone)]
+pub struct Regex {
+    exact: fancy_regex::Regex,
+    /// For texts in which both mean the same.
+    plain: Option<fancy_regex::Regex>,
+    used: Used,
+}
+
+/// What there is in a pattern that this crate sees otherwise.
+#[derive(Clone, Copy, Default)]
+struct Used {
+    words: bool,
+    lines: bool,
+}
+
+impl Regex {
+    /// How many groups there are, with the whole match as the first.
+    pub fn groups(&self) -> usize {
+        self.exact.captures_len()
+    }
+
+    /// The one to be used for a text.
+    pub fn on(&self, s: &str) -> &fancy_regex::Regex {
+        let breaks = || s.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']);
+        match &self.plain {
+            Some(p) if !(s.is_empty() || self.used.words && !s.is_ascii() || self.used.lines && breaks()) => {
+                p
+            }
+            _ => &self.exact,
+        }
+    }
+}
+
+/// All that matches, the way Java finds it: also nothing at all right after something. A pattern that takes too
+/// long ends it.
+pub fn finds<'r, 't>(
+    re: &'r Regex,
+    s: &'t str,
+) -> impl Iterator<Item = fancy_regex::Result<Captures<'t, str>>> + use<'r, 't> {
+    let mut at = Some(0);
+    let re = re.on(s);
+    std::iter::from_fn(move || {
+        let c = match re.captures_from_pos(s, at?) {
+            Ok(c) => c,
+            Err(e) => {
+                at = None;
+                return Some(Err(e));
+            }
+        };
+        let m = c.as_ref().and_then(|c| c.get(0));
+        at = m.and_then(|m| match m.start() == m.end() {
+            true => s[m.end()..].chars().next().map(|c| m.end() + c.len_utf8()),
+            false => Some(m.end()),
+        });
+        c.map(Ok)
+    })
+}
 
 const SPACE: &str = r" \t\n\x0B\f\r";
 const WORD: &str = "a-zA-Z0-9_";
 const BLANK: &str = r" \t\x{a0}\x{1680}\x{180e}\x{2000}-\x{200a}\x{202f}\x{205f}\x{3000}";
 const LINE: &str = r"\n\x0B\f\r\x{85}\x{2028}\x{2029}";
 
+#[derive(Clone, Copy, Default)]
 struct Flags {
     insensitive: bool,
     unicode: bool,
@@ -23,16 +84,7 @@ struct Flags {
 }
 
 fn flags(s: &str) -> Result<Flags> {
-    let mut f = Flags {
-        insensitive: false,
-        unicode: false,
-        multi: false,
-        dot_all: false,
-        unix: false,
-        literal: false,
-        comments: false,
-        classes: false,
-    };
+    let mut f = Flags::default();
     for name in s.split('|').map(str::trim).filter(|n| !n.is_empty()) {
         match name.to_ascii_uppercase().as_str() {
             "CASE_INSENSITIVE" => f.insensitive = true,
@@ -52,14 +104,26 @@ fn flags(s: &str) -> Result<Flags> {
 
 pub fn regex(pattern: &str, with: &str) -> Result<Regex> {
     let f = flags(with)?;
-    let p = if f.literal { fancy_regex::escape(pattern).into_owned() } else { translate(pattern, &f)? };
-    let on = [(f.insensitive, 'i'), (f.multi, 'm'), (f.dot_all, 's'), (f.comments, 'x')];
-    let on: String = on.iter().filter(|(on, _)| *on).map(|(_, c)| *c).collect();
-    let p = if on.is_empty() { p } else { format!("(?{on}){p}") };
-    RegexBuilder::new(&p)
-        .backtrack_limit(BACK)
-        .build()
-        .with_context(|| format!("the pattern [{pattern}] is not valid or uses what is not supported"))
+    let build = |p: &str| {
+        let i = if f.insensitive { "(?i)" } else { "" };
+        RegexBuilder::new(&format!("{i}{p}"))
+            .backtrack_limit(BACK)
+            .build()
+            .with_context(|| format!("the pattern [{pattern}] is not valid or uses what is not supported"))
+    };
+    if f.literal {
+        return Ok(Regex {
+            exact: build(&fancy_regex::escape(pattern))?,
+            plain: None,
+            used: Used::default(),
+        });
+    }
+    let (exact, used) = translate(pattern, f, false)?;
+    let plain = match used.words || used.lines {
+        true => Some(build(&translate(pattern, f, true)?.0)?),
+        false => None,
+    };
+    Ok(Regex { exact: build(&exact)?, plain, used })
 }
 
 /// A class that is written as `\p{..}`, for the inside of brackets.
@@ -100,11 +164,26 @@ fn property(name: &str, not: bool) -> Result<String> {
     Ok(if not { format!("[^{posix}]") } else { posix.to_string() })
 }
 
-fn translate(pattern: &str, f: &Flags) -> Result<String> {
+/// Not between the two characters that end a line on Windows.
+const WHOLE: &str = r"(?<!\r(?=\n))";
+const ENDS: &str = r"[\n\r\x{85}\x{2028}\x{2029}]";
+/// Java takes accents for a part of the word that they are in.
+const IN_WORD: &str = r"[0-9A-Za-z_\p{Mn}]";
+
+/// `$` of a text, or `\Z`.
+fn at_end(unix: bool) -> String {
+    match unix {
+        true => r"(?=\n?\z)".into(),
+        false => format!(r"(?=(?:\r\n|{ENDS})?\z){WHOLE}"),
+    }
+}
+
+/// The pattern for this crate, exact or `plain`, which is right only where words and lines are no matter.
+fn translate(pattern: &str, mut f: Flags, plain: bool) -> Result<(String, Used)> {
     let l: Vec<char> = pattern.chars().collect();
-    let (mut out, mut i, mut depth) = (String::new(), 0, 0);
-    // A flag in the pattern itself says that a dot is everything.
-    let dot_all = f.dot_all || pattern.contains("(?s") || pattern.contains("(?is");
+    let (mut out, mut i, mut depth, mut used) = (String::new(), 0, 0, Used::default());
+    // What was so before each group that is open.
+    let mut groups: Vec<Flags> = Vec::new();
     while i < l.len() {
         let c = l[i];
         i += 1;
@@ -114,13 +193,40 @@ fn translate(pattern: &str, f: &Flags) -> Result<String> {
                     bail!("Unexpected internal error in the pattern [{pattern}]")
                 };
                 i += 1;
-                escape(e, &l, &mut i, depth > 0, f, &mut out)?;
+                match e {
+                    'b' | 'B' if depth == 0 && l.get(i) != Some(&'{') => {
+                        used.words |= !f.classes;
+                        out.push_str(&match (plain || f.classes, e) {
+                            (true, e) => format!(r"\{e}"),
+                            (_, 'b') => {
+                                format!("(?:(?<={IN_WORD})(?!{IN_WORD})|(?<!{IN_WORD})(?={IN_WORD}))")
+                            }
+                            _ => format!("(?:(?<={IN_WORD})(?={IN_WORD})|(?<!{IN_WORD})(?!{IN_WORD}))"),
+                        });
+                    }
+                    'Z' if depth == 0 => {
+                        used.lines = true;
+                        out.push_str(&if plain { r"\z".into() } else { at_end(f.unix) });
+                    }
+                    e => escape(e, &l, &mut i, depth > 0, &f, &mut out)?,
+                }
+            }
+            c if f.comments && (c.is_ascii_whitespace() || c == '\x0B') => {}
+            '#' if f.comments => {
+                while l.get(i).is_some_and(|c| *c != '\n' && (f.unix || !matches!(c, '\r' | '\u{85}'))) {
+                    i += 1;
+                }
             }
             '[' => {
                 depth += 1;
                 out.push('[');
                 if l.get(i) == Some(&'^') {
                     out.push('^');
+                    i += 1;
+                }
+                // It closes nothing if it is the first one.
+                if l.get(i) == Some(&']') {
+                    out.push_str(r"\]");
                     i += 1;
                 }
             }
@@ -133,13 +239,72 @@ fn translate(pattern: &str, f: &Flags) -> Result<String> {
                 out.push('\\');
                 out.push(c);
             }
-            '.' if depth == 0 && !dot_all => {
-                out.push_str(if f.unix { r"[^\n]" } else { r"[^\n\r\x{85}\x{2028}\x{2029}]" })
+            c if depth > 0 => out.push(c),
+            '(' => {
+                let old = f;
+                let set = l[i..].iter().skip(1).take_while(|c| c.is_ascii_alphabetic() || **c == '-').count();
+                let end = l.get(i + 1 + set);
+                if l.get(i) != Some(&'?') || set == 0 || !matches!(end, Some(')' | ':')) {
+                    groups.push(old);
+                    out.push('(');
+                    continue;
+                }
+                let mut on = true;
+                for c in &l[i + 1..i + 1 + set] {
+                    match c {
+                        '-' => on = false,
+                        'i' => f.insensitive = on,
+                        'u' => f.unicode = on,
+                        'm' => f.multi = on,
+                        's' => f.dot_all = on,
+                        'd' => f.unix = on,
+                        'x' => f.comments = on,
+                        'U' => f.classes = on,
+                        _ => bail!("Unknown inline modifier in the pattern [{pattern}]"),
+                    }
+                }
+                i += set + 2;
+                let case = if f.insensitive { "i" } else { "-i" };
+                if end == Some(&':') {
+                    groups.push(old);
+                    out.push_str(&format!("(?{case}:"));
+                } else if f.insensitive != old.insensitive {
+                    out.push_str(&format!("(?{case})"));
+                }
             }
+            ')' => {
+                f = groups.pop().unwrap_or(f);
+                out.push(')');
+            }
+            '.' => out.push_str(match (f.dot_all, f.unix) {
+                (true, _) => "(?s:.)",
+                (_, true) => r"[^\n]",
+                _ => r"[^\n\r\x{85}\x{2028}\x{2029}]",
+            }),
+            '^' if f.multi => {
+                used.lines = true;
+                // Not after the last line, and a text without anything has no lines.
+                out.push_str(&match (plain, f.unix) {
+                    (true, _) => r"\A".to_string(),
+                    (_, true) => r"(?!\z)(?:\A|(?<=\n))".into(),
+                    _ => format!(r"(?!\z)(?:\A|(?<={ENDS}){WHOLE})"),
+                });
+            }
+            '^' => out.push_str(r"\A"),
+            '$' => {
+                used.lines = true;
+                out.push_str(&match (plain, f.multi, f.unix) {
+                    (true, ..) => r"\z".to_string(),
+                    (_, false, unix) => at_end(unix),
+                    (_, _, true) => r"(?:\z|(?=\n))".into(),
+                    _ => format!(r"(?:\z|(?={ENDS}){WHOLE})"),
+                });
+            }
+            c if f.insensitive && !f.unicode && !c.is_ascii() => out.push_str(&format!("(?-i:{c})")),
             c => out.push(c),
         }
     }
-    Ok(out)
+    Ok((out, used))
 }
 
 fn escape(e: char, l: &[char], i: &mut usize, inside: bool, f: &Flags, out: &mut String) -> Result<()> {
@@ -168,9 +333,6 @@ fn escape(e: char, l: &[char], i: &mut usize, inside: bool, f: &Flags, out: &mut
         'h' | 'H' => class(BLANK, e == 'H'),
         'v' | 'V' => class(LINE, e == 'V'),
         'R' => out.push_str(&format!(r"(?:\r\n|[{LINE}])")),
-        'Z' => out.push_str(r"(?=(?:\r\n|[\n\r\x{85}\x{2028}\x{2029}])?\z)"),
-        'b' if !f.classes => out.push_str(r"(?-u:\b)"),
-        'B' if !f.classes => out.push_str(r"(?-u:\B)"),
         'Q' => {
             let end = (*i..l.len()).find(|n| l[*n..].starts_with(&['\\', 'E'])).unwrap_or(l.len());
             let text: String = l[*i..end].iter().collect();

@@ -105,7 +105,7 @@ fn ingest() {
     t.ok("PUT", "/_ingest/pipeline/x", json!({"processors": [{"pipeline": {"name": "y"}}]}));
     t.ok("PUT", "/_ingest/pipeline/y", json!({"processors": [{"pipeline": {"name": "x"}}]}));
     let (st, e) = t.req("PUT", "/small/_doc/2?pipeline=x", json!({}));
-    assert!(st == 400 && e.to_string().contains("Cycle"), "{e}");
+    assert!(st == 500 && e["error"]["type"] == "graph_structure_exception", "{e}");
     let r = t.ok(
         "POST",
         "/_ingest/pipeline/p/_simulate",

@@ -13,10 +13,37 @@ spans, intervals and similar documents (its MoreLikeThis) in src/query and the h
     This product includes software developed at
     The Apache Software Foundation (http://www.apache.org/).
 
-Pudu contains no code of Elasticsearch, Logstash or Kibana. What they do was observed from outside. For the options
+Pudu contains no code of Elasticsearch, Logstash or Kibana that is not under the Apache License 2.0. What they do was
+observed from outside. For the options
 of more_like_this (src/query/similar.rs, src/api/lookup.rs), for rescoring (src/search/rescore.rs) and for suggestions
 (src/search/suggest.rs, src/search/suggest, src/complete.rs), OpenSearch 2.11 (https://opensearch.org, Copyright
 OpenSearch Contributors, Apache License 2.0) was read as well.
+
+Ingest pipelines (src/ingest, src/grok.rs) follow what was under that license up to version 7.10 of Elasticsearch, and
+still is in OpenSearch: its modules ingest-common, ingest-geoip and ingest-user-agent and its libraries grok and dissect.
+
+    Elasticsearch
+    Copyright 2009-2018 Elasticsearch
+
+    This product includes software developed by The Apache Software
+    Foundation (http://www.apache.org/).
+
+The patterns in assets/patterns are those of logstash-patterns-core (https://github.com/logstash-plugins/
+logstash-patterns-core, Apache License 2.0), put into two files:
+
+    Elasticsearch
+    Copyright 2012-2015 Elasticsearch
+
+    This product includes software developed by The Apache Software
+    Foundation (http://www.apache.org/).
+
+Templates (src/mustache.rs) follow mustache.java (https://github.com/spullara/mustache.java, Copyright 2010 RightTime,
+Inc., Apache License 2.0).
+
+assets/suffixes.txt is made of the Public Suffix List (https://publicsuffix.org) and subject to the terms of the Mozilla
+Public License, v. 2.0, https://mozilla.org/MPL/2.0/. The names of months and days in assets/languages.txt are data of
+the Unicode CLDR (https://cldr.unicode.org), Copyright 1991-2026 Unicode, Inc., under the Unicode License v3,
+https://www.unicode.org/license.txt.
 
 The suggestions also follow Lucene: its DirectSpellChecker, its distances between words and its completion fields.
 

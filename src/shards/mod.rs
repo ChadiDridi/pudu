@@ -35,7 +35,7 @@ pub mod plan;
 pub mod read;
 mod rescue;
 mod state;
-mod write;
+pub mod write;
 
 use plan::Plan;
 pub use write::parallel;

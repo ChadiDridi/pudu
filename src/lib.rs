@@ -33,6 +33,7 @@ pub mod kafka;
 pub mod kibana;
 pub mod lifecycle;
 pub mod mapping;
+pub mod mustache;
 pub mod net;
 pub mod outputs;
 pub mod pipeline;

@@ -180,7 +180,13 @@ impl Call<'_> {
                         p.name
                     ));
                 }
-                let b = ingest::Batch { index: to.into(), pipeline: Some("_none".into()), ops, seen: false };
+                let b = ingest::Batch {
+                    index: to.into(),
+                    pipeline: Some("_none".into()),
+                    ops,
+                    seen: false,
+                    alias: false,
+                };
                 let (_, l) = ingest::write(e, &crate::security::Who::system(), b, false)?;
                 if let Some(e) = l.into_iter().find_map(Result::err) {
                     let m = format!("a document could not be copied: {}", e.reason);

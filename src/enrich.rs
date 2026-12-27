@@ -17,8 +17,9 @@ use tantivy::{DocAddress, DocSet, InvertedIndexReader, Searcher, SegmentReader, 
 use crate::columns::Col;
 use crate::entry;
 use crate::error::EsError;
-use crate::event::{Event, Path, Template};
 use crate::fields::{self, text, Moment, Rules};
+use crate::ingest::doc::{Doc, Field};
+use crate::ingest::fail::Fail;
 use crate::mapping::{Mapping, Span, Target, SEQ_NO};
 use crate::query::{ip_num, str_term};
 use crate::search::{self, Pages, Snapshot};
@@ -960,31 +961,12 @@ pub fn without<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Fails if an object cannot be put into a document under some name without losing something else.
-fn writable(e: &Event, name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("path cannot be null nor empty".into());
-    }
-    if matches!(name, "_id" | "_index" | "_routing") {
-        return Err(format!("[{name}] has to be a text, and not an object"));
-    }
-    for (n, _) in name.match_indices('.') {
-        if e.get(&Path::dotted(&name[..n])).is_some_and(|v| !v.is_object()) {
-            let next = name[n + 1..].split('.').next().unwrap_or_default();
-            return Err(format!(
-                "cannot set [{next}] in something that is no object as part of path [{name}]"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// The processor `enrich` of a pipeline.
 pub struct Adder {
     pub engine: Weak<Engine>,
     pub policy: String,
-    pub field: Template,
-    pub target: Template,
+    pub field: Field,
+    pub target: Field,
     pub ignore_missing: bool,
     /// Whether what is there already is replaced.
     pub replace: bool,
@@ -998,45 +980,32 @@ impl Adder {
         e.copies.get(&e, &self.policy).map(|_| ()).map_err(|e| anyhow::anyhow!(EsError::of(&e).reason))
     }
 
-    /// Whether something was added.
-    pub fn run(&self, e: &mut Event) -> Result<bool, String> {
+    /// Adds what was found to a document.
+    pub fn run(&self, d: &mut Doc) -> Result<(), Fail> {
         if CLOSED.get() {
-            return Err(format!(
+            return Err(Fail::arg(format!(
                 "what policy [{}] copied is only shown to those with the cluster privilege [monitor_enrich], \
                  [manage_enrich] or [manage_pipeline]",
                 self.policy
-            ));
+            )));
         }
-        let engine = self.engine.upgrade().ok_or("no policies here")?;
-        let name = self.field.render(e);
-        let v = match e.get(&Path::dotted(&name)) {
-            Some(v) => v,
-            None if self.ignore_missing => return Ok(false),
-            None => {
-                let mut l = name.match_indices('.').map(|(n, _)| &name[..n]).chain([&*name]);
-                let first = l.find(|p| e.get(&Path::dotted(p)).is_none()).unwrap_or(&name);
-                let first = first.rsplit('.').next().unwrap_or(first);
-                return Err(format!("field [{first}] not present as part of path [{name}]"));
-            }
-        };
+        let engine = self.engine.upgrade().ok_or_else(|| Fail::arg("no policies here"))?;
+        let v = d.find(&*self.field.at(d)?, self.ignore_missing)?;
         // Nothing is looked for in vain.
-        if matches!(v, Value::Null) {
-            return Ok(false);
+        if v.is_null() {
+            return Ok(());
         }
-        let copy = engine.copies.get(&engine, &self.policy).map_err(|e| EsError::of(&e).reason)?;
-        let found = copy.find(&engine.copies, v, self.max)?;
+        let copy = engine.copies.get(&engine, &self.policy).map_err(|e| Fail::arg(EsError::of(&e).reason))?;
+        let found = copy.find(&engine.copies, &v, self.max).map_err(Fail::arg)?;
         if found.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
-        let name = self.target.render(e);
-        let to = Path::dotted(&name);
-        if !self.replace && e.get(&to).is_some() {
-            return Ok(false);
+        let to = self.target.at(d)?;
+        if !self.replace && d.has(&to) {
+            return Ok(());
         }
-        writable(e, &name)?;
         let v = if self.max == 1 { found[0].clone() } else { json!(*found) };
-        e.set(&to, v);
-        Ok(true)
+        d.set(&to, v)
     }
 }
 

@@ -902,13 +902,13 @@ impl Idx {
                         continue;
                     }
                     match self.merge_update(w, &id, body)? {
-                        Ok(Change::Write(source)) => (Some(id), source, false, Check::default()),
-                        Ok(Change::Delete) => {
+                        Ok(Merged::Write(source)) => (Some(id), source, false, Check::default()),
+                        Ok(Merged::Delete) => {
                             let d = self.delete_one(w, id)?;
                             out.push(Ok(d));
                             continue;
                         }
-                        Ok(Change::None) => {
+                        Ok(Merged::None) => {
                             let stamp = self.current(w, &id)?.unwrap_or_default();
                             out.push(Ok(Done { id, outcome: Outcome::Noop, stamp, place: None }));
                             continue;
@@ -984,7 +984,7 @@ impl Idx {
         let source = match op {
             Op::Index { source, .. } => source,
             Op::Update { id, body, .. } => match self.merge_update(w, &id, body)? {
-                Ok(Change::Write(s)) => s,
+                Ok(Merged::Write(s)) => s,
                 _ => return Ok(()),
             },
             Op::Delete { .. } => return Ok(()),
@@ -1048,8 +1048,8 @@ impl Idx {
         Ok(in_order(s.segment_readers().iter().map(first).collect::<tantivy::Result<_>>()?))
     }
 
-    /// The new source of a partially updated document, `None` if nothing changes.
-    fn merge_update(&self, w: &WriteState, id: &str, body: Value) -> Result<Result<Change>> {
+    /// What a partial update makes of a document.
+    fn merge_update(&self, w: &WriteState, id: &str, body: Value) -> Result<Result<Merged>> {
         let old = match w.pending.get(id) {
             Some(p) => p.0.as_deref().map(str::to_string),
             None => match find_id(&self.reader.searcher(), self.fields.id, id)? {
@@ -1057,62 +1057,8 @@ impl Idx {
                 None => None,
             },
         };
-        // Without its other fields a document would come back with only the new ones.
-        if old.as_deref() == Some("") {
-            return Ok(Err(EsError::bad(
-                "document_source_missing_exception",
-                format!("[{id}]: document source missing"),
-            )
-            .into()));
-        }
-        if let Some(script) = body.get("script") {
-            let bad = |m: String| {
-                EsError::bad("illegal_argument_exception", format!("failed to execute script: {m}"))
-            };
-            let empty = json!({});
-            let (op, source) = match (&old, body.get("upsert")) {
-                (Some(s), _) => ("index", serde_json::from_str(s)?),
-                (None, u) if body.get("scripted_upsert") == Some(&Value::Bool(true)) => {
-                    ("create", u.unwrap_or(&empty).clone())
-                }
-                (None, Some(u)) => return Ok(Ok(Change::Write(u.to_string()))),
-                (None, None) => return Ok(Err(missing(id))),
-            };
-            let version = self.current(w, id)?.map(|s| s.version);
-            let meta = json!({"_index": self.title(), "_id": id, "_version": version, "_now": dates::now_ms(), "op": op});
-            let meta = meta.as_object().cloned().unwrap_or_default();
-            return Ok(match crate::script::event::change(script, meta, &source) {
-                Err(m) => Err(bad(m).into()),
-                Ok(c) => Ok(match c.op.as_str() {
-                    "none" => Change::None,
-                    "delete" if old.is_none() => Change::None,
-                    "delete" => Change::Delete,
-                    _ => Change::Write(c.source.to_string()),
-                }),
-            });
-        }
-        let doc = body.get("doc");
-        let Some(old) = old else {
-            let upsert = match body.get("upsert") {
-                Some(u) => Some(u),
-                None if body.get("doc_as_upsert") == Some(&Value::Bool(true)) => doc,
-                None => None,
-            };
-            return Ok(match upsert {
-                Some(u) => Ok(Change::Write(u.to_string())),
-                None => Err(missing(id)),
-            });
-        };
-        let Some(doc) = doc else {
-            return Ok(Err(
-                EsError::bad("action_request_validation_exception", "script or doc is missing").into()
-            ));
-        };
-        let old: Value = serde_json::from_str(&old)?;
-        let mut new = old.clone();
-        deep_merge(&mut new, doc);
-        let detect = body.get("detect_noop") != Some(&Value::Bool(false));
-        Ok(Ok(if new == old && detect { Change::None } else { Change::Write(new.to_string()) }))
+        let version = || Ok(self.current(w, id)?.map(|s| s.version));
+        merged(&self.title(), id, version, old.as_deref(), &body)
     }
 
     fn commit_locked(&self, w: &mut WriteState, force: bool) -> Result<()> {
@@ -1390,6 +1336,17 @@ impl Idx {
         }
     }
 
+    /// How large each segment is. The names of its files begin with its id.
+    pub fn sizes(&self) -> BTreeMap<String, u64> {
+        let mut out = BTreeMap::new();
+        for f in std::fs::read_dir(self.dir.join("index")).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let id = name.split('.').next().unwrap_or_default().to_string();
+            *out.entry(id).or_insert(0) += f.metadata().map_or(0, |m| m.len());
+        }
+        out
+    }
+
     /// Background upkeep: commits idle writes, syncs the log, closes unused writers.
     /// Returns when the writer was last used, if it is still open.
     fn maintain(&self) -> Option<Instant> {
@@ -1606,8 +1563,73 @@ pub fn stored(s: &Searcher, f: &Fields, a: DocAddress) -> Result<(String, String
     Ok((id, String::from_utf8(src)?))
 }
 
+/// What a partial update makes of the source of a document, if there is one.
+pub fn merged(
+    title: &str,
+    id: &str,
+    version: impl FnOnce() -> Result<Option<u64>>,
+    old: Option<&str>,
+    body: &Value,
+) -> Result<Result<Merged>> {
+    // Without its other fields a document would come back with only the new ones.
+    if old == Some("") {
+        return Ok(Err(EsError::bad(
+            "document_source_missing_exception",
+            format!("[{id}]: document source missing"),
+        )
+        .into()));
+    }
+    if let Some(script) = body.get("script") {
+        let bad =
+            |m: String| EsError::bad("illegal_argument_exception", format!("failed to execute script: {m}"));
+        let empty = json!({});
+        let (op, source) = match (old, body.get("upsert")) {
+            (Some(s), _) => ("index", serde_json::from_str(s)?),
+            (None, u) if body.get("scripted_upsert") == Some(&Value::Bool(true)) => {
+                ("create", u.unwrap_or(&empty).clone())
+            }
+            (None, Some(u)) => return Ok(Ok(Merged::Write(u.to_string()))),
+            (None, None) => return Ok(Err(missing(id))),
+        };
+        let meta =
+            json!({"_index": title, "_id": id, "_version": version()?, "_now": dates::now_ms(), "op": op});
+        let meta = meta.as_object().cloned().unwrap_or_default();
+        return Ok(match crate::script::event::change(script, meta, &source) {
+            Err(m) => Err(bad(m).into()),
+            Ok(c) => Ok(match c.op.as_str() {
+                "none" => Merged::None,
+                "delete" if old.is_none() => Merged::None,
+                "delete" => Merged::Delete,
+                _ => Merged::Write(c.source.to_string()),
+            }),
+        });
+    }
+    let doc = body.get("doc");
+    let Some(old) = old else {
+        let upsert = match body.get("upsert") {
+            Some(u) => Some(u),
+            None if body.get("doc_as_upsert") == Some(&Value::Bool(true)) => doc,
+            None => None,
+        };
+        return Ok(match upsert {
+            Some(u) => Ok(Merged::Write(u.to_string())),
+            None => Err(missing(id)),
+        });
+    };
+    let Some(doc) = doc else {
+        return Ok(Err(
+            EsError::bad("action_request_validation_exception", "script or doc is missing").into()
+        ));
+    };
+    let old: Value = serde_json::from_str(old)?;
+    let mut new = old.clone();
+    deep_merge(&mut new, doc);
+    let detect = body.get("detect_noop") != Some(&Value::Bool(false));
+    Ok(Ok(if new == old && detect { Merged::None } else { Merged::Write(new.to_string()) }))
+}
+
 /// What a partial update comes down to.
-enum Change {
+pub enum Merged {
     None,
     Write(String),
     Delete,
@@ -1774,7 +1796,7 @@ pub struct Engine {
     pub room: Arc<Room>,
     /// What enrich policies copied, as far as it was looked into here.
     pub copies: enrich::Copies,
-    pub pipelines: crate::filters::IngestCache,
+    pub pipelines: crate::ingest::Known,
     /// In a cluster, the state is written once for each entry of the log, when all of it is done.
     changed: AtomicBool,
     /// Goes up whenever users, roles or API keys change.
@@ -1830,18 +1852,26 @@ const TMP: &str = ".tmp-";
 const DEL: &str = ".del-";
 
 fn check_name(name: &str) -> Result<()> {
-    let bad = |c: char| c.is_uppercase() || c.is_control() || " \"*\\<|,>/?#:".contains(c);
-    let reserved = matches!(name, "." | "..") || name.starts_with(TMP) || name.starts_with(DEL);
-    if name.is_empty()
-        || name.len() > 200
-        || name.starts_with(['-', '_', '+'])
-        || name.contains(bad)
-        || reserved
-    {
-        let msg = format!("Invalid index name [{name}]");
-        return Err(EsError::bad("invalid_index_name_exception", msg).into());
-    }
-    Ok(())
+    const NOT: &str = "\"<*?>|,/\\ ";
+    let why = match name {
+        "" => "must not be empty",
+        "." | ".." => "must not be '.' or '..'",
+        n if n.contains('#') => "must not contain '#'",
+        n if n.contains(':') => "must not contain ':'",
+        n if n.starts_with(['-', '_', '+']) => "must not start with '_', '-', or '+'",
+        n if n.contains(|c| NOT.contains(c)) => {
+            "must not contain the following characters ['\"','<','*','?','>','|',',','/','\\',' ']"
+        }
+        n if n.contains(char::is_control) => "must not contain control characters",
+        n if n.contains(char::is_uppercase) => "must be lowercase",
+        n if n.len() > 200 => "index name is too long, more than 200 bytes",
+        n if n.starts_with(TMP) || n.starts_with(DEL) => "is reserved",
+        _ => return Ok(()),
+    };
+    let e = EsError::bad("invalid_index_name_exception", format!("Invalid index name [{name}], {why}"));
+    let mut more = Map::new();
+    more.insert("index".into(), json!(name));
+    Err(e.with(more).into())
 }
 
 fn names(v: &Value) -> Vec<String> {
@@ -2781,8 +2811,18 @@ impl Engine {
                                 }
                                 opts.insert(k.clone(), v.clone());
                             }
-                            // One shard has no use for these.
-                            "routing" | "index_routing" | "search_routing" => {}
+                            // Documents are found without these. Clients that set them want to see them.
+                            // Versions that do not keep them must keep the same.
+                            "routing" | "index_routing" | "search_routing" if entry::level() < 5 => {}
+                            "routing" | "index_routing" | "search_routing" if v.is_null() => {}
+                            "routing" => {
+                                for k in ["index_routing", "search_routing"] {
+                                    opts.entry(k).or_insert_with(|| json!(crate::event::display(v)));
+                                }
+                            }
+                            "index_routing" | "search_routing" => {
+                                opts.insert(k.clone(), json!(crate::event::display(v)));
+                            }
                             k => {
                                 let msg = format!("alias [{alias}]: option [{k}] is not supported");
                                 return Err(EsError::bad("illegal_argument_exception", msg).into());
@@ -2790,6 +2830,12 @@ impl Engine {
                         }
                     }
                     let t = all.entry(alias.clone()).or_default();
+                    let one = opts.get("index_routing").and_then(Value::as_str).unwrap_or_default();
+                    if one.contains(',') {
+                        let m =
+                            format!("alias [{alias}] has several index routing values associated with it");
+                        return Err(EsError::bad("illegal_argument_exception", m).into());
+                    }
                     if opts.get("is_write_index") == Some(&Value::Bool(true)) {
                         if let Some((i, _)) =
                             t.iter().find(|(i, o)| *i != index && o["is_write_index"] == true)

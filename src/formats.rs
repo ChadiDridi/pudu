@@ -249,6 +249,7 @@ impl Decimal {
 pub struct DateFormat {
     list: Vec<One>,
     pattern: String,
+    names: Names,
 }
 
 /// What dates of fields without a `format` look like.
@@ -297,22 +298,12 @@ enum Piece {
     Maybe(Vec<Piece>),
 }
 
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const QUARTERS: [&str; 4] = ["1st quarter", "2nd quarter", "3rd quarter", "4th quarter"];
+pub mod languages;
+
+use languages::one_of;
+pub use languages::Names;
+
 const DAY: i64 = 86_400_000;
 
 /// The pattern behind a name, where `α`, `β` and `γ` are the year, week and day of ISO 8601's weeks.
@@ -470,7 +461,7 @@ fn year_text(y: i64, n: usize) -> String {
     }
 }
 
-fn write(pieces: &[Piece], ms: i64, zone: Zone, out: &mut String) {
+fn write(pieces: &[Piece], ms: i64, zone: Zone, names: Names, out: &mut String) {
     let offset = zone.offset(ms);
     let local = ms.saturating_add(offset);
     let (day, time) = (local.div_euclid(DAY), local.rem_euclid(DAY));
@@ -483,19 +474,20 @@ fn write(pieces: &[Piece], ms: i64, zone: Zone, out: &mut String) {
                 continue;
             }
             Piece::Maybe(l) => {
-                write(l, ms, zone, out);
+                write(l, ms, zone, names, out);
                 continue;
             }
             Piece::Field(c, n) => (*c, *n),
         };
         let pad = |v: i64| format!("{v:0n$}");
-        let name = |s: &str| match n {
-            4 => s.to_string(),
-            5 => s[..1].to_string(),
-            _ => s[..3].to_string(),
+        let name = |i: i64, long: &[&str], short: &[&str]| match n {
+            4 => long[i as usize].to_string(),
+            5 => long[i as usize].chars().take(1).collect(),
+            _ => short[i as usize].to_string(),
         };
+        let l = names.0;
         let sunday = (weekday(day) + 1) % 7;
-        let of_week = DAYS[weekday(day) as usize];
+        let of_week = || name(weekday(day), &l.days, &l.short_days);
         out.push_str(&match c {
             // Years before the first one are counted backwards.
             'y' => year_text(if year < 1 { 1 - year } else { year }, n),
@@ -505,12 +497,13 @@ fn write(pieces: &[Piece], ms: i64, zone: Zone, out: &mut String) {
             'w' => pad(week(day, false).1),
             'β' => pad(week(day, true).1),
             'γ' => (weekday(day) + 1).to_string(),
-            'M' | 'L' if n > 2 => name(MONTHS[month as usize - 1]),
+            'M' | 'L' if n == 5 && names.is_none() => month.to_string(),
+            'M' | 'L' if n > 2 => name(month - 1, &l.months, &l.short_months),
             'M' | 'L' => pad(month),
             'd' => pad(date),
             'D' => pad(day - day_of(year, 1, 1) + 1),
-            'E' => name(of_week),
-            'e' | 'c' if n > 2 => name(of_week),
+            'E' => of_week(),
+            'e' | 'c' if n > 2 => of_week(),
             'e' | 'c' => pad(sunday + 1),
             'W' => ((date - 1 + (sunday - date + 1).rem_euclid(7)) / 7 + 1).to_string(),
             'F' => ((date - 1) / 7 + 1).to_string(),
@@ -529,7 +522,7 @@ fn write(pieces: &[Piece], ms: i64, zone: Zone, out: &mut String) {
                 (false, _) => "BC",
             }
             .into(),
-            'a' => if hour < 12 { "AM" } else { "PM" }.into(),
+            'a' => l.halves[usize::from(hour >= 12)].into(),
             'H' => pad(hour),
             'k' => pad(if hour == 0 { 24 } else { hour }),
             'K' => pad(hour % 12),
@@ -581,21 +574,13 @@ struct Read {
     second: Option<i64>,
     milli: Option<i64>,
     zone: Option<Zone>,
+    names: Names,
 }
 
 /// Takes digits off the start of a text, at least and at most so many.
 fn digits(s: &str, least: usize, most: usize) -> Option<(&str, &str)> {
     let n = s.bytes().take(most).take_while(u8::is_ascii_digit).count();
     (n >= least).then(|| s.split_at(n))
-}
-
-/// The one of the names that a text starts with.
-fn one_of<'t>(s: &'t str, names: &[&str], short: bool) -> Option<(i64, &'t str)> {
-    names.iter().enumerate().find_map(|(i, name)| {
-        let name = if short { &name[..3] } else { name };
-        let start = s.get(..name.len())?;
-        start.eq_ignore_ascii_case(name).then(|| (i as i64, &s[name.len()..]))
-    })
 }
 
 /// Reads a date of ISO 8601 the way Elasticsearch does, which is not all that the standard has.
@@ -740,13 +725,13 @@ fn read<'a>(pieces: &[Piece], how: Digits, mut s: &'a str, r: &mut Read) -> Opti
                 rest
             }
             'E' | 'e' | 'c' => {
-                let (d, rest) = one_of(s, &DAYS, n < 4)?;
+                let (d, rest) = one_of(s, if n < 4 { &r.names.0.short_days } else { &r.names.0.days })?;
                 // Which day of the week it is follows from the date, if there is one.
                 r.week.2 = Some(if r.week.3 { d } else { (d + 1) % 7 });
                 rest
             }
             'M' | 'L' if n > 2 => {
-                let (m, rest) = one_of(s, &MONTHS, n < 4)?;
+                let (m, rest) = one_of(s, if n < 4 { &r.names.0.short_months } else { &r.names.0.months })?;
                 r.month = Some(m + 1);
                 rest
             }
@@ -756,12 +741,8 @@ fn read<'a>(pieces: &[Piece], how: Digits, mut s: &'a str, r: &mut Read) -> Opti
                 rest
             }
             'a' => {
-                let (half, rest) = s.split_at_checked(2)?;
-                r.half.1 = match half.to_ascii_lowercase().as_str() {
-                    "am" => false,
-                    "pm" => true,
-                    _ => return None,
-                };
+                let (half, rest) = one_of(s, &r.names.0.halves)?;
+                r.half.1 = half == 1;
                 rest
             }
             'S' => {
@@ -914,7 +895,7 @@ impl One {
         })
     }
 
-    fn read(&self, s: &str, up: bool, zone: Zone) -> Option<i64> {
+    fn read(&self, s: &str, up: bool, zone: Zone, names: Names, year: Option<i64>) -> Option<i64> {
         match self {
             One::Iso(how) => match usual(s).filter(|_| !up) {
                 None => read_iso(s, *how)?.time(up, zone),
@@ -925,8 +906,11 @@ impl One {
             One::Seconds if up && !s.contains('.') => epoch(s, 1000, 9)?.checked_add(999),
             One::Seconds => epoch(s, 1000, 9),
             One::Pattern(p, how) => {
-                let mut r = Read::default();
+                let mut r = Read { names, ..Read::default() };
                 read(p, *how, s, &mut r).filter(|rest| rest.is_empty())?;
+                if r.week.0.is_none() {
+                    r.year = r.year.or(year);
+                }
                 r.time(up, zone)
             }
         }
@@ -938,6 +922,7 @@ impl Default for DateFormat {
         DateFormat {
             list: vec![One::Iso(Iso::Strict), One::Millis],
             pattern: "strict_date_optional_time||epoch_millis".into(),
+            names: Names::default(),
         }
     }
 }
@@ -948,11 +933,24 @@ impl DateFormat {
             return Err(format!("a format can have {LONGEST} characters and no more"));
         }
         let list = s.split("||").map(One::parse).collect::<Result<_, _>>()?;
-        Ok(DateFormat { list, pattern: s.into() })
+        Ok(DateFormat { list, pattern: s.into(), names: Names::default() })
+    }
+
+    /// The same with names of another language.
+    pub fn speaking(self, names: Names) -> DateFormat {
+        DateFormat { names, ..self }
+    }
+
+    pub fn names(&self) -> Names {
+        self.names
     }
 
     /// A date as the first of the formats has it.
     pub fn write(&self, ms: i64, zone: Zone) -> String {
+        self.write_with(ms, zone, self.names)
+    }
+
+    pub fn write_with(&self, ms: i64, zone: Zone, names: Names) -> String {
         match &self.list[0] {
             One::Iso(_) => zone.format_ms(ms),
             One::Millis => ms.to_string(),
@@ -964,7 +962,7 @@ impl DateFormat {
             }
             One::Pattern(p, _) => {
                 let mut out = String::new();
-                write(p, ms, zone, &mut out);
+                write(p, ms, zone, names, &mut out);
                 out
             }
         }
@@ -972,7 +970,13 @@ impl DateFormat {
 
     /// A date in one of the formats, and in no other way.
     pub fn exactly(&self, s: &str, up: bool, zone: Zone) -> Option<i64> {
-        self.list.iter().find_map(|f| f.read(s, up, zone))
+        self.list.iter().find_map(|f| f.read(s, up, zone, self.names, None))
+    }
+
+    /// A date with names of a language, in this year if it does not say in which.
+    pub fn in_words(&self, s: &str, zone: Zone, names: Names) -> Option<i64> {
+        let year = civil(dates::now_ms().div_euclid(DAY)).0;
+        self.list.iter().find_map(|f| f.read(s, false, zone, names, Some(year)))
     }
 
     /// The way it was written.
@@ -1038,6 +1042,10 @@ impl Format {
 
 /// Any time there is, also one so far away that `chrono` does not know it.
 pub fn iso(ms: i64) -> String {
+    iso_in(ms, Zone::UTC)
+}
+
+pub fn iso_in(ms: i64, zone: Zone) -> String {
     let p = [
         Piece::Field('u', 4),
         Piece::Text("-".into()),
@@ -1052,10 +1060,10 @@ pub fn iso(ms: i64) -> String {
         Piece::Field('s', 2),
         Piece::Text(".".into()),
         Piece::Field('S', 3),
-        Piece::Text("Z".into()),
+        Piece::Field('X', 3),
     ];
     let mut out = String::new();
-    write(&p, ms, Zone::UTC, &mut out);
+    write(&p, ms, zone, Names::default(), &mut out);
     out
 }
 

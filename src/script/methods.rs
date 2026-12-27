@@ -295,12 +295,20 @@ impl Run<'_> {
                 "to_h" if self.ruby() => Some(V::map(Map::new())),
                 "to_i" if self.ruby() => Some(V::Int(0)),
                 "to_f" if self.ruby() => Some(V::Float(0.0)),
-                _ => return Err(format!("cannot call [{name}] on null").into()),
+                _ if self.ruby() => return Err(format!("cannot call [{name}] on null").into()),
+                _ => {
+                    return Err(
+                        format!("cannot access method/field [{name}] from a null def reference").into()
+                    )
+                }
             },
             _ => None,
         };
         done.ok_or_else(|| {
             let n = args.len();
+            if !self.ruby() {
+                return format!("dynamic method [{}, {name}/{n}] not found", r.class()).into();
+            }
             format!("{} has no method [{name}] with {n} argument{}", r.kind(), if n == 1 { "" } else { "s" })
                 .into()
         })
@@ -782,7 +790,8 @@ impl Run<'_> {
         let len = l.borrow().len();
         super::work(len / 16);
         Ok(Some(match (name, args) {
-            ("size" | "length" | "getLength", []) => V::Int(len as i64),
+            ("length" | "getLength", []) if self.ruby() => V::Int(len as i64),
+            ("size", []) => V::Int(len as i64),
             ("isEmpty" | "empty?" | "empty", []) => V::Bool(len == 0),
             ("stream" | "to_a" | "toArray" | "toList" | "asList" | "entries", _)
                 if name != "to_a" || len > 0 =>
@@ -1433,7 +1442,8 @@ impl Run<'_> {
                     _ => self.method(g, name, args.to_vec(), None)?,
                 }
             }
-            ("size" | "length" | "count", []) if b.is_none() => V::Int(m.borrow().len() as i64),
+            ("length" | "count", []) if b.is_none() && self.ruby() => V::Int(m.borrow().len() as i64),
+            ("size", []) if b.is_none() => V::Int(m.borrow().len() as i64),
             ("isEmpty" | "empty?", []) => V::Bool(m.borrow().is_empty()),
             ("clear", []) => {
                 m.borrow_mut().clear();

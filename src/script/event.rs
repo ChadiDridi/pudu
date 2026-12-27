@@ -8,6 +8,7 @@ use serde_json::{Map as Json, Value};
 use super::{Host, Map, Script, V};
 use crate::dates;
 use crate::event::{Event, Path, Template};
+use crate::ingest::doc::{check_about, Doc, ABOUT};
 
 /// Names a `ruby` filter knows.
 pub const RUBY: &[&str] = &["event", "new_event_block", "logger"];
@@ -209,11 +210,11 @@ pub fn ruby(
 }
 
 /// `ctx` for conditions. Only the fields a script asks for are converted.
-struct Look<'a>(&'a Event, &'a Value);
+struct Look<'a>(&'a Doc, &'a Value);
 
 impl Look<'_> {
     fn field(&self, k: &str) -> Option<V> {
-        self.0.data.get(k).or_else(|| self.0.meta.get(k)).map(V::from)
+        self.0.first(false, k).map(V::from)
     }
 }
 
@@ -232,18 +233,21 @@ impl Host for Look<'_> {
             ("[]" | "get", 1) => self.field(&k).unwrap_or(V::Null),
             ("getOrDefault", 2) => self.field(&k).unwrap_or_else(|| args[1].clone()),
             ("containsKey", 1) => V::Bool(self.field(&k).is_some()),
-            ("size", 0) => V::Int((self.0.data.len() + self.0.meta.len()) as i64),
-            ("isEmpty", 0) => V::Bool(self.0.data.is_empty()),
-            ("keySet", 0) => V::list(self.0.data.keys().map(|k| V::from(k.as_str())).collect()),
+            ("size", 0) => V::Int((self.0.source.len() + self.0.about.len()) as i64),
+            ("isEmpty", 0) => V::Bool(false),
+            ("keySet", 0) => V::list(
+                self.0.source.keys().chain(self.0.about.keys()).map(|k| V::from(k.as_str())).collect(),
+            ),
             _ => return Err(format!("ctx.{name} is not supported in a condition")),
         })
     }
 }
 
-pub fn condition(s: &Script, e: &Event, params: &Value) -> Result<bool, String> {
+pub fn condition(s: &Script, e: &Doc, params: &Value) -> Result<bool, String> {
     match s.run(&Look(e, params))? {
         V::Bool(b) => Ok(b),
-        v => Err(format!("a condition must be true or false, not {}", v.text())),
+        V::Null => Err("Cannot invoke \"Object.getClass()\" because \"value\" is null".into()),
+        v => Err(format!("cannot cast def [{}] to boolean", v.class())),
     }
 }
 
@@ -264,20 +268,24 @@ impl Host for Ctx {
 }
 
 /// Runs an ingest script, which changes the document through `ctx`.
-pub fn ingest(s: &Script, e: &mut Event, params: &Value) -> Result<(), String> {
+pub fn ingest(s: &Script, d: &mut Doc, params: &Value) -> Result<(), String> {
     let mut m = Map::new();
-    let names: Vec<String> = e.meta.keys().cloned().collect();
-    m.extend(e.data.iter().chain(&e.meta).map(|(k, v)| (k.clone(), V::from(v))));
+    m.extend(d.source.iter().chain(&d.about).map(|(k, v)| (k.clone(), V::from(v))));
     let host = Ctx { ctx: V::map(m), params: params.into() };
     s.run(&host)?;
     let Value::Object(mut out) = host.ctx.whole()? else { return Err("ctx is gone".into()) };
-    e.meta.clear();
-    for n in names {
-        if let Some(v) = out.shift_remove(&n) {
-            e.meta.insert(n, v);
+    let mut about = Json::new();
+    for n in ABOUT {
+        if let Some(v) = out.shift_remove(n) {
+            if d.about.get(n) != Some(&v) {
+                check_about(n, &v).map_err(|f| f.why)?;
+            }
+            about.insert(n.into(), v);
+        } else if n == "_version" && d.about.contains_key(n) {
+            return Err("_version cannot be removed".into());
         }
     }
-    e.data = out;
+    (d.source, d.about) = (out, about);
     Ok(())
 }
 

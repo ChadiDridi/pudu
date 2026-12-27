@@ -38,15 +38,6 @@ impl App {
         self.engine.cfg.cluster.is_none() || self.engine.cluster().is_some_and(|c| c.leads())
     }
 
-    /// The color of the cluster, how many nodes are there, and how many there should be.
-    pub(super) fn health(&self) -> (String, usize, usize) {
-        let Some(c) = self.engine.cluster() else { return ("green".into(), 1, 1) };
-        let v = c.about();
-        let nodes = v["nodes"].as_array().map_or(&[][..], |l| l);
-        let up = nodes.iter().filter(|n| n["up"] == true).count();
-        (v["status"].as_str().unwrap_or("red").to_string(), up.max(1), nodes.len().max(1))
-    }
-
     /// The name of this server in answers.
     pub(crate) fn node(&self) -> String {
         self.engine.cfg.cluster.as_ref().map_or("pudu".into(), |c| c.name.clone())
@@ -132,7 +123,10 @@ impl Call<'_> {
         // One node checks the rules, so it is the one that knows about them.
         let one = matches!((m, p), ("GET", ["_pudu", "alert", ..]) | ("POST", ["_pudu", "lifecycle"]));
         let about_itself = match p {
-            [] | ["_cat", "nodes" | "health"] | ["_pudu", "cluster", ..] => true,
+            []
+            | ["_cat"]
+            | ["_cat", "nodes" | "health" | "master" | "thread_pool" | "plugins" | "nodeattrs"]
+            | ["_pudu", "cluster", ..] => true,
             [i, ..] => matches!(*i, "_ui" | "favicon.ico" | "_cluster" | "_nodes" | "_license" | "_xpack"),
         };
         if !one {

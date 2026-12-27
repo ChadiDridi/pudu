@@ -324,7 +324,13 @@ impl Pending<'_> {
         while let Some(entry) = self.stores.first_entry() {
             let (index, pipeline) = entry.key();
             let ops = entry.get().iter().map(|(t, e)| operation(t, e)).collect();
-            let b = ingest::Batch { index: index.clone(), pipeline: pipeline.clone(), ops, seen: true };
+            let b = ingest::Batch {
+                index: index.clone(),
+                pipeline: pipeline.clone(),
+                ops,
+                seen: true,
+                alias: false,
+            };
             match ingest::write(engine, &Who::system(), b, false) {
                 Ok((_, results)) => {
                     for (r, (_, ev)) in results.into_iter().zip(entry.get()) {

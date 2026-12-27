@@ -187,12 +187,13 @@ pub fn grams(
 }
 
 /// What is between the matches of a pattern, or one of its groups.
-pub fn pattern(re: fancy_regex::Regex, group: Option<usize>) -> Tokenizer {
+pub fn pattern(re: super::java::Regex, group: Option<usize>) -> Tokenizer {
     Arc::new(move |s| {
         let re = re.clone();
         let mut from = 0;
         stream(s, move |at| loop {
-            let found = if from > s.len() { None } else { re.captures_from_pos(s, from).ok().flatten() };
+            let found =
+                if from > s.len() { None } else { re.on(s).captures_from_pos(s, from).ok().flatten() };
             let Some(c) = found else {
                 let start = std::mem::replace(at, s.len());
                 from = s.len() + 1;

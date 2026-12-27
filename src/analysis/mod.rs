@@ -8,11 +8,11 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
 
-mod chars;
+pub mod chars;
 mod define;
 mod field;
 pub mod filters;
-mod java;
+pub mod java;
 mod languages;
 pub mod pack;
 mod porter;
@@ -87,6 +87,9 @@ impl Replacement {
                         out.push(Piece::Name(name));
                         continue;
                     }
+                    if l.peek().is_none() {
+                        bail!("Illegal group reference: group index is missing");
+                    }
                     let Some(mut n) = l.next().and_then(|c| c.to_digit(10)).map(|n| n as usize) else {
                         bail!("Illegal group reference");
                     };
@@ -110,7 +113,7 @@ impl Replacement {
         Ok(Replacement(out))
     }
 
-    fn fill(&self, c: &fancy_regex::Captures<str>) -> String {
+    pub fn fill(&self, c: &fancy_regex::Captures<str>) -> String {
         let mut out = String::new();
         for p in &self.0 {
             match p {

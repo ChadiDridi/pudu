@@ -112,7 +112,8 @@ impl Shards {
                     let row = json!({
                         "index": i.name, "shard": part, "prirep": if n["leader"] == true { "p" } else { "r" },
                         "state": if n["ready"] == true { "STARTED" } else { "INITIALIZING" },
-                        "docs": s.map(|s| s.docs), "store": s.map(|s| s.bytes), "node": n["name"], "group": g,
+                        "docs": s.map(|s| s.docs), "store": s.map(|s| s.bytes),
+                        "segments": s.map(|s| s.segments), "node": n["name"], "group": g,
                     });
                     out.extend(row.as_object().cloned());
                 }

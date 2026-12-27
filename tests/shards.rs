@@ -601,3 +601,68 @@ fn streams_age_as_a_whole() {
     wait("a new index", || list() == 2);
     assert_eq!(all(&l[2], "s-1"), (0..60).collect::<Vec<_>>());
 }
+
+#[test]
+fn updates_through_pipelines_and_tables() {
+    let mut l = Nodes::with(3, two);
+    let p = json!({"processors": [{"script": "ctx.sum = ctx.a + ctx.b; ctx.on = ctx._index"}]});
+    l[1].ok("PUT", "/_ingest/pipeline/sum", p);
+    let s = json!({"index": {"number_of_shards": 3, "number_of_replicas": 1, "default_pipeline": "sum"}});
+    l[2].ok("PUT", "/x", json!({"settings": s}));
+    l[0].ok("PUT", "/whole", json!({"settings": {"index": {"default_pipeline": "sum"}}}));
+    for i in ["x", "whole"] {
+        for n in 0..12 {
+            l[n % 3].ok("PUT", &format!("/{i}/_doc/{n}"), json!({"a": n, "b": 1}));
+        }
+        // Whoever is asked, and wherever the document is, one is not lost.
+        std::thread::scope(|s| {
+            for w in 0..6 {
+                let t = &l[w % 3];
+                s.spawn(move || {
+                    for n in 0..24 {
+                        let b = json!({"script": "ctx._source.a += 100"});
+                        t.ok("POST", &format!("/{i}/_update/{}?retry_on_conflict=1000", n % 12), b);
+                    }
+                });
+            }
+        });
+        for n in 0..12 {
+            let d = get(&l[(n + 1) % 3], &format!("/{i}/_doc/{n}"))["_source"].clone();
+            assert_eq!(d, json!({"a": n + 1200, "b": 1, "sum": n + 1201, "on": i}));
+        }
+    }
+    l[0].ok("POST", "/_refresh", Value::Null);
+    settled(&l, 3);
+    // The same is told by all: every copy, and every segment of all parts.
+    let sum = |v: &Value, k: &str| -> u64 {
+        v.as_array().unwrap().iter().map(|r| r[k].as_str().unwrap().parse::<u64>().unwrap()).sum()
+    };
+    for t in l.up() {
+        let s = get(t, "/_cat/shards/x?format=json&h=shard,prirep,state,docs,node");
+        assert_eq!((s.as_array().unwrap().len(), sum(&s, "docs")), (6, 24), "{s}");
+        let s = get(t, "/_cat/segments/x?format=json&h=prirep,docs.count");
+        assert_eq!(sum(&s, "docs.count"), 24, "{s}");
+        let i = get(t, "/_cat/indices/x?format=json&h=pri,rep,docs.count,health");
+        assert_eq!(i, json!([{"pri": "3", "rep": "1", "docs.count": "12", "health": "green"}]));
+        let n = get(t, "/_cat/nodes?format=json&h=name,master,pid,state");
+        let n = n.as_array().unwrap();
+        assert!(n.len() == 3 && n.iter().all(|n| n["pid"].is_string()), "{n:?}");
+        assert_eq!(n.iter().filter(|n| n["master"] == "*").count(), 1);
+        let h = get(t, "/_cluster/health/x?level=shards&wait_for_status=green&timeout=20s");
+        assert_eq!((&h["active_primary_shards"], &h["active_shards"]), (&json!(3), &json!(6)), "{h}");
+        assert_eq!(h["indices"]["x"]["shards"].as_object().unwrap().len(), 3);
+    }
+    // Without one node.
+    l.stop(2);
+    let (st, h) =
+        l[0].req("GET", "/_cluster/health?wait_for_nodes=2&wait_for_status=yellow&timeout=30s", Value::Null);
+    assert_eq!((st, &h["status"], &h["number_of_nodes"]), (200, &json!("yellow"), &json!(2)), "{h}");
+    let (st, h) = l[1].req("GET", "/_cluster/health?wait_for_status=green&timeout=100ms", Value::Null);
+    assert_eq!((st, &h["timed_out"]), (408, &json!(true)), "{h}");
+    let n = get(&l[0], "/_cat/nodes?format=json&h=name,pid,state");
+    assert_eq!(n.as_array().unwrap().iter().filter(|n| n["pid"].is_string()).count(), 2, "{n}");
+    l.start(2);
+    let h =
+        l[1].ok("GET", "/_cluster/health?wait_for_nodes=3&wait_for_status=green&timeout=60s", Value::Null);
+    assert_eq!(h["timed_out"], false);
+}
