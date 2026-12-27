@@ -1,10 +1,11 @@
 """What `diff.py` and `diff_types.py` share: asking both servers and comparing the answers."""
 import json
+import time
 import urllib.error
 import urllib.request
 
 
-def call(base, method, path, body=None):
+def call(base, method, path, body=None, tries=20):
     data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
     r = urllib.request.Request(base + path, data, {"Content-Type": "application/json"}, method=method)
     try:
@@ -12,7 +13,12 @@ def call(base, method, path, body=None):
             t = f.read()
             return f.status, json.loads(t) if t else None
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"null")
+        t = e.read()
+        if e.code == 429 and b"[parent] Data too large" in t and tries:
+            # Elasticsearch has no memory left for the moment, which says nothing about the request.
+            time.sleep(1)
+            return call(base, method, path, body, tries - 1)
+        return e.code, json.loads(t or b"null")
 
 
 def close(a, b, tol, path=""):

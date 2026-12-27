@@ -511,7 +511,7 @@ impl Call<'_> {
             mapping.merge_lenient(m)?;
         }
         ok(json!({
-            "template": {"settings": super::shown_settings(&settings, None, false), "mappings": mapping.to_json(), "aliases": aliases},
+            "template": {"settings": super::shown_settings(&settings, None, false), "mappings": mapping.shown(), "aliases": aliases},
             "overlapping": []
         }))
     }
@@ -594,7 +594,7 @@ impl Call<'_> {
                 v["aliases"] = self.aliases_of(app, &x.name);
             }
             if wants("mappings") {
-                v["mappings"] = x.mapping.read().to_json();
+                v["mappings"] = x.mapping.read().shown();
             }
             if wants("settings") {
                 v["settings"] = settings_of(&x, self.flag("flat_settings"));

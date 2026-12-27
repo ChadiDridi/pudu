@@ -562,7 +562,7 @@ impl Cluster {
 
     /// What all nodes understand, see `entry::LEVEL`.
     pub fn level(&self) -> u64 {
-        self.levels.all(self.me)
+        self.levels.log(self.me)
     }
 
     /// Whether searches can go on without indices that cannot do what is asked. All nodes have to know how.

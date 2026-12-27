@@ -14,8 +14,9 @@ use crate::storage::write_atomic;
 const SILENT: u64 = 3;
 
 /// What this version understands. That can be more than what the log asks for.
-const KNOWS: u64 = PARTIAL;
-/// From here on (0.15), searches can leave out indices that cannot do what is asked, see `search::partial`.
+const KNOWS: u64 = LEVEL;
+/// From here on (0.15), searches can leave out indices that cannot do what is asked, see `search::partial`. Nodes
+/// that understand no more than this cannot read a log of this level, only one of the level before.
 pub const PARTIAL: u64 = 6;
 const _: () = assert!(LEVEL <= KNOWS);
 
@@ -44,6 +45,14 @@ impl Levels {
         let least = others.map(|(_, n)| n.load(Ordering::Relaxed).max(SILENT)).min().unwrap_or(KNOWS);
         self.raise(least);
         self.all.load(Ordering::Relaxed).min(KNOWS)
+    }
+
+    /// For which level the log has to be written.
+    pub fn log(&self, me: Id) -> u64 {
+        match self.all(me) {
+            PARTIAL => PARTIAL - 1,
+            n => n,
+        }
     }
 
     /// The same for what is not in the log. A node may have got its old version back, which it can as long as it
@@ -95,7 +104,12 @@ mod tests {
         assert_eq!(l.all(0), 4);
         // One of them gets its old version back.
         l.heard(1, "3 3");
-        assert_eq!((l.all(0), l.now(0)), (4, 3));
+        assert_eq!((l.all(0), l.now(0), l.log(0)), (4, 3, 4));
+        for (all, log) in [(5, 5), (6, 5), (7, 7)] {
+            let l = Levels::open(&d.join(all.to_string()), 2).unwrap();
+            l.heard(1, &format!("{all} 3"));
+            assert_eq!((l.all(0), l.log(0)), (all, log));
+        }
         l.heard(1, "9 9");
         assert_eq!((l.all(0), l.now(0)), (KNOWS, 4));
         std::fs::write(&f, "4").unwrap();

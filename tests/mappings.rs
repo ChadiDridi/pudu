@@ -567,3 +567,62 @@ fn nodes_tell_each_other() {
         }
     }
 }
+
+/// Decimals make a `double` of a `long` that was only a guess. One that somebody chose stays what it is.
+fn chosen_types(t: &T) {
+    let long = json!({"type": "long"});
+    t.ok("PUT", "/_index_template/t", json!({"index_patterns": ["c*"], "template": {"mappings": {
+        "properties": {"early": long, "o": {"properties": {"in": long}}, "s": {"type": "keyword", "fields": {"n": long}}},
+        "dynamic_templates": [{"d": {"match": "d_*", "mapping": long}}, {"g": {"match": "g_*", "mapping": {"type": "{dynamic_type}"}}}]
+    }}}));
+    t.ok(
+        "PUT",
+        "/c",
+        json!({"mappings": {"properties": {"own": long, "note": {"type": "long", "meta": {"unit": "ms"}}}}}),
+    );
+    t.ok("PUT", "/c/_mapping", json!({"properties": {"late": long}}));
+    let d = |n: Value| json!({"early": n, "o": {"in": n}, "own": n, "note": n, "late": n, "d_x": n, "g_x": n, "free": n});
+    t.ok("PUT", "/c/_doc/1?refresh=true", d(json!(3)));
+}
+
+fn check_chosen_types(t: &T, many: i64) {
+    let n = json!(5.7);
+    let d = json!({"early": n, "o": {"in": n}, "own": n, "note": n, "late": n, "d_x": n, "g_x": n, "free": n, "s": "5.7"});
+    t.ok("PUT", &format!("/c/_doc/{many}?refresh=true"), d);
+    let m = t.ok("GET", "/c/_mapping", Value::Null)["c"]["mappings"].take();
+    let p = &m["properties"];
+    // Nobody is shown how Pudu remembers it.
+    for f in ["early", "own", "late", "d_x"] {
+        assert_eq!(p[f], json!({"type": "long"}), "{f}: {m}");
+    }
+    assert_eq!((&p["o"]["properties"]["in"], &p["s"]["fields"]["n"]), (&p["own"], &p["own"]), "{m}");
+    assert_eq!(p["note"], json!({"type": "long", "meta": {"unit": "ms"}}));
+    for f in ["g_x", "free"] {
+        assert_eq!(p[f], json!({"type": "double"}), "{f}: {m}");
+    }
+    let max = |f: &str| {
+        search(t, "c", json!({"aggs": {"m": {"max": {"field": f}}}}))["aggregations"]["m"]["value"].clone()
+    };
+    for f in ["early", "o.in", "own", "note", "late", "d_x", "s.n"] {
+        assert_eq!(max(f), json!(5.0), "{f}");
+    }
+    assert_eq!((max("g_x"), max("free")), (json!(5.7), json!(5.7)));
+    let v = t.ok("GET", "/c/_field_caps?fields=own,note", Value::Null);
+    assert_eq!(v["fields"]["note"]["long"]["meta"], json!({"unit": ["ms"]}), "{v}");
+    assert_eq!(v["fields"]["own"]["long"].get("meta"), None, "{v}");
+}
+
+#[test]
+fn types_that_somebody_chose() {
+    let t = T::new();
+    chosen_types(&t);
+    let t = restart(t, |_| {});
+    check_chosen_types(&t, 2);
+    let t = restart(t, |_| {});
+    check_chosen_types(&t, 3);
+    let l = Nodes::with(3, |c: &mut Config| c.cluster.as_mut().unwrap().copies = Some(2));
+    chosen_types(&l[0]);
+    for (i, t) in l.up().enumerate() {
+        check_chosen_types(t, 2 + i as i64);
+    }
+}

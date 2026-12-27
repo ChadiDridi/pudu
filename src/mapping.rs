@@ -314,6 +314,28 @@ enum From {
     Change,
 }
 
+/// Remembers that somebody chose the type `long`, and that it is no guess: decimals do not make a `double` of it. An
+/// empty `meta` says nothing else, older versions know it as well, and nobody is shown it.
+fn chosen(def: &mut Map<String, Value>) {
+    if def.get("type").is_some_and(|t| t == "long") && !def.contains_key("meta") && entry::level() >= 7 {
+        def.insert("meta".into(), json!({}));
+    }
+}
+
+/// Takes that out again, wherever it is.
+fn unmarked(v: &mut Value) {
+    let Some(o) = v.as_object_mut() else { return };
+    for k in ["properties", "fields"] {
+        o.get_mut(k)
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .for_each(|l| l.values_mut().for_each(unmarked));
+    }
+    if o.get("meta").and_then(Value::as_object).is_some_and(Map::is_empty) {
+        o.shift_remove("meta");
+    }
+}
+
 const GIVEN: &str = "Cannot index data directly into a field with a [script] parameter";
 
 /// What `reads` says for indices in which all parameters of fields count.
@@ -1353,6 +1375,11 @@ impl Mapping {
         if self.modern {
             let ty = def.get("type").and_then(Value::as_str).unwrap_or("object").to_string();
             fields::tidy(&ty, &mut def);
+            if from != From::Own {
+                chosen(&mut def);
+                let subs = def.get_mut("fields").and_then(Value::as_object_mut).into_iter();
+                subs.flat_map(Map::values_mut).filter_map(Value::as_object_mut).for_each(chosen);
+            }
         }
         if let Some(old) = self.fields.get(&path) {
             let new = def.get("type").and_then(Value::as_str).unwrap_or("object");
@@ -1530,8 +1557,15 @@ impl Mapping {
             }
         }
         let mut out = Vec::new();
-        walk(&self.to_json()["properties"], "", &mut out);
+        walk(&self.shown()["properties"], "", &mut out);
         out
+    }
+
+    /// What somebody is shown who asks for it.
+    pub fn shown(&self) -> Value {
+        let mut v = self.to_json();
+        unmarked(&mut v);
+        v
     }
 
     pub fn to_json(&self) -> Value {
@@ -1711,10 +1745,13 @@ impl Mapping {
                 if runtime.is_some() {
                     return Runtime::new(path, &def).is_ok().then_some(Guess::Runtime(def));
                 }
-                let o = def.as_object()?;
-                let ok = type_for(o, From::Template).is_ok()
-                    && (!self.modern || self.check_field(path, o).is_ok());
-                return ok.then_some(Guess::Field(def));
+                let mut o = def.as_object()?.clone();
+                let ok = type_for(&o, From::Template).is_ok()
+                    && (!self.modern || self.check_field(path, &o).is_ok());
+                if self.modern && t.get("mapping").is_some_and(|m| m["type"] == "long") {
+                    chosen(&mut o);
+                }
+                return ok.then_some(Guess::Field(Value::Object(o)));
             }
         }
         None

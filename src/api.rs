@@ -2025,7 +2025,7 @@ impl<'a> Call<'a> {
     fn mappings(&self, app: &App, expr: &str) -> Result<Reply> {
         let l = self.indices(app, expr)?;
         ok(l.iter()
-            .map(|i| (i.name.clone(), json!({"mappings": i.mapping.read().to_json()})))
+            .map(|i| (i.name.clone(), json!({"mappings": i.mapping.read().shown()})))
             .collect::<Map<_, _>>()
             .into())
     }
@@ -2228,6 +2228,8 @@ impl<'a> Call<'a> {
         type Able<'a> = (bool, bool, bool, Vec<&'a str>);
         // By name and type.
         let mut out: BTreeMap<String, BTreeMap<String, Able>> = BTreeMap::new();
+        // What `meta` says about them.
+        let mut notes: BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
         for i in &l {
             let m = i.mapping.read();
             let mut all: Vec<(String, String, bool, bool, bool)> = Vec::new();
@@ -2277,6 +2279,10 @@ impl<'a> Call<'a> {
                 all.extend(around);
             }
             for (f, t, meta, search, sort) in all {
+                for (k, v) in m.definition(&f)["meta"].as_object().into_iter().flatten() {
+                    let l = notes.entry((f.clone(), t.clone())).or_default().entry(k.clone()).or_default();
+                    l.extend(v.as_str().map(str::to_string));
+                }
                 let e = out.entry(f).or_default().entry(t).or_insert((meta, true, true, vec![]));
                 e.1 &= search;
                 e.2 &= sort;
@@ -2294,6 +2300,9 @@ impl<'a> Call<'a> {
                     json!({"type": t, "metadata_field": meta, "searchable": search, "aggregatable": sort});
                 if several {
                     c["indices"] = json!(on);
+                }
+                if let Some(l) = notes.get(&(f.clone(), t.clone())) {
+                    c["meta"] = json!(l);
                 }
                 o.insert(t.clone(), c);
             }

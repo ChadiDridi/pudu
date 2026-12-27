@@ -20,8 +20,9 @@ thread_local! {
 /// What this version understands. Every entry says what all nodes did when it was written, and is carried
 /// out like that everywhere, also by nodes that know more. Up to 3 it was the kind of new indices, see
 /// `mapping::READS`; since 4 there is the field type `completion`,
-/// and since 5 pipelines are checked and run as in Elasticsearch.
-pub const LEVEL: u64 = 5;
+/// since 5 pipelines are checked and run as in Elasticsearch, and since 7 it counts whether somebody chose
+/// the type `long`. 6 was only about searches, see `cluster::levels`.
+pub const LEVEL: u64 = 7;
 
 /// Runs `f` as the application of log entry `index`, written at `now` for nodes that understand
 /// `level`. An error means that this node could not do what the others did.

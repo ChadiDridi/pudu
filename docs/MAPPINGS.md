@@ -77,16 +77,16 @@ curl 'localhost:9200/orders/_search?q=_exists_:_ignored'
 Three more things are possible that way: a number with decimals turns a `long` into a `double`, an object can be next to
 a value of the same name, and a new field beyond `index.mapping.total_fields.limit` is stored without being indexed.
 
-The first of these is meant for fields that are `long` only because of the first document, but Pudu does not know
-whether somebody chose that type. If a field has to stay `long`, write `{"type": "long", "ignore_malformed": true}`.
-Then `5.7` counts as 5, as in Elasticsearch.
+The first of these is for fields that are `long` only because of the first document. Where a mapping or a template says
+`long`, the field stays that way, and `5.7` counts as 5, as in Elasticsearch. Before version 0.15.1, such a field became
+`double` too. In indices from that time it still does, unless it has a parameter such as `"ignore_malformed": true` or is
+sent with `PUT <index>/_mapping` again.
 
 If mistakes should rather be noticed at once, make the index with the setting
 `"index.mapping.ignore_malformed": false`, in a template for example. Such documents are then refused with the
 errors of Elasticsearch. `ignore_malformed` in the mapping of a field goes before both.
 
-Values are also changed as in Elasticsearch: `"5"` is 5 in a `long`, and so is `5.7` in an `integer`, unless `coerce` is
-`false`.
+Values are also changed as in Elasticsearch: `"5"` and `5.7` are 5 in a `long`, unless `coerce` is `false`.
 Too long texts are not in a `keyword` (`ignore_above`), and never if they have more than 32,766 bytes.
 
 ## Without the document
