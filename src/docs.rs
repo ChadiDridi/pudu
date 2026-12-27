@@ -425,7 +425,7 @@ impl DocHost {
     fn resolve(&self, name: &str) -> Target {
         match self.env.mapping.runtime.get(name) {
             Some(r) => Target::Runtime(Arc::new(Bound::runtime(r, self.env.clone(), false))),
-            None => self.env.mapping.resolve(name),
+            None => self.env.mapping.column(name),
         }
     }
 

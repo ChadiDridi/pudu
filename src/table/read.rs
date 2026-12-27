@@ -665,10 +665,17 @@ pub fn find(snap: &Snapshot, plan: &Plan, base: &Value) -> Result<Part> {
             Some(Step::Filter(l)) if !before.is_empty() => l,
             _ => &[],
         };
-        let lower: Vec<Slot> =
-            plan.fields.iter().filter(|f| m.lowercase(m.real(&f.name))).map(|f| f.slot).collect();
-        let own = (!lower.is_empty() && !conds.is_empty())
-            .then(|| Step::Filter(conds.iter().map(|c| c.lowered(&|s| lower.contains(&s))).collect()));
+        let formed: Vec<(Slot, &str)> = plan
+            .fields
+            .iter()
+            .map(|f| (f.slot, m.real(&f.name)))
+            .filter(|(_, path)| m.is_normalized(path))
+            .collect();
+        let form = |slot: Slot, s: &str| {
+            formed.iter().find(|f| f.0 == slot).map(|(_, path)| m.keyword_form(path, s.to_string()))
+        };
+        let own = (!formed.is_empty() && !conds.is_empty())
+            .then(|| Step::Filter(conds.iter().map(|c| c.normalized(&form)).collect()));
         let first = own.as_ref().map(|s| Do::new(s, &cx)).transpose()?;
         let conds = match &own {
             Some(Step::Filter(l)) => l,

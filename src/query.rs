@@ -27,9 +27,15 @@ use crate::geo;
 use crate::mapping::{Mapping, Span, Target, CHILD};
 use crate::qstring::{self, Ast, Leaf};
 use crate::scan::{Check, Found, Join, Judge, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
+use crate::score::{Boosted, Constant};
 use crate::search::{Request, MAX_WINDOW};
 use crate::storage::{analyzer, glob, Fields};
 use crate::vector;
+
+mod ask;
+pub mod marks;
+mod strings;
+mod text;
 
 type Q = Box<dyn Query>;
 
@@ -268,7 +274,7 @@ type End = Option<(Value, bool)>;
 
 /// Something is wrong with a value of a query.
 fn failed<T>(m: String) -> Result<T> {
-    perr(format!("failed to create query: {m}"))
+    Err(EsError::bad("query_shard_exception", format!("failed to create query: {m}")).into())
 }
 
 fn truth(s: &str) -> Result<bool> {
@@ -411,6 +417,49 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Like `resolve`, for what needs the values of the field document by document.
+    pub fn column(&self, name: &str) -> Target {
+        match self.resolve(name) {
+            Target::Text(_) => self.mapping.column(name),
+            t => t,
+        }
+    }
+
+    /// The type of a field, to say that something cannot be asked of it, and whether it is a runtime field.
+    fn typed(&self, name: &str) -> (bool, String) {
+        let own = self.runtime.iter().find(|r| r.name == name);
+        let runtime =
+            own.or_else(|| self.mapping.runtime.get(name).filter(|_| !self.mapping.is_computed(name)));
+        match runtime {
+            Some(r) => (true, r.def["type"].as_str().unwrap_or(r.ty.name()).to_string()),
+            None if name == "_index" => (false, name.into()),
+            None => (false, self.mapping.type_name(self.mapping.real(name)).to_string()),
+        }
+    }
+
+    /// Fails for a field whose words cannot be compared with a pattern.
+    pub fn no_patterns<T>(&self, name: &str, what: &str) -> Result<T> {
+        let kinds = if what == "regexp" { "keyword and text" } else { "keyword, text and wildcard" };
+        let which = self.which_is(name);
+        self.unable(name, format!("Can only use {what} queries on {kinds} fields - not on [{name}] {which}"))
+    }
+
+    /// Fails for a field of the wrong type.
+    fn unable<T>(&self, name: &str, m: String) -> Result<T> {
+        match self.typed(name).0 {
+            true => ask::refused(m),
+            false => Err(EsError::bad("query_shard_exception", m).into()),
+        }
+    }
+
+    /// The same as words.
+    pub fn which_is(&self, name: &str) -> String {
+        match self.typed(name) {
+            (true, ty) => format!("which is a runtime field of type [{ty}]"),
+            (_, ty) => format!("which is of type [{ty}]"),
+        }
+    }
+
     /// A whole query: whole documents, not the objects of `nested` fields.
     pub fn parse(&self, v: &Value) -> Result<Q> {
         let q = self.parse_at(v, 0)?;
@@ -444,7 +493,7 @@ impl<'a> Ctx<'a> {
         let q = self.one(name, b, depth)?;
         let boost = b.get("boost").or_else(|| b.as_object()?.values().next()?.get("boost"));
         Ok(match boost.and_then(Value::as_f64) {
-            Some(x) if x != 1.0 && x >= 0.0 => Box::new(BoostQuery::new(q, x as f32)),
+            Some(x) if x != 1.0 && x >= 0.0 => Box::new(Boosted(q, x as f32)),
             _ => q,
         })
     }
@@ -458,6 +507,11 @@ impl<'a> Ctx<'a> {
     }
 
     fn one(&self, name: &str, b: &Value, depth: usize) -> Result<Q> {
+        if self.mapping.analyzed {
+            if let Some(q) = self.worded(name, b, depth)? {
+                return Ok(q);
+            }
+        }
         match name {
             "match_all" => Ok(all()),
             "match_none" => Ok(none()),
@@ -476,8 +530,14 @@ impl<'a> Ctx<'a> {
                 )))
             }
             "term" => {
+                if b.as_object().is_some_and(|o| o.values().any(Value::is_array)) {
+                    return perr("[term] query does not support array of values");
+                }
                 let (f, v, m) = field_body(name, b, "value")?;
                 only(name, m, &["value", "case_insensitive"])?;
+                if self.mapping.analyzed && is_true(m.and_then(|m| m.get("case_insensitive"))) {
+                    return self.in_any_case(f, v);
+                }
                 let whole = matches!(self.resolve(f), Target::Bool(_));
                 if is_true(m.and_then(|m| m.get("case_insensitive"))) && !whole {
                     if let Some(q) = self.same_everywhere(f, &text(v), true) {
@@ -495,6 +555,9 @@ impl<'a> Ctx<'a> {
                     .flatten()
                     .filter(|(k, _)| *k != "boost" && *k != "_name")
                     .collect();
+                if let Some((f, _)) = o.iter().find(|(_, v)| !v.is_array() && !v.is_object()) {
+                    return perr(format!("[terms] query does not support [{f}]"));
+                }
                 let [(f, Value::Array(vals))] = o[..] else {
                     return perr("[terms] query requires one field with an array of values");
                 };
@@ -750,7 +813,7 @@ impl<'a> Ctx<'a> {
                         as_score(v)
                     }) as Judge)
                 };
-                Ok(self.rescore(q, b.get("min_score").and_then(Value::as_f64), Arc::new(judge)))
+                Ok(self.rescore(q, b.get("min_score").and_then(Value::as_f64), Arc::new(judge), false))
             }
             "function_score" => self.function_score(b, depth),
             "boosting" => {
@@ -765,7 +828,7 @@ impl<'a> Ctx<'a> {
                     let set = set(r)?;
                     Ok(Box::new(move |d, s| Some(if set.contains(d) { s * x as f32 } else { s })) as Judge)
                 };
-                Ok(self.rescore(self.parse_at(p, depth + 1)?, None, Arc::new(judge)))
+                Ok(self.rescore(self.parse_at(p, depth + 1)?, None, Arc::new(judge), false))
             }
             "distance_feature" => {
                 only(name, b.as_object(), &["field", "origin", "pivot"])?;
@@ -881,7 +944,7 @@ impl<'a> Ctx<'a> {
                 let mut check = open(r)?;
                 Ok(Box::new(move |d, _| check(d)) as Judge)
             };
-            return Box::new(Rescore { inner, judge: Arc::new(judge), picks: Picks::ByDoc });
+            return Box::new(Rescore { inner, judge: Arc::new(judge), picks: Picks::ByDoc, under: false });
         }
         if !self.mapping.has_nested() {
             return Box::new(Scan { name, open: Arc::new(open) });
@@ -894,9 +957,9 @@ impl<'a> Ctx<'a> {
         Box::new(Scan { name, open: Arc::new(open) })
     }
 
-    fn rescore(&self, inner: Q, min: Option<f64>, judge: OpenJudge) -> Q {
+    fn rescore(&self, inner: Q, min: Option<f64>, judge: OpenJudge, under: bool) -> Q {
         let Some(min) = min else {
-            return Box::new(Rescore { inner, judge, picks: Picks::All });
+            return Box::new(Rescore { inner, judge, picks: Picks::All, under });
         };
         let inner = match self.seen() {
             Some(_) => self.visible(inner).unwrap_or_else(|_| none()),
@@ -914,7 +977,7 @@ impl<'a> Ctx<'a> {
                 j(d, s).filter(|s| f64::from(*s) >= min)
             }) as Judge)
         };
-        Box::new(Rescore { inner, judge: Arc::new(judge), picks: Picks::ByScore })
+        Box::new(Rescore { inner, judge: Arc::new(judge), picks: Picks::ByScore, under })
     }
 
     /// Which documents of a segment a query matches.
@@ -1122,7 +1185,7 @@ impl<'a> Ctx<'a> {
                 as_score(v)
             }) as Judge)
         };
-        Ok(self.rescore(q, b.get("min_score").and_then(Value::as_f64), Arc::new(judge)))
+        Ok(self.rescore(q, b.get("min_score").and_then(Value::as_f64), Arc::new(judge), true))
     }
 
     fn function(&self, kind: &str, b: &Value) -> Result<OpenFunction> {
@@ -1472,7 +1535,7 @@ impl<'a> Ctx<'a> {
                 Some(s)
             }) as Judge)
         };
-        Ok(Box::new(Rescore { inner: q, judge: Arc::new(judge), picks: Picks::ByDoc }))
+        Ok(Box::new(Rescore { inner: q, judge: Arc::new(judge), picks: Picks::ByDoc, under: false }))
     }
 
     /// Field names matching a pattern. Plain names are returned as they are.
@@ -1527,7 +1590,7 @@ impl<'a> Ctx<'a> {
             | Target::Ip(p)
             | Target::Geo(p)
             | Target::Range(p, _) => self.mapping.rules(p),
-            Target::Vector(..) | Target::Index(_) | Target::Unmapped => Rules::plain(),
+            Target::Vector(..) | Target::Words(..) | Target::Index(_) | Target::Unmapped => Rules::plain(),
         }
     }
 
@@ -1589,17 +1652,25 @@ impl<'a> Ctx<'a> {
         let fs = &self.fields;
         let s = &*text(v);
         if f == "_id" {
-            return Ok(Box::new(TermQuery::new(Term::from_field_text(fs.id, s), IndexRecordOption::Basic)));
+            let q = Box::new(TermQuery::new(Term::from_field_text(fs.id, s), IndexRecordOption::Basic));
+            return Ok(if self.mapping.analyzed { Box::new(Constant(q)) } else { q });
         }
         let t = self.resolve(f);
         self.searchable(f, &t)?;
         let same = || Some((v.clone(), true));
+        if self.mapping.analyzed {
+            if let Some(q) = self.exactly(f, &t, s)? {
+                return Ok(q);
+            }
+        }
         Ok(match &t {
             Target::Keyword(p) => {
                 let s = if self.rules(&t).lowercase { &s.to_lowercase() } else { s };
                 Box::new(TermQuery::new(str_term(fs.keyword, p, s), IndexRecordOption::Basic))
             }
-            Target::Text(p) => Box::new(TermQuery::new(str_term(fs.text, p, s), IndexRecordOption::WithFreqs)),
+            Target::Text(p) | Target::Words(p, _) => {
+                Box::new(TermQuery::new(str_term(fs.text, p, s), IndexRecordOption::WithFreqs))
+            }
             Target::Bool(p) => self.boolean(p, truth(s)?),
             Target::Long(p) | Target::Double(p) => {
                 let n = match self.rules(&t).num {
@@ -1630,7 +1701,8 @@ impl<'a> Ctx<'a> {
                 }
                 let ip = fields::ip(&json!(s)).or_else(failed)?;
                 let term = |s: String| -> Box<dyn Query> {
-                    Box::new(TermQuery::new(str_term(fs.keyword, p, &s), IndexRecordOption::Basic))
+                    let q = Box::new(TermQuery::new(str_term(fs.keyword, p, &s), IndexRecordOption::Basic));
+                    if self.mapping.analyzed { Box::new(Constant(q)) } else { q }
                 };
                 match ip {
                     // Older indices have these as they were written.
@@ -1697,6 +1769,9 @@ impl<'a> Ctx<'a> {
         let lowercase = self.rules(&of).lowercase;
         let t = |v: &Value| match (f, &of) {
             ("_id", _) => Some(Term::from_field_text(self.fields.id, &text(v))),
+            (_, Target::Keyword(p)) if self.mapping.analyzed => {
+                Some(str_term(self.fields.keyword, p, &self.mapping.keyword_form(p, text(v))))
+            }
             (_, Target::Keyword(p)) if lowercase => {
                 Some(str_term(self.fields.keyword, p, &text(v).to_lowercase()))
             }
@@ -1713,7 +1788,9 @@ impl<'a> Ctx<'a> {
                 return Ok(self.computed(b, move |c, x| set.contains(&c.text(x))));
             }
         }
-        Ok(any(vals.iter().map(|v| self.term(f, v)).collect::<Result<_>>()?))
+        let q = any(vals.iter().map(|v| self.term(f, v)).collect::<Result<_>>()?);
+        // Which of them it is does not matter.
+        Ok(if self.mapping.analyzed { Box::new(Constant(q)) } else { q })
     }
 
     fn range(&self, f: &str, lo: End, hi: End, format: Option<&DateFormat>, tz: Zone) -> Result<Q> {
@@ -1792,13 +1869,29 @@ impl<'a> Ctx<'a> {
                 let lowercase = self.rules(&of).lowercase;
                 let term = |b: End| {
                     bound(b.map(|(v, incl)| {
-                        let v = if lowercase { text(&v).to_lowercase() } else { text(&v) };
+                        let v = match text(&v) {
+                            v if self.mapping.analyzed => self.mapping.keyword_form(p, v),
+                            v if lowercase => v.to_lowercase(),
+                            v => v,
+                        };
                         (str_term(fs.keyword, p, &v), incl)
                     }))
                 };
+                if self.mapping.analyzed {
+                    let form = |b: &End| {
+                        let (v, incl) = b.as_ref()?;
+                        Some((json!(self.mapping.keyword_form(p, text(v))), *incl))
+                    };
+                    let accept = Arc::new(within(form(&lo), form(&hi), false));
+                    let query = Box::new(RangeQuery::new(term(lo), term(hi)));
+                    let base = str_term(fs.keyword, p, "").serialized_value_bytes().to_vec();
+                    return Ok(Box::new(Told { query, base, accept }));
+                }
                 (term(lo), term(hi))
             }
-            Target::Text(p) => return Ok(self.multi(fs.text, p, "", within(lo, hi, false))),
+            Target::Text(p) | Target::Words(p, _) => {
+                return Ok(self.multi(fs.text, p, "", within(lo, hi, false)))
+            }
             Target::Bool(_) | Target::Runtime(_) if self.is_bool(&of) => {
                 let end = |b: End| -> Result<Option<(bool, bool)>> {
                     b.map(|(v, incl)| Ok((truth(&text(&v))?, incl))).transpose()
@@ -1969,11 +2062,13 @@ impl<'a> Ctx<'a> {
         if f == "_id" {
             return Ok(all());
         }
+        // The parts of a field are there if the field is, unless nothing is known about them but their words.
+        let f = self.mapping.measured(f).unwrap_or(f);
         Ok(match self.resolve(f) {
-            Target::Text(p) => Box::new(TermQuery::new(
+            Target::Text(p) | Target::Words(p, _) => Box::new(Constant(Box::new(TermQuery::new(
                 Term::from_field_text(self.fields.names, &p),
                 IndexRecordOption::Basic,
-            )),
+            )))),
             Target::Keyword(p) | Target::Bool(p) | Target::Ip(p) => {
                 Box::new(ExistsQuery::new(format!("k.{p}"), false))
             }
@@ -2169,7 +2264,8 @@ impl<'a> Ctx<'a> {
         let mut t = json_term(field, path);
         t.append_type_and_str("");
         let base = t.serialized_value_bytes().to_vec();
-        Box::new(MultiTerm { field, base, prefix: prefix.to_string(), accept: Arc::new(accept) })
+        let shown = format!("{path}:{prefix}*");
+        Box::new(MultiTerm { field, base, prefix: prefix.to_string(), accept: Arc::new(accept), shown })
     }
 
     fn ast(&self, a: &Ast, fields: Option<&[String]>) -> Result<Q> {
@@ -2308,6 +2404,32 @@ pub fn in_net(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u8) -> bool {
 
 type Accept = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// A query of which it is known what words it finds, to highlight them.
+struct Told {
+    query: Q,
+    /// Dictionary key of the empty string at the path of the field.
+    base: Vec<u8>,
+    accept: Accept,
+}
+
+impl Clone for Told {
+    fn clone(&self) -> Self {
+        Told { query: self.query.box_clone(), base: self.base.clone(), accept: self.accept.clone() }
+    }
+}
+
+impl std::fmt::Debug for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.query.fmt(f)
+    }
+}
+
+impl Query for Told {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        self.query.weight(scoring)
+    }
+}
+
 /// Matches documents having any term of a JSON path that a predicate accepts.
 #[derive(Clone)]
 struct MultiTerm {
@@ -2316,11 +2438,13 @@ struct MultiTerm {
     base: Vec<u8>,
     prefix: String,
     accept: Accept,
+    /// How it is written in an explanation.
+    shown: String,
 }
 
 impl std::fmt::Debug for MultiTerm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MultiTerm({:?})", self.prefix)
+        f.write_str(&self.shown)
     }
 }
 

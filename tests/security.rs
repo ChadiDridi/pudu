@@ -1377,3 +1377,182 @@ fn filters_and_what_mappings_say() {
     // Without the script of one document it is not known who may see it.
     assert_eq!(who("bad", json!({"bool": {"must_not": [{"range": {"bad": {"gte": 100}}}]}})), None);
 }
+
+#[test]
+fn analyzers_read_no_files() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    let at = "/etc/passwd";
+    let parts = [
+        ("filter", json!({"type": "stop", "stopwords_path": at})),
+        ("filter", json!({"type": "synonym", "synonyms_path": at})),
+        ("filter", json!({"type": "synonym_graph", "synonyms_path": at})),
+        ("filter", json!({"type": "synonym", "synonyms_set": "own"})),
+        ("filter", json!({"type": "keep", "keep_words_path": at})),
+        ("filter", json!({"type": "keyword_marker", "keywords_path": at})),
+        ("filter", json!({"type": "stemmer_override", "rules_path": at})),
+        ("filter", json!({"type": "common_grams", "common_words_path": at})),
+        ("filter", json!({"type": "elision", "articles_path": at})),
+        ("filter", json!({"type": "dictionary_decompounder", "word_list_path": at})),
+        ("filter", json!({"type": "word_delimiter", "protected_words_path": at})),
+        ("filter", json!({"type": "word_delimiter_graph", "type_table_path": at})),
+        ("filter", json!({"type": "hunspell", "locale": "../../etc"})),
+        ("char_filter", json!({"type": "mapping", "mappings_path": at})),
+    ];
+    for (kind, part) in &parts {
+        let mut a = json!({"tokenizer": "standard"});
+        a[*kind] = json!(["p"]);
+        let own = json!({"settings": {"analysis": {*kind: {"p": part}, "analyzer": {"a": a}}}});
+        let r = root.req("PUT", "/files", own.clone());
+        assert_eq!(r.0, 400, "{part}: {}", r.1);
+        assert!(!r.1.to_string().contains("root:"), "{}", r.1);
+        assert_eq!(
+            root.req("PUT", "/_index_template/files", json!({"index_patterns": ["f*"], "template": own})).0,
+            400
+        );
+        let mut ask = json!({"tokenizer": "standard", "text": "root"});
+        ask[*kind] = json!([part]);
+        let r = root.req("POST", "/_analyze", ask);
+        assert_eq!(r.0, 400, "{part}: {}", r.1);
+        assert!(!r.1.to_string().contains("root:"), "{}", r.1);
+    }
+    let own =
+        json!({"settings": {"analysis": {"analyzer": {"a": {"type": "english", "stopwords_path": at}}}}});
+    assert_eq!(root.req("PUT", "/files", own).0, 400);
+}
+
+#[test]
+fn who_may_analyze() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    let own = json!({"analysis": {"analyzer": {"a": {"type": "stop", "stopwords": ["secret"]}}}});
+    root.ok("PUT", "/x", json!({"settings": own}));
+    add(&t, "reader", can(&["x"], &["read"]));
+    add(&t, "looker", can(&["x"], &["view_index_metadata"]));
+    add(&t, "other", can(&["y"], &["all"]));
+    let ask = json!({"analyzer": "a", "text": "a secret word"});
+    let words =
+        |v: Value| v["tokens"].as_array().unwrap().iter().map(|t| t["token"].clone()).collect::<Vec<_>>();
+    assert_eq!(words(of(&t, "looker").ok("POST", "/x/_analyze", ask.clone())), ["a", "word"]);
+    // What it leaves out is a matter of the settings, which these cannot see.
+    of(&t, "reader").no("POST", "/x/_analyze", ask.clone());
+    of(&t, "other").no("POST", "/x/_analyze", ask.clone());
+    let plain = json!({"analyzer": "standard", "text": "A Word"});
+    assert_eq!(words(of(&t, "other").ok("POST", "/_analyze", plain)), ["a", "word"]);
+}
+
+#[test]
+fn words_of_hidden_documents() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    let p = json!({
+        "n": {"type": "long"}, "team": {"type": "keyword"}, "secret": {"type": "text"},
+        "m": {"type": "text", "fielddata": true, "analyzer": "english"},
+        "l": {"type": "nested", "properties": {"w": {"type": "text", "fielddata": true}}}});
+    root.ok("PUT", "/x", json!({"mappings": {"properties": p}}));
+    for n in 0..40 {
+        let (team, m) = match n % 4 {
+            0 => ("a", "foxes jumped over apples"),
+            _ => ("b", "foxes buried treasures"),
+        };
+        let d =
+            json!({"n": n, "team": team, "m": m, "secret": "blue apples", "l": [{"w": m}, {"w": "both"}]});
+        root.ok("PUT", &format!("/x/_doc/{n}"), d);
+    }
+    root.ok("POST", "/x/_refresh", Value::Null);
+    let filter = json!({"bool": {"must": [{"term": {"team": "a"}}, {"match": {"secret": "apples"}}]}});
+    add(&t, "a", json!({"indices": [{"names": ["x"], "privileges": ["read"], "query": filter}]}));
+    let u = of(&t, "a");
+    let ask = |b: Value| u.ok("POST", "/x/_search", b);
+    let words = |v: &Value| {
+        let l = v["buckets"].as_array().unwrap_or_else(|| panic!("{v}"));
+        l.iter()
+            .map(|b| (b["key"].as_str().unwrap().to_string(), b["doc_count"].as_i64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let own = [("appl", 10), ("fox", 10), ("jump", 10), ("over", 10)].map(|(w, n)| (w.to_string(), n));
+    let aggs = json!({
+        "w": {"terms": {"field": "m", "size": 50}},
+        "s": {"significant_text": {"field": "m", "size": 50, "min_doc_count": 1}},
+        "c": {"cardinality": {"field": "m"}},
+        "g": {"global": {}, "aggs": {"w": {"terms": {"field": "m", "size": 50}}}},
+        "l": {"nested": {"path": "l"}, "aggs": {"w": {"terms": {"field": "l.w", "size": 50}}}}});
+    let r = ask(json!({"size": 0, "aggs": aggs}));
+    let a = &r["aggregations"];
+    assert_eq!(words(&a["w"]), own);
+    assert_eq!(words(&a["g"]["w"]), own);
+    assert_eq!(a["c"]["value"], 4);
+    assert!(!r.to_string().contains("buri") && !r.to_string().contains("treasure"), "{r}");
+    assert_eq!(words(&a["l"]["w"]).len(), 5, "{r}");
+    // Sorted by their first word, and seen by scripts, there are only those that may be seen.
+    let r = ask(
+        json!({"size": 50, "sort": [{"m": "asc"}], "script_fields": {"w": {"script": "doc['m'].size()"}}}),
+    );
+    let hits = r["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 10);
+    assert!(hits.iter().all(|h| h["sort"] == json!(["appl"]) && h["fields"]["w"] == json!([4])), "{r}");
+    // All kinds of queries for words.
+    for q in [
+        json!({"match": {"m": "treasure"}}),
+        json!({"match_phrase": {"m": "foxes buried"}}),
+        json!({"match_phrase_prefix": {"m": "foxes bur"}}),
+        json!({"match_bool_prefix": {"m": "bur"}}),
+        json!({"fuzzy": {"m": "burx"}}),
+        json!({"prefix": {"m": "bur"}}),
+        json!({"query_string": {"query": "m:(bur* OR /treas.*/)"}}),
+        json!({"simple_query_string": {"query": "treasure buried", "fields": ["m"]}}),
+        json!({"combined_fields": {"query": "treasure", "fields": ["m"]}}),
+        json!({"nested": {"path": "l", "query": {"match": {"l.w": "treasures"}}}}),
+    ] {
+        assert_eq!(ask(json!({"query": q}))["hits"]["total"]["value"], 0, "{q}");
+        let all = root.ok("POST", "/x/_search", json!({"query": q}));
+        assert_eq!(all["hits"]["total"]["value"], 30, "{q}");
+    }
+    // What the filter looks for is not marked, only what was asked for.
+    let marks = json!({"fields": {"*": {}}, "require_field_match": false});
+    let r = ask(json!({"query": {"match": {"m": "jumping"}}, "highlight": marks, "size": 1}));
+    let h = &r["hits"]["hits"][0]["highlight"];
+    assert_eq!(h["m"], json!(["foxes <em>jumped</em> over apples"]), "{r}");
+    assert!(h.get("secret").is_none() && h.get("team").is_none(), "{r}");
+}
+
+#[test]
+fn scores_with_and_without_a_filter() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    let p = json!({"n": {"type": "long"}, "at": {"type": "date"}, "m": {"type": "text"}, "team": {"type": "keyword"}});
+    root.ok("PUT", "/x", json!({"mappings": {"properties": p}}));
+    for n in 1..9 {
+        let d = json!({"n": n, "m": "a word", "at": format!("2024-01-0{n}"), "team": "a"});
+        root.ok("PUT", &format!("/x/_doc/{n}"), d);
+    }
+    root.ok("POST", "/x/_refresh", Value::Null);
+    add(
+        &t,
+        "a",
+        json!({"indices": [{"names": ["x"], "privileges": ["read"], "query": {"term": {"team": "a"}}}]}),
+    );
+    let own = |q: &Value, u: &str| -> Vec<(i64, f64)> {
+        let r = of(&t, u).ok("POST", "/x/_search", json!({"query": q}));
+        let l = r["hits"]["hits"].as_array().unwrap();
+        let mut l: Vec<_> =
+            l.iter().map(|h| (h["_source"]["n"].as_i64().unwrap(), h["_score"].as_f64().unwrap())).collect();
+        l.sort_by_key(|h| h.0);
+        l
+    };
+    let near = json!({"distance_feature": {"field": "at", "origin": "2024-01-08T00:00:00.000Z", "pivot": "1d", "boost": 4}});
+    let script = json!({"script": {"script": "doc['n'].value > 2", "boost": 3}});
+    let score = json!({"script_score": {"query": script, "script": "_score + doc['n'].value", "boost": 2}});
+    let sum = json!({"function_score": {"query": {"match": {"m": {"query": "word", "boost": 2}}}, "field_value_factor": {"field": "n"}, "boost_mode": "replace", "boost": 5}});
+    for q in [&near, &script, &score, &sum] {
+        let all = own(q, "root");
+        assert_eq!(all, own(q, "a"), "{q}");
+        let more = json!({"bool": {"must": [q], "boost": 2}});
+        assert_eq!(own(&more, "root"), own(&more, "a"), "{q}");
+    }
+    assert_eq!(own(&near, "a")[7], (8, 4.0));
+    assert_eq!(own(&script, "a")[0], (3, 3.0));
+    assert_eq!(own(&score, "a")[0], (3, 12.0));
+    // A boost is for the query in it, whose score is not used here.
+    assert_eq!(own(&sum, "a")[0], (1, 1.0));
+}

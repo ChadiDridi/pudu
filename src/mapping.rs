@@ -7,16 +7,19 @@
 //! * `k`: keywords and booleans, inverted index plus a columnar dictionary
 //! * `n`: numbers and dates (epoch ms), points and vectors: columnar only, no postings
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 use tantivy::schema::OwnedValue;
 
+use crate::analysis::pack::Texts;
+use crate::analysis::{Analysis, Analyzer, TextField, STARTS};
 use crate::dates::Zone;
 use crate::docs::Runtime;
-use crate::fields::{self, text, Rules};
+use crate::error::EsError;
+use crate::fields::{self, text, Often, Rules};
 use crate::formats::{self, DateFormat};
 use crate::query::{ip_num, ip_text};
 use crate::search::SourceFilter;
@@ -308,7 +311,8 @@ enum From {
 const GIVEN: &str = "Cannot index data directly into a field with a [script] parameter";
 
 /// What `reads` says for indices in which all parameters of fields count.
-pub const READS: u64 = 2;
+/// Since 3 they have their own analyzers, and texts are in the index as those made them.
+pub const READS: u64 = 3;
 
 #[derive(Clone, Debug)]
 pub struct Mapping {
@@ -340,6 +344,9 @@ pub struct Mapping {
     /// Whether the parameters of fields count. In indices of version 0.8 and older they were
     /// written down, but few of them did anything, and what was indexed then has to be found.
     pub modern: bool,
+    /// Whether the index has its own analyzers. Before version 0.10 there was one for everything.
+    pub analyzed: bool,
+    pub analysis: Arc<Analysis>,
     /// Whether texts are taken as numbers and decimals as whole ones, for fields that do not say so.
     pub coerce: bool,
     /// With too many fields, the values of new ones are left out rather than the document refused.
@@ -371,6 +378,8 @@ impl Default for Mapping {
             source: None,
             date_formats: None,
             modern: true,
+            analyzed: true,
+            analysis: Analysis::none(),
             coerce: true,
             ignore_beyond: false,
             dynamic: Dynamic::default(),
@@ -397,6 +406,8 @@ pub enum Target {
     Range(String, Span),
     /// A script computes the values.
     Runtime(Arc<crate::docs::Bound>),
+    /// The words of a text as values, which its field allows.
+    Words(String, Often),
     /// The name of the index, the same for all documents.
     Index(String),
     Unmapped,
@@ -408,6 +419,7 @@ impl Target {
         match self {
             Target::Text(p)
             | Target::Keyword(p)
+            | Target::Words(p, _)
             | Target::Bool(p)
             | Target::Long(p)
             | Target::Double(p)
@@ -469,6 +481,7 @@ impl Mapping {
                 _ if name == SEQ_NO || name == VERSION => return Target::Long(name.into()),
                 _ if name == "_index" => return Target::Index(self.index.clone()),
                 _ if name == IGNORED => return Target::Keyword(name.into()),
+                _ if self.open_part(name).is_some() => return Target::Text(name.into()),
                 _ if parents(name).any(|p| self.fields.get(p) == Some(&FieldType::Flattened)) => {
                     return Target::Keyword(name.into())
                 }
@@ -492,6 +505,20 @@ impl Mapping {
             Some(FieldType::Vector(k)) => Target::Vector(p, k.clone()),
             Some(FieldType::Range(s)) => Target::Range(p, *s),
             Some(FieldType::Disabled) | None => Target::Unmapped,
+        }
+    }
+
+    /// Where the values of a field are, for what needs them document by document.
+    pub fn column(&self, name: &str) -> Target {
+        match self.resolve(name) {
+            Target::Text(p) if self.analyzed => match self.rules(&p).fielddata {
+                Some(often) => Target::Words(p, often),
+                None => Target::Text(p),
+            },
+            Target::Unmapped if self.analyzed && self.whole_of(name).is_some() => {
+                Target::Text(self.real(name).to_string())
+            }
+            t => t,
         }
     }
 
@@ -531,6 +558,52 @@ impl Mapping {
         let mut v: Vec<_> = parents(path).filter(|p| self.is_nested(p)).map(str::to_string).collect();
         v.reverse();
         v
+    }
+
+    /// How many objects of `nested` fields a field is in that the other one is not in.
+    fn levels(&self, path: &str, other: &str) -> usize {
+        let within = |p: &str| other.strip_prefix(p).is_some_and(|rest| rest.starts_with('.'));
+        parents(path).filter(|p| self.is_nested(p) && !within(p)).count()
+    }
+
+    /// Whether the values of a `nested` field are in the parent too, and in the root if they are not there
+    /// anyway.
+    fn included(&self, path: &str) -> (bool, bool) {
+        let Some(o) = self.objects.get(path) else { return (false, false) };
+        (o.in_parent, o.in_root && !(o.in_parent && self.parent_in_root(path)))
+    }
+
+    /// Whether what is in the document around a `nested` field is in the root.
+    fn parent_in_root(&self, path: &str) -> bool {
+        let of =
+            |p: &str| self.objects.get(p).is_some_and(|o| o.in_root || o.in_parent && self.parent_in_root(p));
+        parents(path).find(|p| self.is_nested(p)).is_none_or(of)
+    }
+
+    /// Why the value of a field cannot be copied to another one.
+    fn no_copy(&self, path: &str, to: &str) -> Option<String> {
+        if self.subs.contains_key(to) {
+            return Some(format!("[copy_to] may not be used to copy to a multi-field: [{to}]"));
+        }
+        if self.is_object(to) {
+            return Some(format!("Cannot copy to field [{to}] since it is mapped as an object"));
+        }
+        let of = |p: &str| self.nested_around(p).pop();
+        let target = of(to).filter(|p| !path.strip_prefix(&**p).is_some_and(|rest| rest.starts_with('.')))?;
+        Some(format!(
+            "Illegal combination of [copy_to] and [nested] mappings: [copy_to] may only copy data to the current \
+             nested document or any of its parents, however one [copy_to] directive is trying to copy data from \
+             nested object [{}] to [{target}]",
+            of(path).unwrap_or("null".into())
+        ))
+    }
+
+    /// The fields to which others are copied, as pairs.
+    fn copied(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.also.keys().flat_map(|path| {
+            let l = self.defs.get(path).and_then(|d| d["copy_to"].as_array());
+            l.into_iter().flatten().filter_map(|to| Some((path.as_str(), to.as_str()?)))
+        })
     }
 
     /// Whether the path is an object rather than a field.
@@ -580,6 +653,8 @@ impl Mapping {
             defs: one(&self.defs, path),
             rules: one(&self.rules, path),
             modern: self.modern,
+            analyzed: self.analyzed,
+            analysis: self.analysis.clone(),
             coerce: self.coerce,
             reject_malformed: self.reject_malformed,
             ..Default::default()
@@ -595,7 +670,7 @@ impl Mapping {
             let able = match t {
                 Some(FieldType::Disabled) => (false, ty == "binary" && r.columns),
                 Some(FieldType::Vector(_)) => (self.defs.get(own).is_none_or(|d| d["index"] != false), false),
-                Some(FieldType::Text { .. }) => (r.index, false),
+                Some(FieldType::Text { .. }) => (r.index, matches!(self.column(f), Target::Words(..))),
                 Some(FieldType::Range(_) | FieldType::Flattened) => (r.index, r.columns),
                 _ if ty == "unsigned_long" => (r.index, r.columns),
                 // Columns can be searched as well, if slowly.
@@ -605,6 +680,11 @@ impl Mapping {
                 return;
             }
             out.push((f.to_string(), ty.to_string(), able.0, able.1));
+            if ty == "search_as_you_type" {
+                let parts = r.words.iter().flat_map(|w| &w.parts);
+                let kind = |p: &str| if p == STARTS { "prefix" } else { ty }.to_string();
+                out.extend(parts.map(|p| (format!("{f}.{}", p.0), kind(&p.0), able.0, false)));
+            }
             if let Some(FieldType::Text { keyword: Some(_) }) = t {
                 let r = self.keyword_rules(own);
                 out.push((format!("{f}.keyword"), "keyword".into(), r.index || r.columns, r.columns));
@@ -733,6 +813,15 @@ impl Mapping {
                 if !next.fields.contains_key(to) && !next.fields.contains_key(to.trim_end_matches(".keyword"))
                 {
                     bail!("Invalid [path] value [{to}] for field alias [{a}]: an alias must refer to an existing field in the mappings.");
+                }
+            }
+            for (path, to) in next.copied() {
+                // One that was let through by an older version stays.
+                if let Some(why) = next
+                    .no_copy(path, to)
+                    .filter(|_| self.no_copy(path, to).is_none() || !self.copied().any(|c| c == (path, to)))
+                {
+                    return Err(EsError::bad("illegal_argument_exception", why).into());
                 }
             }
             if next.count() > next.max_fields.max(self.count()) {
@@ -990,9 +1079,9 @@ impl Mapping {
             _ if def.contains_key("properties") && !self.strict() => {
                 let mut own = def.clone();
                 own.shift_remove("properties");
-                return fields::check(path, &own);
+                return self.check_field(path, &own);
             }
-            _ => return fields::check(path, def),
+            _ => return self.check_field(path, def),
         };
         for (k, v) in def.iter().filter(|(k, _)| *k != "type" && *k != "synthetic_source_keep") {
             if !known.contains(&k.as_str()) {
@@ -1010,6 +1099,128 @@ impl Mapping {
             }
         }
         Ok(())
+    }
+
+    /// Fails if fields of a template name analyzers that are not there, which `merge_lenient` passes over.
+    pub fn check_analyzers(&self, m: &Value) -> Result<()> {
+        fn fields(m: &Mapping, around: &str, list: Option<&Value>) -> Result<()> {
+            for (k, def) in list.and_then(Value::as_object).into_iter().flatten() {
+                let (path, Some(o)) = (format!("{around}{k}"), def.as_object()) else { continue };
+                if o.get("type").is_some_and(|t| t == "text" || t == "keyword" || t == "search_as_you_type") {
+                    m.analysis.check(&path, o)?;
+                }
+                fields(m, &format!("{path}."), o.get("properties"))?;
+                fields(m, &format!("{path}."), o.get("fields"))?;
+            }
+            Ok(())
+        }
+        if self.analyzed {
+            fields(self, "", m.get("properties"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_field(&self, path: &str, def: &Map<String, Value>) -> Result<()> {
+        fields::check(path, def)?;
+        if self.analyzed {
+            self.analysis.check(path, def)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// What the texts of a field go through.
+    pub fn text_field(&self, path: &str) -> &Arc<TextField> {
+        let usual = self.analysis.plain_field();
+        if self.rules.is_empty() {
+            return usual;
+        }
+        self.rules(path).words.as_ref().or_else(|| self.part(path)).unwrap_or(usual)
+    }
+
+    /// A sub-field that is made of the texts of a field, like `_2gram`.
+    fn part(&self, path: &str) -> Option<&Arc<TextField>> {
+        let (field, name) = path.rsplit_once("._").map(|(f, n)| (f, &path[path.len() - n.len() - 1..]))?;
+        let parts = &self.rules.get(field)?.words.as_ref()?.parts;
+        parts.iter().find(|p| p.0 == name).map(|p| &p.1)
+    }
+
+    /// Those that can be searched under their own name.
+    fn open_part(&self, path: &str) -> Option<&Arc<TextField>> {
+        let field = path.rsplit_once('.')?.0;
+        self.part(path).filter(|_| self.type_name(field) == "search_as_you_type")
+    }
+
+    /// The field that a part with a name belongs to.
+    pub fn whole_of(&self, path: &str) -> Option<&str> {
+        let name = self.real(path);
+        if self.fields.contains_key(name) || self.open_part(name).is_none() {
+            return None;
+        }
+        // Its name leads into this text or into the one of an alias.
+        let (f, _) = name.rsplit_once('.')?;
+        self.fields.get_key_value(f).map(|(f, _)| f.as_str())
+    }
+
+    /// The same, if the lengths of the part are kept.
+    pub fn measured(&self, path: &str) -> Option<&str> {
+        self.whole_of(path).filter(|_| self.open_part(self.real(path)).is_some_and(|p| p.norms))
+    }
+
+    /// The texts of a document by their fields. `size` is about how long they are.
+    pub fn texts(&self, l: Vec<(String, OwnedValue)>, size: usize) -> Texts {
+        fn put(v: &OwnedValue, out: &mut Texts) {
+            match v {
+                OwnedValue::Str(s) => out.push(s),
+                OwnedValue::Array(l) => l.iter().for_each(|v| put(v, out)),
+                _ => {}
+            }
+        }
+        // Values of objects in a list come one after the other, but all count as one text. A few are found faster
+        // by looking at all of them.
+        let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
+        if l.len() > 32 {
+            l.iter().enumerate().for_each(|(i, (p, _))| places.entry(p).or_default().push(i));
+        }
+        let mut out = Texts::with_room(l.len(), size);
+        for (i, (path, v)) in l.iter().enumerate() {
+            if places.is_empty() {
+                if l[..i].iter().any(|o| o.0 == *path) {
+                    continue;
+                }
+                out.start(path, self.text_field(path));
+                put(v, &mut out);
+                l[i + 1..].iter().filter(|o| o.0 == *path).for_each(|o| put(&o.1, &mut out));
+            } else if let Some(all) = places.get(&**path).filter(|l| l[0] == i) {
+                out.start(path, self.text_field(path));
+                all.iter().for_each(|i| put(&l[*i].1, &mut out));
+            }
+        }
+        out
+    }
+
+    /// The analyzer that shows what becomes of a text in a field, or why there is none.
+    pub fn analyzer_of(&self, path: &str) -> Result<Arc<Analyzer>, String> {
+        let name = self.real(path);
+        let keyword = |r: &Rules| {
+            let own = r.normalizer.as_ref().map(|n| Arc::new(n.analyzer()));
+            own.unwrap_or_else(|| self.analysis.analyzer("keyword").expect("it is always there"))
+        };
+        // The places between the values of a list are a matter of the field.
+        let spaced = |f: &Arc<TextField>| Arc::new(f.index.spaced(f.gap));
+        let parent = name.strip_suffix(".keyword").and_then(|p| self.fields.get(p));
+        match (self.fields.get(name), parent) {
+            (Some(FieldType::Text { .. }), _) => Ok(spaced(self.text_field(name))),
+            (Some(FieldType::Keyword { .. }), _) if self.type_name(name) == "keyword" => {
+                Ok(keyword(self.rules(name)))
+            }
+            (None, Some(FieldType::Text { keyword: Some(_) })) => Ok(keyword(self.rules(name))),
+            (None, _) => Ok(self.open_part(name).map_or_else(|| self.analysis.usual().clone(), spaced)),
+            _ => Err(format!(
+                "Can't process field [{path}], Analysis requests are only supported on tokenized fields"
+            )),
+        }
     }
 
     /// The type of a field in this index.
@@ -1054,7 +1265,11 @@ impl Mapping {
     }
 
     fn set_rules(&mut self, path: &str, def: &Map<String, Value>) {
-        let r = if self.modern { Some(Rules::new(def)) } else { Rules::old(def) };
+        let r = match (self.analyzed, self.modern) {
+            (true, _) => Some(Rules::analyzed(def, &self.analysis)),
+            (_, true) => Some(Rules::new(def)),
+            _ => Rules::old(def),
+        };
         match r.filter(|r| !r.is_plain()) {
             Some(r) => self.rules.insert(path.into(), Arc::new(r)),
             None => self.rules.remove(path),
@@ -1144,8 +1359,10 @@ impl Mapping {
             Some(Value::Array(a)) => also.extend(a.iter().filter_map(Value::as_str).map(str::to_string)),
             _ => {}
         }
-        if let Some(c) = def.get_mut("copy_to").filter(|c| c.is_string()) {
-            *c = json!([c.take()]);
+        match def.get_mut("copy_to") {
+            Some(c) if c.is_string() => *c = json!([c.take()]),
+            Some(Value::Array(a)) if a.is_empty() && self.modern => drop(def.shift_remove("copy_to")),
+            _ => {}
         }
         if also.is_empty() {
             self.also.remove(&path);
@@ -1262,7 +1479,9 @@ impl Mapping {
             if let Some(d) = o.dynamic {
                 def["dynamic"] = json!(d.name());
             }
-            for (k, on) in [("include_in_parent", o.in_parent), ("include_in_root", o.in_root)] {
+            let (in_parent, in_root) =
+                if self.modern { self.included(path) } else { (o.in_parent, o.in_root) };
+            for (k, on) in [("include_in_parent", in_parent), ("include_in_root", in_root)] {
                 if on {
                     def[k] = json!(true);
                 }
@@ -1422,7 +1641,8 @@ impl Mapping {
                     return Runtime::new(path, &def).is_ok().then_some(Guess::Runtime(def));
                 }
                 let o = def.as_object()?;
-                let ok = FieldType::from_json(o).is_ok() && (!self.modern || fields::check(path, o).is_ok());
+                let ok =
+                    FieldType::from_json(o).is_ok() && (!self.modern || self.check_field(path, o).is_ok());
                 return ok.then_some(Guess::Field(def));
             }
         }
@@ -1488,9 +1708,45 @@ pub struct Flat {
     pub children: Vec<Flat>,
     /// The fields with a value that is not in the index.
     pub ignored: Vec<String>,
+    /// What goes into the document around this object of a `nested` field.
+    up: Option<Box<Flat>>,
 }
 
 impl Flat {
+    /// The document so many levels above this one.
+    fn above(&mut self, levels: usize) -> &mut Flat {
+        (0..levels).fold(self, |f, _| f.up.get_or_insert_with(Box::default))
+    }
+
+    /// Its own values, without the objects inside of it.
+    fn values(&self) -> Flat {
+        let Flat { text, keyword, number, names, .. } = self;
+        Flat {
+            text: text.clone(),
+            keyword: keyword.clone(),
+            number: number.clone(),
+            names: names.clone(),
+            ..Flat::default()
+        }
+    }
+
+    /// Adds the values of another document.
+    fn take(&mut self, o: Flat) {
+        for (to, from) in
+            [(&mut self.text, o.text), (&mut self.keyword, o.keyword), (&mut self.number, o.number)]
+        {
+            from.into_iter().for_each(|(p, v)| match v {
+                OwnedValue::Array(a) => a.into_iter().for_each(|v| push(to, &p, v)),
+                v => push(to, &p, v),
+            });
+        }
+        self.names.extend(o.names);
+        o.ignored.iter().for_each(|p| self.ignore(p));
+        if let Some(up) = o.up {
+            self.above(1).take(*up);
+        }
+    }
+
     fn ignore(&mut self, path: &str) {
         if !self.ignored.iter().any(|p| p == path) {
             self.ignored.push(path.to_string());
@@ -1548,8 +1804,7 @@ impl Mapping {
             match s {
                 None => Seen::Nothing,
                 Some(s) if !fits(&s, most) || s.len() > LONGEST_TERM => Seen::Ignored,
-                Some(s) if r.lowercase => Seen::Value(json!(s.to_lowercase())),
-                Some(s) => Seen::Value(json!(s)),
+                Some(s) => Seen::Value(json!(r.keyword(s))),
             }
         };
         let Some(ty) = self.fields.get(name) else {
@@ -1582,11 +1837,7 @@ impl Mapping {
             FieldType::GeoPoint | FieldType::Flattened if self.modern && null => Seen::Nothing,
             FieldType::GeoPoint => geo::read(v, r.ignore_z, self.strict(), self.forgives(name))
                 .map_or(Seen::Ignored, Seen::Point),
-            FieldType::Long if r.count => {
-                let mut n = 0;
-                crate::storage::analyzer().token_stream(&text(v)).process(&mut |_| n += 1);
-                or(Some(json!(n)))
-            }
+            FieldType::Long if r.count => or(Some(json!(self.count_words(r, &text(v))))),
             FieldType::Long | FieldType::Double => match r.shown_number(v, self.coerce) {
                 Ok(Some(OwnedValue::I64(i))) => or(Some(json!(i))),
                 Ok(Some(OwnedValue::U64(u))) => or(Some(json!(u))),
@@ -1610,9 +1861,23 @@ impl Mapping {
         let place = index.map_or(String::new(), |i| format!(" in [{i}]"));
         let name = self.real(name);
         match self.fields.get(name) {
-            Some(FieldType::Text { .. }) if self.type_name(name) == "text" => Err(format!(
-                "Fielddata is disabled on [{name}]{place}. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead."
-            )),
+            Some(FieldType::Text { .. }) if matches!(self.column(name), Target::Words(..)) => Ok(()),
+            Some(FieldType::Text { .. }) if self.type_name(name) == "text" => {
+                let m = format!("Fielddata is disabled on [{name}]{place}. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.");
+                Err(match self.analyzed {
+                    true => format!("{m} Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."),
+                    false => m,
+                })
+            }
+            Some(FieldType::Text { .. }) if self.type_name(name) == "match_only_text" => {
+                Err("match_only_text fields do not support sorting and aggregations".into())
+            }
+            Some(FieldType::Text { .. }) if self.type_name(name) == "search_as_you_type" => {
+                Err(format!("Fielddata is not supported on field [{name}] of type [search_as_you_type]"))
+            }
+            None if self.analyzed && self.whole_of(name).is_some() => {
+                Err(format!("Fielddata is not supported on field [{name}] of type [search_as_you_type]"))
+            }
             Some(FieldType::Text { .. } | FieldType::Disabled) => Err(format!(
                 "Can't load fielddata on [{name}] because fielddata is unsupported on fields of type [{}]. Use doc values instead.",
                 self.type_name(name)
@@ -1719,35 +1984,24 @@ impl Mapping {
                 bail!("Cannot write to a field alias [{path}].")
             }
             Value::Object(m) => {
-                let nested = match self.objects.get(path.as_str()) {
-                    Some(o) if o.nested => Some((o.in_parent, o.in_root)),
-                    _ => None,
-                };
-                if let Some((in_parent, in_root)) = nested {
+                if self.is_nested(path) {
                     let mut child = Flat::default();
                     self.members(path, m, &mut child, changed, depth)?;
-                    child.names.extend([CHILD.to_string(), child_of(path)]);
-                    let inner = std::mem::take(&mut child.children);
-                    out.children.extend(inner);
+                    out.children.append(&mut child.children);
                     // Elasticsearch says it about the whole document too.
                     std::mem::take(&mut child.ignored).iter().for_each(|p| out.ignore(p));
-                    if in_parent || in_root {
-                        // The parent of a nested object inside another one is not the root, but
-                        // both options are about finding its values without a `nested` query.
-                        let mut copy = Flat::default();
-                        self.members(path, m, &mut copy, changed, depth)?;
-                        for (to, from) in [
-                            (&mut out.text, copy.text),
-                            (&mut out.keyword, copy.keyword),
-                            (&mut out.number, copy.number),
-                        ] {
-                            from.into_iter().for_each(|(p, v)| match v {
-                                OwnedValue::Array(a) => a.into_iter().for_each(|v| push(to, &p, v)),
-                                v => push(to, &p, v),
-                            });
-                        }
-                        out.names.extend(copy.names);
+                    if let Some(up) = child.up.take() {
+                        out.take(*up);
                     }
+                    let (in_parent, in_root) = self.included(path);
+                    // Older indices have both in the parent.
+                    if in_parent || in_root && !self.analyzed {
+                        out.take(child.values());
+                    }
+                    if in_root && self.analyzed {
+                        out.above(self.nested_around(path).len()).take(child.values());
+                    }
+                    child.names.extend([CHILD.to_string(), child_of(path)]);
                     out.children.push(child);
                     return Ok(());
                 }
@@ -1966,7 +2220,7 @@ impl Mapping {
         out: &mut Flat,
         changed: &mut Before,
     ) -> Result<()> {
-        if path.is_empty() || path.contains(['\0', '\u{1}']) {
+        if path.is_empty() || path.contains(['\0', '\u{1}', '\u{2}', '\u{3}']) {
             return Ok(());
         }
         let ty = match self.fields.get(path) {
@@ -2043,7 +2297,9 @@ impl Mapping {
                 if self.strict() && matches!(ty, FieldType::Range(_)) && v.is_object() {
                     return self.refuse(&to, v, "it is an object");
                 }
-                match self.put(&to, v, copied || !own, out, changed) {
+                // Older indices have the copy beside the value.
+                let levels = if own || !self.analyzed { 0 } else { self.levels(path, &to) };
+                match self.put(&to, v, copied || !own, out.above(levels), changed) {
                     // Older indices take documents whatever becomes of the copies.
                     Err(_) if !self.modern => out.ignore(&to),
                     r => r?,
@@ -2083,8 +2339,7 @@ impl Mapping {
                     if !short(&s, *max) {
                         out.ignore(&format!("{path}.keyword"));
                     } else if r.index || r.columns {
-                        let s = if r.lowercase { s.to_lowercase() } else { s.clone() };
-                        push(&mut out.keyword, path, OwnedValue::Str(s));
+                        push(&mut out.keyword, path, OwnedValue::Str(r.keyword(s.clone())));
                     }
                 }
                 if !kept {
@@ -2099,9 +2354,7 @@ impl Mapping {
             FieldType::Keyword { ignore_above } => {
                 let mut s = text(v);
                 let ok = short(&s, *ignore_above);
-                if r.lowercase {
-                    s = s.to_lowercase();
-                }
+                s = r.keyword(s);
                 if !ok || s.len() > LONGEST_TERM {
                     out.ignore(path);
                 } else if kept {
@@ -2200,8 +2453,7 @@ impl Mapping {
                     Value::Number(n) => n.to_string(),
                     v => text(v),
                 };
-                let mut n = 0;
-                crate::storage::analyzer().token_stream(&v).process(&mut |_| n += 1);
+                let n = self.count_words(r, &v);
                 if kept {
                     push(&mut out.number, path, OwnedValue::I64(n));
                 }
@@ -2239,9 +2491,29 @@ impl Mapping {
         })
     }
 
-    /// Whether a keyword field is searched without regard to case.
-    pub fn lowercase(&self, path: &str) -> bool {
-        !self.rules.is_empty() && self.keyword_rules(path).lowercase
+    /// The value of a `token_count`.
+    fn count_words(&self, r: &Rules, s: &str) -> i64 {
+        if self.analyzed {
+            let f = r.words.as_ref().unwrap_or(self.analysis.plain_field());
+            return f.index.count(s, r.places);
+        }
+        let mut n = 0;
+        crate::storage::analyzer().token_stream(s).process(&mut |_| n += 1);
+        n
+    }
+
+    /// Whether the keywords of a field are not indexed as they are in the documents.
+    pub fn is_normalized(&self, path: &str) -> bool {
+        !self.rules.is_empty() && self.keyword_rules(path).is_normalized()
+    }
+
+    /// What is looked up of a keyword.
+    pub fn keyword_form(&self, path: &str, s: String) -> String {
+        if self.rules.is_empty() {
+            s
+        } else {
+            self.keyword_rules(path).keyword(s)
+        }
     }
 }
 

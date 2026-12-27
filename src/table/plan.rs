@@ -30,7 +30,7 @@ pub enum Ex {
 }
 
 /// Functions look at the values as they are.
-const LOWERED: [&str; 9] = ["==", "!=", "<", "<=", ">", ">=", "in", "is between", "like"];
+const NORMALIZED: [&str; 9] = ["==", "!=", "<", "<=", ">", ">=", "in", "is between", "like"];
 
 impl Ex {
     pub fn uses(&self, out: &mut FxHashSet<Slot>) {
@@ -44,21 +44,27 @@ impl Ex {
         }
     }
 
-    /// The condition as it is for columns whose texts were made lowercase before they were indexed:
-    /// what they are compared to is as well.
-    pub fn lowered(&self, lower: &dyn Fn(Slot) -> bool) -> Ex {
+    /// The condition as it is for columns whose texts were normalized before they were indexed: what
+    /// they are compared to is as well.
+    pub fn normalized(&self, form: &dyn Fn(Slot, &str) -> Option<String>) -> Ex {
         let mut e = self.clone();
         if let Ex::Call { f, args, .. } = &mut e {
-            let about = args.iter().any(|a| matches!(a, Ex::Col(s) if lower(*s)));
+            let of = args.iter().find_map(|a| match a {
+                Ex::Col(s) if form(*s, "").is_some() => Some(*s),
+                _ => None,
+            });
             let alone = args.iter().filter(|a| !a.is_lit()).count() == 1;
-            if about && alone && LOWERED.contains(&f.as_str()) {
-                for a in args {
-                    if let Ex::Lit(Val::Str(s)) = a {
-                        *a = Ex::Lit(Val::str(s.to_lowercase()));
+            match of.filter(|_| alone && NORMALIZED.contains(&f.as_str())) {
+                Some(slot) => {
+                    for a in args {
+                        if let Ex::Lit(Val::Str(s)) = a {
+                            if let Some(s) = form(slot, s) {
+                                *a = Ex::Lit(Val::str(s));
+                            }
+                        }
                     }
                 }
-            } else {
-                args.iter_mut().for_each(|a| *a = a.lowered(lower));
+                None => args.iter_mut().for_each(|a| *a = a.normalized(form)),
             }
         }
         e

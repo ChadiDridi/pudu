@@ -7,7 +7,7 @@ Speaks the Elasticsearch API and the Logstash configuration language. No JVM.</p
 
 Elasticsearch, Logstash and Kibana are three servers that together want several gigabytes of
 memory before the first log line arrives. Pudu does the everyday part of their work in a single
-27 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
+29 MB program that idles at a few megabytes, so it fits on a Raspberry Pi, a small VPS or next to
 the application it watches. A pudu is the smallest deer in the world.
 
 - **Store and search**: the Elasticsearch REST API for indexing, search and aggregations, on top of
@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.9). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.10). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -74,7 +74,8 @@ containers limited to 4 CPUs and 4 GB, second run after a warm-up:
 On 1 CPU, Pudu loads 27,000 documents per second in a container of 128 MB, using 63 MB.
 
 These numbers are from version 0.1. Side by side on the same data, 0.2 was about as fast and needed
-as much memory. For several nodes, see [there](docs/CLUSTER.md#divide-the-indices).
+as much memory. Since 0.10, which keeps the length of every text for the scores, loading takes about 15% longer than
+with 0.9, and 400,000 log events need 135 MB at most and 42 MB afterwards instead of 120 and 33 MB. For several nodes, see [there](docs/CLUSTER.md#divide-the-indices).
 
 Single searches took between the same time (phrases) and a tenth (rare words) of what
 Elasticsearch needed. The numbers for each query, the method and its limits are in
@@ -86,9 +87,10 @@ totals, documents, order and every bucket with Elasticsearch 8.17:
 | | Requests | The same | Different |
 | --- | ---: | ---: | --- |
 | Searches, geo, nested, vectors, scripts ([diff.py](bench/diff.py), [diff_types.py](bench/diff_types.py)) | 956 | all | |
-| Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,742 | 209, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
+| Words of texts: analyzers, scores and highlighting ([diff_analyze.py](bench/diff_analyze.py), [diff_text.py](bench/diff_text.py)) | 32,606 | 31,972 | 634, of which 468 are refused, [explained](docs/ANALYSIS.md#where-the-answers-differ) |
+| Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,744 | 207, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
 | ES\|QL and SQL ([diff_table.py](bench/diff_table.py)) | 1,417 | 1,383 | 34, [explained](docs/SQL.md#what-works) |
-| Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,091 | 2,637, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
+| Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,487 | 2,241, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
 
 Percentiles of many values and large distinct counts are estimates in both and may differ by a few percent.
 
@@ -97,8 +99,9 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | Area | Supported |
 | --- | --- |
 | Documents | `_doc`, `_create`, `_update`, `_bulk`, `_mget`, `_delete_by_query`, `_update_by_query`, `_reindex`; versions and optimistic concurrency (`if_seq_no`) |
-| Search | `_search`, `_msearch`, `_count`, scroll, point in time, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, `collapse`, `post_filter`, `knn`, runtime fields |
+| Search | `_search`, `_msearch`, `_count`, scroll, point in time, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, scores as in Elasticsearch, `collapse`, `post_filter`, `knn`, runtime fields |
 | [Mappings](docs/MAPPINGS.md) | texts, `keyword`, `wildcard`, `constant_keyword`, numbers, dates in any format, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias`, scripts as fields; `null_value`, `copy_to`, `ignore_malformed` and nearly all other parameters |
+| [Text analysis](docs/ANALYSIS.md) | `analyzer`, `search_analyzer` and `normalizer`, 44 analyzers (36 of them for languages) and your own ones of tokenizers, filters, stemmers, stop words and synonyms; `search_as_you_type`, `index_prefixes`, `similarity`, `_analyze` |
 | Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_grid`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
 | ES\|QL and SQL | [`_query` and `_sql`](docs/SQL.md) as of 8.17, with `LOOKUP JOIN`, parameters, cursors, and tables as text or CSV |
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `significant_text`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `geohex_grid`, `ip_prefix`, `variable_width_histogram`, `categorize_text`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler`, `diversified_sampler`, `random_sampler`; [details](docs/AGGREGATIONS.md) |
@@ -118,7 +121,7 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
 
 Unknown options in searches and mappings are errors, not silently ignored, so that nothing quietly means
-something else. The exceptions are the parameters for text analysis, see below, and settings of indices.
+something else. The exception are settings of indices.
 
 ### What is missing
 
@@ -130,9 +133,8 @@ something else. The exceptions are the parameters for text analysis, see below, 
 - Permissions for single fields, SAML and Kerberos.
 - Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
   other suggesters, `percolator`.
-- Text analysis: all full text is split the same way, see below. An `analyzer`, `search_analyzer` or
-  `settings.analysis` in a mapping is stored and shown, but **not applied**, so there is no stemming (`fox`
-  does not find `foxes`), no synonyms and no stop words. Of `normalizer`, only lowercasing works.
+- Text analysis: dictionaries and lists of synonyms in files, plugins such as `icu`, `kuromoji` and `phonetic`, and
+  [a few filters](docs/ANALYSIS.md#what-there-is-not).
 - `date_nanos` keeps milliseconds, and `version` fields are sorted like texts. `routing` is accepted and not
   used.
 - Aggregations: `frequent_item_sets`, `time_series`, `children`, `parent`, and a few options, see
@@ -140,16 +142,13 @@ something else. The exceptions are the parameters for text analysis, see below, 
 
 ### Small differences
 
-- Text is split at everything that is not a letter or digit. `10.0.0.1` or `/api/v1` in a full-text
-  query searches for its parts as a phrase.
 - Fields that hold long text by convention (`message`, `stack_trace`, ...) get no `.keyword`
   subfield, which saves a lot of space. Map them explicitly if you need one.
 - Vectors are compared one by one, there is no HNSW index. That is exact and needs no memory, but its
   time grows with the number of documents: 50,000 vectors of 384 dimensions take about 25 ms.
   From 384 dimensions on, they are kept with 8 bits per number, and the best candidates are compared
   again with the exact ones.
-- Scores do not take the length of a text into account, and count all documents, also those without the field. Sorted by score, documents that match equally well
-  may come in another order.
+- Sorted by score, documents that match equally well may come in another order.
 - A search ends when its client hangs up. Elasticsearch does the same. Writes are always done to the end.
 - Decimals are kept in 64 bits, totals are always exact, and a value that does not fit the type of
   its field is stored but not indexed instead of rejecting the document. That
@@ -231,6 +230,7 @@ bench/servers.sh up              # Elasticsearch and Pudu side by side (Docker)
 bench/gen.py bulk 20000 > /tmp/docs.ndjson
 bench/diff.py http://127.0.0.1:9201 http://127.0.0.1:9202 /tmp/docs.ndjson
 bench/diff_types.py http://127.0.0.1:9201 http://127.0.0.1:9202
+bench/diff_text.py http://127.0.0.1:9201 http://127.0.0.1:9202   # also diff_analyze.py, diff_mapping.py ...
 bench/crash.py target/release/pudu   # kill -9 while writing: is anything lost?
 bench/snapshot_crash.py target/release/pudu  # the same with snapshots
 bench/cluster_crash.py target/release/pudu   # the same with a cluster: are all nodes equal?
@@ -254,3 +254,4 @@ machines.
 
 [Apache 2.0](LICENSE). Elasticsearch, Logstash, Kibana, Filebeat and Beats are trademarks of
 Elasticsearch B.V. This project is not affiliated with Elastic and contains none of its code.
+Where others deserve credit is in [NOTICE](NOTICE).

@@ -7,7 +7,7 @@ use send_wrapper::SendWrapper;
 use tantivy::postings::BlockSegmentPostings;
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{BitSet, DocId, DocSet, Score, SegmentReader, Term, TERMINATED};
+use tantivy::{BitSet, DocId, DocSet, Score, SeekDangerResult, SegmentReader, Term, TERMINATED};
 
 use crate::halt::{self, Halt};
 use crate::mapping::{child_of, CHILD};
@@ -48,7 +48,7 @@ impl Weight for ScanWeight {
     fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         let check = SendWrapper::new((self.scan.open)(r)?);
         let halt = self.halt.clone();
-        let mut s = Scanner { check, doc: 0, max: r.max_doc(), score: 0.0, boost, halt };
+        let mut s = Scanner { check, doc: 0, missed: false, max: r.max_doc(), score: 0.0, boost, halt };
         s.find(0);
         Ok(Box::new(s))
     }
@@ -62,6 +62,8 @@ struct Scanner {
     /// A segment is searched by one thread from start to end.
     check: SendWrapper<Check>,
     doc: DocId,
+    /// Whether `doc` was only looked at, and is not one of those that were asked for.
+    missed: bool,
     max: DocId,
     score: Score,
     boost: Score,
@@ -72,6 +74,7 @@ impl Scanner {
     /// Ends early if nobody waits any longer. Collectors take nothing after that, so it does not matter that
     /// others may see a document that this would have kept out.
     fn find(&mut self, from: DocId) -> DocId {
+        self.missed = false;
         for d in from..self.max {
             if d % TURNS == 0 && self.halt.is_over() {
                 break;
@@ -95,10 +98,37 @@ impl DocSet for Scanner {
     }
 
     fn seek(&mut self, target: DocId) -> DocId {
-        if self.doc >= target {
-            return self.doc;
+        match self.missed {
+            true => self.find(target.max(self.doc + 1)),
+            false if self.doc >= target => self.doc,
+            false => self.find(target),
         }
-        self.find(target)
+    }
+
+    /// Looks at this document only, and not for the next one.
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        if self.doc >= target && target != TERMINATED {
+            return match self.doc {
+                // Some ask twice.
+                d if d == target && !self.missed => SeekDangerResult::Found,
+                d => SeekDangerResult::SeekLowerBound(d + u32::from(self.missed)),
+            };
+        }
+        (self.doc, self.missed) = (target, false);
+        if target >= self.max || target.is_multiple_of(TURNS) && self.halt.is_over() {
+            self.doc = TERMINATED;
+            return SeekDangerResult::SeekLowerBound(TERMINATED);
+        }
+        match (self.check)(target) {
+            Some(s) => {
+                self.score = s;
+                SeekDangerResult::Found
+            }
+            None => {
+                self.missed = true;
+                SeekDangerResult::SeekLowerBound(target + 1)
+            }
+        }
     }
 
     fn doc(&self) -> DocId {
@@ -140,11 +170,13 @@ pub struct Rescore {
     pub inner: Box<dyn Query>,
     pub judge: OpenJudge,
     pub picks: Picks,
+    /// Whether a boost is for the scores that the judge gets, instead of for the ones it gives.
+    pub under: bool,
 }
 
 impl Clone for Rescore {
     fn clone(&self) -> Self {
-        Rescore { inner: self.inner.box_clone(), judge: self.judge.clone(), picks: self.picks }
+        Rescore { inner: self.inner.box_clone(), judge: self.judge.clone(), ..*self }
     }
 }
 
@@ -167,6 +199,7 @@ impl Query for Rescore {
             inner: self.inner.weight(scores)?,
             judge: self.judge.clone(),
             picks: self.picks,
+            under: self.under,
             on,
             halt: halt::own(),
         }))
@@ -181,13 +214,15 @@ struct RescoreWeight {
     inner: Box<dyn Weight>,
     judge: OpenJudge,
     picks: Picks,
+    under: bool,
     on: bool,
     halt: Arc<Halt>,
 }
 
 impl Weight for RescoreWeight {
     fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let inner = self.inner.scorer(r, 1.0)?;
+        let (under, boost) = if self.under { (boost, 1.0) } else { (1.0, boost) };
+        let inner = self.inner.scorer(r, under)?;
         if !self.on && self.picks == Picks::All {
             return Ok(inner);
         }
@@ -457,7 +492,7 @@ impl Weight for NestedWeight {
         let q = &self.q;
         let child = Level::open(r, q.names, Some(&q.path))?;
         let parent = Level::open(r, q.names, q.around.as_deref())?;
-        let mut s = self.inner.scorer(r, 1.0)?;
+        let mut s = self.inner.scorer(r, boost)?;
         let mut out: Vec<(DocId, Score, u32)> = Vec::new();
         let mut d = s.doc();
         // The parent of the last object, which most often is that of the next one too.
@@ -488,7 +523,7 @@ impl Weight for NestedWeight {
             Join::None => (d, 0.0),
             _ => (d, s),
         };
-        Ok(Box::new(Listed::new(out.into_iter().map(score).collect(), boost)))
+        Ok(Box::new(Listed::new(out.into_iter().map(score).collect(), 1.0)))
     }
 
     fn explain(&self, _: &SegmentReader, _: DocId) -> tantivy::Result<Explanation> {

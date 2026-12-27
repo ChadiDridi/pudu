@@ -66,7 +66,7 @@ Aggregations can be 10 levels deep, and all buckets of an answer together at mos
 ## Where the answers differ
 
 [bench/diff_aggs.py](../bench/diff_aggs.py) sends 8,951 aggregations to Elasticsearch 8.17.4 and to Pudu and
-compares every number. All are the same, on one node and with an index that is divided over three, except for 209
+compares every number. All are the same, on one node and with an index that is divided over three, except for 207
 in these cases:
 
 | | Elasticsearch | Pudu |

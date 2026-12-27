@@ -146,8 +146,6 @@ KNOWN = [
     (r"(double|float|scaled_float|date|geo_point) .*\"raw\".*", r"fields\.f\.raw", "large numbers as texts are written the way they came"),
     (r"date .*\"date(_optional_time)?\".*", r"\"stats\"", "a sum of far away dates is not exact to the millisecond"),
     (r"date .*\"locale\": \"de\".*", r"^create", "names of days and months are English ones"),
-    (r"keyword .*\"nope\".*", r"^create", "analyzers and normalizers are not checked yet"),
-    (r"text .*fielddata.*", r"Fielddata is disabled", "texts have no columns"),
     (r"index setting x", r"^create", "Pudu passes over settings it does not know"),
     (r"index runtime date", r"failed to parse date field \[\d+\]", "a number is milliseconds, whatever the format of a runtime field says"),
     (r"index template date", r"failed to parse date field \[1\.5\]", "there are no parts of a millisecond in what is asked"),

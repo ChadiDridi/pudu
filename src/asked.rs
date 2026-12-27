@@ -164,9 +164,12 @@ fn kind(ctx: &Ctx<'_>, t: &Target, other: Type) -> Of {
         Target::Geo(_) => Of::Geo,
         Target::Runtime(b) => typed(b.ty),
         Target::Unmapped => typed(other),
-        Target::Keyword(_) | Target::Index(_) | Target::Text(_) | Target::Range(..) | Target::Vector(..) => {
-            Of::Text
-        }
+        Target::Keyword(_)
+        | Target::Words(..)
+        | Target::Index(_)
+        | Target::Text(_)
+        | Target::Range(..)
+        | Target::Vector(..) => Of::Text,
     }
 }
 

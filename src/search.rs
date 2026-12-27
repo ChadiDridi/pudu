@@ -28,11 +28,12 @@ use crate::fields;
 use crate::formats::Format;
 use crate::geo;
 use crate::halt::{self, Halt};
+use crate::highlight::{self, Highlight};
 use crate::mapping::{FieldType, Mapping, Seen, Span, Target, IGNORED};
 use crate::query::{self, term_word, Ctx, Inner, KNN};
 use crate::scan::{self, Level};
 use crate::shards::read::{Far, Row, Visit};
-use crate::storage::{analyzer, glob, stored, Engine, Idx};
+use crate::storage::{analyzer, glob, setting, stored, Engine, Idx};
 use crate::table;
 
 /// Same default as `index.max_result_window`.
@@ -407,6 +408,23 @@ enum Whence {
 /// The name under which `fields_at` puts what is not in the index.
 const IGNORED_VALUES: &str = "\u{1}ignored";
 
+/// Joins the values that are in an object of the `nested` field `path`. The others, which were copied out of it,
+/// stay as they are.
+fn in_object(path: &str, l: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    let mut object = Map::new();
+    for (p, v) in l {
+        match p.strip_prefix(path).and_then(|p| p.strip_prefix('.')) {
+            Some(p) => object.entry(p).or_insert_with(|| json!([])).as_array_mut().unwrap().push(v),
+            None => out.push((p, v)),
+        }
+    }
+    if !object.is_empty() {
+        out.push((path.to_string(), Value::Object(object)));
+    }
+    out
+}
+
 fn perr<T>(m: impl Into<String>) -> Result<T> {
     Err(EsError::parsing(m).into())
 }
@@ -554,7 +572,7 @@ impl Request {
             aggs,
             globals,
             source,
-            highlight: o.get("highlight").and_then(Highlight::parse),
+            highlight: o.get("highlight").map(Highlight::parse).transpose()?,
             fields,
             script_fields,
             runtime: Runtime::parse_all(o.get("runtime_mappings"))?,
@@ -862,6 +880,10 @@ impl SortColumn {
             (SortVal::Ip(n), _, Col::Ips(_, _, l)) => match l.binary_search(n) {
                 Ok(i) => i as u64 * 2 + 1,
                 Err(i) => i as u64 * 2,
+            },
+            (SortVal::S(s), _, Col::Words(w)) => match w.list().binary_search(s) {
+                Ok(n) => n as u64 * 2 + 1,
+                Err(n) => n as u64 * 2,
             },
             (SortVal::S(s), _, Col::Sorted(_, l, _)) => match l.binary_search(s) {
                 Ok(i) => i as u64 * 2 + 1,
@@ -1646,6 +1668,8 @@ struct Shown<'a> {
     searcher: &'a Searcher,
     mapping: Mapping,
     query: Box<dyn Query>,
+    /// For each field to highlight, the query that is shown instead.
+    marked: Vec<Option<Box<dyn Query>>>,
     inner: Vec<Objects<'a>>,
     /// Runtime fields and scripts to show, by segment.
     computed: Vec<(String, Arc<Bound>)>,
@@ -1673,7 +1697,7 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
     };
     let target = match (&s.script, field) {
         (Some((p, ty)), _) => Target::Runtime(Arc::new(Bound::script(p.clone(), *ty, None, ctx.env()))),
-        (_, Some(f)) => ctx.resolve(f),
+        (_, Some(f)) => ctx.column(f),
         _ => Target::Unmapped,
     };
     if let (Some(f), SortBy::Field(name)) = (&s.format, &s.by) {
@@ -1699,7 +1723,11 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         }
         (SortBy::Field(f), t) => {
             let text = match t {
-                Target::Keyword(_) | Target::Ip(_) | Target::Bool(_) | Target::Index(_) => true,
+                Target::Keyword(_)
+                | Target::Ip(_)
+                | Target::Bool(_)
+                | Target::Index(_)
+                | Target::Words(..) => true,
                 Target::Runtime(b) => matches!(b.ty, Type::Text | Type::Bool),
                 _ => false,
             };
@@ -1863,8 +1891,11 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                 post,
                 collapse: match &req.collapse {
                     Some(f) => match ctx.resolve(f) {
-                        t @ (Target::Text(_) | Target::Geo(_) | Target::Vector(..) | Target::Range(..)) => {
-                            return perr(format!("cannot collapse on field [{f}] of type {t:?}"))
+                        Target::Text(_) | Target::Geo(_) | Target::Vector(..) | Target::Range(..) => {
+                            let ty = ctx.mapping.type_name(ctx.mapping.real(f));
+                            let m =
+                                format!("collapse is not supported for the field [{f}] of the type [{ty}]");
+                            return Err(EsError::bad("illegal_argument_exception", m).into());
                         }
                         t => Some(t),
                     },
@@ -2124,7 +2155,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> 
     }
     if let Some(v) = &parsed {
         if let Some(hl) = &req.highlight {
-            let m = hl.run(&*on.query, idx, v);
+            let m = on.highlighted(hl, h.addr, v, "")?;
             if !m.is_empty() {
                 let _ = write!(o, ",\"highlight\":{}", Value::Object(m));
             }
@@ -2194,6 +2225,11 @@ impl<'a> Shown<'a> {
                 _ => None,
             })
             .collect();
+        let mut marked = Vec::new();
+        for (_, o) in req.highlight.iter().flat_map(|h| &h.fields) {
+            marked.push(o.query.as_ref().map(|q| ctx.parse(q)).transpose()?);
+            ctx.inner.borrow_mut().clear();
+        }
         let mut objects = Vec::new();
         for i in inner {
             let ctx = ctx.inside(Some(i.path.clone()));
@@ -2205,8 +2241,13 @@ impl<'a> Shown<'a> {
             idx,
             searcher,
             columns: columns_of(ctx, &req.fields, idx)?,
-            mapping: if req.fields.is_empty() { Mapping::default() } else { ctx.mapping.clone() },
+            mapping: if req.fields.is_empty() && req.highlight.is_none() {
+                Mapping::default()
+            } else {
+                ctx.mapping.clone()
+            },
             query,
+            marked,
             inner: objects,
             computed: computed.into_iter().collect(),
             scripts: req.script_fields.clone(),
@@ -2289,9 +2330,76 @@ impl<'a> Shown<'a> {
         }
     }
 
+    /// Shows where the query matched in a document, or in an object of it at `path`.
+    fn highlighted(
+        &self,
+        hl: &Highlight,
+        addr: DocAddress,
+        v: &Value,
+        path: &str,
+    ) -> Result<Map<String, Value>> {
+        if !self.mapping.analyzed {
+            let whole = match path {
+                "" => v.clone(),
+                p => p.rsplit('.').fold(v.clone(), |v, k| json!({ k: v })),
+            };
+            return Ok(Marker::new(hl).run(&*self.query, self.idx, &whole));
+        }
+        let wanted = hl.fields.iter().map(|(name, _)| {
+            let name = name.clone();
+            Wanted { name, format: None, unmapped: false, from: Whence::Source }
+        });
+        let wanted: Vec<_> = wanted.collect();
+        let mut all = Map::new();
+        self.fields_at(v, path, &wanted.iter().collect::<Vec<_>>(), &mut all);
+        let mut values = Map::new();
+        all.shift_remove(IGNORED_VALUES);
+        for (name, l) in all {
+            self.spread(name, l, &mut values);
+        }
+        let holds = |q: &dyn Query| {
+            let r = self.searcher.segment_reader(addr.segment_ord);
+            let w = q.weight(EnableScoring::disabled_from_searcher(self.searcher));
+            let found = w.and_then(|w| Ok(w.scorer(r, 1.0)?.seek(addr.doc_id) == addr.doc_id));
+            found.unwrap_or(false)
+        };
+        let settings = self.idx.settings.read();
+        let limit = setting(&settings, "highlight.max_analyzed_offset").map(fields::text);
+        let page = highlight::Page {
+            index: &self.idx.name,
+            doc: addr.doc_id,
+            fields: &self.idx.fields,
+            mapping: &self.mapping,
+            limit: limit.and_then(|n| n.parse().ok()).unwrap_or(1_000_000),
+            values,
+            holds: &holds,
+        };
+        let queries: Vec<_> = self.marked.iter().map(|q| q.as_deref().unwrap_or(&*self.query)).collect();
+        page.show(hl, &queries)
+    }
+
+    /// Adds the values of a field, those in objects of `nested` fields under their own names.
+    fn spread(&self, name: String, l: Value, out: &mut Map<String, Value>) {
+        let Value::Array(l) = l else { return };
+        if !self.mapping.is_nested(&name) {
+            let to = out.entry(name).or_insert_with(|| json!([]));
+            to.as_array_mut().unwrap().extend(l);
+            return;
+        }
+        for (k, l) in
+            l.into_iter().filter_map(|v| if let Value::Object(o) = v { Some(o) } else { None }).flatten()
+        {
+            self.spread(format!("{name}.{k}"), l, out);
+        }
+    }
+
     fn fields_at(&self, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Map<String, Value>) {
         let mut found: Vec<(String, Value)> = Vec::new();
         self.collect(v, path, wanted, &mut found);
+        // What is an object of a `nested` field itself is shown in the ones around it.
+        for around in self.mapping.nested_around(path).iter().rev() {
+            found = in_object(around, found);
+        }
         for (p, v) in found {
             // What is ignored has a place of its own.
             let (to, p) = match p.strip_prefix(IGNORED_VALUES) {
@@ -2328,15 +2436,7 @@ impl<'a> Shown<'a> {
                     for (k, v) in o {
                         self.collect(v, &format!("{path}.{k}"), wanted, &mut inner);
                     }
-                    let mut obj = Map::new();
-                    for (p, v) in inner {
-                        let p = p[path.len() + 1..].to_string();
-                        obj.entry(p).or_insert_with(|| json!([])).as_array_mut().unwrap().push(v);
-                    }
-                    if !obj.is_empty() {
-                        out.push((path.to_string(), Value::Object(obj)));
-                    }
-                    return;
+                    return out.extend(in_object(path, inner));
                 }
                 for (k, v) in o {
                     let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
@@ -2522,8 +2622,7 @@ impl<'a> Shown<'a> {
             o["fields"] = Value::Object(fields);
         }
         if let Some(hl) = &req.highlight {
-            let whole = path.rsplit('.').fold(v.clone(), |v, k| json!({ k: v }));
-            let m = hl.run(&*self.query, self.idx, &whole);
+            let m = self.highlighted(hl, h.addr, &v, path)?;
             if !m.is_empty() {
                 o["highlight"] = Value::Object(m);
             }
@@ -2599,7 +2698,7 @@ fn columns_of(ctx: &Ctx<'_>, wanted: &[Wanted], idx: &Idx) -> Result<Vec<(String
             false => vec![w.name.clone()],
         };
         for name in names {
-            let t = ctx.resolve(&name);
+            let t = ctx.column(&name);
             let real = m.real(&name);
             match t {
                 Target::Unmapped if m.type_name(real) == "binary" && !m.rules(real).columns => {}
@@ -2882,7 +2981,8 @@ pub fn flat(v: &Value, path: &str, f: &mut impl FnMut(&str, &Value)) {
     }
 }
 
-struct Highlight {
+/// Shows what matched in an index of version 0.9 or older, which keeps less of what it did with texts.
+struct Marker {
     fields: Vec<String>,
     pre: String,
     post: String,
@@ -2890,25 +2990,16 @@ struct Highlight {
     count: usize,
 }
 
-impl Highlight {
-    fn parse(v: &Value) -> Option<Highlight> {
-        let tag =
-            |k: &str, d: &str| v.get(k).and_then(|t| t.get(0).or(Some(t))?.as_str()).unwrap_or(d).to_string();
-        let num = |k: &str, d: u64| v.get(k).and_then(Value::as_u64).unwrap_or(d) as usize;
-        let fields = match v.get("fields")? {
-            Value::Object(o) => o.keys().cloned().collect(),
-            Value::Array(a) => {
-                a.iter().filter_map(Value::as_object).flat_map(|o| o.keys().cloned()).collect()
-            }
-            _ => vec![],
-        };
-        Some(Highlight {
-            fields,
-            pre: tag("pre_tags", "<em>"),
-            post: tag("post_tags", "</em>"),
-            size: num("fragment_size", 100),
-            count: num("number_of_fragments", 5),
-        })
+impl Marker {
+    fn new(h: &Highlight) -> Marker {
+        let size = |n: i64, usual| usize::try_from(n).unwrap_or(usual);
+        Marker {
+            fields: h.fields.iter().map(|f| f.0.clone()).collect(),
+            pre: h.all.pre.clone(),
+            post: h.all.post.clone(),
+            size: size(h.all.size, 100),
+            count: size(h.all.count, 5),
+        }
     }
 
     fn run(&self, q: &dyn Query, idx: &Idx, doc: &Value) -> Map<String, Value> {

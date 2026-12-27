@@ -17,6 +17,7 @@ use tantivy::{BitSet, DocAddress, DocId, Score, SegmentReader};
 use super::category::{Category, Sorter};
 use super::sums::{best, gather, one, Chosen, Cluster, Compared, Line, Moments, Sample, Texts, Together};
 use super::{auto_limit, limits, Agg, Cut, Filter, Grid, Input, Kind, Mode, Part, Pick, Rounding, AUTO};
+use crate::analysis::{Analyzer, END};
 use crate::asked::{Asked, Key, Look, Of};
 use crate::columns::Col;
 use crate::dates::Zone;
@@ -116,7 +117,7 @@ fn settled(name: &str, kind: &Kind, asked: Asked<'_>) -> Result<Option<Kind>, St
 }
 
 fn target(ctx: &Ctx<'_>, field: &str, input: &Input) -> Target {
-    let of = (!field.is_empty()).then(|| ctx.resolve(field));
+    let of = (!field.is_empty()).then(|| ctx.column(field));
     match &input.script {
         Some((p, ty)) => {
             // What is made of numbers is a number, unless told otherwise.
@@ -207,7 +208,7 @@ fn check(ctx: &Ctx<'_>, kind: &Kind, name: Option<&str>, t: &Target) -> Result<(
             return bad("No support for examining floating point numerics".into())
         }
         _ if words || matches!(kind, Kind::Text { .. }) => match t {
-            Target::Keyword(_) | Target::Index(_) => true,
+            Target::Keyword(_) | Target::Words(..) | Target::Index(_) => true,
             Target::Runtime(b) => b.ty == Type::Text,
             _ => false,
         },
@@ -257,7 +258,7 @@ fn check(ctx: &Ctx<'_>, kind: &Kind, name: Option<&str>, t: &Target) -> Result<(
         }
         Target::Geo(_) | Target::Runtime(_) => Ok(()),
         t if geo => bad(format!("this aggregation needs a geo_point, not {t:?}")),
-        Target::Keyword(p) | Target::Ip(p) | Target::Index(p) if numeric(kind) => {
+        Target::Keyword(p) | Target::Words(p, _) | Target::Ip(p) | Target::Index(p) if numeric(kind) => {
             let (name, ty) = named(p);
             bad(format!("Field [{name}] of type [{ty}] is not supported for this aggregation"))
         }
@@ -403,13 +404,13 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
         }
         if let Kind::TopMetrics { fields, request } = &a.kind {
             for f in fields {
-                let t = ctx.resolve(f);
+                let t = ctx.column(f);
                 check(ctx, &a.kind, Some(f), &t)?;
                 info.name(f, !matches!(t, Target::Unmapped), Look::of(ctx, &t));
                 parts.push(t);
             }
             for f in request.sort_fields() {
-                let t = ctx.resolve(f);
+                let t = ctx.column(f);
                 if let Of::Text | Of::Ip = Asked::new(ctx, &t, Type::Double, None).of {
                     return Err(said(format!(
                         "error building sort for field [{f}] of type [{}]: only supported on numeric fields",
@@ -753,6 +754,8 @@ enum Work {
     /// The words of texts, and hashes of so many in a row that were there before.
     Words {
         lines: Lines,
+        /// How the field cuts them into words, in indices that have analyzers.
+        cutter: Option<Arc<Analyzer>>,
         vocabulary: IndexSet<String>,
         new: bool,
         rows: FxHashSet<u64>,
@@ -1060,10 +1063,13 @@ impl Node {
         let lines = |fields: &[String]| Lines::new(p.env.clone().unwrap(), r, fields);
         let work = match &p.agg.kind {
             Kind::Terms { field, words: Some(w), .. }
-                if !w.from.is_empty() || matches!(p.target, Target::Text(_)) =>
+                if !matches!(p.target, Target::Unmapped)
+                    && (!w.from.is_empty() || matches!(p.target, Target::Text(_))) =>
             {
-                let own = std::slice::from_ref(field);
+                let m = &p.env.as_ref().unwrap().mapping;
+                let own = &[m.whole_of(field).unwrap_or(field).to_string()];
                 Work::Words {
+                    cutter: m.analyzer_of(m.real(field)).ok().filter(|_| m.analyzed),
                     lines: lines(if w.from.is_empty() { own } else { &w.from })?,
                     vocabulary: IndexSet::new(),
                     new: w.new,
@@ -1542,18 +1548,28 @@ impl Node {
                     }
                 });
             }
-            Work::Words { lines, vocabulary, new, rows } => {
+            Work::Words { lines, cutter, vocabulary, new, rows } => {
                 let mut analyzer = crate::storage::analyzer();
                 for (i, d) in docs.iter().enumerate() {
                     let mut l = Vec::new();
+                    let mut add = |w: &String| {
+                        l.push(match vocabulary.get_index_of(w) {
+                            Some(n) => n as u64,
+                            None => vocabulary.insert_full(w.clone()).0 as u64,
+                        })
+                    };
                     for text in lines.of(*d).iter() {
+                        if let Some(a) = cutter {
+                            a.each(text, |t| {
+                                if t.kind != END {
+                                    add(&t.text);
+                                }
+                            });
+                            continue;
+                        }
                         let mut st = analyzer.token_stream(text);
                         while st.advance() {
-                            let w = &st.token().text;
-                            l.push(match vocabulary.get_index_of(w) {
-                                Some(n) => n as u64,
-                                None => vocabulary.insert_full(w.clone()).0 as u64,
-                            });
+                            add(&st.token().text);
                         }
                     }
                     if *new {

@@ -1,0 +1,180 @@
+{"combined_fields": {"query": "york ny", "fields": ["nf", "fr"]}}
+{"match_bool_prefix": {"ip1": {"query": "fox wifi", "analyzer": "graph"}}}
+{"match_bool_prefix": {"ip1": {"query": "usa wifi o", "analyzer": "graph"}}}
+{"match_bool_prefix": {"kw": {"query": "fox wifi", "analyzer": "graph"}}}
+{"match_bool_prefix": {"m": {"query": "fox wifi", "analyzer": "graph"}}}
+{"match_bool_prefix": {"nf": {"query": "fox wifi", "analyzer": "graph"}}}
+{"match_bool_prefix": {"nf": {"query": "fox york ny", "analyzer": "graph"}}}
+{"match_bool_prefix": {"nf": {"query": "wifi", "analyzer": "graph"}}}
+{"match_bool_prefix": {"nf": {"query": "york ny", "analyzer": "graph"}}}
+{"match_bool_prefix": {"s": {"query": "fox usa", "analyzer": "graph"}}}
+{"match_bool_prefix": {"t": {"query": "fox wifi", "analyzer": "graph"}}}
+{"match_bool_prefix": {"wd": "wi-fi"}}
+{"match": {"eg": {"query": "timeout Straße state sofa", "fuzziness": "AUTO"}}}
+{"match": {"ip1": {"query": "york ny", "analyzer": "graph"}}}
+{"match": {"kw": {"query": "york ny", "analyzer": "graph"}}}
+{"match": {"m": {"query": "york ny", "analyzer": "graph"}}}
+{"match": {"nf": {"query": "york ny", "analyzer": "graph"}}}
+{"match": {"nf": {"query": "york ny", "analyzer": "graph", "auto_generate_synonyms_phrase_query": false}}}
+{"match": {"nn": {"query": "timeout Straße state sofa", "fuzziness": "AUTO"}}}
+{"match": {"o.t": {"query": "n", "fuzziness": 2}}}
+{"match": {"o.t": {"query": "n", "fuzziness": 2, "fuzzy_transpositions": false}}}
+{"match": {"o.t": {"query": "n q", "fuzziness": 2}}}
+{"match": {"o.t": {"query": "n xruns", "fuzziness": 2}}}
+{"match": {"o.t": {"query": "n xruns q", "fuzziness": 2, "fuzzy_transpositions": false}}}
+{"match": {"o.t": {"query": "q", "fuzziness": 2}}}
+{"match": {"o.t": {"query": "q", "fuzziness": 2, "fuzzy_transpositions": false}}}
+{"match": {"o.t": {"query": "xruns", "fuzziness": 2}}}
+{"match": {"o.t": {"query": "xruns", "fuzziness": 2, "fuzzy_transpositions": false}}}
+{"match": {"o.t": {"query": "xruns q", "fuzziness": 2}}}
+{"match_phrase": {"nf": {"query": "tv", "analyzer": "syn"}}}
+{"match_phrase": {"nf": {"query": "york ny", "analyzer": "graph"}}}
+{"match_phrase_prefix": {"fr": {"query": "tv", "analyzer": "syn"}}}
+{"match_phrase_prefix": {"ip1": {"query": "telly", "analyzer": "syn"}}}
+{"match_phrase_prefix": {"ip1": {"query": "tv", "analyzer": "syn"}}}
+{"match_phrase_prefix": {"iy": {"query": "fox usa", "analyzer": "graph"}}}
+{"match_phrase_prefix": {"iy": {"query": "usa r", "max_expansions": 2, "analyzer": "graph"}}}
+{"match_phrase_prefix": {"iy": {"query": "usa ru", "max_expansions": 2, "analyzer": "graph"}}}
+{"match_phrase_prefix": {"iy": {"query": "usa runner", "max_expansions": 2, "analyzer": "graph"}}}
+{"match_phrase_prefix": {"kw": {"query": "tv", "analyzer": "syn"}}}
+{"match_phrase_prefix": {"m": {"query": "fi jum", "analyzer": "graph"}}}
+{"match_phrase_prefix": {"m": {"query": "ny fi jum", "analyzer": "graph"}}}
+{"match_phrase_prefix": {"m": {"query": "tv", "analyzer": "syn"}}}
+{"match_phrase_prefix": {"nf": {"query": "tv"}}}
+{"match_phrase_prefix": {"nf": {"query": "tv", "analyzer": "syn"}}}
+{"match_phrase_prefix": {"nf": {"query": "tv", "analyzer": "syn", "slop": 1}}}
+{"match_phrase_prefix": {"s._2gram": {"query": "usa ru", "analyzer": "graph"}}}
+{"match_phrase_prefix": {"sg": {"query": "fast ", "max_expansions": 2}}}
+{"match_phrase_prefix": {"sg": {"query": "fast", "max_expansions": 2}}}
+{"match_phrase_prefix": {"s": {"query": "fast quick ru", "max_expansions": 2}}}
+{"match_phrase_prefix": {"s": {"query": "fox usa", "analyzer": "graph"}}}
+{"match_phrase_prefix": {"s": {"query": "usa fast quick ru", "max_expansions": 2, "analyzer": "graph"}}}
+{"match_phrase_prefix": {"s": {"query": "usa ru", "max_expansions": 2, "analyzer": "graph"}}}
+{"match_phrase_prefix": {"s": {"query": "usa ru", "slop": 1, "analyzer": "graph"}}}
+{"match_phrase_prefix": {"t": {"query": "usa ru", "max_expansions": 2, "analyzer": "graph"}}}
+{"match": {"st": {"query": "timeout Straße state sofa", "fuzziness": "AUTO"}}}
+{"match": {"t": {"query": "york ny", "analyzer": "graph"}}}
+{"match": {"u": {"query": "state", "fuzziness": "AUTO"}}}
+{"match": {"u": {"query": "state sofa", "fuzziness": "AUTO"}}}
+{"match": {"u": {"query": "Straße", "fuzziness": "AUTO"}}}
+{"match": {"u": {"query": "Straße sofa", "fuzziness": "AUTO"}}}
+{"match": {"u": {"query": "Straße state", "fuzziness": "AUTO"}}}
+{"match": {"u": {"query": "timeout sofa", "fuzziness": "AUTO"}}}
+{"match": {"u": {"query": "timeout state", "fuzziness": "AUTO"}}}
+{"match": {"u": {"query": "timeout Straße", "fuzziness": "AUTO"}}}
+{"match": {"u": {"query": "timeout Straße state sofa", "fuzziness": "AUTO"}}}
+{"multi_match": {"query": "brown", "fields": ["g0", "m^2"], "type": "cross_fields"}}
+{"multi_match": {"query": "brown", "fields": ["g0", "m^2"], "type": "cross_fields", "tie_breaker": 0.5}}
+{"multi_match": {"query": "brown", "fields": ["g0", "m^2"], "type": "cross_fields", "tie_breaker": 1}}
+{"multi_match": {"query": "fi york ny runner", "fields": ["nf"], "analyzer": "graph"}}
+{"multi_match": {"query": "fi york ny runner", "fields": ["nf"], "fuzziness": "AUTO", "analyzer": "graph"}}
+{"multi_match": {"query": "state sofa", "fields": ["eg", "st"], "type": "most_fields", "tie_breaker": 1, "fuzziness": "AUTO"}}
+{"multi_match": {"query": "Straße", "fields": ["u", "eg"], "type": "most_fields", "tie_breaker": 1, "fuzziness": "AUTO"}}
+{"multi_match": {"query": "timeout Straße", "fields": ["eg", "nn"], "type": "most_fields", "tie_breaker": 1, "fuzziness": "AUTO"}}
+{"multi_match": {"query": "york ny", "fields": ["fr","t"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["g0","eg"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["g0","fr"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["g0","iy"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["g0","nf"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["g0","t"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["g0"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["ip1","iy"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["kw","eg"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["kw","nf"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["m","eg"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["m","fr"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["m","g0"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["m","nf"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["m","t","nf"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["nf","eg"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["nf", "fr"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["nf","g0"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["nf", "t"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["t", "kw"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["t", "m"], "type": "cross_fields", "analyzer": "graph"}}
+{"multi_match": {"query": "york ny", "fields": ["t", "nf"], "type": "cross_fields", "analyzer": "graph"}}
+{"prefix": {"eg": {"value": "ёл", "case_insensitive": true}}}
+{"prefix": {"eg": {"value": "Ёл", "case_insensitive": true}}}
+{"prefix": {"t": {"value": "É", "case_insensitive": true}}}
+{"query_string": {"query": "3.14^0.5", "default_field": "wd", "minimum_should_match": 2}}
+{"query_string": {"query": "3.14", "default_field": "wd", "minimum_should_match": 2}}
+{"query_string": {"query": "a*", "fields": ["t", "iy"], "analyzer": "stop", "analyze_wildcard": true}}
+{"query_string": {"query": "a* quick", "fields": ["t"], "analyzer": "stop", "analyze_wildcard": true, "default_operator": "AND"}}
+{"query_string": {"query": "bronw~2", "default_field": "iph", "fuzzy_prefix_length": 1}}
+{"query_string": {"query": "bronw~2", "default_field": "iph", "minimum_should_match": "-25%", "fuzzy_prefix_length": 1}}
+{"query_string": {"query": "+/f[ao].*/ ny AND lazy", "fields": ["sg"], "default_operator": "AND", "type": "bool_prefix"}}
+{"query_string": {"query": "+/f[ao].*/ ny AND lazy", "fields": ["sg", "m", "o.t"], "default_operator": "AND", "type": "bool_prefix"}}
+{"query_string": {"query": "faxst~", "fields": ["s4^3", "sq", "wd^0.5", "cu"]}}
+{"query_string": {"query": "faxst~ (sg:quick OR +ny)", "fields": ["s4^3", "sq", "wd^0.5", "cu"], "default_operator": "AND"}}
+{"query_string": {"query": "fi-tv*", "default_field": "m", "analyzer": "syn", "analyze_wildcard": true}}
+{"query_string": {"query": "john.doe@example*", "default_field": "m", "analyze_wildcard": true}}
+{"query_string": {"query": "kn:>=O'Neil's"}}
+{"query_string": {"query": "kn:[XL500 TO jumped]"}}
+{"query_string": {"query": "nofield:a* quick", "fields": ["t"], "default_operator": "AND"}}
+{"query_string": {"query": "NOT a*", "fields": ["t"], "analyzer": "stop", "analyze_wildcard": true}}
+{"query_string": {"query": "ny", "fields": ["kw", "nf"], "analyzer": "graph"}}
+{"query_string": {"query": "ny", "fields": ["nf"], "analyzer": "graph"}}
+{"query_string": {"query": "ny", "fields": ["sg"], "type": "bool_prefix", "auto_generate_synonyms_phrase_query": false}}
+{"query_string": {"query": "\"quic\"", "fields": ["t"], "type": "phrase_prefix", "minimum_should_match": 2}}
+{"query_string": {"query": "quick~2", "fields": ["t"], "minimum_should_match": 2}}
+{"query_string": {"query": "quick~2 fox~2 brown", "fields": ["t"], "minimum_should_match": 2}}
+{"query_string": {"query": "quick -a*", "fields": ["t", "k"], "analyzer": "stop", "analyze_wildcard": true}}
+{"query_string": {"query": "quick couch", "fields": ["t"], "minimum_should_match": 0}}
+{"query_string": {"query": "\"quick\"", "fields": ["kw"], "analyzer": "syn", "minimum_should_match": 2}}
+{"query_string": {"query": "quick", "fields": ["kw"], "analyzer": "syn", "minimum_should_match": 2}}
+{"query_string": {"query": "\"quick\"", "fields": ["t"], "analyzer": "syn", "minimum_should_match": 2}}
+{"query_string": {"query": "quick", "fields": ["t"], "analyzer": "syn", "minimum_should_match": 2}}
+{"query_string": {"query": "\"quick\"", "fields": ["t"], "type": "phrase_prefix", "analyzer": "syn", "minimum_should_match": 2}}
+{"query_string": {"query": "qui*", "fields": ["t"], "rewrite": "scoring_boolean", "minimum_should_match": 2}}
+{"query_string": {"query": "qui* fo*", "fields": ["t"], "rewrite": "scoring_boolean", "minimum_should_match": 2}}
+{"query_string": {"query": "sattes~2", "default_field": "s"}}
+{"query_string": {"query": "sattes~2 settee", "default_field": "s"}}
+{"query_string": {"query": "settee sattes~2", "default_field": "s"}}
+{"query_string": {"query": "(sg:quick OR +ny^2 OR t:{a TO fox] /f[ao].*/)", "fields": ["s4^3", "sq", "wd^0.5", "cu"], "default_operator": "AND"}}
+{"query_string": {"query": "tv-fi*", "default_field": "m", "analyzer": "syn", "analyze_wildcard": true}}
+{"query_string": {"query": "tv-fi*", "default_field": "t", "analyzer": "syn", "analyze_wildcard": true}}
+{"query_string": {"query": "wi-fi*", "default_field": "bo", "analyze_wildcard": true}}
+{"query_string": {"query": "wi-fi*", "default_field": "kw", "analyze_wildcard": true}}
+{"query_string": {"query": "wi-fi*", "default_field": "m", "analyze_wildcard": true}}
+{"query_string": {"query": "wi-fi*", "default_field": "t", "analyze_wildcard": true}}
+{"query_string": {"query": "wi-fi", "fields": ["nf"], "analyzer": "syn"}}
+{"query_string": {"query": "wi-fi", "fields": ["nf"], "analyzer": "syn", "fuzziness": 1}}
+{"query_string": {"query": "wi-fi", "fields": ["wd^2", "eg"], "type": "bool_prefix", "auto_generate_synonyms_phrase_query": false}}
+{"query_string": {"query": "wi-fi", "fields": ["wd^2"], "type": "bool_prefix", "auto_generate_synonyms_phrase_query": false}}
+{"query_string": {"query": "wi-fi", "fields": ["wd"], "type": "bool_prefix", "auto_generate_synonyms_phrase_query": false}}
+{"query_string": {"query": "wi-fi ny", "fields": ["sg", "m", "o.t"], "default_operator": "AND", "type": "bool_prefix", "auto_generate_synonyms_phrase_query": false}}
+{"query_string": {"query": "+\"york Brown of\"^0.5", "fields": ["s4^3", "sq", "wd^0.5", "cu"], "default_operator": "AND"}}
+{"query_string": {"query": "+\"york Brown of\"", "fields": ["cu"]}}
+{"query_string": {"query": "+\"york Brown of\"", "fields": ["s4"]}}
+{"query_string": {"query": "+\"york Brown of\"", "fields": ["sq"]}}
+{"query_string": {"query": "+\"york Brown of\"", "fields": ["wd"]}}
+{"range": {"kn": {"gte": "o'neil's", "lt": "quick"}}}
+{"range": {"kn": {"gte": "O'Neil's", "lt": "quick"}}}
+{"range": {"kn": {"gte": "XL500", "lte": "jumped"}}}
+{"range": {"kn": {"gt": "PowerShot2000", "lte": "Straße"}}}
+{"regexp": {"eg": {"value": "Ё.ка", "case_insensitive": true}}}
+{"simple_query_string": {"query": "-a*|couch", "fields": ["t"]}}
+{"simple_query_string": {"query": "-a*|couch", "fields": ["t"], "analyzer": "stop", "analyze_wildcard": true}}
+{"simple_query_string": {"query": "-a*|couch", "fields": ["t"], "minimum_should_match": 0}}
+{"simple_query_string": {"query": "-a*|couch +quickly", "fields": ["iy"], "minimum_should_match": 0, "analyzer": "stop"}}
+{"simple_query_string": {"query": "-a*|couch +quickly", "fields": ["sq"], "minimum_should_match": 0, "analyzer": "stop"}}
+{"simple_query_string": {"query": " -a*|couch +quickly", "fields": ["t"], "minimum_should_match": 0}}
+{"simple_query_string": {"query": "-a*|couch +quickly", "fields": ["wd"], "minimum_should_match": 0, "analyzer": "stop"}}
+{"simple_query_string": {"query": "-a*", "fields": ["t"], "analyzer": "stop", "analyze_wildcard": true}}
+{"simple_query_string": {"query": "-a* quick", "fields": ["nofield"], "default_operator": "AND"}}
+{"simple_query_string": {"query": "-a* +quickly", "fields": ["iy", "t"], "analyzer": "stop"}}
+{"simple_query_string": {"query": "-a* +quickly", "fields": ["iy", "t"], "analyzer": "stop", "analyze_wildcard": true}}
+{"simple_query_string": {"query": "ny", "fields": ["kw", "nf"], "analyzer": "graph"}}
+{"simple_query_string": {"query": "quick~2", "fields": ["t"], "minimum_should_match": 2}}
+{"simple_query_string": {"query": "quick couch", "fields": ["t"], "minimum_should_match": 0}}
+{"simple_query_string": {"query": "quick fox", "fields": ["t^2"], "minimum_should_match": 2}}
+{"simple_query_string": {"query": "wi-fi*", "fields": ["m"], "analyze_wildcard": true}}
+{"term": {"eg": {"value": "ёлка", "case_insensitive": true}}}
+{"term": {"eg": {"value": "ёЛка", "case_insensitive": true}}}
+{"term": {"eg": {"value": "ЁЛКА", "case_insensitive": true}}}
+{"term": {"k": {"value": "café", "case_insensitive": true}}}
+{"term": {"k": {"value": "CAFÉ", "case_insensitive": true}}}
+{"wildcard": {"eg": {"value": "ё?ка", "case_insensitive": true}}}
+{"wildcard": {"eg": {"value": "Ё?ка", "case_insensitive": true}}}
+{"wildcard": {"eg": {"value": "ёЛ*", "case_insensitive": true}}}
+{"wildcard": {"t": {"value": "QUI*", "case_insensitive": true}}}

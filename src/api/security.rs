@@ -54,6 +54,7 @@ fn need(m: &str, p: &[&str]) -> Need {
         ["_settings", ..] if m == "GET" => return Indices(&[VIEW | MONITOR]),
         ["_settings"] if m == "PUT" => return Indices(&[MANAGE]),
         ["_alias" | "_aliases"] | ["_alias" | "_aliases", _] if m == "GET" => return Indices(&[VIEW]),
+        ["_analyze"] if asks && named => return Indices(&[VIEW | MANAGE]),
         ["_analyze"] if asks => return Nobody,
         _ => {}
     }
@@ -776,6 +777,8 @@ mod tests {
         assert_eq!(n("POST", "_all/_search"), Need::Indices(&[READ]));
         assert_eq!(n("POST", "a/_delete_by_query"), Need::Indices(&[DELETE, READ]));
         assert_eq!(n("PUT", "a"), Need::Names(CREATE_INDEX));
+        assert_eq!(n("GET", "_analyze"), Need::Nobody);
+        assert_eq!(n("POST", "a/_analyze"), Need::Indices(&[VIEW | MANAGE]));
         assert_eq!(n("PUT", "_snapshot/r/s"), Need::Cluster(cluster::SNAP));
         assert_eq!(n("PUT", "_snapshot/r"), Need::Cluster(cluster::MANAGE));
         assert_eq!(n("DELETE", "_snapshot/r/s"), Need::Cluster(cluster::MANAGE));

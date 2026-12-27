@@ -1,10 +1,13 @@
 //! Reading the columnar side of a segment in blocks.
 
 use tantivy::columnar::{Cardinality, Column, DynamicColumn, StrColumn};
-use tantivy::{DocId, SegmentReader};
+use tantivy::postings::TermInfo;
+use tantivy::schema::IndexRecordOption;
+use tantivy::{BitSet, DocId, DocSet, SegmentReader, TantivyError, Term, TERMINATED};
 
 use crate::asked::Key;
 use crate::docs::{Calc, Late, Type};
+use crate::fields::Often;
 use crate::mapping::{Span, Target};
 use crate::query::{ip_num, ip_text};
 use crate::sketch::{hash_bytes, mix};
@@ -31,6 +34,91 @@ pub enum Col {
     Pairs(Box<Col>, Box<Col>),
     /// Computed texts in alphabetical order: the position in the list for each document.
     Sorted(Vec<u32>, Vec<String>, Option<Box<Late>>),
+    /// The words of a text.
+    Words(Box<Words>),
+}
+
+/// The words of a field in a segment, put together from where the index says that they are.
+pub struct Words {
+    /// Where those of each document end.
+    ends: Vec<u32>,
+    /// Places in the list.
+    all: Vec<u32>,
+    list: Vec<String>,
+}
+
+/// How many words of documents of a segment are held at most, with four bytes for each.
+const MOST: u64 = 100_000_000;
+
+impl Words {
+    fn open(r: &SegmentReader, path: &str, often: Often) -> tantivy::Result<Words> {
+        let field = r.schema().get_field("t")?;
+        let mut start = Term::from_field_json_path(field, path, true);
+        start.append_type_and_str("");
+        let start = start.serialized_value_bytes().to_vec();
+        let index = r.inverted_index(field)?;
+        let mut found = Vec::new();
+        let mut terms = index.terms().range().ge(&start).into_stream()?;
+        while terms.advance() && terms.key().starts_with(&start) {
+            let word = String::from_utf8_lossy(&terms.key()[start.len()..]).into_owned();
+            found.push((word, terms.value().clone()));
+        }
+        drop(terms);
+        if often != Often::ANY {
+            let mut some = BitSet::with_max_value(r.max_doc());
+            for (_, t) in &found {
+                let mut p = index.read_postings_from_terminfo(t, IndexRecordOption::Basic)?;
+                while p.doc() != TERMINATED {
+                    some.insert(p.doc());
+                    p.advance();
+                }
+            }
+            let (min, max) = often.range(some.len() as u64);
+            found.retain(|(_, t)| (min..=max).contains(&t.doc_freq.into()));
+        }
+        if found.iter().map(|(_, t)| u64::from(t.doc_freq)).sum::<u64>() > MOST {
+            let m = format!("[{path}] has too many words to sort or aggregate on them, use a keyword field");
+            return Err(TantivyError::InvalidArgument(m));
+        }
+        // First how many each document has, then which ones.
+        let mut ends = vec![0u32; r.max_doc() as usize + 1];
+        let mut block = [0; 64];
+        let mut each = |t: &TermInfo, f: &mut dyn FnMut(usize)| -> tantivy::Result<()> {
+            let mut p = index.read_postings_from_terminfo(t, IndexRecordOption::Basic)?;
+            loop {
+                let n = p.fill_buffer(&mut block);
+                block[..n].iter().for_each(|d| f(*d as usize));
+                if n < block.len() {
+                    return Ok(());
+                }
+            }
+        };
+        for (_, t) in &found {
+            each(t, &mut |d| ends[d + 1] += 1)?;
+        }
+        for d in 1..ends.len() {
+            ends[d] += ends[d - 1];
+        }
+        // Each number is where the next word of the document before goes, and in the end where they end.
+        let mut all = vec![0; ends[ends.len() - 1] as usize];
+        for (n, (_, t)) in found.iter().enumerate() {
+            each(t, &mut |d| {
+                all[ends[d] as usize] = n as u32;
+                ends[d] += 1;
+            })?;
+        }
+        Ok(Words { ends, all, list: found.into_iter().map(|(w, _)| w).collect() })
+    }
+
+    pub fn list(&self) -> &[String] {
+        &self.list
+    }
+
+    fn of(&self, d: DocId) -> &[u32] {
+        let d = d as usize;
+        let from = d.checked_sub(1).map_or(0, |d| self.ends[d]);
+        &self.all[from as usize..self.ends[d] as usize]
+    }
 }
 
 const BLOCK: usize = 64;
@@ -76,6 +164,7 @@ impl Col {
                 format!("n.{p}")
             }
             Target::Runtime(b) => return Ok(Col::Calc(Box::new(Calc::open(b, r)?))),
+            Target::Words(p, often) => return Ok(Col::Words(Box::new(Words::open(r, p, *often)?))),
             Target::Index(name) => {
                 return Ok(Col::Sorted(vec![0; r.max_doc() as usize], vec![name.clone()], None))
             }
@@ -153,7 +242,7 @@ impl Col {
     pub fn is_multi(&self) -> bool {
         let c = match self {
             Col::Empty | Col::Sorted(..) | Col::Pairs(..) => return false,
-            Col::Calc(_) => return true,
+            Col::Calc(_) | Col::Words(_) => return true,
             Col::Or(c, _) | Col::Real(c) => return c.is_multi(),
             Col::I(c) => c.get_cardinality(),
             Col::U(c) | Col::S(c, _) | Col::Ips(c, ..) => c.get_cardinality(),
@@ -234,6 +323,11 @@ impl Col {
                     }
                 }
             }
+            Col::Words(w) => {
+                for (i, d) in docs.iter().enumerate() {
+                    w.of(*d).iter().for_each(|n| f(i, (*n).into()));
+                }
+            }
             Col::I(c) => each(c, docs, distinct, |v| v as u64, &mut f),
             Col::U(c) => each(c, docs, distinct, |v| v, &mut f),
             Col::F(c) => each(c, docs, distinct, f64::to_bits, &mut f),
@@ -246,7 +340,7 @@ impl Col {
     /// Whether the raw values are positions in a list of texts.
     pub fn is_text(&self) -> bool {
         match self {
-            Col::S(..) | Col::Sorted(..) | Col::Ips(..) => true,
+            Col::S(..) | Col::Sorted(..) | Col::Ips(..) | Col::Words(_) => true,
             Col::Calc(c) => c.ty() == Type::Text,
             Col::Or(c, _) => c.is_text(),
             _ => false,
@@ -342,6 +436,7 @@ impl Col {
             Col::Ips(_, _, l) => s = l.get(ord as usize).map_or(s, |n| ip_text(*n)),
             Col::Or(c, _) => return c.string(ord),
             Col::Sorted(_, l, _) => s = l.get(ord as usize).cloned().unwrap_or_default(),
+            Col::Words(w) => s = w.list.get(ord as usize).cloned().unwrap_or_default(),
             _ => {}
         }
         s

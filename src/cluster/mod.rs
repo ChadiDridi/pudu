@@ -267,7 +267,7 @@ impl Cluster {
             engine: Some(engine.clone()),
         };
         // Settings that must be the same everywhere.
-        let rules = format!("3;{}", engine.cfg.storage.dynamic_strings);
+        let rules = format!("4;{}", engine.cfg.storage.dynamic_strings);
         Cluster::open(setup, cfg, lines, rules, Some(app), Weak::new())
     }
 

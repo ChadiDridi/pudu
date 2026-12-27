@@ -218,7 +218,7 @@ impl Engine {
         if let Some(l) = self.divide(name, &settings)? {
             settings[PARTS] = json!(l);
         }
-        let mut mapping = mapping_for(&self.cfg, name, &settings);
+        let mut mapping = mapping_for(&self.cfg, name, &settings)?;
         mapping.merge_own(&i["mappings"])?;
         let created = i["created"].as_i64().unwrap_or_else(dates::now_ms);
         self.add(

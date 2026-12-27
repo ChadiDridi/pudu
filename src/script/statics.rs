@@ -817,7 +817,8 @@ fn random() -> u64 {
 /// What `moving_fn` can do with a window of numbers.
 fn moving(name: &str, l: &[f64], args: &[f64], multiply: bool) -> Res<f64> {
     let arg = |i: usize| args.get(i).copied().ok_or_else(|| format!("{name} needs more arguments"));
-    let (n, sum) = (l.len() as f64, l.iter().sum::<f64>());
+    // Not `sum`, which is -0.0 for an empty window.
+    let (n, sum) = (l.len() as f64, l.iter().fold(0.0, |a, b| a + b));
     Ok(match name {
         _ if l.is_empty() && name != "sum" => f64::NAN,
         "max" => l.iter().copied().fold(f64::NEG_INFINITY, f64::max),

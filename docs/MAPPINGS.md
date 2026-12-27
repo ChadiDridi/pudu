@@ -22,7 +22,7 @@ curl -XPUT localhost:9200/orders -H 'Content-Type: application/json' -d '{
 
 | | |
 | --- | --- |
-| Texts | `text`, `match_only_text`, `search_as_you_type` (without its sub-fields), `keyword`, `constant_keyword`, `wildcard`, `version`, `token_count` |
+| Texts | `text`, `match_only_text`, `search_as_you_type`, `keyword`, `constant_keyword`, `wildcard`, `version`, `token_count` |
 | Numbers | `long`, `integer`, `short`, `byte`, `unsigned_long`, `double`, `float`, `half_float`, `scaled_float` |
 | Others | `date`, `date_nanos`, `boolean`, `ip`, `binary`, `geo_point`, `dense_vector`, `flattened`, `alias` |
 | Ranges | `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range` |
@@ -36,13 +36,13 @@ come with Beats use every type there is, and the field gets its type from the do
 These work as in Elasticsearch, for all types that have them there: `format`, `null_value`, `copy_to`,
 `fields`, `ignore_above`, `ignore_malformed`, `coerce`, `index`, `doc_values`, `store`, `enabled`, `dynamic`,
 `subobjects`, `include_in_parent`, `include_in_root`, `script` with `on_script_error`, `depth_limit`,
-`split_queries_on_whitespace`, `scaling_factor`, `meta`. For the whole index: `dynamic`, `dynamic_templates`,
+`split_queries_on_whitespace`, `scaling_factor`, `meta`, and for texts `analyzer`, `search_analyzer`,
+`search_quote_analyzer`, `normalizer`, `similarity`, `norms`, `index_options`, `index_prefixes`, `index_phrases`,
+`position_increment_gap` and `fielddata`, see [text analysis](ANALYSIS.md). For the whole index: `dynamic`, `dynamic_templates`,
 `date_detection`, `dynamic_date_formats`, `numeric_detection`, `runtime`, `_source` with `enabled`, `includes`
 and `excludes`, and `_routing` with `required`.
 
-These are kept and shown, but do nothing yet: `analyzer`, `search_analyzer`, `search_quote_analyzer`,
-`similarity`, `norms`, `index_options`, `term_vector`, `index_prefixes`, `index_phrases`, `fielddata` and
-`eager_global_ordinals`. Of `normalizer`, only lowercasing works.
+`term_vector` and `eager_global_ordinals` are kept and shown. They would change no answers.
 
 A parameter that a type does not have is an error, as is a value that makes no sense.
 
@@ -95,7 +95,8 @@ cluster.
 
 Until version 0.8, most parameters were accepted and did nothing. What is in such an index was written like
 that, so it stays the way it was, new documents included. Indices that are made from now on, also by templates and
-rollover, follow all of the above. To change an old one, make a new index and copy it:
+rollover, follow all of the above. The same goes for [analyzers](ANALYSIS.md#indices-from-before-010), which came with 0.10.
+To change an old index, make a new one and copy it:
 
 ```sh
 curl -XPOST localhost:9200/_reindex -H 'Content-Type: application/json' \
@@ -107,12 +108,11 @@ curl -XPOST localhost:9200/_reindex -H 'Content-Type: application/json' \
 [diff_mapping.py](../bench/diff_mapping.py) makes 751 mappings in Pudu and in Elasticsearch 8.17.4, sends both the
 same documents, 68,938 requests in all, and compares which are refused, what the mapping looks like after, and what
 searches find. [diff_values.py](../bench/diff_values.py) asks fields of every type in every way for values that fit
-and others that do not, which are 35,790 requests. Of the first 1,715 differ, of the second 922. Each has its reason
+and others that do not, which are 35,790 requests. Of the first 1,315 differ, of the second 926. Each has its reason
 in the scripts. Those that matter most:
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
-| Words of a `text` | an analyzer | all fields are split the same way |
 | `date_nanos` | nanoseconds | milliseconds |
 | `version` | in the order of versions | compared like texts |
 | `unsigned_long` | values are shifted or doubled in sorting and some aggregations | the numbers themselves |

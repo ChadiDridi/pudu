@@ -201,8 +201,8 @@ or a new node of that name will not get anything.
 deleted when all of them have the same settings. More `shards` are for new indices only.
 
 **A new version of Pudu.** Restart one node after the other, and wait for `green` in between. From 0.2 to
-0.3, and from 0.8 to 0.9, do not wait for `green`: old and new nodes do not talk to each other, so the first
-new one is alone until most of the others are new as well. Give it a moment to start, then go on with the
+0.3, from 0.8 to 0.9 and from 0.9 to 0.10, do not wait for `green`: old and new nodes do not talk to each other, so
+the first new one is alone until most of the others are new as well. Give it a moment to start, then go on with the
 next one. Writes wait until most nodes are new.
 
 ## Settings

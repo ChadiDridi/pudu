@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use tantivy::columnar::Column;
 use tantivy::index::SegmentId;
 use tantivy::indexer::{IndexWriterOptions, LogMergePolicy, UserOperation};
+use tantivy::schema::document::{ReferenceValue, ReferenceValueLeaf};
 use tantivy::schema::{
     Document, Field, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema, TextFieldIndexing, Value as _,
     STORED, STRING,
@@ -23,6 +24,9 @@ use tantivy::{
     TantivyDocument, Term, TERMINATED,
 };
 
+use crate::analysis::pack::{unpack, Cut, Cuts, Texts};
+pub use crate::analysis::pack::{LENGTH, MORE};
+use crate::analysis::Analysis;
 use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
@@ -171,14 +175,90 @@ impl Queue {
     }
 }
 
-struct Queued {
+/// A document for Tantivy, whose texts are only cut into words when one of its threads gets to it.
+struct Built {
+    doc: OnceLock<TantivyDocument>,
+    raw: Mutex<Option<Raw>>,
+}
+
+/// What a document is made of.
+struct Raw {
+    fields: Fields,
+    /// All but its texts.
     doc: TantivyDocument,
+    texts: Texts,
+}
+
+impl Raw {
+    fn finish(mut self) -> TantivyDocument {
+        let cuts = self.texts.cut();
+        if !cuts.list.is_empty() {
+            self.doc.add_field_value(self.fields.text, Cutting::Texts(&cuts));
+        }
+        if cuts.list.iter().any(|c| c.length.is_some() || c.more.is_some()) {
+            self.doc.add_field_value(self.fields.number, Cutting::Lengths(&cuts));
+        }
+        drop(cuts);
+        self.doc
+    }
+}
+
+type Members<'a> = Box<dyn Iterator<Item = (&'a str, Cutting<'a>)> + 'a>;
+
+/// How Tantivy reads what texts were cut into.
+#[derive(Clone, Copy, Debug)]
+enum Cutting<'a> {
+    Texts(&'a Cuts<'a>),
+    Lengths(&'a Cuts<'a>),
+    Text(&'a str),
+    Length(u32),
+}
+
+impl<'a> tantivy::schema::Value<'a> for Cutting<'a> {
+    type ArrayIter = std::iter::Empty<Self>;
+    type ObjectIter = Members<'a>;
+
+    fn as_value(&self) -> ReferenceValue<'a, Self> {
+        match *self {
+            Cutting::Texts(c) => {
+                let one = |x: &'a Cut| (x.path(), Cutting::Text(&c.text[x.from..x.to]));
+                let all: Members = Box::new(c.list.iter().map(one));
+                ReferenceValue::Object(all)
+            }
+            Cutting::Lengths(c) => {
+                let one = |x: &'a Cut| {
+                    let length = x.length.map(|n| (x.length_name(), Cutting::Length(n)));
+                    length.into_iter().chain(x.more.as_ref().map(|(name, n)| (&**name, Cutting::Length(*n))))
+                };
+                let all: Members = Box::new(c.list.iter().flat_map(one));
+                ReferenceValue::Object(all)
+            }
+            Cutting::Text(s) => ReferenceValue::Leaf(ReferenceValueLeaf::Str(s)),
+            Cutting::Length(n) => ReferenceValue::Leaf(ReferenceValueLeaf::I64(n.into())),
+        }
+    }
+}
+
+impl Built {
+    fn get(&self) -> &TantivyDocument {
+        self.doc.get_or_init(|| self.raw.lock().take().map(Raw::finish).unwrap_or_default())
+    }
+}
+
+impl From<Raw> for Built {
+    fn from(r: Raw) -> Built {
+        Built { doc: OnceLock::new(), raw: Mutex::new(Some(r)) }
+    }
+}
+
+struct Queued {
+    doc: Built,
     size: usize,
     queue: Arc<Queue>,
 }
 
 impl Queued {
-    fn new(doc: TantivyDocument, size: usize, queue: &Arc<Queue>) -> Queued {
+    fn new(doc: Built, size: usize, queue: &Arc<Queue>) -> Queued {
         *queue.bytes.lock() += size;
         Queued { doc, size, queue: queue.clone() }
     }
@@ -196,11 +276,12 @@ impl Document for Queued {
     type FieldsValuesIter<'a> = <TantivyDocument as Document>::FieldsValuesIter<'a>;
 
     fn iter_fields_and_values(&self) -> Self::FieldsValuesIter<'_> {
-        self.doc.iter_fields_and_values()
+        self.doc.get().iter_fields_and_values()
     }
 
     fn into_tantivy_document(mut self) -> TantivyDocument {
-        std::mem::take(&mut self.doc)
+        self.doc.get();
+        self.doc.doc.take().unwrap_or_default()
     }
 }
 
@@ -367,7 +448,8 @@ impl Idx {
                 docstore_compression: Compressor::Zstd(ZstdCompressor {
                     compression_level: Some(cfg.storage.zstd_level),
                 }),
-                docstore_compress_dedicated_thread: false,
+                docstore_compress_dedicated_thread: std::thread::available_parallelism()
+                    .is_ok_and(|n| n.get() > 1),
                 docstore_blocksize: 32 * 1024,
                 ..Default::default()
             };
@@ -387,13 +469,13 @@ impl Idx {
             version = meta["version"].as_u64().unwrap_or(0);
             part = meta["part"].as_u64().map(|p| p as u32);
             mapping = {
-                let mut m = mapping_for(&cfg, meta["name"].as_str().unwrap_or(name), &settings);
+                let mut m = mapping_for(&cfg, meta["name"].as_str().unwrap_or(name), &settings)?;
                 m.merge_saved(&meta["mappings"])?;
                 m
             };
             index = Index::open_in_dir(&tdir)?;
         }
-        index.tokenizers().register(TOKENIZER, analyzer());
+        index.tokenizers().register(TOKENIZER, if mapping.analyzed { unpack() } else { analyzer() });
         index.set_executor(exec);
         // Log generation, next sequence number, last cluster entry. Version 0.1 had only the first.
         let payload = index.load_metas()?.payload.unwrap_or_default();
@@ -572,13 +654,7 @@ impl Idx {
 
     /// The document to index, after the objects of its `nested` fields. Nothing if the index has to
     /// learn about it first, see `WriteState::learned`.
-    fn build(
-        &self,
-        id: &str,
-        source: &str,
-        stamp: Stamp,
-        w: &mut WriteState,
-    ) -> Result<Vec<TantivyDocument>> {
+    fn build(&self, id: &str, source: &str, stamp: Stamp, w: &mut WriteState) -> Result<Vec<Built>> {
         let parsed: Map<String, Value> = serde_json::from_str(source)
             .map_err(|e| EsError::bad("document_parsing_exception", format!("failed to parse: {e}")))?;
         let mut flat = Flat::default();
@@ -613,7 +689,11 @@ impl Idx {
             return Err(EsError::bad("document_parsing_exception", m).into());
         }
         let f = &self.fields;
-        let make = |flat: Flat, size| {
+        let m = self.mapping.read();
+        let make = |mut flat: Flat, size| -> Result<Raw> {
+            let texts =
+                if m.analyzed { m.texts(std::mem::take(&mut flat.text), size / 2) } else { Texts::default() };
+            texts.check().map_err(|m| EsError::bad("illegal_argument_exception", m))?;
             let mut d = TantivyDocument::with_capacity(size);
             // The objects have the id too, so that they are deleted together.
             d.add_text(f.id, id);
@@ -625,11 +705,13 @@ impl Idx {
                     d.add_field_value(field, &OwnedValue::Object(vals));
                 }
             }
-            d
+            Ok(Raw { fields: *f, doc: d, texts })
         };
-        let mut out: Vec<_> = std::mem::take(&mut flat.children).into_iter().map(|c| make(c, 256)).collect();
-        let mut d = make(flat, source.len() * 2);
-        let m = self.mapping.read();
+        let children = std::mem::take(&mut flat.children);
+        let mut out: Vec<_> =
+            children.into_iter().map(|c| Ok(make(c, 256)?.into())).collect::<Result<_>>()?;
+        let mut raw = make(flat, source.len() * 3 + 256)?;
+        let d = &mut raw.doc;
         match &m.source {
             None => d.add_bytes(f.source, source.as_bytes()),
             Some(s) => {
@@ -648,7 +730,7 @@ impl Idx {
             }
         }
         drop(m);
-        out.push(d);
+        out.push(raw.into());
         Ok(out)
     }
 
@@ -659,7 +741,7 @@ impl Idx {
         fresh: bool,
         source: &str,
         stamp: Stamp,
-        mut docs: Vec<TantivyDocument>,
+        mut docs: Vec<Built>,
     ) -> Result<()> {
         let writer = w.writer.as_ref().unwrap();
         if !fresh {
@@ -1217,14 +1299,31 @@ impl Idx {
         let mut w = self.write.lock();
         // What was written before this has to be on disk first.
         w.wal.sync()?;
+        let new = flat_settings(new);
+        if self.mapping.read().analyzed {
+            // The words that are in the index already were made with these.
+            let now = self.settings.read();
+            let fixed = |k: &str| k.starts_with("analysis.") || k.starts_with("similarity.");
+            let l = new.as_object().into_iter().flatten();
+            let l: Vec<String> = l
+                .filter(|(k, v)| fixed(k) && now.get(k).unwrap_or(&Value::Null) != *v)
+                .map(|(k, _)| format!("index.{k}"))
+                .collect();
+            if !l.is_empty() {
+                let m = format!(
+                    "Can't update non dynamic settings [[{}]] for open indices [[{}/{}]]",
+                    l.join(", "),
+                    self.name,
+                    self.uuid
+                );
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+        }
         {
             let mut s = self.settings.write();
             let Some(o) = s.as_object_mut() else { return Ok(()) };
-            for (k, v) in flat_settings(new)
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(k, _)| !OWN.contains(&String::as_str(k)))
+            for (k, v) in
+                new.as_object().into_iter().flatten().filter(|(k, _)| !OWN.contains(&String::as_str(k)))
             {
                 if v.is_null() {
                     o.shift_remove(k);
@@ -1233,7 +1332,7 @@ impl Idx {
                 }
             }
             self.blocked.store(is_on(setting(&s, "blocks.write")), Ordering::Relaxed);
-            let m = mapping_for(&self.cfg, &self.name, &s);
+            let m = mapping_for(&self.cfg, &self.name, &s)?;
             let mut cur = self.mapping.write();
             cur.max_fields = m.max_fields;
             cur.reject_malformed = m.reject_malformed;
@@ -1391,7 +1490,7 @@ fn meta_json(
 /// The mapping of a part, from what its index says.
 fn part_mapping(cfg: &Config, about: &Value) -> Result<Mapping> {
     let name = about["name"].as_str().unwrap_or_default();
-    let mut m = mapping_for(cfg, name, &flat_settings(&about["settings"]));
+    let mut m = mapping_for(cfg, name, &flat_settings(&about["settings"]))?;
     m.merge_saved(&about["mappings"])?;
     Ok(m)
 }
@@ -1559,7 +1658,7 @@ pub fn setting<'a>(s: &'a Value, name: &str) -> Option<&'a Value> {
     walk(s, &format!("index.{name}")).or_else(|| walk(s, name))
 }
 
-pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Mapping {
+pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Result<Mapping> {
     let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
     let mut m = Mapping::default();
     m.index = name.into();
@@ -1570,11 +1669,16 @@ pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Mapping {
     m.reject_malformed = is("mapping.ignore_malformed", "false");
     m.coerce = !is("mapping.coerce", "false");
     m.ignore_beyond = is("mapping.total_fields.ignore_dynamic_beyond_limit", "true");
-    m.modern = settings.get(READS).and_then(Value::as_u64).is_some_and(|n| n >= mapping::READS);
+    let reads = settings.get(READS).and_then(Value::as_u64).unwrap_or(1);
+    (m.modern, m.analyzed) = (reads >= 2, reads >= 3);
+    if m.analyzed {
+        let a = Analysis::new(settings);
+        m.analysis = a.map_err(|e| EsError::bad("illegal_argument_exception", format!("{e:#}")))?;
+    }
     if let Some(n) = setting(settings, "mapping.total_fields.limit").and_then(|v| text(v).parse().ok()) {
         m.max_fields = n;
     }
-    m
+    Ok(m)
 }
 
 /// What is kept of a document, which is empty if that is nothing.
@@ -2327,14 +2431,30 @@ impl Engine {
         if let Some(l) = self.divide(name, &settings)? {
             settings[PARTS] = json!(l);
         }
-        let mut mapping = mapping_for(&self.cfg, name, &settings);
+        let asked = body.get("settings").map(flat_settings).unwrap_or_default();
+        let is_analysis = |k: &String| k == "analysis" || k.starts_with("analysis.");
+        let mut mapping = match mapping_for(&self.cfg, name, &settings) {
+            Err(e) if !asked.as_object().is_some_and(|o| o.keys().any(is_analysis)) => {
+                // Older versions took any template, and did nothing with this. Documents that come are worth
+                // more than how their texts are cut.
+                eprintln!("error: index {name}: the analyzers of its templates cannot be used: {e:#}");
+                if let Some(o) = settings.as_object_mut() {
+                    o.retain(|k, _| !is_analysis(k));
+                }
+                mapping_for(&self.cfg, name, &settings)?
+            }
+            m => m?,
+        };
         for t in &templates {
             if let Some(m) = t.get("mappings") {
                 mapping.merge_lenient(m)?;
             }
         }
         if let Some(m) = body.get("mappings") {
-            mapping.merge_new(m).map_err(|e| EsError::bad("mapper_parsing_exception", e.to_string()))?;
+            mapping.merge_new(m).map_err(|e| match e.is::<EsError>() {
+                true => e,
+                false => EsError::bad("mapper_parsing_exception", e.to_string()).into(),
+            })?;
         }
         // Nothing is sorted in advance here, but a name that is wrong is wrong.
         let own = body.get("settings").map(flat_settings);
@@ -2463,6 +2583,40 @@ impl Engine {
             .collect();
         out.push(t["template"].clone());
         out
+    }
+
+    /// Fails if no index can be made with a template, `section` being the kind of it.
+    pub fn check_template(&self, section: &str, name: &str, t: &Value) -> Result<()> {
+        let parts = match section {
+            "index_template" => self.composed(t),
+            "component_template" => vec![t["template"].clone()],
+            _ => vec![t.clone()],
+        };
+        let mut settings = json!({ READS: entry::reads() });
+        for s in parts.iter().filter_map(|t| t.get("settings")) {
+            deep_merge(&mut settings, &flat_settings(s));
+        }
+        let all = || {
+            let mut m = mapping_for(&self.cfg, "", &settings)?;
+            for x in parts.iter().filter_map(|t| t.get("mappings")) {
+                m.check_analyzers(x)?;
+                m.merge_lenient(x)?;
+            }
+            Ok(())
+        };
+        all().map_err(|e: anyhow::Error| {
+            let mut e = match e.is::<EsError>() {
+                true => EsError::of(&e),
+                false => EsError::bad("mapper_parsing_exception", format!("Failed to parse mapping: {e:#}")),
+            };
+            if section == "index_template" {
+                e.reason = format!(
+                    "composable template [{name}] template after composition is invalid: {}",
+                    e.reason
+                );
+            }
+            e.into()
+        })
     }
 
     /// `template` objects that apply to a new index, in the order they have to be merged.

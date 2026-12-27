@@ -1,7 +1,7 @@
 //! The HTTP API: the parts of the Elasticsearch REST API that shippers, clients, Grafana and the
 //! built-in UI use.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -26,10 +26,11 @@ use crate::outputs::url_encode;
 use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
 use crate::shards;
-use crate::storage::{self, glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved};
+use crate::storage::{glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved};
 use crate::{ingest, lifecycle, pipeline};
 
 mod alert;
+mod analyze;
 mod cluster;
 mod compat;
 mod door;
@@ -787,15 +788,8 @@ impl<'a> Call<'a> {
             }
             ("GET" | "POST", ["_field_caps"]) => self.field_caps(app, "*"),
             ("GET" | "POST", [i, "_field_caps"]) => self.field_caps(app, i),
-            ("GET" | "POST", ["_analyze"] | [_, "_analyze"]) => {
-                let b = self.json()?;
-                let mut a = storage::analyzer();
-                let mut out = Vec::new();
-                a.token_stream(b["text"].as_str().unwrap_or("")).process(&mut |t| {
-                    out.push(json!({"token": t.text, "start_offset": t.offset_from, "end_offset": t.offset_to, "position": t.position}));
-                });
-                ok(json!({"tokens": out}))
-            }
+            ("GET" | "POST", ["_analyze"]) => self.analyze(app, None),
+            ("GET" | "POST", [i, "_analyze"]) => self.analyze(app, Some(i)),
 
             ("GET", ["_alias" | "_aliases"]) => self.aliases(app, ""),
             ("GET", ["_alias", a]) => self.alias_named(app, None, a),
@@ -930,8 +924,9 @@ impl<'a> Call<'a> {
             1 => Ok((list.pop().unwrap(), sights)),
             0 => Err(EsError::index_not_found(name).into()),
             _ => {
-                Err(EsError::bad("illegal_argument_exception", format!("[{name}] is more than one index"))
-                    .into())
+                let m = "unable to return a single index as the index and options provided got resolved to \
+                         multiple indices";
+                Err(EsError::bad("illegal_argument_exception", m).into())
             }
         }
     }
@@ -1879,16 +1874,35 @@ impl<'a> Call<'a> {
                 all.retain(|f| f.0 != r.name);
                 all.push((r.name.clone(), r.ty.name().into(), false, true, true));
             }
-            for (f, t, meta, search, sort) in all {
-                let skip = filters.contains(&"-metadata") && meta
+            let nested = m.nested_paths();
+            let within = |f: &str| nested.iter().any(|p| f.starts_with(&format!("{p}.")));
+            all.retain(|(f, t, meta, ..)| {
+                !(filters.contains(&"-metadata") && *meta
                     || filters.contains(&"+metadata") && !meta
-                    || filters.contains(&"-parent") && (t == "object" || t == "nested")
-                    || filters.contains(&"-nested")
-                        && m.nested_paths().iter().any(|p| f.starts_with(&format!("{p}.")))
-                    || !types.is_empty() && !types.contains(&t.as_str());
-                if skip || !pats.iter().any(|p| glob(p, &f)) {
-                    continue;
+                    || filters.contains(&"-nested") && within(f)
+                    || filters.contains(&"-multifield")
+                        && f.rsplit_once('.').is_some_and(|(of, _)| m.fields.contains_key(of))
+                    || !types.is_empty() && !types.contains(&t.as_str()))
+                    && !matches!(t.as_str(), "object" | "nested")
+                    && pats.iter().any(|p| glob(p, f))
+            });
+            if !filters.contains(&"-parent") {
+                // The objects that these fields are in, whatever their own names are.
+                let mut around = BTreeSet::new();
+                for f in all.iter().filter(|f| !f.2) {
+                    let f = m.real(&f.0);
+                    around.extend(
+                        f.match_indices('.').map(|(i, _)| &f[..i]).filter(|p| !m.fields.contains_key(*p)),
+                    );
                 }
+                let object = |p: &str| {
+                    let t = if m.is_nested(p) { "nested" } else { "object" };
+                    (p.to_string(), t.to_string(), false, false, false)
+                };
+                let around: Vec<_> = around.into_iter().map(object).collect();
+                all.extend(around);
+            }
+            for (f, t, meta, search, sort) in all {
                 let e = out.entry(f).or_default().entry(t).or_insert((meta, true, true, vec![]));
                 e.1 &= search;
                 e.2 &= sort;
@@ -2158,6 +2172,9 @@ impl<'a> Call<'a> {
                             phase.entry("min_age").or_insert(json!("0ms"));
                         }
                     }
+                }
+                if section.ends_with("template") {
+                    e.check_template(section, name, &b)?;
                 }
                 e.state_put(section, name, Some(b))?;
                 acknowledged()

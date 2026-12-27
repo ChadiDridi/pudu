@@ -216,8 +216,8 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
         }
         "starts_with" if text && !turned => {
             let start = lits[0].as_str()?;
-            // A query would make it lowercase.
-            if m.lowercase(real) && start != start.to_lowercase() {
+            // A query would normalize it.
+            if m.keyword_form(real, start.to_string()) != start {
                 return None;
             }
             exact(json!({"prefix": {name: {"value": start}}}), slot)

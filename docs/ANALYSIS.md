@@ -1,0 +1,119 @@
+# Text analysis
+
+An analyzer decides which words are found in a text: where it is cut, what happens to capital letters and accents,
+which words are left out, and which count as the same. Names, parameters, results and scores are those of
+Elasticsearch, so its [documentation](https://www.elastic.co/guide/en/elasticsearch/reference/8.17/analysis.html)
+applies. Here is what to know beyond it.
+
+```sh
+curl -XPUT localhost:9200/tickets -H 'Content-Type: application/json' -d '{
+  "settings": {"analysis": {
+    "filter": {"same": {"type": "synonym_graph", "synonyms": ["db, database", "k8s => kubernetes"]}},
+    "analyzer": {"asked": {"tokenizer": "standard", "filter": ["lowercase", "same", "porter_stem"]}}
+  }},
+  "mappings": {"properties": {
+    "title": {"type": "text", "analyzer": "english", "search_analyzer": "asked"},
+    "customer": {"type": "search_as_you_type"}
+  }}
+}'
+curl localhost:9200/tickets/_analyze -H 'Content-Type: application/json' \
+  -d '{"field": "title", "text": "Restarting the databases"}'
+```
+
+`_analyze` shows what becomes of a text, also with `explain`. Without an `analyzer`, a field has the one with the
+name `default` in the settings, or else `standard`, which cuts texts between words as Unicode says and makes the
+letters small.
+
+## What there is
+
+| | |
+| --- | --- |
+| Analyzers | `standard`, `simple`, `stop`, `whitespace`, `keyword`, `pattern`, `fingerprint`, `snowball`, `custom`, and for languages: `arabic`, `armenian`, `basque`, `bengali`, `brazilian`, `bulgarian`, `catalan`, `chinese`, `cjk`, `czech`, `danish`, `dutch`, `english`, `estonian`, `finnish`, `french`, `galician`, `german`, `greek`, `hindi`, `hungarian`, `indonesian`, `irish`, `italian`, `latvian`, `lithuanian`, `norwegian`, `persian`, `portuguese`, `romanian`, `russian`, `serbian`, `sorani`, `spanish`, `swedish`, `turkish` |
+| Tokenizers | `standard`, `letter`, `lowercase`, `whitespace`, `keyword`, `pattern`, `simple_pattern`, `simple_pattern_split`, `char_group`, `path_hierarchy`, `ngram`, `edge_ngram` |
+| Character filters | `html_strip`, `mapping`, `pattern_replace` |
+| Filters for letters | `lowercase` (also Greek, Irish and Turkish), `uppercase`, `asciifolding`, `decimal_digit`, `cjk_width`, `apostrophe`, `elision`, `trim`, `truncate`, `reverse`, `pattern_replace`, and `arabic_`, `bengali_`, `german_`, `hindi_`, `indic_`, `persian_`, `scandinavian_`, `serbian_` and `sorani_normalization`, `scandinavian_folding` |
+| Filters that choose | `stop`, `keep`, `keep_types`, `length`, `limit`, `unique`, `remove_duplicates`, `fingerprint` |
+| Filters that make more | `synonym`, `synonym_graph`, `word_delimiter`, `word_delimiter_graph`, `flatten_graph`, `shingle`, `ngram`, `edge_ngram`, `cjk_bigram`, `common_grams`, `multiplexer`, `pattern_capture`, `dictionary_decompounder`, `keyword_repeat`, `delimited_payload` (what it cuts off is not kept) |
+| Stemmers | `stemmer` and `snowball` for the languages above, their light and minimal ones too, `porter_stem`, `stemmer_override`, `keyword_marker` |
+| Normalizers | `lowercase` and `custom`, for `keyword` fields |
+| Similarities | `BM25` with `k1`, `b` and `discount_overlaps`, and `boolean` |
+| In mappings | `analyzer`, `search_analyzer`, `search_quote_analyzer`, `normalizer`, `similarity`, `norms`, `index_options`, `index_prefixes`, `index_phrases`, `position_increment_gap`, `fielddata` with `fielddata_frequency_filter` |
+
+`term_vector` and `eager_global_ordinals` are kept and shown. They make some things faster in Elasticsearch, but
+change no answers.
+
+An analyzer that cannot be made is an error when the index or the template is stored, not later when a document
+comes.
+
+## What there is not
+
+These are errors, never silently something else:
+
+- **Files.** Nothing with `_path` is read (`synonyms_path`, `stopwords_path` ...), since whoever may make an index
+  could then read files of the server. Write the words into the settings. The same goes for the filters `hunspell`
+  and `hyphenation_decompounder`, which are nothing without files.
+- `synonyms_set`, and the API for it.
+- The filters `condition` and `predicate_token_filter`, which need a script, and `kstem` and `min_hash`. The
+  tokenizers `classic`, `uax_url_email` and `thai`. The stemmers `light_english` and `dutch_kp`.
+- The similarities `DFR`, `DFI`, `IB`, `LMDirichlet`, `LMJelinekMercer` and `scripted`.
+- Plugins, such as `icu_analyzer`, `kuromoji`, `nori`, `smartcn` and `phonetic`.
+- `_close` and `_open`. Analyzers of an index cannot be changed. Make a new index and copy the documents with
+  `_reindex`.
+
+## Counting words of a text
+
+`"fielddata": true` lets a `text` be sorted, aggregated and read in scripts by its words. There is no column for
+that. It is put together from the index for each request, takes 4 bytes for every word of a document while the
+request runs, and is refused above 100 million words in one part of an index. A `keyword` field next to the text is
+nearly always the better idea.
+
+## Limits
+
+A text with a word of any length is taken, and those longer than 255 characters are cut into parts as
+in Elasticsearch, unless the analyzer says something else. A word of more than 32,766 bytes, which can come from the
+`keyword` tokenizer, is refused with its document. `_analyze` stops with an error at 10,000 words
+(`index.analyze.max_token_count`). A list of synonyms is made into words once, when an index is opened, and kept
+in memory.
+
+## Indices from before 0.10
+
+Until version 0.9, every text was cut in one way, and `analyzer` did nothing. What such an index has on disk
+was made like that, so it stays as it was: found, counted and highlighted the way it did before, new documents
+included. (Only `exists` now counts 1 for every document, as in Elasticsearch.) Indices that are made from now on, by templates and rollover too, follow all of the above. To
+change an old one, copy it into a new one with `_reindex`.
+
+Two things to look at when that happens:
+
+- A mapping that names an analyzer, which nothing came of so far, now gets it. If a template that is already stored
+  has analysis settings that cannot be used, a new index is made without them, so that no documents are
+  lost, and the reason is in the log of the server.
+- Words are now cut as Elasticsearch does it. `disk_full` was two words and is one, `10.0.0.1` were four and is
+  one, `/api/v1` still is `api` and `v1`. Search for `10.0.*` to find the start of an address.
+
+## Where the answers differ
+
+[diff_analyze.py](../bench/diff_analyze.py) cuts texts in 24,293 ways in Pudu and in Elasticsearch 8.17.4 and compares
+the words, places and errors. [diff_text.py](../bench/diff_text.py) asks an index with 24 kinds of text fields 8,313
+queries, other ones for every seed, and compares which documents are found, their scores to six
+digits, and what is highlighted. Of the first, 468 are refused as said above and 136 differ, of the second about 30. The
+reasons are in the scripts. Those that matter most:
+
+| | Elasticsearch | Pudu |
+| --- | --- | --- |
+| `/api/v1/users` in `query_string` | an error, because a pattern begins with `/` and has no end | the words |
+| `html_strip` with a tag that never ends (`<b`), or a number that is no letter (`&#99999999;`) | drops the first, keeps the second | the other way round |
+| `truncate` and tokenizers that cut inside an emoji | leave half a letter | leave whole ones |
+| Patterns that take too long | run on until a limit on the stack ends them | an error after 200,000 steps back |
+| Two words that are both similar to the same one (`fox~ fix~`) | count by chance, differently after a restart | the first one counts |
+| Highlighting what `index_prefixes` or the parts of `search_as_you_type` found | nothing, or an error | highlighted |
+| Highlighting starts and similar words (`fo*`, `fox~`) | looks for them once more in the text | those the query found |
+| Highlighting a phrase in a `match_only_text` | each of its words, wherever it is | the phrase |
+| Pieces around a sentence that begins with a symbol, quotation mark or `-` | cut before the last full stop | cut after it |
+| `max_analyzed_offset` | the query has to match the part before it | the words before it |
+| Highlighting with `type: plain` | cuts pieces its own way | the same as `unified` |
+| Highlighting of runtime fields, `no_match_size` with a `constant_keyword` or `flattened` | works | nothing is shown |
+| `rare_terms` on a text with `fielddata` | counts some words wrongly | counts them |
+| `_field_caps` with `include_empty_fields=false` | leaves them out | shows them |
+
+Scores depend on how many documents there are where a document is, so they differ between an index with one shard
+and one with several, in both. `search_type` is accepted and makes no difference.

@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Map, Number, Value};
 use tantivy::schema::OwnedValue;
 
+use crate::analysis::{Analysis, Normalizer, TextField};
 use crate::dates::Zone;
 use crate::formats::{DateFormat, USUAL, USUAL_NANOS};
 use crate::geo;
@@ -320,6 +321,41 @@ fn factor(def: &Map<String, Value>) -> Option<f64> {
     (f.is_finite() && f > 0.0).then_some(f)
 }
 
+/// How often a word has to be in a segment to count as a value. Up to 1 it is a share of the documents that
+/// have the field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Often {
+    min: f64,
+    max: f64,
+    /// Smaller segments are left alone.
+    least: u64,
+}
+
+impl Often {
+    /// All words.
+    pub const ANY: Often = Often { min: 0.0, max: f64::INFINITY, least: 0 };
+
+    fn new(def: &Map<String, Value>) -> Often {
+        let f = def.get("fielddata_frequency_filter");
+        let n =
+            |k: &str| f.and_then(|f| f.get(k)).and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        Often {
+            min: n("min").unwrap_or(0.0),
+            max: n("max").unwrap_or(f64::INFINITY),
+            least: n("min_segment_size").unwrap_or(0.0) as u64,
+        }
+    }
+
+    /// The least and the greatest number of documents for a word, if so many have the field.
+    pub fn range(&self, docs: u64) -> (u64, u64) {
+        if docs < self.least {
+            return (0, u64::MAX);
+        }
+        let of = |n: f64| if n > 1.0 { n as u64 } else { (docs as f64 * n) as u64 };
+        (of(self.min), of(self.max))
+    }
+}
+
 /// What the parameters of a field come down to.
 #[derive(Clone, Debug)]
 pub struct Rules {
@@ -339,11 +375,19 @@ pub struct Rules {
     /// Whether it can be sorted and aggregated on.
     pub columns: bool,
     pub store: bool,
+    /// Whether the words of a text can be sorted and aggregated on, and which of them.
+    pub fielddata: Option<Often>,
+    /// Only in indices of older versions, where a normalizer was nothing else.
     pub lowercase: bool,
+    pub normalizer: Option<Arc<Normalizer>>,
+    /// What texts go through, if that is not what is usual in the index.
+    pub words: Option<Arc<TextField>>,
     /// A `match` looks for each of its words, instead of for all of it.
     pub split: bool,
     /// The number of words is what counts.
     pub count: bool,
+    /// Together with that, places for words count that are not there.
+    pub places: bool,
     pub ignore_z: bool,
     pub ignore_above: usize,
     pub depth: usize,
@@ -360,9 +404,13 @@ static PLAIN: LazyLock<Rules> = LazyLock::new(|| Rules {
     index: true,
     columns: true,
     store: false,
+    fielddata: None,
     lowercase: false,
+    normalizer: None,
+    words: None,
     split: false,
     count: false,
+    places: true,
     ignore_z: true,
     ignore_above: 8191,
     depth: 20,
@@ -409,9 +457,13 @@ impl Rules {
             index: flag("index") != Some(false),
             columns: flag("doc_values") != Some(false),
             store: flag("store") == Some(true),
+            fielddata: (ty == "text" && flag("fielddata") == Some(true)).then(|| Often::new(def)),
             lowercase: text("normalizer").is_some_and(|n| n.contains("lowercase")),
+            normalizer: None,
+            words: None,
             split: flag("split_queries_on_whitespace") == Some(true),
             count: ty == "token_count",
+            places: flag("enable_position_increments") != Some(false),
             ignore_z: flag("ignore_z_value") != Some(false),
             // Others have it in their type.
             ignore_above: size("ignore_above").filter(|_| ty == "flattened").unwrap_or(8191),
@@ -422,6 +474,20 @@ impl Rules {
         }
         r.null = def.get("null_value").filter(|v| !v.is_null() && r.reads_null(ty, v).is_ok()).cloned();
         r
+    }
+
+    /// Whether keywords are changed before they are indexed.
+    pub fn is_normalized(&self) -> bool {
+        self.lowercase || self.normalizer.is_some()
+    }
+
+    /// How a keyword is kept, and looked up.
+    pub fn keyword(&self, s: String) -> String {
+        match &self.normalizer {
+            Some(n) => n.apply(&s),
+            None if self.lowercase => s.to_lowercase(),
+            None => s,
+        }
     }
 
     /// Whether a value can be the `null_value`.
@@ -450,16 +516,46 @@ impl Rules {
         }
     }
 
+    /// The same in an index with analyzers of its own.
+    pub fn analyzed(def: &Map<String, Value>, analysis: &Analysis) -> Rules {
+        let mut r = Rules::new(def);
+        let has = |k: &str| def.get(k).and_then(Value::as_str);
+        r.lowercase = false;
+        r.normalizer = has("normalizer").and_then(|n| analysis.normalizer(n));
+        const SAY: [&str; 9] = [
+            "analyzer",
+            "search_analyzer",
+            "search_quote_analyzer",
+            "position_increment_gap",
+            "norms",
+            "index_options",
+            "index_phrases",
+            "index_prefixes",
+            "similarity",
+        ];
+        let words = match has("type") {
+            Some("text" | "keyword") => SAY.iter().any(|k| def.contains_key(*k)),
+            Some("match_only_text" | "search_as_you_type" | "token_count") => true,
+            _ => false,
+        };
+        r.words = words.then(|| Arc::new(analysis.field(def)));
+        r
+    }
+
     pub fn is_plain(&self) -> bool {
-        self.num.is_none_or(|n| matches!(n, Num::Long | Num::Double)) && {
-            let r = &*PLAIN;
-            (self.coerce, self.ignore_malformed, self.null.is_none(), self.date.is_none())
-                == (None, None, true, true)
-                && (self.seconds, self.nanos, self.index, self.columns, self.store)
-                    == (r.seconds, r.nanos, r.index, r.columns, r.store)
-                && (self.lowercase, self.split, self.count) == (r.lowercase, r.split, r.count)
-                && (self.ignore_z, self.ignore_above, self.depth) == (r.ignore_z, r.ignore_above, r.depth)
-        }
+        self.normalizer.is_none()
+            && self.words.is_none()
+            && self.fielddata.is_none()
+            && self.num.is_none_or(|n| matches!(n, Num::Long | Num::Double))
+            && {
+                let r = &*PLAIN;
+                (self.coerce, self.ignore_malformed, self.null.is_none(), self.date.is_none())
+                    == (None, None, true, true)
+                    && (self.seconds, self.nanos, self.index, self.columns, self.store)
+                        == (r.seconds, r.nanos, r.index, r.columns, r.store)
+                    && (self.lowercase, self.split, self.count) == (r.lowercase, r.split, r.count)
+                    && (self.ignore_z, self.ignore_above, self.depth) == (r.ignore_z, r.ignore_above, r.depth)
+            }
     }
 
     /// A number of a document, or why it is none.

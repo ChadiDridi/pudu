@@ -33,7 +33,7 @@ Scripts stored with `PUT _scripts/{id}` can be used by their id everywhere.
 
 `doc['field'].value` reads columns, which is fast. `params._source` and `_source` fetch and parse
 the document, which is not. `doc['message']` does not work, because full text has no column: use its
-`.keyword` field if it has one.
+`.keyword` field if it has one. With [`fielddata`](ANALYSIS.md#counting-words-of-a-text) it gives the words.
 
 A runtime field is calculated for every document that is looked at, and so is a field with a `script` in the
 mapping, for which Elasticsearch keeps the values. If it is used often, calculate
