@@ -5,6 +5,7 @@
 
 mod combine;
 pub mod covering;
+pub mod feature;
 mod heap;
 mod intervals;
 mod phrase;

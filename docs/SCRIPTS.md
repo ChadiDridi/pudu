@@ -27,7 +27,17 @@ A script can take 5 million steps and build 64 MB. It sees only what its place h
 | `scripted_metric` | `state`, `states`, `doc`, `params` |
 | `bucket_script`, `bucket_selector`, `moving_fn` | `params`, `values`, `MovingFunctions` |
 
-Scripts stored with `PUT _scripts/{id}` can be used by their id everywhere.
+Scripts stored with `PUT _scripts/{id}` can be used by their id everywhere. They need a `lang`: `painless`, or `mustache`
+for [templates of searches](SEARCH.md#searches-made-of-templates). Whether a script can be read shows when it is used. Say
+what it is for, and it is checked at once:
+
+```sh
+curl -XPUT localhost:9200/_scripts/double/score -H 'Content-Type: application/json' \
+  -d '{"script": {"lang": "painless", "source": "doc[\u0027price\u0027].value * params.by"}}'
+```
+
+`POST _scripts/painless/_execute` runs a script with `params` and shows what comes out. It has no document: of the contexts of
+Elasticsearch, only `painless_test` works.
 
 ## In searches
 

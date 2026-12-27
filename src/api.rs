@@ -43,16 +43,21 @@ mod enrich;
 mod explain;
 mod facts;
 mod lookup;
+mod many;
 mod remote;
+mod scripts;
 mod security;
 mod snapshot;
 mod table;
+mod template;
 
 use security::{limited, Gate};
 
 /// The Elasticsearch version whose API this follows. Clients refuse to talk to unknown ones.
 pub const ES_VERSION: &str = "8.17.0";
 const MAX_CURSORS: usize = 50;
+/// There is no difference between the two here.
+const SEARCH_TYPES: [&str; 2] = ["query_then_fetch", "dfs_query_then_fetch"];
 
 /// How long other nodes keep the parts of an index that a request changes or copies page by page.
 const LONG: Duration = Duration::from_secs(300);
@@ -465,8 +470,10 @@ fn only_reads(path: &str) -> bool {
                     | "_explain"
                     | "_validate"
                     | "_terms_enum"
+                    | "_render"
             )
         })
+        || path == "/_scripts/painless/_execute"
 }
 
 struct Call<'a> {
@@ -562,10 +569,8 @@ impl<'a> Call<'a> {
     /// The body of a request with a query, which can also be a parameter.
     fn query_body(&self, app: &App) -> Result<Value> {
         let mut b = self.json()?;
-        app.inline_all(&mut b)?;
         let named = self.path.first().filter(|i| !i.starts_with('_') || *i == "_all");
-        let pit = b["pit"]["id"].as_str().map(str::to_string);
-        self.look_up(app, &mut b, || self.around(app, pit.as_deref(), named.map_or("*", |i| i)))?;
+        self.prepare(app, &mut b, named.map_or("*", |i| i))?;
         if b.is_null() {
             b = json!({});
         }
@@ -704,8 +709,14 @@ impl<'a> Call<'a> {
             ("POST" | "PUT", [i, "_bulk"]) => self.bulk(app, Some(i)),
             ("GET" | "POST", ["_search"]) => self.search(app, "*"),
             ("GET" | "POST", [i, "_search"]) => self.search(app, i),
-            ("GET" | "POST", ["_msearch"]) => self.msearch(app, "*"),
-            ("GET" | "POST", [i, "_msearch"]) => self.msearch(app, i),
+            ("GET" | "POST", ["_msearch"]) => self.msearch(app, "*", false),
+            ("GET" | "POST", [i, "_msearch"]) => self.msearch(app, i, false),
+            ("GET" | "POST", ["_msearch", "template"]) => self.msearch(app, "*", true),
+            ("GET" | "POST", [i, "_msearch", "template"]) => self.msearch(app, i, true),
+            ("GET" | "POST", ["_search", "template"]) => self.search_template(app, "*"),
+            ("GET" | "POST", [i, "_search", "template"]) => self.search_template(app, i),
+            ("GET" | "POST", ["_render", "template"]) => self.render_template(app, None),
+            ("GET" | "POST", ["_render", "template", id]) => self.render_template(app, Some(id)),
             ("GET" | "POST", ["_search", "scroll"]) => self.scroll_next(app, None),
             ("GET" | "POST", ["_search", "scroll", id]) => self.scroll_next(app, Some(id)),
             ("DELETE", ["_search", "scroll", rest @ ..]) => {
@@ -911,7 +922,11 @@ impl<'a> Call<'a> {
                 self.stored(app, m, "component_template", "component_templates", rest)
             }
             (_, ["_template", rest @ ..]) => self.stored(app, m, "template", "", rest),
-            (m, ["_scripts", id, ..]) => self.script(app, m, id),
+            ("GET" | "POST", ["_scripts", "painless", "_execute"]) => self.try_script(),
+            ("GET", ["_script_context"]) => self.script_places(),
+            ("GET", ["_script_language"]) => self.script_languages(),
+            ("GET" | "PUT" | "POST" | "DELETE", ["_scripts", id]) => self.stored_script(app, m, id, None),
+            ("PUT" | "POST", ["_scripts", id, place]) => self.stored_script(app, m, id, Some(place)),
             ("POST", ["_ingest", "pipeline", "_simulate"]) => self.simulate(app, None),
             ("POST" | "GET", ["_ingest", "pipeline", id, "_simulate"]) => self.simulate(app, Some(id)),
             (_, ["_ingest", "pipeline", rest @ ..]) => self.stored(app, m, "ingest_pipeline", "", rest),
@@ -1631,6 +1646,7 @@ impl<'a> Call<'a> {
                 b[k] = v.split(',').map(|f| json!(f)).collect();
             }
         }
+        template::no_name(&b, index)?;
         if self.param("scroll").is_some() {
             self.valid(&b)?;
             return self.scroll_start(app, index, &b);
@@ -1752,46 +1768,13 @@ impl<'a> Call<'a> {
         }
     }
 
-    fn msearch(&self, app: &App, default: &str) -> Result<Reply> {
-        let t = Instant::now();
-        // An empty header line is allowed, so lines cannot simply be filtered.
-        let lines: Vec<&str> = self.text()?.trim_end().split('\n').collect();
-        let mut out = Vec::new();
-        // All answers wait for the last one.
-        let mut taken = Vec::new();
-        for c in lines.chunks(2) {
-            let run = || -> Result<(String, Taken)> {
-                let head: Value =
-                    if c[0].trim().is_empty() { json!({}) } else { serde_json::from_str(c[0])? };
-                let index = match &head["index"] {
-                    Value::String(s) if !s.is_empty() => s.clone(),
-                    Value::Array(a) if !a.is_empty() => {
-                        a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")
-                    }
-                    _ => default.to_string(),
-                };
-                let mut body: Value = serde_json::from_str(c.get(1).unwrap_or(&"{}"))
-                    .map_err(|e| EsError::parsing(format!("bad search body: {e}")))?;
-                app.inline_all(&mut body)?;
-                let pit = body["pit"]["id"].as_str().map(str::to_string);
-                self.look_up(app, &mut body, || self.around(app, pit.as_deref(), &index))?;
-                self.run_search(app, &index, &body)
-            };
-            out.push(match run() {
-                Ok((mut s, t)) => {
-                    taken.push(t);
-                    s.pop();
-                    s.push_str(",\"status\":200}");
-                    s
-                }
-                Err(e) => String::from_utf8(failure(&e).body)?,
-            });
-        }
-        raw(200, format!("{{\"took\":{},\"responses\":[{}]}}", t.elapsed().as_millis(), out.join(",")))
-    }
-
     /// Fails if a search asks for things that do not go together.
     fn valid(&self, b: &Value) -> Result<()> {
+        if let Some(t) = self.param("search_type").filter(|t| !SEARCH_TYPES.contains(t)) {
+            return Err(
+                EsError::bad("illegal_argument_exception", format!("No search type for [{t}]")).into()
+            );
+        }
         let mut wrong = Vec::new();
         let set = |k: &str| b.get(k).is_some_and(|v| !v.is_null());
         let number = |k: &str| b.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
@@ -2444,39 +2427,6 @@ impl<'a> Call<'a> {
     }
 
     /// Stored scripts.
-    fn script(&self, app: &App, method: &str, id: &str) -> Result<Reply> {
-        let e = &app.engine;
-        let missing = || {
-            EsError::new(404, "resource_not_found_exception", format!("stored script [{id}] does not exist"))
-        };
-        match method {
-            "PUT" | "POST" => {
-                let b = self.json()?;
-                if b["script"]["source"].as_str().is_none() {
-                    return Err(EsError::bad(
-                        "illegal_argument_exception",
-                        "must specify <script> with <source>",
-                    )
-                    .into());
-                }
-                e.state_put("script", id, Some(b))?;
-                ingest::forget(e);
-                acknowledged()
-            }
-            "DELETE" => {
-                if !e.state_put("script", id, None)? {
-                    return Err(missing().into());
-                }
-                ingest::forget(e);
-                acknowledged()
-            }
-            _ => match e.state_get("script", id) {
-                Some(s) => ok(json!({"_id": id, "found": true, "script": s["script"]})),
-                None => with(404, json!({"_id": id, "found": false})),
-            },
-        }
-    }
-
     fn simulate(&self, app: &App, id: Option<&str>) -> Result<Reply> {
         use ingest::simulate::{definition, docs, run, NAME};
         let b = self.json()?;

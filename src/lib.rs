@@ -56,4 +56,6 @@ pub mod storage;
 pub mod table;
 pub mod ui;
 pub mod vector;
+pub mod version;
 pub mod wal;
+pub mod weights;

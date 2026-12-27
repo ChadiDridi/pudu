@@ -150,6 +150,13 @@ fn roles_and_indices() {
     );
     assert_eq!((&r["responses"][0]["status"], ns(&r["responses"][1])), (&json!(403), vec![1]));
     assert_eq!(r["responses"][2]["hits"]["total"]["value"], 3, "{r}");
+    let made = json!({"source": {"size": "{{n}}"}, "params": {"n": 9}});
+    assert_eq!(ns(&ann.ok("POST", "/logs-1/_search/template", made.clone())), [1]);
+    ann.no("POST", "/secret/_search/template", made.clone());
+    let l = format!("{{\"index\":\"secret\"}}\n{made}\n{{\"index\":\"logs-1\"}}\n{made}\n");
+    let r = ann.ok("POST", "/_msearch/template", json!(l));
+    assert_eq!((&r["responses"][0]["status"], ns(&r["responses"][1])), (&json!(403), vec![1]));
+    ann.ok("POST", "/_render/template", made.clone());
     ann.no("POST", "/logs-1,secret/_async_search", json!({}));
     ann.no("POST", "/secret/_pit?keep_alive=1m", Value::Null);
     ann.no("GET", "/secret/_field_caps?fields=*", Value::Null);
@@ -183,6 +190,7 @@ fn roles_and_indices() {
         ("PUT", "/_ingest/pipeline/x"),
         ("PUT", "/_ilm/policy/x"),
         ("PUT", "/_scripts/x"),
+        ("POST", "/_scripts/painless/_execute"),
         ("PUT", "/_cluster/settings"),
         ("GET", "/_cluster/state"),
         ("GET", "/_nodes"),
@@ -226,6 +234,7 @@ fn roles_and_indices() {
     assert!(l.contains("secret") && !l.contains("logs"), "{l}");
     root.ok("DELETE", "/_security/role/ann", Value::Null);
     ann.no("GET", "/secret/_search", Value::Null);
+    ann.no("POST", "/_render/template", made);
     root.ok("PUT", "/_security/user/ann/_disable", Value::Null);
     assert_eq!(ann.req("GET", "/", Value::Null).0, 401);
     root.ok("PUT", "/_security/user/ann/_enable", Value::Null);
@@ -563,6 +572,10 @@ fn hidden_documents() {
     let r = ann.ok("POST", "/people/_async_search?keep_on_completion=true", json!({"size": 50}));
     assert_eq!(ns(&r["response"]), SEEN);
     let r = ann.ok("POST", "/_msearch", json!("{\"index\":\"people\"}\n{\"size\":50}\n"));
+    assert_eq!(ns(&r["responses"][0]), SEEN);
+    let made = json!({"source": {"query": {"exists": {"field": "{{f}}"}}, "size": 50}, "params": {"f": "n"}});
+    assert_eq!(ns(&ann.ok("POST", "/people/_search/template", made.clone())), SEEN);
+    let r = ann.ok("POST", "/people/_msearch/template", json!(format!("{{}}\n{made}\n")));
     assert_eq!(ns(&r["responses"][0]), SEEN);
 
     // Copying takes only what is seen.

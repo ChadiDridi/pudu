@@ -1,0 +1,226 @@
+!DELETE tpl
+!DELETE tpl2
+!DELETE _scripts/t1
+!DELETE _scripts/t2
+!DELETE _scripts/t3
+!DELETE _scripts/p1
+!PUT tpl {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"},"t":{"type":"text"}}}}
+!PUT tpl/_doc/0 {"k":"a","n":1,"t":"red fox"}
+!PUT tpl/_doc/1 {"k":"b","n":2,"t":"red hen"}
+!PUT tpl/_doc/2 {"k":"a","n":3,"t":"blue fox"}
+!PUT tpl/_doc/3 {"k":"c","n":4,"t":"green"}
+!POST tpl/_refresh
+!POST tpl/_forcemerge?max_num_segments=1
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a","s":1}}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":null}
+POST tpl/_search/template {"source":"{\"query\": {\"term\": {\"k\": \"{{k}}\"}}, \"size\": \"{{s}}{{^s}}10{{/s}}\"}","params":{"k":"b"}}
+GET tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template?typed_keys=true&rest_total_hits_as_int=true&filter_path=hits.total,took {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST nope/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST nope*/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST nope/_search/template?ignore_unavailable=true {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template?size=1 {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template?q=x {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template?nope=1 {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template?ccs_minimize_roundtrips=true&preference=_local&routing=x&search_type=query_then_fetch&scroll=1m&_source=false {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"},"explain":true}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"},"profile":false}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"},"nope":1}
+POST tpl/_search/template {"params":{"k":"a"}}
+POST tpl/_search/template {}
+POST tpl/_search/template
+GET tpl/_search/template
+POST tpl/_search/template []
+POST tpl/_search/template 5
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":[1]}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":"x"}
+POST tpl/_search/template {"source":5}
+POST tpl/_search/template {"source":null}
+POST tpl/_search/template {"source":[1]}
+POST tpl/_search/template {"id":"t1","source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}
+POST tpl/_search/template {"id":5}
+POST tpl/_search/template {"id":"nope"}
+POST tpl/_search/template {"id":null,"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}
+POST tpl/_search/template {"source":"{\"query\":{\"term\":{\"k\":"}
+POST tpl/_search/template {"source":"{\"query\":"}
+POST tpl/_search/template {"source":"{\"query\":{\"nope\":{}}}"}
+POST tpl/_search/template {"source":"x{{"}
+POST tpl/_search/template {"source":"{{#a}}"}
+POST tpl/_search/template {"source":""}
+POST tpl/_search/template {"source":"{}"}
+POST tpl/_search/template {"source":"{\"size\":0} trailing"}
+POST tpl/_search/template {"source":"[]"}
+POST tpl/_search/template {"source":"{\"nope\":0}"}
+POST tpl/_search/template {"source":"{\"query\":{\"match_all\":{}}, \"size\":{{s}}}","params":{"s":2}}
+POST tpl/_search/template {"source":"{\"query\":{\"match_all\":{}}, \"size\":{{s}}}","params":{"s":-2}}
+POST tpl/_search/template {"source":"{\"size\":{{s}}}"}
+POST tpl/_search/template {"source":"{\"query\":{\"terms\":{\"k\":{{#toJson}}l{{/toJson}}}}}","params":{"l":["a","b"]}}
+POST tpl/_search/template {"source":"{\"query\":{\"query_string\":{\"query\":\"{{#join delimiter=' OR '}}l{{/join delimiter=' OR '}}\"}}}","params":{"l":["red","blue"]}}
+POST tpl/_search/template {"source":"{\"query\":{\"term\":{\"k\":\"{{k}}\"}}}","params":{"k":"a\"b"}}
+POST tpl/_search/template {"source":{"query":{"match_all":{}},"sort":[{"n":"desc"}],"_source":["{{f}}"]},"params":{"f":"n"}}
+POST tpl/_search/template {"source":{"size":0,"aggs":{"{{n}}":{"terms":{"field":"k"}}}},"params":{"n":"by"}}
+POST tpl/_search/template?typed_keys {"source":{"size":0,"aggs":{"{{n}}":{"terms":{"field":"k"}}}},"params":{"n":"by"}}
+POST tpl/_search/template {"source":{"query":{"bool":{"filter":"{{x}}"}}}}
+POST tpl/_search/template {"lang":"painless","source":"1"}
+POST tpl/_search/template {"lang":"mustache","source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template {"file":"a"}
+POST tpl/_search/template {"inline":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"},"explain":"x"}
+POST tpl/_search/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"},"explain":"true"}
+PUT _scripts/t1 {"script":{"lang":"mustache","source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}}
+GET _scripts/t1
+PUT _scripts/t2 {"script":{"lang":"mustache","source":"{\"query\": {\"term\": {\"k\": \"{{k}}\"}}, \"size\": \"{{s}}{{^s}}10{{/s}}\"}"}}
+GET _scripts/t2
+PUT _scripts/t3 {"script":{"lang":"mustache","source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}}
+GET _scripts/t3
+PUT _scripts/t3 {"script":{"lang":"mustache","source":"{{"}}
+PUT _scripts/t3 {"script":{"lang":"mustache","source":"{{#a}}"}}
+PUT _scripts/t3 {"script":{"lang":"mustache"}}
+PUT _scripts/t3 {"script":{"source":"x"}}
+PUT _scripts/t3 {"script":{"lang":"nope","source":"x"}}
+PUT _scripts/t3 {"nope":1}
+PUT _scripts/t3 {}
+PUT _scripts/t3 {"script":{"lang":"mustache","source":"x","options":{"content_type":"text/plain"}}}
+GET _scripts/t3
+PUT _scripts/t3 {"script":{"lang":"mustache","source":"x","options":{"nope":"text/plain"}}}
+PUT _scripts/t3 {"script":{"lang":"mustache","source":"x","nope":1}}
+PUT _scripts/t3 {"template":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}
+PUT _scripts/p1 {"script":{"lang":"painless","source":"params.x * 2"}}
+GET _scripts/p1
+GET _scripts/nope
+DELETE _scripts/nope
+PUT _scripts/p1 {"script":{"lang":"painless","source":"params.x * "}}
+PUT _scripts/p1/score {"script":{"lang":"painless","source":"1"}}
+POST _scripts/t1?cluster_manager_timeout=1s&master_timeout=1s&timeout=1s {"script":{"lang":"mustache","source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}}
+PUT _scripts/t1/search {"script":{"lang":"mustache","source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}}
+PUT _scripts/t1/template {"script":{"lang":"mustache","source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}}
+PUT _scripts/t1?context=nope {"script":{"lang":"mustache","source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}}
+POST tpl/_search/template {"id":"t1","params":{"k":"a"}}
+POST tpl/_search/template {"id":"t2","params":{"k":"a","s":1}}
+POST tpl/_search/template {"id":"p1","params":{"k":"a"}}
+POST tpl/_search/template {"id":"t3"}
+POST tpl/_search/template?routing=1 {"id":"t1","params":{"k":"a"}}
+POST _render/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+GET _render/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a","s":3}}
+POST _render/template {"source":"{\"query\": {\"term\": {\"k\": \"{{k}}\"}}, \"size\": \"{{s}}{{^s}}10{{/s}}\"}"}
+POST _render/template {"id":"t1","params":{"k":"z"}}
+POST _render/template/t1 {"params":{"k":"z"}}
+GET _render/template/t1 {"params":{"k":"z"}}
+POST _render/template/t1
+GET _render/template/t1
+POST _render/template
+POST _render/template {}
+POST _render/template/nope {"params":{"k":"z"}}
+POST _render/template/t1 {"id":"t2","params":{"k":"z"}}
+POST _render/template {"source":"{\"a\":{{x}}}"}
+POST _render/template {"source":"{\"a\":{{x}}}","params":{"x":[1,2]}}
+POST _render/template {"source":"x"}
+POST _render/template {"source":"{{a}}"}
+POST _render/template {"source":"[1]"}
+POST _render/template {"source":"{\"a\":1.0,\"b\":1e3,\"c\":\"\\u00e9\",\"a\":2}"}
+POST _render/template {"id":"p1"}
+POST _render/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"file":1}
+POST _render/template?nope=1 {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST tpl/_render/template {"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}
+POST _render/template {"source":"{\"a\":\"{{a.b}}\",\"l\":[{{#l}}\"{{.}}\",{{/l}}\"\"]}","params":{"a":{"b":1.5},"l":["x","y"]}}
+POST _msearch/template {"index":"tpl"}\n{"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}\n{"index":"tpl"}\n{"id":"t1","params":{"k":"b"}}\n{"index":"tpl"}\n{"id":"nope"}\n{"index":"nope"}\n{"id":"t1","params":{"k":"b"}}\n{}\n{"source":"{\"size\":{{x}}}"}\n
+POST tpl/_msearch/template {}\n{"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}\n
+GET tpl/_msearch/template {}\n{"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}\n
+POST tpl/_msearch/template?rest_total_hits_as_int=true&max_concurrent_searches=2&typed_keys=true {}\n{"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"}}\n
+POST tpl/_msearch/template {}\n{}\n
+POST tpl/_msearch/template {}\n{"params":{}}\n
+POST tpl/_msearch/template {}\n
+POST tpl/_msearch/template {\n
+POST _msearch/template {"index":"tpl"}\n{"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"nope":1}\n
+POST _msearch/template
+POST _msearch/template {"index":"tpl","nope":1}\n{"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"}}\n
+POST _msearch/template {"index":"tpl"}\n{"source":{"query":{"term":{"k":"{{k}}"}},"size":"{{s}}{{^s}}10{{/s}}"},"params":{"k":"a"},"explain":true}\n
+DELETE _scripts/t1
+DELETE _scripts/t1
+POST tpl/_search/template {"id":"t1"}
+!DELETE ms1
+!PUT ms1/_doc/1?refresh=true {"a":1}
+!DELETE nope1
+POST _msearch {"index":"nope1","ignore_unavailable":true}\n{}\n{"index":"nope1"}\n{}\n{"index":["ms1","nope1"],"ignore_unavailable":true}\n{}\n{"index":"nope1*","allow_no_indices":false}\n{}\n{"index":"nope1*"}\n{}\n
+POST _msearch {"index":"ms1","nope":1}\n{}\n
+POST _msearch {"index":"ms1","search_type":"dfs_query_then_fetch","preference":"_local","routing":"x","request_cache":true,"ccs_minimize_roundtrips":true,"expand_wildcards":"open","ignore_throttled":true}\n{}\n
+POST _msearch {"index":"ms1","search_type":"nope"}\n{}\n
+POST _msearch {"index":5}\n{}\n
+POST _msearch {"indices":["ms1"]}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"nope":1}\n{"index":"ms1"}\n{"size":-1}\n{"index":"ms1"}\n{"query":{"nope":{}}}\n
+POST _msearch {"index":"ms1"}\n{"size":0
+POST _msearch {"index":"ms1"}\n{"size":0}
+POST _msearch {"index":"ms1"}\n
+POST ms1/_msearch \n\n
+POST ms1/_msearch {}\n\n{}\n{"size":0}\n
+POST ms1/_msearch {}\n{"size":0}\n\n{"size":1}\n
+POST ms1/_msearch [1]\n{"size":0}\n
+POST ms1/_msearch {"index":"ms1"\n{"size":0}\n
+POST ms1/_msearch
+POST ms1/_msearch {"index":null}\n{"size":0}\n
+POST ms1/_msearch?ignore_unavailable=true {"index":"nope1"}\n{"size":0}\n{"index":"nope1","ignore_unavailable":false}\n{"size":0}\n
+POST ms1/_msearch?max_concurrent_searches=0 {}\n{"size":0}\n
+POST ms1/_msearch?nope=1 {}\n{"size":0}\n
+POST ms1/_msearch {}\r\n{"size":0}\r\n
+POST ms1/_msearch {"preference":null,"search_type":null}\n{"size":0}\n
+!PUT ms1/_doc/1?refresh=true {"a":1}
+POST _msearch {"index":"ms1","ignore_unavailable":"x"}\n{"size":0}\n
+POST _msearch {"index":"ms1","ignore_unavailable":"true"}\n{"size":0}\n
+POST _msearch {"index":"ms1","ignore_unavailable":1}\n{"size":0}\n
+POST _msearch {"index":"ms1","ignore_unavailable":null}\n{"size":0}\n
+POST _msearch {"index":"ms1","routing":5}\n{"size":0}\n
+POST _msearch {"index":"ms1","routing":["a"]}\n{"size":0}\n
+POST _msearch {"index":"ms1","preference":{"a":1}}\n{"size":0}\n
+POST _msearch {"index":"ms1","search_type":5}\n{"size":0}\n
+POST _msearch {"index":{"a":1}}\n{"size":0}\n
+POST _msearch {"index":["ms1",5]}\n{"size":0}\n
+POST _msearch {"index":[["ms1"]]}\n{"size":0}\n
+POST _msearch {"index":"ms1,nope1"}\n{"size":0}\n
+POST _msearch {"index":"ms1","searchType":"query_then_fetch","requestCache":true,"allowPartialSearchResults":true,"expandWildcards":["open","hidden"],"ignoreUnavailable":true,"allowNoIndices":true,"ignoreThrottled":true,"ccsMinimizeRoundtrips":false}\n{"size":0}\n
+POST _msearch {"index":"ms1","expand_wildcards":"nope"}\n{"size":0}\n
+POST _msearch {"index":"ms1","request_cache":true}\n{"size":1}\n
+POST _msearch {"index":"ms1"}\n{"size":0} trailing\n
+POST _msearch {"index":"ms1"} x\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n[]\n
+POST _msearch {"index":"ms1"}\n5\n
+POST _msearch {"index":"ms1"}\n{"query":{"script":{"script":{"id":"nope"}}}}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"query":{"script":{"script":"1+"}}}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"script_fields":{"a":{"script":"1+"}}}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"aggs":{"a":{"nope":{}}}}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"aggs":{"a":{"terms":{}}}}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"query":{"range":{"a":{"gte":"x"}}}}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"from":5,"search_after":[1],"sort":"a"}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"size":20000}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {"index":"ms1"}\n{"pit":{"id":"xx"}}\n{"index":"ms1"}\n{"size":0}\n
+POST _msearch {}\n{"pit":{"id":"xx"}}\n{"index":"ms1"}\n{"size":0}\n
+POST ms1/_search?search_type=nope {"size":0}
+POST ms1/_search?search_type=dfs_query_then_fetch {"size":0}
+POST ms1/_search?search_type=query_and_fetch {"size":0}
+POST ms1/_search?expand_wildcards=nope {"size":0}
+POST ms1/_search?ignore_unavailable=nope {"size":0}
+POST ms1/_search?typed_keys=nope {"size":0}
+POST ms1/_search?rest_total_hits_as_int=true&track_total_hits=5 {"size":0}
+POST _scripts/painless/_execute {"script":{"source":"params.a + 1","params":{"a":2}}}
+POST _scripts/painless/_execute {"script":{"source":"[1,'a',null,2.5]"}}
+POST _scripts/painless/_execute {"script":{"source":"return null"}}
+POST _scripts/painless/_execute {"script":{"source":"1/0"}}
+POST _scripts/painless/_execute {"script":{"source":"1+"}}
+POST _scripts/painless/_execute {"script":{"source":"nope"}}
+POST _scripts/painless/_execute {"script":{"source":"Debug.explain(1)"}}
+POST _scripts/painless/_execute {"script":{"id":"p9"}}
+POST _scripts/painless/_execute {"script":{"source":"1","lang":"mustache"}}
+POST _scripts/painless/_execute {"script":"1"}
+POST _scripts/painless/_execute {"script":{"source":"['a':1,'b':[1,2]]"}}
+POST _scripts/painless/_execute {"script":{"source":"1.0f"},"context":"painless_test"}
+POST _scripts/painless/_execute {"script":{"source":"1"},"context":"nope"}
+POST _scripts/painless/_execute {"script":{"source":"doc['a'].value > 0"},"context":"filter","context_setup":{"index":"ms1","document":{"a":1}}}
+POST _scripts/painless/_execute {"script":{"source":"doc['a'].value * 2.0"},"context":"score","context_setup":{"index":"ms1","document":{"a":1}}}
+POST _scripts/painless/_execute {"script":{"source":"1"},"context":"score"}
+POST _scripts/painless/_execute {"script":{"source":"doc['a'].value"},"context":"filter","context_setup":{"index":"nope1","document":{"a":1}}}
+POST _scripts/painless/_execute {"nope":1}
+POST _scripts/painless/_execute {}
+POST _scripts/painless/_execute
+GET _scripts/painless/_execute {"script":{"source":"1"}}
+POST _scripts/painless/_execute {"script":{"source":"emit(5)"},"context":"long_field","context_setup":{"index":"ms1","document":{"a":1}}}

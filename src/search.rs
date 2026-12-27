@@ -41,6 +41,8 @@ use crate::score::{Boosted, Q};
 use crate::shards::read::{Far, Row, Visit};
 use crate::storage::{analyzer, glob, setting, stored, Engine, Idx};
 use crate::table;
+use crate::version::{self, Version};
+use crate::weights::Weights;
 
 mod collapse;
 mod named;
@@ -251,6 +253,8 @@ struct Sort {
     format: Option<Format>,
     nested: Option<Value>,
     script: Option<(Program, Type)>,
+    /// Whether the script computes versions, which have their own order.
+    versions: bool,
 }
 
 impl Sort {
@@ -265,6 +269,7 @@ impl Sort {
             format: None,
             nested: None,
             script: None,
+            versions: false,
         }
     }
 }
@@ -308,6 +313,7 @@ pub enum SortVal {
     U(u64),
     /// Addresses, which are not in the order of their texts.
     Ip(u128),
+    Version(Version),
 }
 
 impl From<Key> for SortVal {
@@ -320,6 +326,7 @@ impl From<Key> for SortVal {
             Key::Bool(b) => SortVal::I(b.into()),
             Key::S(s) => SortVal::S(s),
             Key::Ip(n) => SortVal::Ip(n),
+            Key::Version(v) => SortVal::Version(v),
         }
     }
 }
@@ -349,6 +356,7 @@ impl SortPlan {
             SortBy::Field(_) | SortBy::Script(_) => {
                 let asked = Asked::new(ctx, &self.target, self.sort.unmapped, self.sort.format.as_ref());
                 match asked.next(v).map_err(bad)?.into() {
+                    SortVal::S(s) if self.sort.versions => SortVal::Version(Version(s)),
                     SortVal::I(ns) if v.is_number() && ns != i64::MAX && ctx.rules(&self.target).nanos => {
                         SortVal::I(ns.div_euclid(NANOS))
                     }
@@ -374,6 +382,7 @@ impl SortVal {
             (F(a), U(b)) => a.total_cmp(&(*b as f64)),
             (S(a), S(b)) => a.cmp(b),
             (Ip(a), Ip(b)) => a.cmp(b),
+            (Version(a), Version(b)) => a.cmp(b),
             (S(_), _) => Ordering::Greater,
             (_, S(_)) => Ordering::Less,
             _ => Ordering::Equal,
@@ -386,6 +395,7 @@ impl SortVal {
             SortVal::I(i) => json!(i),
             SortVal::U(u) => json!(u),
             SortVal::Ip(n) => json!(query::ip_text(*n)),
+            SortVal::Version(v) => json!(v.0),
             SortVal::F(f) if f.is_infinite() => json!(if *f > 0.0 { "Infinity" } else { "-Infinity" }),
             SortVal::F(f) => json!(f),
             SortVal::S(s) => json!(s),
@@ -929,12 +939,17 @@ fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
                         "_script" => {
                             let ty = match get("type") {
                                 Some("number") => Type::Double,
-                                Some("string") => Type::Text,
-                                _ => return perr("[_script] sorting requires the [type] number or string"),
+                                Some("string" | "version") => Type::Text,
+                                _ => {
+                                    return perr(
+                                        "[_script] sorting requires the [type] number, string or version",
+                                    )
+                                }
                             };
                             let p = Program::new(d.get("script").unwrap_or(&Value::Null))?;
                             s.by = SortBy::Script(f.clone());
                             s.script = Some((p, ty));
+                            s.versions = get("type") == Some("version");
                         }
                         _ => {}
                     }
@@ -1002,6 +1017,7 @@ pub struct SortColumn {
     missing: u64,
     /// The value that this stands for, if there is one.
     given: Option<SortVal>,
+    versions: bool,
     mode: Option<Mode>,
     /// Added to the document number for [`SortBy::Doc`].
     base: i64,
@@ -1077,10 +1093,20 @@ impl SortColumn {
                 Ok(i) => i as u64 * 2 + 1,
                 Err(i) => i as u64 * 2,
             },
+            (SortVal::Version(v), _, Col::Versions(_, _, l)) => match l.binary_search(v) {
+                Ok(i) => i as u64 * 2 + 1,
+                Err(i) => i as u64 * 2,
+            },
             (SortVal::S(s), _, Col::Words(w)) => match w.list().binary_search(s) {
                 Ok(n) => n as u64 * 2 + 1,
                 Err(n) => n as u64 * 2,
             },
+            (SortVal::Version(v), _, Col::Sorted(_, l, _)) => {
+                match l.binary_search_by(|s| version::order(s, &v.0)) {
+                    Ok(i) => i as u64 * 2 + 1,
+                    Err(i) => i as u64 * 2,
+                }
+            }
             (SortVal::S(s), _, Col::Sorted(_, l, _)) => match l.binary_search(s) {
                 Ok(i) => i as u64 * 2 + 1,
                 Err(i) => i as u64 * 2,
@@ -1125,6 +1151,10 @@ impl SortColumn {
             (_, c) if c.is_float() => SortVal::F(tantivy::u64_to_f64(r)),
             (_, c) if c.is_int() => SortVal::I(tantivy::u64_to_i64(r)),
             (_, Col::Ips(_, _, l)) => SortVal::Ip(l.get(r as usize / 2).copied().unwrap_or(0)),
+            (_, Col::Versions(_, _, l)) => {
+                l.get(r as usize / 2).cloned().map_or(SortVal::Null, SortVal::Version)
+            }
+            (_, c) if c.is_text() && self.versions => SortVal::Version(Version(self.col.string(r / 2))),
             (_, c) if c.is_text() => SortVal::S(self.col.string(r / 2)),
             (_, c) if c.is_bool() => SortVal::I(r as i64 - 1),
             _ => Key::unsigned(r).into(),
@@ -1279,13 +1309,17 @@ pub fn open_sort(plans: &[SortPlan], at: At, r: &SegmentReader) -> tantivy::Resu
         if let Target::Ip(_) = p.target {
             col = col.by_address()?;
         }
+        if let Target::Version(_) = p.target {
+            col = col.by_version()?;
+        }
         if let (Col::Calc(c), Target::Runtime(b)) = (&col, &p.target) {
             if c.ty() == Type::Text {
                 let highest = s.mode.map_or(s.desc, |m| m == Mode::Max);
                 let calc = docs::Calc::open(b, r)?;
                 let level = Level::open(r, p.names, p.path.as_deref())?;
                 let live = |d| level.contains(d) && !r.is_deleted(d);
-                col = calc.sorted(r.max_doc(), highest, |d| p.nested.is_some() || live(d));
+                let by = if s.versions { version::order } else { |a: &str, b: &str| a.cmp(b) };
+                col = calc.sorted(r.max_doc(), highest, by, |d| p.nested.is_some() || live(d));
             }
         }
         let nested = match &p.nested {
@@ -1298,6 +1332,7 @@ pub fn open_sort(plans: &[SortPlan], at: At, r: &SegmentReader) -> tantivy::Resu
             desc: s.desc,
             missing: if s.missing_first { 0 } else { LAST },
             given: p.empty.clone(),
+            versions: s.versions,
             mode: s.mode,
             base: doc_base(at.index, at.rank),
             nested,
@@ -1954,7 +1989,8 @@ pub fn frequencies(
             (m.resolve(field), within)
         };
         for (n, k) in out.iter_mut().zip(keys) {
-            let word = if let Key::S(_) | Key::Ip(_) = k { k.text() } else { String::new() };
+            let word =
+                if let Key::S(_) | Key::Ip(_) | Key::Version(_) = k { k.text() } else { String::new() };
             let q: Box<dyn Query> = match query::word_term(&p.idx.fields, &target, &word) {
                 Some(t) if within.is_none() => {
                     *n += s.doc_freq(&t)?;
@@ -2163,7 +2199,11 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         }
         (
             SortBy::Field(f),
-            Target::Geo(_) | Target::Vector(..) | Target::Completion(_) | Target::Range(..),
+            Target::Geo(_)
+            | Target::Vector(..)
+            | Target::Completion(_)
+            | Target::Weights(..)
+            | Target::Range(..),
         ) => {
             let m = format!("can't sort on field [{f}] of this type, see _geo_distance for points");
             return Err(EsError::bad("illegal_argument_exception", m).into());
@@ -2171,6 +2211,7 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         (SortBy::Field(f), t) => {
             let text = match t {
                 Target::Keyword(_)
+                | Target::Version(_)
                 | Target::Ip(_)
                 | Target::Bool(_)
                 | Target::Index(_)
@@ -2205,7 +2246,7 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
             Of::Unsigned => Some(SortVal::I(0)),
             Of::Date if least && ctx.rules(&target).nanos => Some(SortVal::I(0)),
             Of::Whole | Of::Date | Of::Bool => Some(SortVal::I(if least { i64::MIN } else { i64::MAX })),
-            Of::Text | Of::Ip | Of::Geo => None,
+            Of::Text | Of::Ip | Of::Version | Of::Geo => None,
         },
     };
     // Values inside of nested objects are found with or without being told where they are.
@@ -2405,6 +2446,7 @@ fn look_at<'a>(
                     | Target::Geo(_)
                     | Target::Vector(..)
                     | Target::Completion(_)
+                    | Target::Weights(..)
                     | Target::Range(..) => {
                         let ty = ctx.mapping.type_name(ctx.mapping.real(f));
                         let m = format!("collapse is not supported for the field [{f}] of the type [{ty}]");
@@ -3278,6 +3320,7 @@ impl<'a> Shown<'a> {
                     | FieldType::Flattened
                     | FieldType::Range(_)
                     | FieldType::Completion
+                    | FieldType::Weights(Weights::Many | Weights::Sparse)
                     | FieldType::Disabled
             )
         );
@@ -3301,7 +3344,7 @@ impl<'a> Shown<'a> {
             }
             Value::Array(a)
                 if !whole
-                    || m.fields.get(path) == Some(&FieldType::Completion)
+                    || matches!(m.fields.get(path), Some(FieldType::Completion | FieldType::Weights(_)))
                     || a.iter().any(|v| v.is_object() || v.is_null()) =>
             {
                 a.iter().for_each(|v| self.collect(v, path, wanted, out));

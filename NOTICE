@@ -45,6 +45,8 @@ Public License, v. 2.0, https://mozilla.org/MPL/2.0/. The names of months and da
 the Unicode CLDR (https://cldr.unicode.org), Copyright 1991-2026 Unicode, Inc., under the Unicode License v3,
 https://www.unicode.org/license.txt.
 
+Words with a weight (src/score/feature.rs) are kept and counted as by its FeatureField.
+
 The suggestions also follow Lucene: its DirectSpellChecker, its distances between words and its completion fields.
 
 What explanations of scores say (src/query/why.rs) and how `terms_set` counts (src/score/covering.rs) follow Lucene too.

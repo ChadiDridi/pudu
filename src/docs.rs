@@ -2,6 +2,7 @@
 //! those: runtime fields, and the values that aggregations and sorting take from a script.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -457,6 +458,7 @@ impl DocHost {
                         return Err(format!("Fielddata is disabled on [{name}]. Use a keyword field instead"))
                     }
                     Target::Vector(..) => return self.vector_field(name),
+                    Target::Weights(..) | Target::Completion(_) => self.env.mapping.sorts(name)?,
                     _ => {}
                 }
                 let col = Col::open(&self.reader, &t).map_err(|e| e.to_string())?;
@@ -830,9 +832,19 @@ impl Calc {
         self.texts.borrow().get_index(raw as usize).cloned().unwrap_or_default()
     }
 
-    /// The text column with raw values in alphabetical order, which sorting needs. Runs the
-    /// script for all documents that may be asked for.
-    pub fn sorted(self, max: DocId, highest: bool, wanted: impl Fn(DocId) -> bool) -> Col {
+    /// The text column with raw values in order, which sorting needs. Runs the script for all documents that may
+    /// be asked for.
+    pub fn sorted(
+        self,
+        max: DocId,
+        highest: bool,
+        by: fn(&str, &str) -> Ordering,
+        wanted: impl Fn(DocId) -> bool,
+    ) -> Col {
+        let order = |l: &IndexSet<String>, a: usize, b: usize| match (l.get_index(a), l.get_index(b)) {
+            (Some(a), Some(b)) => by(a, b),
+            (a, b) => a.is_some().cmp(&b.is_some()),
+        };
         let mut ords = Vec::with_capacity(max as usize);
         let mut failed = HashMap::new();
         let quiet = self.host.quiet.replace(Some(None)).is_some();
@@ -845,7 +857,7 @@ impl Calc {
             self.each(d, &mut |r| {
                 let texts = self.texts.borrow();
                 let better = best.is_none_or(|b| {
-                    let c = texts.get_index(r as usize).cmp(&texts.get_index(b as usize));
+                    let c = order(&texts, r as usize, b as usize);
                     if highest {
                         c.is_gt()
                     } else {
@@ -862,12 +874,12 @@ impl Calc {
             }
         }
         let texts = self.texts.into_inner();
-        let mut order: Vec<u32> = (0..texts.len() as u32).collect();
-        order.sort_unstable_by_key(|i| texts.get_index(*i as usize));
+        let mut all: Vec<u32> = (0..texts.len() as u32).collect();
+        all.sort_unstable_by(|a, b| order(&texts, *a as usize, *b as usize));
         let mut rank = vec![0u32; texts.len()];
-        order.iter().enumerate().for_each(|(n, i)| rank[*i as usize] = n as u32);
+        all.iter().enumerate().for_each(|(n, i)| rank[*i as usize] = n as u32);
         ords.iter_mut().filter(|o| **o != u32::MAX).for_each(|o| *o = rank[*o as usize]);
-        let dict = order.iter().filter_map(|i| texts.get_index(*i as usize).cloned()).collect();
+        let dict = all.iter().filter_map(|i| texts.get_index(*i as usize).cloned()).collect();
         let late = (!failed.is_empty() && !quiet)
             .then(|| Box::new(Late { failed, failure: self.host.env.failure.clone() }));
         Col::Sorted(ords, dict, late)

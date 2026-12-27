@@ -367,6 +367,11 @@ impl Rights {
         }
     }
 
+    /// Whether one of some privileges is there for any name at all.
+    pub fn somewhere(&self, need: Set) -> bool {
+        self.grants.iter().any(|g| g.set & need != 0) && self.limit.as_ref().is_none_or(|l| l.somewhere(need))
+    }
+
     /// Whether everything is allowed for all names that match a pattern.
     pub fn covers(&self, pattern: &str, need: Set) -> bool {
         let fits = |g: &Grant| g.set & need == need && g.names.iter().any(|n| means(n, pattern));

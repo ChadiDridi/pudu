@@ -268,6 +268,7 @@ impl Wanted {
             |t: &str| matches!(t, "keyword" | "constant_keyword" | "version" | "ip").then(|| t.to_string());
         match m.resolve(name) {
             Target::Ip(_) => Some("ip".into()),
+            Target::Version(_) => Some("version".into()),
             Target::Index(_) => Some("keyword".into()),
             Target::Keyword(p) => match m.type_name(&p) {
                 // The names of what is in it are only known one by one.

@@ -723,8 +723,9 @@ impl Idx {
         let f = &self.fields;
         let m = self.mapping.read();
         let make = |mut flat: Flat, size| -> Result<Raw> {
-            let texts =
+            let mut texts =
                 if m.analyzed { m.texts(std::mem::take(&mut flat.text), size / 2) } else { Texts::default() };
+            flat.weights.drain(..).for_each(|(path, l)| texts.place(&path, l));
             texts.check().map_err(|m| EsError::bad("illegal_argument_exception", m))?;
             let mut d = TantivyDocument::with_capacity(size);
             // The objects have the id too, so that they are deleted together.
@@ -1756,7 +1757,7 @@ pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Result<Mapping
     m.coerce = !is("mapping.coerce", "false");
     m.ignore_beyond = is("mapping.total_fields.ignore_dynamic_beyond_limit", "true");
     let reads = settings.get(READS).and_then(Value::as_u64).unwrap_or(1);
-    (m.modern, m.analyzed) = (reads >= 2, reads >= 3);
+    (m.modern, m.analyzed, m.versions) = (reads >= 2, reads >= 3, reads >= 4);
     match setting(settings, "query.default_field") {
         None | Some(Value::Null) => {}
         Some(Value::Array(l)) => m.usual = l.iter().map(text).collect(),

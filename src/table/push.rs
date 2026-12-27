@@ -31,6 +31,7 @@ fn exact(query: Value, slot: Slot) -> Option<Pushed> {
 fn value(v: &Val, t: &Target) -> Option<Value> {
     Some(match (t, v) {
         (Target::Keyword(_) | Target::Index(_), Val::Str(s) | Val::Ver(s)) => json!(&**s),
+        (Target::Version(_), Val::Ver(s)) => json!(&**s),
         (Target::Bool(_), Val::Bool(b)) => json!(b),
         (Target::Long(_) | Target::Date(_), Val::Int(i)) => json!(i),
         (Target::Long(_), Val::Num(f)) if f.fract() == 0.0 && f.abs() < 9e15 => json!(*f as i64),
@@ -146,6 +147,9 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
         return None;
     }
     let text = matches!(target, Target::Keyword(_)) && ty != Ty::Version;
+    // Those of older indices are in the order of their texts.
+    let ordered = !matches!(target, Target::Bool(_) | Target::Ip(_))
+        && (ty != Ty::Version || matches!(target, Target::Version(_)));
     let range = |op: &str| {
         let op = match (op, turned) {
             ("<", false) | (">", true) => "lt",
@@ -194,12 +198,8 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
             let l: Vec<Value> = lits.iter().map(|v| one(v)).collect::<Option<_>>()?;
             exact(json!({"bool": {"should": l}}), slot)
         }
-        "<" | "<=" | ">" | ">="
-            if !matches!(target, Target::Bool(_) | Target::Ip(_)) && ty != Ty::Version =>
-        {
-            range(f)
-        }
-        "is between" if !matches!(target, Target::Bool(_) | Target::Ip(_)) && ty != Ty::Version => {
+        "<" | "<=" | ">" | ">=" if ordered => range(f),
+        "is between" if ordered => {
             let mut o = json!({"gte": value(lits[0], &target)?, "lte": value(lits[1], &target)?});
             if matches!(target, Target::Date(_)) {
                 o["format"] = json!("epoch_millis");

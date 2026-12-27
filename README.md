@@ -100,10 +100,10 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | Area | Supported |
 | --- | --- |
 | Documents | `_doc`, `_create`, `_update`, `_bulk`, `_mget`, `_delete_by_query`, `_update_by_query`, `_reindex`; versions and optimistic concurrency (`if_seq_no`) |
-| [Search](docs/SEARCH.md) | `_search`, `_msearch`, `_count`, scroll, point in time, `slice`, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, scores as in Elasticsearch, `explain`, `rescore`, `collapse`, `post_filter`, `indices_boost`, named queries, `knn`, runtime fields; [suggestions](docs/SEARCH.md#did-you-mean-) of words, sentences and `completion` fields; `_explain`, `_validate/query`, `_terms_enum` |
-| [Mappings](docs/MAPPINGS.md) | texts, `keyword`, `wildcard`, `constant_keyword`, numbers, dates in any format, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `completion`, `alias`, scripts as fields; `null_value`, `copy_to`, `ignore_malformed` and nearly all other parameters |
+| [Search](docs/SEARCH.md) | `_search`, `_msearch`, [templates](docs/SEARCH.md#searches-made-of-templates), `_count`, scroll, point in time, `slice`, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, scores as in Elasticsearch, `explain`, `rescore`, `collapse`, `post_filter`, `indices_boost`, named queries, `knn`, runtime fields; [suggestions](docs/SEARCH.md#did-you-mean-) of words, sentences and `completion` fields; `_explain`, `_validate/query`, `_terms_enum` |
+| [Mappings](docs/MAPPINGS.md) | texts, `keyword`, `wildcard`, `constant_keyword`, numbers, dates in any format, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `sparse_vector`, `rank_feature`, `version`, `completion`, `alias`, scripts as fields; `null_value`, `copy_to`, `ignore_malformed` and nearly all other parameters |
 | [Text analysis](docs/ANALYSIS.md) | `analyzer`, `search_analyzer` and `normalizer`, 44 analyzers (36 of them for languages) and your own ones of tokenizers, filters, stemmers, stop words and synonyms; `search_as_you_type`, `index_prefixes`, `similarity`, `_analyze` |
-| Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `intervals`, all [`span_` queries](docs/ANALYSIS.md#asking-where-words-are), [`more_like_this`](docs/ANALYSIS.md#asking-with-other-documents), `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `pinned`, `terms_set`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_grid`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
+| Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `intervals`, all [`span_` queries](docs/ANALYSIS.md#asking-where-words-are), [`more_like_this`](docs/ANALYSIS.md#asking-with-other-documents), `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `pinned`, `terms_set`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_grid`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature`, [`rank_feature`, `sparse_vector`](docs/SEARCH.md#words-and-pages-that-count-more) |
 | ES\|QL and SQL | [`_query` and `_sql`](docs/SQL.md) as of 8.17, with `LOOKUP JOIN`, `ENRICH`, parameters, cursors, and tables as text or CSV |
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `significant_text`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `geohex_grid`, `ip_prefix`, `variable_width_histogram`, `categorize_text`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler`, `diversified_sampler`, `random_sampler`; [details](docs/AGGREGATIONS.md) |
 | Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `boxplot`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `geo_line`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
@@ -128,7 +128,8 @@ something else. The exception are settings of indices.
 ### What is missing
 
 - For [ES|QL and SQL](docs/SQL.md#what-is-missing): what came after 8.17, and drivers for JDBC and ODBC.
-- In searches: `rank_feature`. `profile` is accepted, but shows nothing. Next to them: `_termvectors`.
+- In searches: `retriever`, and queries that need a model. `profile` is accepted, but shows nothing. Next to them:
+  `_termvectors`.
 - Machine learning, APM, Fleet and Elastic's security solution.
 - Inputs: `gelf`, `jdbc` with other databases, and all that is not in the list above.
 - Permissions for single fields, SAML and Kerberos.
@@ -136,8 +137,7 @@ something else. The exception are settings of indices.
 - Processors: `attachment`, `inference`, `circle`, `geo_grid`, `set_security_user`.
 - Text analysis: dictionaries and lists of synonyms in files, plugins such as `icu`, `kuromoji` and `phonetic`, and
   [a few filters](docs/ANALYSIS.md#what-there-is-not).
-- `date_nanos` keeps milliseconds, and `version` fields are sorted like texts. `routing` is accepted and not
-  used.
+- `date_nanos` keeps milliseconds. `routing` is accepted and not used.
 - Aggregations: `frequent_item_sets`, `time_series`, `children`, `parent`, and a few options, see
   [there](docs/AGGREGATIONS.md#what-is-missing).
 

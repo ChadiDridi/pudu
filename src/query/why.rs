@@ -15,6 +15,7 @@ use crate::fields;
 use crate::halt;
 use crate::scan::{Join, Level, Nested, Rescore};
 use crate::score::covering::Covering;
+use crate::score::feature::{Feature, Function, Weighted};
 use crate::score::{
     frequency, gathered, length, rarity, rounded, AnyOf, Bool, Boosted, Combined, Constant, DisMax, Every,
     Intervals, Nothing, Phrase, Place, Spans, Totals, Q,
@@ -415,6 +416,10 @@ impl At<'_> {
             self.covering(c, boost)
         } else if let Some(n) = q.downcast_ref::<Nested>() {
             self.nested(n, boost)
+        } else if let Some(f) = q.downcast_ref::<Feature>() {
+            self.feature(f, boost)
+        } else if let Some(w) = q.downcast_ref::<Weighted>() {
+            self.why(&*w.settled(self.searcher)?, boost)
         } else if let Some(r) = q.downcast_ref::<Rescore>() {
             self.judged(r, boost)
         } else if let Some(b) = q.downcast_ref::<BooleanQuery>() {
@@ -535,6 +540,37 @@ impl At<'_> {
         ];
         let text = "Saturation function on interval frequency, computed as w * S / (S + k) from:";
         Ok(Why::yes(value, text, parts))
+    }
+
+    fn feature(&self, q: &Feature, boost: Score) -> tantivy::Result<Why> {
+        let ((field, word), f) = (q.names(), q.settled(self.searcher)?);
+        let s = match q.weight_in(self.reader, self.doc)? {
+            Ok(s) => s,
+            Err(why) => {
+                let text = format!("weight({} in {}) [{f}]. Feature {word} {why}.", shown(q), self.doc);
+                return Ok(Why::no(text, vec![]));
+            }
+        };
+        const HALF: &str = "k, pivot feature value that would give a score contribution equal to w/2";
+        const STEEP: &str =
+            "a, exponent, higher values make the function grow slower before k and faster after k";
+        let (name, formula, more) = match f {
+            Function::Linear => ("Linear", "w * S", vec![]),
+            Function::Log(a) => ("Log", "w * log(a + S)", vec![Why::real(a, "a, scaling factor")]),
+            Function::Saturation(k) => {
+                ("Saturation", "w * S / (S + k)", vec![Why::real(k.unwrap_or(1.0), HALF)])
+            }
+            Function::Sigmoid(k, a) => {
+                ("Sigmoid", "w * S^a / (S^a + k^a)", vec![Why::real(k, HALF), Why::real(a, STEEP)])
+            }
+        };
+        let mut parts = vec![Why::real(boost, "w, weight of this function")];
+        parts.extend(more);
+        parts.push(Why::real(s, "S, feature value"));
+        let text = format!(
+            "{name} function on the {field} field for the {word} feature, computed as {formula} from:"
+        );
+        Ok(Why::yes(f.of(s, boost), text, parts))
     }
 
     fn bool(&self, b: &Bool, boost: Score) -> tantivy::Result<Why> {

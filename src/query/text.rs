@@ -386,7 +386,7 @@ impl Ctx<'_> {
                 let named = self.mapping.fields.contains_key(p);
                 (fs.text, p, Kind::Text(self.mapping.text_field(p).clone(), named))
             }
-            Target::Keyword(p) => (fs.keyword, p, Kind::Whole),
+            Target::Keyword(p) | Target::Version(p) => (fs.keyword, p, Kind::Whole),
             Target::Bool(p) => (fs.keyword, p, Kind::Truth),
             _ => return None,
         };
@@ -848,7 +848,7 @@ impl Ctx<'_> {
     /// Documents with a word that is accepted, among those that start with something.
     pub fn pattern(&self, a: &Asked, start: &str, shown: String, accept: Accept) -> Result<Q> {
         let (field, path) = match (&a.place, &a.of) {
-            (Some(p), Target::Text(_) | Target::Keyword(_)) => (p.field, p.path.clone()),
+            (Some(p), Target::Text(_) | Target::Keyword(_) | Target::Version(_)) => (p.field, p.path.clone()),
             (_, Target::Ip(p)) => (self.fields.keyword, p.clone()),
             _ => {
                 let start = start.to_string();
@@ -870,7 +870,7 @@ impl Ctx<'_> {
             }
         }
         let place = match (&a.place, &a.of) {
-            (Some(p), Target::Text(_) | Target::Keyword(_)) => p,
+            (Some(p), Target::Text(_) | Target::Keyword(_) | Target::Version(_)) => p,
             (_, Target::Unmapped) => return Ok(Box::new(Nothing)),
             (_, Target::Runtime(b)) if b.ty == Type::Text => {
                 let (word, most, f) = (word.to_string(), f.edits.of(word).into(), *f);

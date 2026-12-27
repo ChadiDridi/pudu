@@ -26,6 +26,7 @@ use crate::formats::{self, DateFormat};
 use crate::query::{ip_num, ip_text};
 use crate::search::SourceFilter;
 use crate::storage::glob;
+use crate::weights::{self, Features, Weights};
 use crate::{dates, geo, vector};
 
 /// Dynamic mapping stops adding fields here, so that hostile documents cannot blow up memory.
@@ -73,6 +74,10 @@ pub enum FieldType {
     Flattened,
     /// Inputs to be found by how they start.
     Completion,
+    /// The version of some software.
+    Version,
+    /// Words with a weight, or just the weight.
+    Weights(Weights),
     /// Kept in `_source` only.
     Disabled,
 }
@@ -182,6 +187,8 @@ impl FieldType {
             FieldType::Vector(_) => "dense_vector",
             FieldType::Flattened => "flattened",
             FieldType::Completion => "completion",
+            FieldType::Version => "version",
+            FieldType::Weights(w) => w.es_name(),
             FieldType::Range(Span::Date) => "date_range",
             FieldType::Range(Span::Long) => "long_range",
             FieldType::Range(Span::Double) => "double_range",
@@ -204,7 +211,11 @@ impl FieldType {
                 FieldType::Text { keyword: sub.map(ignore_above) }
             }
             "constant_keyword" => FieldType::Constant(v.get("value").map(text)),
-            "keyword" | "wildcard" | "version" => FieldType::Keyword { ignore_above: ignore_above(v) },
+            "keyword" | "wildcard" => FieldType::Keyword { ignore_above: ignore_above(v) },
+            "version" => FieldType::Version,
+            "rank_feature" => FieldType::Weights(Weights::One),
+            "rank_features" => FieldType::Weights(Weights::Many),
+            "sparse_vector" => FieldType::Weights(Weights::Sparse),
             "long" | "integer" | "short" | "byte" | "unsigned_long" | "token_count" => FieldType::Long,
             "double" | "float" | "half_float" | "scaled_float" => FieldType::Double,
             "boolean" => FieldType::Boolean,
@@ -339,14 +350,19 @@ fn unmarked(v: &mut Value) {
 const GIVEN: &str = "Cannot index data directly into a field with a [script] parameter";
 
 /// What `reads` says for indices in which all parameters of fields count.
-/// Since 3 they have their own analyzers, and texts are in the index as those made them.
-pub const READS: u64 = 3;
+/// Since 3 they have their own analyzers, and texts are in the index as those made them. Since 4 versions are
+/// not in the order of their texts.
+pub const READS: u64 = 4;
 
 /// The type of a field that something asks for. Nodes of older versions may have to do the same.
 fn type_for(def: &Map<String, Value>, from: From) -> Result<FieldType> {
     match FieldType::from_json(def)? {
         FieldType::Completion if from != From::Own && entry::level() < 4 => bail!(
             "No handler for type [completion] as long as a node of this cluster may be older than version 0.13"
+        ),
+        FieldType::Weights(w) if from != From::Own && entry::level() < 8 => bail!(
+            "No handler for type [{}] as long as a node of this cluster may be older than version 0.16",
+            w.es_name()
         ),
         t => Ok(t),
     }
@@ -384,6 +400,8 @@ pub struct Mapping {
     pub modern: bool,
     /// Whether the index has its own analyzers. Before version 0.10 there was one for everything.
     pub analyzed: bool,
+    /// Whether versions are in their own order. Before version 0.16 they were just keywords.
+    pub versions: bool,
     pub analysis: Arc<Analysis>,
     /// Whether texts are taken as numbers and decimals as whole ones, for fields that do not say so.
     pub coerce: bool,
@@ -421,6 +439,7 @@ impl Default for Mapping {
             date_formats: None,
             modern: true,
             analyzed: true,
+            versions: true,
             analysis: Analysis::none(),
             coerce: true,
             ignore_beyond: false,
@@ -439,6 +458,7 @@ impl Default for Mapping {
 pub enum Target {
     Text(String),
     Keyword(String),
+    Version(String),
     Bool(String),
     Long(String),
     Double(String),
@@ -450,6 +470,7 @@ pub enum Target {
     Range(String, Span),
     /// Only suggesters look into it.
     Completion(String),
+    Weights(String, Weights),
     /// A script computes the values.
     Runtime(Arc<crate::docs::Bound>),
     /// The words of a text as values, which its field allows.
@@ -465,6 +486,7 @@ impl Target {
         match self {
             Target::Text(p)
             | Target::Keyword(p)
+            | Target::Version(p)
             | Target::Words(p, _)
             | Target::Bool(p)
             | Target::Long(p)
@@ -474,6 +496,7 @@ impl Target {
             | Target::Geo(p)
             | Target::Vector(p, _)
             | Target::Completion(p)
+            | Target::Weights(p, _)
             | Target::Range(p, _) => Some(p),
             Target::Runtime(_) | Target::Index(_) | Target::Unmapped => None,
         }
@@ -552,6 +575,8 @@ impl Mapping {
             Some(FieldType::Vector(k)) => Target::Vector(p, k.clone()),
             Some(FieldType::Range(s)) => Target::Range(p, *s),
             Some(FieldType::Completion) => Target::Completion(p),
+            Some(FieldType::Weights(w)) => Target::Weights(p, *w),
+            Some(FieldType::Version) => Target::Version(p),
             Some(FieldType::Disabled) | None => Target::Unmapped,
         }
     }
@@ -702,6 +727,7 @@ impl Mapping {
             rules: one(&self.rules, path),
             modern: self.modern,
             analyzed: self.analyzed,
+            versions: self.versions,
             analysis: self.analysis.clone(),
             coerce: self.coerce,
             reject_malformed: self.reject_malformed,
@@ -718,7 +744,7 @@ impl Mapping {
             let able = match t {
                 Some(FieldType::Disabled) => (false, ty == "binary" && r.columns),
                 Some(FieldType::Vector(_)) => (self.defs.get(own).is_none_or(|d| d["index"] != false), false),
-                Some(FieldType::Completion) => (r.index, false),
+                Some(FieldType::Completion | FieldType::Weights(_)) => (r.index, false),
                 Some(FieldType::Text { .. }) => (r.index, matches!(self.column(f), Target::Words(..))),
                 Some(FieldType::Range(_) | FieldType::Flattened) => (r.index, r.columns),
                 _ if ty == "unsigned_long" => (r.index, r.columns),
@@ -1299,9 +1325,14 @@ impl Mapping {
         Ok(match FieldType::from_json(def)? {
             // Older versions kept the value in every document.
             FieldType::Constant(_) if !self.modern => FieldType::Keyword { ignore_above: 8191 },
+            FieldType::Version if !self.versions => FieldType::Keyword { ignore_above: 8191 },
             FieldType::Completion if !self.analyzed => {
                 bail!("No handler for type [completion] in an index that was made by a version before 0.10")
             }
+            FieldType::Weights(w) if !self.analyzed => bail!(
+                "No handler for type [{}] in an index that was made by a version before 0.10",
+                w.es_name()
+            ),
             t => t,
         })
     }
@@ -1369,7 +1400,10 @@ impl Mapping {
 
     fn define(&mut self, path: String, ty: FieldType, def: &Map<String, Value>, from: From) -> Result<()> {
         let lenient = from == From::Template;
-        let own = matches!(ty, FieldType::Constant(_) | FieldType::Completion);
+        let own = matches!(
+            ty,
+            FieldType::Constant(_) | FieldType::Completion | FieldType::Version | FieldType::Weights(_)
+        );
         let ty = if own { self.read_type(def)? } else { ty };
         let mut def = def.clone();
         if self.modern {
@@ -1818,6 +1852,8 @@ pub struct Flat {
     pub ignored: Vec<String>,
     /// The values of `completion` fields, until the whole document is known.
     inputs: Vec<(String, Input)>,
+    /// The words of fields that have a weight for each.
+    pub weights: Vec<(String, Features)>,
     /// What goes into the document around this object of a `nested` field.
     up: Option<Box<Flat>>,
 }
@@ -1830,9 +1866,10 @@ impl Flat {
 
     /// Its own values, without the objects inside of it.
     fn values(&self) -> Flat {
-        let Flat { text, keyword, number, names, inputs, .. } = self;
+        let Flat { text, keyword, number, names, inputs, weights, .. } = self;
         Flat {
             inputs: inputs.clone(),
+            weights: weights.clone(),
             text: text.clone(),
             keyword: keyword.clone(),
             number: number.clone(),
@@ -1853,10 +1890,24 @@ impl Flat {
         }
         self.names.extend(o.names);
         self.inputs.extend(o.inputs);
+        for (path, l) in o.weights {
+            let own = self.weights_of(&path);
+            for (word, w) in l {
+                own.entry(word).and_modify(|x| *x = w.max(*x)).or_insert(w);
+            }
+        }
         o.ignored.iter().for_each(|p| self.ignore(p));
         if let Some(up) = o.up {
             self.above(1).take(*up);
         }
+    }
+
+    fn weights_of(&mut self, path: &str) -> &mut Features {
+        let at = self.weights.iter().position(|w| w.0 == path).unwrap_or_else(|| {
+            self.weights.push((path.to_string(), Features::new()));
+            self.weights.len() - 1
+        });
+        &mut self.weights[at].1
     }
 
     fn ignore(&mut self, path: &str) {
@@ -1876,6 +1927,11 @@ pub fn push(list: &mut Vec<(String, OwnedValue)>, path: &str, v: OwnedValue) {
         Some(i) => add(&mut list[i].1, v),
         None => list.push((path.to_string(), v)),
     }
+}
+
+/// Whether it is a list with nothing in it, not even in other lists.
+fn is_empty(v: &Value) -> bool {
+    v.as_array().is_some_and(|l| l.iter().all(is_empty))
 }
 
 fn add(to: &mut OwnedValue, v: OwnedValue) {
@@ -1938,6 +1994,9 @@ impl Mapping {
         match ty {
             FieldType::Keyword { ignore_above } => keyword(r, *ignore_above),
             FieldType::Text { .. } => or(Some(json!(text(v)))),
+            FieldType::Version => {
+                or(Some(text(v)).filter(|s| crate::version::check(s).is_ok()).map(Value::String))
+            }
             FieldType::Constant(c) => c.as_ref().map_or(Seen::Nothing, |c| Seen::Value(json!(c))),
             FieldType::Date => {
                 let ms = if self.modern { r.date(v, self.reject_malformed) } else { old_date(v, r.seconds) };
@@ -1964,6 +2023,12 @@ impl Mapping {
                 },
                 Err(_) => Seen::Ignored,
             },
+            FieldType::Weights(Weights::One) => {
+                match weights::seen(v).or_else(|| weights::seen(r.null.as_ref()?)) {
+                    Some(w) => or(Some(json!(w))),
+                    None => Seen::Nothing,
+                }
+            }
             _ => Seen::Value(v.clone()),
         }
     }
@@ -1990,6 +2055,10 @@ impl Mapping {
             Some(FieldType::Completion) => {
                 Err(format!("Fielddata is not supported on field [{name}] of type [completion]"))
             }
+            Some(FieldType::Weights(w)) => Err(format!(
+                "[{}] fields do not support sorting, scripting or aggregating",
+                w.es_name()
+            )),
             None if self.analyzed && self.whole_of(name).is_some() => {
                 Err(format!("Fielddata is not supported on field [{name}] of type [search_as_you_type]"))
             }
@@ -2080,7 +2149,7 @@ impl Mapping {
     fn context(&self, out: &Flat, path: &str, geo: Option<u32>) -> Result<Vec<String>> {
         let of = self.resolve(path);
         let l = match &of {
-            Target::Keyword(_) | Target::Ip(_) | Target::Bool(_) => &out.keyword,
+            Target::Keyword(_) | Target::Version(_) | Target::Ip(_) | Target::Bool(_) => &out.keyword,
             Target::Text(_) => &out.text,
             Target::Long(_) | Target::Double(_) | Target::Date(_) | Target::Geo(_) => &out.number,
             _ => return Ok(vec![]),
@@ -2232,7 +2301,8 @@ impl Mapping {
                 k.encode(path, &v)?.into_iter().for_each(|w| push(&mut out.number, path, OwnedValue::I64(w)));
                 Ok(true)
             }
-            Some(FieldType::Completion) => {
+            Some(FieldType::Weights(Weights::One)) if !v.is_object() => Ok(false),
+            Some(FieldType::Completion | FieldType::Weights(_)) => {
                 self.leaf(path, v, out, changed)?;
                 Ok(true)
             }
@@ -2343,6 +2413,9 @@ impl Mapping {
         }
         if self.computed.contains(path) {
             self.refuse(path, &Value::Null, GIVEN)?;
+        }
+        if let Some(FieldType::Weights(Weights::Many | Weights::Sparse)) = self.fields.get(path) {
+            self.leaf(path, &Value::Null, out, changed)?;
         }
         if self.rules.is_empty() {
             return Ok(());
@@ -2458,6 +2531,9 @@ impl Mapping {
                     self.parts_of(path, &to, v, out, changed)?;
                     continue;
                 }
+                if own && matches!(ty, FieldType::Weights(w) if w != Weights::One) {
+                    continue;
+                }
                 if self.modern && !own && (v.is_object() || v.is_array()) {
                     if self.strict() {
                         bail!("Cannot copy field [{path}] to fields [{to}]. Copy-to currently only works for value-type fields, not objects.");
@@ -2547,6 +2623,30 @@ impl Mapping {
                     out.ignore(path);
                 } else if kept {
                     push(&mut out.keyword, path, OwnedValue::Str(s));
+                }
+                Read::Fine
+            }
+            FieldType::Version => {
+                let s = text(v);
+                match crate::version::check(&s) {
+                    _ if v.is_object() => Read::Bad("it is not a text".into()),
+                    Err(e) => Read::Bad(e),
+                    Ok(()) => {
+                        push(&mut out.keyword, path, OwnedValue::Str(s));
+                        Read::Fine
+                    }
+                }
+            }
+            // Whatever is wrong with these, Elasticsearch never leaves them out.
+            FieldType::Weights(w) => {
+                if !is_empty(v) && out.names.last().is_none_or(|n| n != path) {
+                    out.names.push(path.to_string());
+                }
+                let l = out.weights_of(path);
+                match w.read(path, v, r.positive, l) {
+                    Err(why) if *w == Weights::One => self.refuse(path, v, &why)?,
+                    Err(why) => bail!("failed to parse: {why}"),
+                    Ok(()) => {}
                 }
                 Read::Fine
             }

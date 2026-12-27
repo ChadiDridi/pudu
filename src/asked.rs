@@ -12,6 +12,7 @@ use crate::formats::{DateFormat, Decimal, Format};
 use crate::geo;
 use crate::mapping::Target;
 use crate::query::{ip_num, ip_text, Ctx};
+use crate::version::Version;
 
 /// A value that means the same in every segment and every index.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -29,6 +30,8 @@ pub enum Key {
     U(u64),
     /// An address, those of version 4 as they are written in version 6.
     Ip(u128),
+    /// A version, which is not in the order of its text.
+    Version(Version),
 }
 
 impl Key {
@@ -49,6 +52,7 @@ impl Key {
             Key::F(f) => json!(f64::from_bits(*f)),
             Key::S(s) => json!(s),
             Key::Ip(n) => json!(ip_text(*n)),
+            Key::Version(v) => json!(v.0),
             Key::Many(l) => l.iter().map(Key::json).collect(),
         }
     }
@@ -62,6 +66,7 @@ impl Key {
             Key::F(f) => f64::from_bits(*f).to_string(),
             Key::S(s) => s.clone(),
             Key::Ip(n) => ip_text(*n),
+            Key::Version(v) => v.0.clone(),
             Key::Many(l) => l.iter().map(Key::text).collect::<Vec<_>>().join("|"),
         }
     }
@@ -73,7 +78,7 @@ impl Key {
             Key::U(i) => Some(*i as f64),
             Key::F(f) => Some(f64::from_bits(*f)),
             Key::Bool(b) => Some(f64::from(u8::from(*b))),
-            Key::Null | Key::S(_) | Key::Ip(_) | Key::Many(_) => None,
+            Key::Null | Key::S(_) | Key::Ip(_) | Key::Version(_) | Key::Many(_) => None,
         }
     }
 
@@ -138,6 +143,7 @@ pub enum Of {
     Date,
     Bool,
     Ip,
+    Version,
     Text,
     Geo,
 }
@@ -161,6 +167,7 @@ fn kind(ctx: &Ctx<'_>, t: &Target, other: Type) -> Of {
         Target::Date(_) => Of::Date,
         Target::Bool(_) => Of::Bool,
         Target::Ip(_) => Of::Ip,
+        Target::Version(_) => Of::Version,
         Target::Geo(_) => Of::Geo,
         Target::Runtime(b) => typed(b.ty),
         Target::Unmapped => typed(other),
@@ -170,6 +177,7 @@ fn kind(ctx: &Ctx<'_>, t: &Target, other: Type) -> Of {
         | Target::Text(_)
         | Target::Range(..)
         | Target::Completion(_)
+        | Target::Weights(..)
         | Target::Vector(..) => Of::Text,
     }
 }
@@ -270,6 +278,7 @@ impl<'a> Asked<'a> {
         let f = match (self.of, v) {
             (Of::Text, v) => return Ok(Key::S(text(v))),
             (Of::Ip, v) => return address(v),
+            (Of::Version, v) => return Ok(version(v)),
             (Of::Geo, v) => {
                 let p = geo::point(v).ok_or_else(|| format!("failed to parse [missing] as a point: [{v}]"));
                 return p.map(|p| Key::I(geo::pack(p)));
@@ -299,6 +308,7 @@ impl<'a> Asked<'a> {
         Ok(match self.of {
             Of::Text | Of::Geo => Key::S(s),
             Of::Ip => address(&json!(s))?,
+            Of::Version => Key::Version(Version(s)),
             Of::Bool => Key::Bool(truth(&s)?),
             Of::Real => Key::real(java_double(&s).ok_or_else(|| no_number(&s))?),
             Of::Whole | Of::Unsigned | Of::Date => self.whole(&s)?,
@@ -309,7 +319,7 @@ impl<'a> Asked<'a> {
     pub fn after(&self, v: &Value) -> Read<Key> {
         match (self.of, v) {
             (_, Value::Null) => Ok(Key::Null),
-            (Of::Text | Of::Ip | Of::Geo, v) if !v.is_string() => {
+            (Of::Text | Of::Ip | Of::Version | Of::Geo, v) if !v.is_string() => {
                 Err(format!("invalid value, expected string, got [{v}]"))
             }
             (Of::Whole | Of::Date, Value::Number(n)) => {
@@ -372,6 +382,7 @@ impl<'a> Asked<'a> {
         match (self.of, v) {
             (Of::Text, v) => Ok(Key::S(text(v))),
             (Of::Ip, v) => address(v),
+            (Of::Version, v) => Ok(version(v)),
             (Of::Real, v) => self.rounded(v),
             (Of::Unsigned, Value::Number(n)) if n.is_u64() => Ok(Key::unsigned(n.as_u64().unwrap_or(0))),
             (_, Value::Number(n)) => {
@@ -394,6 +405,10 @@ impl<'a> Asked<'a> {
             (_, v) => self.listed(v),
         }
     }
+}
+
+fn version(v: &Value) -> Key {
+    Key::Version(Version(text(v)))
 }
 
 fn address(v: &Value) -> Read<Key> {

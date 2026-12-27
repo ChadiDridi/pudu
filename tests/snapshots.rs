@@ -165,6 +165,34 @@ fn restored_things_survive_a_restart() {
     assert_eq!(t.ok("GET", &format!("{FS}/_all"), Value::Null)["total"], 1);
 }
 
+/// Fields of all kinds answer the same when they are back.
+#[test]
+fn weights_and_versions_come_back() {
+    let t = server();
+    let p = json!({"v": {"type": "version"}, "w": {"type": "sparse_vector"}, "r": {"type": "rank_feature"}});
+    t.ok("PUT", "/a", json!({"mappings": {"properties": p}}));
+    let one = |n: i64| json!({"n": n, "v": format!("1.{n}.0"), "w": {"x": n + 1}, "r": 32 - n});
+    t.bulk("a", &(0..20).map(one).collect::<Vec<_>>());
+    let ask = |i: &str| {
+        [
+            json!({"sort": ["v"], "size": 12}),
+            json!({"query": {"range": {"v": {"gt": "1.9.0"}}}}),
+            json!({"query": {"sparse_vector": {"field": "w", "query_vector": {"x": 2}}}}),
+            json!({"query": {"rank_feature": {"field": "r"}}}),
+        ]
+        .map(|b| {
+            let r = t.ok("POST", &format!("/{i}/_search"), b);
+            let l = r["hits"]["hits"].as_array().unwrap().iter();
+            l.map(|h| json!([h["_source"]["n"], h["_score"], h["sort"]])).collect::<Value>()
+        })
+    };
+    let before = ask("a");
+    assert_eq!((&before[0][11][0], before[1].as_array().unwrap().len()), (&json!(11), 10));
+    snap(&t, "one", Value::Null);
+    restore(&t, "one", json!({"rename_pattern": "a", "rename_replacement": "b"}));
+    assert_eq!(ask("b"), before);
+}
+
 #[test]
 fn only_what_is_new_is_sent() {
     let t = server();

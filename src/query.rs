@@ -31,6 +31,8 @@ use crate::score::{Bool, Boosted, Constant, Every, Nothing};
 use crate::search::{Request, MAX_WINDOW};
 use crate::storage::{analyzer, glob, Fields};
 use crate::vector;
+use crate::version::Version;
+use crate::weights::Weights;
 use why::Why;
 
 mod ask;
@@ -42,6 +44,7 @@ mod spans;
 mod special;
 mod strings;
 mod text;
+mod weights;
 pub mod why;
 
 pub use ask::flags;
@@ -292,7 +295,7 @@ fn field_body<'a>(name: &str, v: &'a Value, key: &str) -> Result<FieldBody<'a>> 
 }
 
 /// Queries with a field as their key.
-const NAMES_FIELD: [&str; 14] = [
+const NAMES_FIELD: [&str; 16] = [
     "match",
     "match_phrase",
     "match_phrase_prefix",
@@ -307,6 +310,8 @@ const NAMES_FIELD: [&str; 14] = [
     "intervals",
     "span_term",
     "terms_set",
+    "weighted_tokens",
+    "text_expansion",
 ];
 
 /// Fails on options that would change the result if they were ignored.
@@ -333,7 +338,7 @@ pub fn str_term(f: Field, path: &str, v: &str) -> Term {
 /// The term for a word of a text, or for all of a keyword.
 pub fn word_term(f: &Fields, t: &Target, word: &str) -> Option<Term> {
     match t {
-        Target::Keyword(p) | Target::Ip(p) => Some(str_term(f.keyword, p, word)),
+        Target::Keyword(p) | Target::Version(p) | Target::Ip(p) => Some(str_term(f.keyword, p, word)),
         Target::Text(p) => Some(str_term(f.text, p, word)),
         _ => None,
     }
@@ -1100,6 +1105,9 @@ impl<'a> Ctx<'a> {
             "nested" => self.nested(b, depth),
             "pinned" => self.pinned(b, depth),
             "terms_set" => self.terms_set(b, depth),
+            "rank_feature" => self.rank_feature(b),
+            "sparse_vector" => self.sparse_vector(b),
+            "weighted_tokens" | "text_expansion" => self.weighted_tokens(name, b),
             "script" => {
                 only(name, b.as_object(), &["script"])?;
                 let p = Program::new(&b["script"])?;
@@ -2003,7 +2011,10 @@ impl<'a> Ctx<'a> {
     /// Where words with no field name are searched.
     fn default_fields(&self) -> Vec<String> {
         let usable = |k: &&String| {
-            matches!(self.resolve(k), Target::Text(_) | Target::Keyword(_) | Target::Ip(_) | Target::Long(_))
+            matches!(
+                self.resolve(k),
+                Target::Text(_) | Target::Keyword(_) | Target::Version(_) | Target::Ip(_) | Target::Long(_)
+            )
         };
         let all: Vec<String> = self.mapping.fields.keys().filter(usable).cloned().collect();
         if all.len() <= 200 {
@@ -2025,6 +2036,7 @@ impl<'a> Ctx<'a> {
             Target::Runtime(b) => &b.rules,
             Target::Keyword(p) => self.mapping.keyword_rules(p),
             Target::Text(p)
+            | Target::Version(p)
             | Target::Bool(p)
             | Target::Long(p)
             | Target::Double(p)
@@ -2032,6 +2044,7 @@ impl<'a> Ctx<'a> {
             | Target::Ip(p)
             | Target::Geo(p)
             | Target::Completion(p)
+            | Target::Weights(p, _)
             | Target::Range(p, _) => self.mapping.rules(p),
             Target::Vector(..) | Target::Words(..) | Target::Index(_) | Target::Unmapped => Rules::plain(),
         }
@@ -2101,6 +2114,7 @@ impl<'a> Ctx<'a> {
         }
         let t = self.resolve(f);
         self.searchable(f, &t)?;
+        only_texts(&t, v)?;
         let same = || Some((v.clone(), true));
         if self.mapping.analyzed {
             if let Some(q) = self.exactly(f, &t, s)? {
@@ -2108,6 +2122,9 @@ impl<'a> Ctx<'a> {
             }
         }
         Ok(match &t {
+            Target::Version(p) => {
+                Box::new(TermQuery::new(str_term(fs.keyword, p, s), IndexRecordOption::Basic))
+            }
             Target::Keyword(p) => {
                 let s = if self.rules(&t).lowercase { &s.to_lowercase() } else { s };
                 Box::new(TermQuery::new(str_term(fs.keyword, p, s), IndexRecordOption::Basic))
@@ -2196,6 +2213,7 @@ impl<'a> Ctx<'a> {
             Target::Vector(..) => {
                 return perr(format!("Field [{f}] of type [dense_vector] doesn't support term queries"))
             }
+            Target::Weights(p, w) => return self.with_weight(p, *w, s),
             Target::Index(_) => self.same_everywhere(f, s, false).unwrap_or_else(none),
             Target::Completion(_) | Target::Unmapped => none(),
         })
@@ -2215,6 +2233,7 @@ impl<'a> Ctx<'a> {
     fn terms(&self, f: &str, vals: &[Value]) -> Result<Q> {
         let of = self.resolve(f);
         self.searchable(f, &of)?;
+        vals.iter().try_for_each(|v| only_texts(&of, v))?;
         let lowercase = self.rules(&of).lowercase;
         let t = |v: &Value| match (f, &of) {
             ("_id", _) => Some(Term::from_field_text(self.fields.id, &text(v))),
@@ -2224,7 +2243,7 @@ impl<'a> Ctx<'a> {
             (_, Target::Keyword(p)) if lowercase => {
                 Some(str_term(self.fields.keyword, p, &text(v).to_lowercase()))
             }
-            (_, Target::Keyword(p)) => Some(str_term(self.fields.keyword, p, &text(v))),
+            (_, Target::Keyword(p) | Target::Version(p)) => Some(str_term(self.fields.keyword, p, &text(v))),
             (_, Target::Text(p)) => Some(str_term(self.fields.text, p, &text(v))),
             _ => None,
         };
@@ -2346,6 +2365,21 @@ impl<'a> Ctx<'a> {
                 }
                 (term(lo), term(hi))
             }
+            Target::Version(p) => {
+                let version = |b: &End| -> Result<Option<(Version, bool)>> {
+                    let Some((v, incl)) = b else { return Ok(None) };
+                    only_texts(&of, v)?;
+                    Ok(Some((Version(text(v)), *incl)))
+                };
+                let said = if self.tell { why::between(f, &lo, &hi) } else { String::new() };
+                let (lo, hi) = (version(&lo)?, version(&hi)?);
+                let q = self.multi(fs.keyword, p, "", move |s| {
+                    let c = |b: &Version| crate::version::order(s, &b.0);
+                    lo.as_ref().is_none_or(|(b, incl)| c(b).is_gt() || *incl && c(b).is_eq())
+                        && hi.as_ref().is_none_or(|(b, incl)| c(b).is_lt() || *incl && c(b).is_eq())
+                });
+                return Ok(self.said(q, || said));
+            }
             Target::Text(p) | Target::Words(p, _) => {
                 let text = if self.tell { why::between(f, &lo, &hi) } else { String::new() };
                 return Ok(self.said(self.multi(fs.text, p, "", within(lo, hi, false)), || text));
@@ -2430,7 +2464,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             Target::Range(p, s) => return self.ranges(&of, (p, *s), (lo, hi), "INTERSECTS", format, tz),
-            Target::Completion(_) => {
+            Target::Completion(_) | Target::Weights(..) => {
                 let ty = self.mapping.type_name(self.mapping.real(f));
                 let m = format!(
                     "failed to create query: Field [{f}] of type [{ty}] does not support range queries"
@@ -2555,10 +2589,16 @@ impl<'a> Ctx<'a> {
         // The parts of a field are there if the field is, unless nothing is known about them but their words.
         let f = self.mapping.measured(f).unwrap_or(f);
         Ok(match self.resolve(f) {
-            Target::Text(p) | Target::Completion(p) | Target::Words(p, _) => Box::new(Constant(Box::new(
-                TermQuery::new(Term::from_field_text(self.fields.names, &p), IndexRecordOption::Basic),
-            ))),
-            Target::Keyword(p) | Target::Bool(p) | Target::Ip(p) => {
+            Target::Weights(_, Weights::Many) => {
+                return failed("[rank_features] fields do not support [exists] queries".into())
+            }
+            Target::Text(p) | Target::Completion(p) | Target::Words(p, _) | Target::Weights(p, _) => {
+                Box::new(Constant(Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.names, &p),
+                    IndexRecordOption::Basic,
+                ))))
+            }
+            Target::Keyword(p) | Target::Version(p) | Target::Bool(p) | Target::Ip(p) => {
                 Box::new(ExistsQuery::new(format!("k.{p}"), false))
             }
             Target::Long(p) | Target::Double(p) | Target::Date(p) | Target::Geo(p) | Target::Vector(p, _) => {
@@ -2713,7 +2753,7 @@ impl<'a> Ctx<'a> {
             Target::Keyword(p) if self.rules(&of).lowercase => {
                 str_term(self.fields.keyword, p, &v.to_lowercase())
             }
-            Target::Keyword(p) => str_term(self.fields.keyword, p, v),
+            Target::Keyword(p) | Target::Version(p) => str_term(self.fields.keyword, p, v),
             Target::Unmapped => return Ok(none()),
             Target::Index(name) if f != "_index" => {
                 return Ok(if edits(name, v) <= d.into() { all() } else { none() })
@@ -2732,7 +2772,7 @@ impl<'a> Ctx<'a> {
         self.searchable(f, &of)?;
         let (field, path) = match of {
             Target::Text(p) => (self.fields.text, p),
-            Target::Keyword(p) | Target::Ip(p) => (self.fields.keyword, p),
+            Target::Keyword(p) | Target::Version(p) | Target::Ip(p) => (self.fields.keyword, p),
             Target::Unmapped => return Ok(none()),
             Target::Index(name) => return Ok(if re.is_match(&name) { all() } else { none() }),
             Target::Runtime(b) if b.ty == Type::Text => {
@@ -2868,6 +2908,22 @@ fn distance(v: Option<&Value>, word: &str) -> u8 {
             _ => 2,
         },
     }
+}
+
+/// Fails for numbers where Elasticsearch wants the text of a version.
+fn only_texts(t: &Target, v: &Value) -> Result<()> {
+    if !matches!(t, Target::Version(_)) || v.is_string() {
+        return Ok(());
+    }
+    let class = match v {
+        Value::Bool(_) => "Boolean",
+        v if v.is_f64() => "Double",
+        v if v.as_i64().is_some_and(|i| i32::try_from(i).is_ok()) => "Integer",
+        _ => "Long",
+    };
+    let m =
+        format!("failed to create query: Illegal value type: class java.lang.{class}, value: {}", text(v));
+    Err(EsError::bad("query_shard_exception", m).into())
 }
 
 pub fn ip_num(ip: std::net::IpAddr) -> u128 {

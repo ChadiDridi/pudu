@@ -146,12 +146,14 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
             doc(Some(short).filter(|t| matches!(t, Target::Keyword(p) if p == real)))
         }
         Target::Geo(_) => doc(Some(target)),
-        Target::Unmapped | Target::Range(..) | Target::Completion(_) | Target::Vector(..) => {
-            match m.fields.contains_key(real) {
-                true => doc(None),
-                false => Origin::Nothing,
-            }
-        }
+        Target::Unmapped
+        | Target::Range(..)
+        | Target::Completion(_)
+        | Target::Weights(..)
+        | Target::Vector(..) => match m.fields.contains_key(real) {
+            true => doc(None),
+            false => Origin::Nothing,
+        },
         t => {
             let float = matches!(m.rules(real).num, Some(Num::Float | Num::Half));
             Origin::Column(t, own, float)

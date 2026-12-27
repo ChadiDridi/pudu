@@ -18,6 +18,7 @@ use crate::error::EsError;
 use crate::mapping::Target;
 use crate::score::{AnyOf, Bool, Combined, Constant, DisMax, Every, Nothing, Part, Place};
 use crate::storage::glob;
+use crate::weights::Weights;
 
 /// The options of a query.
 pub struct Options<'m> {
@@ -740,8 +741,10 @@ impl<'a> Ctx<'a> {
         l.dedup();
         l.retain(|f| {
             let t = self.resolve(f);
-            !matches!(t, Target::Geo(_) | Target::Vector(..) | Target::Unmapped)
-                && self.searchable(f, &t).is_ok()
+            !matches!(
+                t,
+                Target::Geo(_) | Target::Vector(..) | Target::Weights(_, Weights::One) | Target::Unmapped
+            ) && self.searchable(f, &t).is_ok()
         });
         l
     }
@@ -781,7 +784,7 @@ impl<'a> Ctx<'a> {
         }
         self.searchable(f, &a.of)?;
         match &a.of {
-            Target::Text(_) | Target::Keyword(_) | Target::Unmapped => {}
+            Target::Text(_) | Target::Keyword(_) | Target::Version(_) | Target::Unmapped => {}
             Target::Runtime(b) if b.ty == Type::Text => {}
             Target::Bool(_) => return Ok(Box::new(Constant(self.term(f, &json!(v))?))),
             _ => {
@@ -819,9 +822,12 @@ impl<'a> Ctx<'a> {
     pub fn patterned(&self, a: &Asked, name: &str) -> Result<()> {
         let texts = match &a.of {
             // Elasticsearch has no patterns for addresses.
-            Target::Text(_) | Target::Keyword(_) | Target::Index(_) | Target::Unmapped | Target::Ip(_) => {
-                true
-            }
+            Target::Text(_)
+            | Target::Keyword(_)
+            | Target::Version(_)
+            | Target::Index(_)
+            | Target::Unmapped
+            | Target::Ip(_) => true,
             Target::Runtime(b) => b.ty == Type::Text,
             _ => false,
         };

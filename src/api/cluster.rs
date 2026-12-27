@@ -104,6 +104,20 @@ impl Call<'_> {
         }
     }
 
+    /// Lets the node answer that keeps the view a search wants, if that is another one.
+    pub(super) fn keeper(&self, app: &App, b: &Value) -> Option<Result<Reply>> {
+        let c = app.engine.cluster()?;
+        let id = b["pit"]["id"].as_str()?;
+        let n = id.split_once(MARK).and_then(|(n, _)| c.id(n)).filter(|n| *n != c.me)?;
+        let mut r = self.request();
+        (r.method, r.path, r.body) = ("POST".into(), vec!["_search".into()], b.to_string().into_bytes());
+        // The rest is in the body, or not for a single search.
+        r.params.retain(|k, _| {
+            matches!(k.as_str(), "typed_keys" | "rest_total_hits_as_int" | "allow_partial_search_results")
+        });
+        Some(c.ask(n, &r, &self.who).and_then(reply))
+    }
+
     /// Lets another node answer, if that knows more. `None` if this one has to.
     pub(super) fn elsewhere(&self, c: &Cluster, m: &str, p: &[&str]) -> Option<Result<Reply>> {
         if self.param(HERE).is_some() {
@@ -211,7 +225,9 @@ impl Call<'_> {
         }
         let alone = match api {
             "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
-            | "_async_search" | "_query" | "_sql" | "_explain" | "_validate" | "_terms_enum" => true,
+            | "_async_search" | "_query" | "_sql" | "_explain" | "_validate" | "_terms_enum" | "_render" => {
+                true
+            }
             "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
             "_monitoring" | "_tasks" | "_security" => true,
             "_cluster" => p != ["_cluster", "settings"],

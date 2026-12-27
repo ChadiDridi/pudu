@@ -25,6 +25,7 @@ curl -XPUT localhost:9200/orders -H 'Content-Type: application/json' -d '{
 | Texts | `text`, `match_only_text`, `search_as_you_type`, `keyword`, `constant_keyword`, `wildcard`, `version`, `token_count` |
 | Numbers | `long`, `integer`, `short`, `byte`, `unsigned_long`, `double`, `float`, `half_float`, `scaled_float` |
 | Others | `date`, `date_nanos`, `boolean`, `ip`, `binary`, `geo_point`, `dense_vector`, `flattened`, `alias`, [`completion`](SEARCH.md#while-somebody-is-typing) |
+| Weights | [`rank_feature`, `rank_features`, `sparse_vector`](SEARCH.md#words-and-pages-that-count-more) |
 | Ranges | `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range` |
 | Objects | `object`, `nested` |
 
@@ -57,6 +58,13 @@ its own, how requests are read and answers are written: in queries, sorting, agg
 - `date_nanos` keeps milliseconds. The other digits are only in the document and what is shown of it.
 - `locale` says in which language names of days and months are. There are 58, others are an error.
 - In SQL and ES|QL, a date is written as ISO 8601 (`'2026-05-01'`), also if the field has another format.
+
+### Versions
+
+A `version` is sorted, compared and grouped as one: `1.9.0` comes before `1.10.0`, and `2.0.0-rc.1` before `2.0.0`. What
+is no version comes after all others. This goes for `sort`, `range`, aggregations, ES|QL and SQL. In indices from before 0.16
+they are still in the order of texts, new documents included, until the index is copied as shown
+[below](#indices-from-before-09).
 
 ### Scripts
 
@@ -112,13 +120,14 @@ curl -XPOST localhost:9200/_reindex -H 'Content-Type: application/json' \
 [diff_mapping.py](../bench/diff_mapping.py) makes 751 mappings in Pudu and in Elasticsearch 8.17.4, sends both the
 same documents, 68,938 requests in all, and compares which are refused, what the mapping looks like after, and what
 searches find. [diff_values.py](../bench/diff_values.py) asks fields of every type in every way for values that fit
-and others that do not, which are 35,790 requests. Of the first 1,315 differ, of the second 926. Each has its reason
+and others that do not, which are 35,790 requests. Of the first 1,198 differ, of the second 870. Each has its reason
 in the scripts. Those that matter most:
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
 | `date_nanos` | nanoseconds | milliseconds |
-| `version` | in the order of versions | compared like texts |
+| `version` with `missing` in a `sort` | the value for `missing` is not taken as a version | it is |
+| `string_stats` of a `version` | closes the connection | an error |
 | `unsigned_long` | values are shifted or doubled in sorting and some aggregations | the numbers themselves |
 | Sorting by a range | sorts and shows raw bytes | not useful either |
 | Sorting by a field that no index has | an error | all documents, as if they had no value |

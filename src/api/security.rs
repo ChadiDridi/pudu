@@ -28,6 +28,8 @@ enum Need {
     Indices(&'static [Set]),
     /// The same on names that need not exist, see `Call::gate`.
     Names(Set),
+    /// One of these on some index, whatever its name.
+    Somewhere(Set),
     /// It depends on the body, see `ingest` and `Call::gate`.
     Body,
     Everything,
@@ -45,7 +47,7 @@ fn need(m: &str, p: &[&str]) -> Need {
     let rest = if named { &p[1..] } else { p };
     match rest {
         ["_search" | "_msearch" | "_count" | "_mget" | "_async_search"] if asks => return Indices(&[READ]),
-        ["_validate", "query"] if asks => return Indices(&[READ]),
+        ["_validate", "query"] | ["_search" | "_msearch", "template"] if asks => return Indices(&[READ]),
         ["_field_caps"] if asks => return Indices(&[READ | VIEW]),
         ["_bulk"] if puts => return Body,
         ["_refresh" | "_flush"] if asks => return Indices(&[MAINTAIN]),
@@ -116,6 +118,10 @@ fn need(m: &str, p: &[&str]) -> Need {
             Cluster(c::TEMPLATES | c::MONITOR)
         }
         (_, ["_index_template" | "_component_template" | "_template", ..]) => Cluster(c::TEMPLATES),
+        // Templates are for those who search.
+        (_, ["_render", "template", ..]) if asks => Somewhere(READ),
+        (_, ["_scripts", "painless", "_execute"]) => Cluster(c::MANAGE),
+        ("GET", ["_script_context" | "_script_language"]) => Nobody,
         ("GET", ["_scripts", ..]) => Cluster(c::MANAGE | c::MONITOR),
         (_, ["_scripts", ..]) => Cluster(c::MANAGE),
         ("GET", ["_ingest", ..]) => Cluster(c::PIPES_READ),
@@ -176,6 +182,7 @@ impl Call<'_> {
         let fine = match need(m, p) {
             Need::Nobody | Need::Indices(_) | Need::Names(_) | Need::Body => true,
             Need::Cluster(n) => self.who.cluster(n),
+            Need::Somewhere(n) => self.who.rights().somewhere(n),
             Need::Everything => false,
         };
         if fine {
@@ -201,6 +208,7 @@ impl Call<'_> {
 
     /// The indices that an expression in the request stands for, as far as they are allowed.
     pub(super) fn look(&self, app: &App, expr: &str) -> Result<Resolved> {
+        self.wildcards()?;
         if super::remote::is_abroad(expr) {
             let r = self.look_abroad(app, expr, false)?;
             if r.list.is_empty() && self.param("allow_no_indices") == Some("false") {

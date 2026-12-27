@@ -576,6 +576,20 @@ impl Call<'_> {
         raw(200, k.to_json(Some(id), status))
     }
 
+    /// Fails if a parameter asks for a kind of index that there is not.
+    pub(super) fn wildcards(&self) -> Result<()> {
+        const KINDS: [&str; 5] = ["open", "closed", "hidden", "none", "all"];
+        let l = self.param("expand_wildcards").unwrap_or("").split(',').map(str::trim);
+        match l.into_iter().find(|k| !k.is_empty() && !KINDS.contains(k)) {
+            Some(k) => Err(EsError::bad(
+                "illegal_argument_exception",
+                format!("No valid expand wildcard value [{k}]"),
+            )
+            .into()),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn wants_hidden(&self) -> bool {
         self.param("expand_wildcards").is_some_and(|w| w.contains("hidden") || w.contains("all"))
     }

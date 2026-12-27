@@ -329,7 +329,7 @@ impl Strings<'_> {
     /// What becomes of a part of a word in a field.
     fn form(&self, a: &Asked, s: &str) -> String {
         match (&self.how.analyzer, &a.of) {
-            (Some(x), Target::Text(_) | Target::Keyword(_)) => x.form(s),
+            (Some(x), Target::Text(_) | Target::Keyword(_) | Target::Version(_)) => x.form(s),
             (_, Target::Text(_)) => match a.place.as_ref().and_then(|p| p.text()) {
                 Some(t) => t.search.form(s),
                 None => s.to_string(),

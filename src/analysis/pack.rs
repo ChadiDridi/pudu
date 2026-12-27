@@ -30,6 +30,9 @@ pub struct Texts {
     list: Vec<Part>,
     /// Most of them are the same one, which so is only counted once.
     fields: Vec<Arc<TextField>>,
+    /// Fields whose words nobody has to look for, with the name of a length column that they do not have, and as
+    /// they are written into the text.
+    ready: Vec<(String, String)>,
 }
 
 struct Part {
@@ -76,7 +79,8 @@ impl Texts {
     /// With room for so many fields and so much text, as most of the time would go into making more.
     pub fn with_room(fields: usize, size: usize) -> Texts {
         let (ends, list) = (Vec::with_capacity(fields * 2), Vec::with_capacity(fields));
-        Texts { all: String::with_capacity(size), ends, list, fields: Vec::with_capacity(1) }
+        let all = String::with_capacity(size);
+        Texts { all, ends, list, fields: Vec::with_capacity(1), ready: vec![] }
     }
 
     /// Begins with another field. Its values are added after that.
@@ -98,6 +102,23 @@ impl Texts {
         if let Some(p) = self.list.last_mut() {
             p.to += 1;
         }
+    }
+
+    /// Adds a field with words that are at given places.
+    pub fn place(&mut self, path: &str, words: impl IntoIterator<Item = (String, u32)>) {
+        let mut l: Vec<_> = words.into_iter().collect();
+        if l.is_empty() {
+            return;
+        }
+        l.sort_unstable_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+        let (mut text, mut last) = (String::new(), 0);
+        for (word, place) in &l {
+            write(&mut text, (place - last) as usize);
+            write(&mut text, word.len());
+            text.push_str(word);
+            last = *place;
+        }
+        self.ready.push((format!("{LENGTH}{path}"), text));
     }
 
     fn piece(&self, i: usize) -> &str {
@@ -133,14 +154,7 @@ impl Texts {
             bad =
                 pack(self.values(p), field, &mut String::new()).long.map(|start| (name.into_owned(), start));
         });
-        let Some((name, start)) = bad else { return Ok(()) };
-        Err(format!(
-            "Document contains at least one immense term in field=\"{}\" (whose UTF8 encoding is longer than the \
-             max length {LONGEST}), all of which were skipped. Please correct the analyzer to not produce such terms. \
-             The prefix of the first immense term is: '{:?}...'",
-            &name[LENGTH.len_utf8()..],
-            start.bytes().take(30).collect::<Vec<_>>()
-        ))
+        bad.map_or(Ok(()), |(name, start)| Err(immense(&name[LENGTH.len_utf8()..], &start)))
     }
 
     /// Cuts all of them into words.
@@ -168,8 +182,23 @@ impl Texts {
             let length = (norms && !known).then_some(packed.length);
             out.list.push(Cut { name, from, to: out.text.len(), length, more });
         });
+        for (name, text) in &self.ready {
+            let from = out.text.len();
+            out.text.push_str(text);
+            out.list.push(Cut { name: name.into(), from, to: out.text.len(), length: None, more: None });
+        }
         out
     }
+}
+
+/// What is said about a word that is too long.
+pub fn immense(field: &str, word: &str) -> String {
+    format!(
+        "Document contains at least one immense term in field=\"{field}\" (whose UTF8 encoding is longer than the \
+         max length {LONGEST}), all of which were skipped. Please correct the analyzer to not produce such terms. \
+         The prefix of the first immense term is: '{:?}...'",
+        word.bytes().take(30).collect::<Vec<_>>()
+    )
 }
 
 /// How many words there are in a field.
@@ -383,5 +412,11 @@ mod tests {
             words(&c.text[c.list[1].from..c.list[1].to]).map(|w| w.0).collect::<Vec<_>>(),
             [0, 101, 102]
         );
+        t.place("w", [("b".to_string(), 70_000), ("a".to_string(), 7), (String::new(), 7)]);
+        let c = t.cut();
+        let w = c.list.last().unwrap();
+        assert_eq!((w.path(), w.length, &w.more), ("w", None, &None));
+        let l: Vec<_> = words(&c.text[w.from..w.to]).collect();
+        assert_eq!(l, [(7, ""), (7, "a"), (70_000, "b")]);
     }
 }

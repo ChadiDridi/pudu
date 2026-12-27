@@ -12,7 +12,7 @@ use crate::analysis::{Analysis, Normalizer, TextField};
 use crate::complete::{self, Complete};
 use crate::dates::Zone;
 use crate::formats::{DateFormat, Names, USUAL, USUAL_NANOS};
-use crate::geo;
+use crate::{geo, weights};
 
 /// What a field of numbers can hold.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -389,6 +389,8 @@ pub struct Rules {
     pub count: bool,
     /// Together with that, places for words count that are not there.
     pub places: bool,
+    /// Whether documents with a greater weight count more, and not less.
+    pub positive: bool,
     pub ignore_z: bool,
     pub ignore_above: usize,
     pub depth: usize,
@@ -414,6 +416,7 @@ static PLAIN: LazyLock<Rules> = LazyLock::new(|| Rules {
     split: false,
     count: false,
     places: true,
+    positive: true,
     ignore_z: true,
     ignore_above: 8191,
     depth: 20,
@@ -472,6 +475,7 @@ impl Rules {
             split: flag("split_queries_on_whitespace") == Some(true),
             count: ty == "token_count",
             places: flag("enable_position_increments") != Some(false),
+            positive: flag("positive_score_impact") != Some(false),
             ignore_z: flag("ignore_z_value") != Some(false),
             // Others have it in their type.
             ignore_above: size("ignore_above").filter(|_| ty == "flattened").unwrap_or(8191),
@@ -520,6 +524,7 @@ impl Rules {
                 Some(l) if l.len() == 1 => Ok(()),
                 _ => Err(format!("[{}] is not a point", text(v))),
             },
+            ("rank_feature", _) => weights::null_value(v).map(|_| ()),
             _ => Ok(()),
         }
     }
@@ -565,7 +570,8 @@ impl Rules {
                     == (None, None, true, true)
                     && (self.seconds, self.nanos, self.index, self.columns, self.store)
                         == (r.seconds, r.nanos, r.index, r.columns, r.store)
-                    && (self.lowercase, self.split, self.count) == (r.lowercase, r.split, r.count)
+                    && (self.lowercase, self.split, self.count, self.positive)
+                        == (r.lowercase, r.split, r.count, r.positive)
                     && (self.ignore_z, self.ignore_above, self.depth) == (r.ignore_z, r.ignore_above, r.depth)
             }
     }
@@ -774,6 +780,9 @@ fn known(ty: &str) -> Option<Vec<&'static [&'static str]>> {
         }
         "token_count" => vec![&STORED, &["null_value", "analyzer", "enable_position_increments"]],
         "completion" => vec![&complete::PARAMETERS],
+        "rank_feature" => vec![&["positive_score_impact", "null_value"]],
+        "rank_features" => vec![&["positive_score_impact"]],
+        "sparse_vector" => vec![],
         _ => return None,
     })
 }
@@ -841,6 +850,7 @@ pub fn check(path: &str, def: &Map<String, Value>) -> Result<()> {
             | "enable_position_increments"
             | "preserve_separators"
             | "preserve_position_increments"
+            | "positive_score_impact"
             | "time_series_dimension" => {
                 if is_true(v).is_none() {
                     bail!("Failed to parse value [{}] as only [true] or [false] are allowed.", text(v));
@@ -892,6 +902,9 @@ pub fn check(path: &str, def: &Map<String, Value>) -> Result<()> {
                         Some(t @ ("object" | "nested" | "alias")) => {
                             bail!("Type [{t}] cannot be used in multi field")
                         }
+                        Some(t @ ("rank_features" | "sparse_vector")) => {
+                            bail!("Field [{name}] of type [{t}] can't be used in multifields")
+                        }
                         _ if d.contains_key("copy_to") => {
                             bail!("[copy_to] may not be used to copy from a multi-field: [{sub}]")
                         }
@@ -932,6 +945,11 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
             def.shift_remove("doc_values");
         }
         "completion" => complete::tidy(def),
+        "rank_feature" | "rank_features"
+            if def.get("positive_score_impact").and_then(is_true) == Some(true) =>
+        {
+            def.shift_remove("positive_score_impact");
+        }
         _ => {}
     }
     for (k, v) in def.iter_mut() {
@@ -948,6 +966,7 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
             | "index_phrases"
             | "split_queries_on_whitespace"
             | "enable_position_increments"
+            | "positive_score_impact"
             | "time_series_dimension" => {
                 if let Some(b) = is_true(v) {
                     *v = json!(b);
@@ -978,6 +997,11 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
                     }
                 }
                 "unsigned_long" => *v = json!(text(v)),
+                "rank_feature" => {
+                    if let Ok(w) = weights::null_value(v) {
+                        *v = json!(short(w.into()));
+                    }
+                }
                 _ => match num {
                     Some(n) if n.is_whole() => {
                         if let Ok(Some(OwnedValue::I64(i))) = n.read(v, true) {
@@ -1024,7 +1048,7 @@ const CHANGES: [&str; 19] = [
 /// Whether a field may get a new definition, which keeps the sub-fields of the one before.
 pub fn change(path: &str, was: &Map<String, Value>, now: &mut Map<String, Value>) -> Result<()> {
     let default = |k: &str| match k {
-        "index" => json!(true),
+        "index" | "positive_score_impact" => json!(true),
         "doc_values" => {
             json!(was.get("type").is_none_or(|t| t != "binary" && t != "search_as_you_type"))
         }

@@ -33,6 +33,7 @@ use crate::scan::{bitset, Level};
 use crate::script::V;
 use crate::search::{self, At, Hit, Ranked, SortColumn, SortPlan};
 use crate::sketch::{hash_bytes, mix, Distinct, Quantiles};
+use crate::version::Version;
 
 /// A segment only reports its largest terms beyond this many.
 const MAX_SEGMENT_TERMS: usize = 50_000;
@@ -264,7 +265,11 @@ fn check(ctx: &Ctx<'_>, a: &Agg, name: Option<&str>, t: &Target) -> Result<()> {
         }
         Target::Geo(_) | Target::Runtime(_) => Ok(()),
         _ if geo => unfit(),
-        Target::Keyword(_) | Target::Words(..) | Target::Ip(_) | Target::Index(_) if numeric(kind) => unfit(),
+        Target::Keyword(_) | Target::Version(_) | Target::Words(..) | Target::Ip(_) | Target::Index(_)
+            if numeric(kind) =>
+        {
+            unfit()
+        }
         t if matches!(kind, Kind::IpRange { .. }) && !matches!(t, Target::Ip(_)) => unfit(),
         _ => Ok(()),
     }
@@ -412,7 +417,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
             }
             for f in request.sort_fields() {
                 let t = ctx.column(f);
-                if let Of::Text | Of::Ip = Asked::new(ctx, &t, Type::Double, None).of {
+                if let Of::Text | Of::Ip | Of::Version = Asked::new(ctx, &t, Type::Double, None).of {
                     return Err(said(format!(
                         "error building sort for field [{f}] of type [{}]: only supported on numeric fields",
                         ctx.mapping.type_name(f)
@@ -2091,6 +2096,7 @@ fn tuple_keys(
 fn named(s: String, t: &Target) -> Key {
     match (t, s.parse()) {
         (Target::Ip(_), Ok(ip)) => Key::Ip(ip_num(ip)),
+        (Target::Version(_), _) => Key::Version(Version(s)),
         _ => Key::S(s),
     }
 }

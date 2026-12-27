@@ -243,7 +243,7 @@ impl Val {
             (Val::Int(a), Val::Int(b)) => a.cmp(b),
             (Val::Str(a), Val::Str(b)) => a.cmp(b),
             (Val::Ip(a), Val::Ip(b)) => a.cmp(b),
-            (Val::Ver(a), Val::Ver(b)) => version(a, b),
+            (Val::Ver(a), Val::Ver(b)) => crate::version::order(a, b),
             (Val::Point(a, b), Val::Point(c, d)) => a.total_cmp(c).then(b.total_cmp(d)),
             (Val::Span(a, b), Val::Span(c, d)) => (a, b).cmp(&(c, d)),
             (Val::Many(a), Val::Many(b)) => {
@@ -422,49 +422,6 @@ pub fn decimal(f: f64) -> String {
     format!("{m}{}E{e}", if m.contains('.') { "" } else { ".0" })
 }
 
-/// `1.2.10` is after `1.2.9`, and `1.0.0-rc1` before `1.0.0`. What is no version comes last.
-pub fn version(a: &str, b: &str) -> Ordering {
-    type Parts<'a> = (Vec<u64>, Option<&'a str>);
-    fn parts(s: &str) -> Option<Parts<'_>> {
-        let s = s.split('+').next()?;
-        let (main, pre) = match s.split_once('-') {
-            Some((m, p)) => (m, Some(p)),
-            None => (s, None),
-        };
-        Some((main.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?, pre))
-    }
-    fn pre(a: &str, b: &str) -> Ordering {
-        let (mut a, mut b) = (a.split('.'), b.split('.'));
-        loop {
-            let c = match (a.next(), b.next()) {
-                (None, None) => return Ordering::Equal,
-                (None, _) => return Ordering::Less,
-                (_, None) => return Ordering::Greater,
-                (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
-                    (Ok(x), Ok(y)) => x.cmp(&y),
-                    (Ok(_), _) => Ordering::Less,
-                    (_, Ok(_)) => Ordering::Greater,
-                    _ => x.cmp(y),
-                },
-            };
-            if c.is_ne() {
-                return c;
-            }
-        }
-    }
-    match (parts(a), parts(b)) {
-        (Some((x, p)), Some((y, q))) => x.cmp(&y).then_with(|| match (p, q) {
-            (None, None) => a.cmp(b),
-            (None, _) => Ordering::Greater,
-            (_, None) => Ordering::Less,
-            (Some(p), Some(q)) => pre(p, q).then_with(|| a.cmp(b)),
-        }),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        _ => a.cmp(b),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,14 +440,6 @@ mod tests {
         }
         assert_eq!(Val::Point(10.0, 30.5).text(Ty::Point, Zone::UTC), "POINT (30.5 10.0)");
         assert_eq!(size_of::<Val>(), 24);
-    }
-
-    #[test]
-    fn versions() {
-        let l = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-rc1", "1.0.0", "1.2.9", "1.2.10", "2", "bad"];
-        for w in l.windows(2) {
-            assert!(version(w[0], w[1]).is_lt(), "{w:?}");
-        }
     }
 
     #[test]

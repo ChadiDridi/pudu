@@ -123,6 +123,55 @@ tell which words others have, and are refused for those who see only some of the
   say it.
 - `max_docs` limits how many documents `_delete_by_query` and `_update_by_query` change.
 
+## Words and pages that count more
+
+Some things about a document make it a better answer, whatever was asked: how often it is read, how short its address is.
+Such a number goes into a field of the type `rank_feature`, and a query next to the others adds to the score:
+
+```sh
+curl -XPUT localhost:9200/pages -H 'Content-Type: application/json' -d '{"mappings": {"properties": {
+  "text": {"type": "text"}, "rank": {"type": "rank_feature"}, "topics": {"type": "rank_features"},
+  "words": {"type": "sparse_vector"}}}}'
+curl localhost:9200/pages/_search -H 'Content-Type: application/json' -d '{"query": {"bool": {
+  "must": {"match": {"text": "login"}},
+  "should": [{"rank_feature": {"field": "rank", "saturation": {"pivot": 8}}},
+             {"rank_feature": {"field": "topics.security", "boost": 2}}]}}}'
+```
+
+`saturation`, `log`, `sigmoid` and `linear` say how the number becomes a score. `rank_features` has many of them by name,
+and where less is better, the mapping says `"positive_score_impact": false`.
+
+A `sparse_vector` has the words of a text with a weight each, as models such as SPLADE or ELSER make them. Pudu runs no
+models: calculate the weights elsewhere, and send them with the document and with the query:
+
+```json
+{"query": {"sparse_vector": {"field": "words", "query_vector": {"login": 1.8, "password": 0.7}, "prune": true}}}
+```
+
+`prune` leaves out words that nearly every document has and that weigh little, by the same rules as in Elasticsearch.
+`weighted_tokens` works as well. `inference_id` and `text_expansion` need a model, and are errors.
+
+Weights are kept with 9 bits of precision, as in Elasticsearch, so scores are the same: `3.1415` counts as `3.140625`.
+
+## Searches made of templates
+
+A program can store its searches as [mustache](https://mustache.github.io) templates and only send what changes:
+
+```sh
+curl -XPUT localhost:9200/_scripts/by-level -H 'Content-Type: application/json' -d '{"script": {"lang": "mustache",
+  "source": {"query": {"term": {"level": "{{level}}"}}, "size": "{{size}}{{^size}}10{{/size}}"}}}'
+curl localhost:9200/logs/_search/template -H 'Content-Type: application/json' \
+  -d '{"id": "by-level", "params": {"level": "error"}}'
+```
+
+`source` in place of `id` has the template in the request. As a text, it need not be JSON before the values are in it, and
+`{{#toJson}}list{{/toJson}}`, `{{#join}}list{{/join}}` and `{{#url}}text{{/url}}` write values in other ways. Values are escaped:
+none of them can become a part of the query, unless it is written with three braces.
+
+`_render/template` shows the search without running it, and `_msearch/template` runs several. In the URL, parameters such as
+`size` and `q` do nothing, as in Elasticsearch: the template says what is searched. The limits of roles apply to what comes
+out, so a template shows nobody more than a search.
+
 ## How much at once
 
 An answer has at most 10,000 hits (`index.max_result_window`), which can still be a lot if documents are large. All
@@ -168,6 +217,21 @@ the first two reasons in this table. It leaves out most of what is known to diff
 | An index that cannot answer, but where another part of the query finds nothing anyway | may not be noticed | counts as failed |
 | `terminate_after` | stops early | is accepted, and everything is looked at |
 | `track_total_hits` with a number | counts up to there | always counts all |
+
+[diff_requests.py](../bench/diff_requests.py) sends 781 requests about templates, `_msearch`, weights and versions to both.
+40 answers differ, for reasons that are here or [there](MAPPINGS.md#where-the-answers-differ), or because Pudu does not
+refuse unknown parameters in the URL. 111 more are errors in both, with other words.
+
+## Changes in version 0.16
+
+- **The lines of `_msearch` that say where to search were ignored but for `index`.** `ignore_unavailable`, `indices`,
+  `allow_no_indices` and the others now count, and what is not known is an error. A request with a mistake in one of its
+  searches is refused as a whole, as in Elasticsearch. Whether an index is there or a script works still only matters for
+  its own search.
+- A search with a `pit` and the name of an index is an error. Before, the name was ignored.
+- `search_type`, `expand_wildcards` and stored scripts without a `lang` are checked.
+- `POST _scripts/painless/_execute` stored a script with the name `painless`. Now it runs it.
+- `version` fields of new indices are in the [order of versions](MAPPINGS.md#versions).
 
 ## Changes in version 0.15
 

@@ -5,6 +5,7 @@
 //! or all of it is deleted again. In a cluster, the first and the last step are entries of its log.
 
 use super::*;
+use crate::mapping::FieldType;
 
 /// The setting of an index that is being restored: by whom, and what it must not be told before.
 const RESTORING: &str = "pudu.restoring";
@@ -220,9 +221,15 @@ impl Engine {
         }
         let mut mapping = mapping_for(&self.cfg, name, &settings)?;
         mapping.merge_own(&i["mappings"])?;
-        if entry::level() < 4 && mapping.fields.values().any(|t| *t == crate::mapping::FieldType::Completion)
-        {
-            bail!("[{name}] has fields of the type [completion], and a node of this cluster may be older than version 0.13");
+        // Nodes of older versions would not know what to do with these.
+        let news = mapping.fields.values().find_map(|t| match t {
+            FieldType::Completion => Some(("completion", 4, "0.13")),
+            FieldType::Weights(w) => Some((w.es_name(), 8, "0.16")),
+            FieldType::Version if mapping.versions => Some(("version", 8, "0.16")),
+            _ => None,
+        });
+        if let Some((what, _, version)) = news.filter(|n| entry::level() < n.1) {
+            bail!("[{name}] has fields of the type [{what}], and a node of this cluster may be older than version {version}");
         }
         let created = i["created"].as_i64().unwrap_or_else(dates::now_ms);
         self.add(

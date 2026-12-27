@@ -12,6 +12,7 @@ use crate::mapping::{Span, Target};
 use crate::query::{ip_num, ip_text};
 use crate::sketch::{hash_bytes, mix};
 use crate::storage::Fields;
+use crate::version::Version;
 
 /// The values of one field in one segment.
 pub enum Col {
@@ -30,6 +31,8 @@ pub enum Col {
     /// Addresses in their own order, which is not that of their texts: the place in the list for
     /// each value of a column.
     Ips(Column<u64>, Vec<u32>, Vec<u128>),
+    /// The same for versions.
+    Versions(Column<u64>, Vec<u32>, Vec<Version>),
     /// Where ranges begin and where they end. All those of a document are one value.
     Pairs(Box<Col>, Box<Col>),
     /// Computed texts in alphabetical order: the position in the list for each document.
@@ -123,6 +126,15 @@ impl Words {
 
 const BLOCK: usize = 64;
 
+/// The list in its order, and the place that each entry has there.
+fn in_order<T: Ord>(l: Vec<T>) -> (Vec<u32>, Vec<T>) {
+    let mut places = vec![0; l.len()];
+    let mut l: Vec<_> = l.into_iter().enumerate().collect();
+    l.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    l.iter().enumerate().for_each(|(place, (i, _))| places[*i] = place as u32);
+    (places, l.into_iter().map(|x| x.1).collect())
+}
+
 fn each<T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + Default + 'static>(
     c: &Column<T>,
     docs: &[DocId],
@@ -159,7 +171,7 @@ fn each<T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + Default + 'static
 impl Col {
     pub fn open(r: &SegmentReader, t: &Target) -> tantivy::Result<Col> {
         let name = match t {
-            Target::Keyword(p) | Target::Bool(p) | Target::Ip(p) => format!("k.{p}"),
+            Target::Keyword(p) | Target::Version(p) | Target::Bool(p) | Target::Ip(p) => format!("k.{p}"),
             Target::Long(p) | Target::Double(p) | Target::Date(p) | Target::Geo(p) | Target::Vector(p, _) => {
                 format!("n.{p}")
             }
@@ -173,7 +185,9 @@ impl Col {
                 let end = |e| Col::open(r, &of(format!("{p}.{e}"))).map(Box::new);
                 return Ok(Col::Pairs(end("gte")?, end("lte")?));
             }
-            Target::Text(_) | Target::Completion(_) | Target::Unmapped => return Ok(Col::Empty),
+            Target::Text(_) | Target::Completion(_) | Target::Weights(..) | Target::Unmapped => {
+                return Ok(Col::Empty)
+            }
         };
         let want_bool = matches!(t, Target::Bool(_));
         for h in r.fast_fields().dynamic_column_handles(&name)? {
@@ -207,11 +221,20 @@ impl Col {
     pub fn by_address(self) -> tantivy::Result<Col> {
         let ips = self.addresses()?;
         let Col::S(c, _) = self else { return Ok(self) };
-        let mut order: Vec<u32> = (0..ips.len() as u32).collect();
-        order.sort_unstable_by_key(|i| ips[*i as usize]);
-        let mut places = vec![0; ips.len()];
-        order.iter().enumerate().for_each(|(place, i)| places[*i as usize] = place as u32);
-        Ok(Col::Ips(c, places, order.into_iter().map(|i| ips[i as usize]).collect()))
+        let (places, ips) = in_order(ips);
+        Ok(Col::Ips(c, places, ips))
+    }
+
+    /// The same for versions.
+    pub fn by_version(self) -> tantivy::Result<Col> {
+        let Col::S(c, s) = self else { return Ok(self) };
+        let mut all = Vec::with_capacity(s.num_terms());
+        let mut st = s.dictionary().stream()?;
+        while st.advance() {
+            all.push(Version(String::from_utf8_lossy(st.key()).into_owned()));
+        }
+        let (places, all) = in_order(all);
+        Ok(Col::Versions(c, places, all))
     }
 
     /// The column in which there is room for a value: of decimal numbers if it is one.
@@ -245,7 +268,7 @@ impl Col {
             Col::Calc(_) | Col::Words(_) => return true,
             Col::Or(c, _) | Col::Real(c) => return c.is_multi(),
             Col::I(c) => c.get_cardinality(),
-            Col::U(c) | Col::S(c, _) | Col::Ips(c, ..) => c.get_cardinality(),
+            Col::U(c) | Col::S(c, _) | Col::Ips(c, ..) | Col::Versions(c, ..) => c.get_cardinality(),
             Col::F(c) => c.get_cardinality(),
             Col::B(c) => c.get_cardinality(),
         };
@@ -333,14 +356,16 @@ impl Col {
             Col::F(c) => each(c, docs, distinct, f64::to_bits, &mut f),
             Col::B(c) => each(c, docs, distinct, u64::from, &mut f),
             Col::S(c, _) => each(c, docs, distinct, |v| v, &mut f),
-            Col::Ips(c, places, _) => each(c, docs, distinct, |v| places[v as usize].into(), &mut f),
+            Col::Ips(c, places, _) | Col::Versions(c, places, _) => {
+                each(c, docs, distinct, |v| places[v as usize].into(), &mut f)
+            }
         }
     }
 
     /// Whether the raw values are positions in a list of texts.
     pub fn is_text(&self) -> bool {
         match self {
-            Col::S(..) | Col::Sorted(..) | Col::Ips(..) | Col::Words(_) => true,
+            Col::S(..) | Col::Sorted(..) | Col::Ips(..) | Col::Versions(..) | Col::Words(_) => true,
             Col::Calc(c) => c.ty() == Type::Text,
             Col::Or(c, _) => c.is_text(),
             _ => false,
@@ -434,6 +459,7 @@ impl Col {
             }
             Col::Calc(c) => s = c.text(ord),
             Col::Ips(_, _, l) => s = l.get(ord as usize).map_or(s, |n| ip_text(*n)),
+            Col::Versions(_, _, l) => s = l.get(ord as usize).map_or(s, |v| v.0.clone()),
             Col::Or(c, _) => return c.string(ord),
             Col::Sorted(_, l, _) => s = l.get(ord as usize).cloned().unwrap_or_default(),
             Col::Words(w) => s = w.list.get(ord as usize).cloned().unwrap_or_default(),

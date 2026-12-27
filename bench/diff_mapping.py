@@ -156,7 +156,6 @@ KNOWN = [
     (r"index subobjects", r"ignored_field_values", "Elasticsearch shows an object that it took apart as an ignored value"),
     (r"date_nanos .*", r"^ask \| ", "Pudu keeps milliseconds, and shows more digits only from the source"),
     (r"ip .*", r"Can only use (prefix|wildcard) queries", "Pudu compares addresses with patterns, Elasticsearch refuses to"),
-    (r"version .*", r'^ask \| .*"(range|sort|term|match|terms|max)"', "Pudu compares versions as texts"),
     (r"(text|match_only_text|search_as_you_type|token_count) .*", r'^ask \| .*(hits|total|entries|fields\.f|buckets|value|avg|max|sum)', "words are not cut the way Elasticsearch does it yet"),
 ]
 
