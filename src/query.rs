@@ -26,19 +26,25 @@ use crate::formats::DateFormat;
 use crate::geo;
 use crate::mapping::{Mapping, Span, Target, CHILD};
 use crate::qstring::{self, Ast, Leaf};
-use crate::scan::{Check, Found, Join, Judge, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
-use crate::score::{Boosted, Constant};
+use crate::scan::{Check, Found, Join, Judge, Judged, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
+use crate::score::{Boosted, Constant, Every, Nothing};
 use crate::search::{Request, MAX_WINDOW};
 use crate::storage::{analyzer, glob, Fields};
 use crate::vector;
+use why::Why;
 
 mod ask;
 mod intervals;
 pub mod marks;
 pub mod similar;
+pub mod slice;
 mod spans;
+mod special;
 mod strings;
 mod text;
+pub mod why;
+
+pub use similar::in_java;
 
 type Q = Box<dyn Query>;
 
@@ -58,12 +64,16 @@ pub struct Ctx<'a> {
     pub path: Option<String>,
     /// Queries with `inner_hits`.
     pub inner: Rc<RefCell<Vec<Inner>>>,
+    /// Queries that have a name.
+    pub names: Rc<RefCell<Vec<(String, Q)>>>,
     /// What of each index may be seen, see `limited`.
     pub only: Option<&'a Value>,
     /// Look only at fields as they were stored.
     stored: bool,
     /// What a field cannot have is not found, where it is an error otherwise.
     lenient: bool,
+    /// Whether somebody will read how the queries are written.
+    pub tell: bool,
     /// How many words patterns may still stand for where the places of each have to be read.
     left: Rc<Cell<usize>>,
 }
@@ -93,6 +103,8 @@ pub struct Inner {
     pub query: Q,
     /// Those asked for inside of its query.
     pub inner: Vec<Inner>,
+    /// Those inside of its query that have a name.
+    pub names: Vec<(String, Q)>,
 }
 
 fn perr<T>(msg: impl Into<String>) -> Result<T> {
@@ -133,6 +145,25 @@ fn is_true(v: Option<&Value>) -> bool {
 
 fn all() -> Q {
     Box::new(AllQuery)
+}
+
+/// Whether a query looks for words that are like the ones in it.
+fn looks_around(name: &str, b: &Value) -> bool {
+    let says = |k: &str| b.to_string().contains(k);
+    match name {
+        "fuzzy"
+        | "match_phrase_prefix"
+        | "match_bool_prefix"
+        | "span_multi"
+        | "intervals"
+        | "more_like_this"
+        | "query_string"
+        | "simple_query_string" => true,
+        "match" => says("fuzziness"),
+        "multi_match" => says("fuzziness") || says("prefix"),
+        _ if spans::SPANS.contains(&name) => says("span_multi"),
+        _ => false,
+    }
 }
 
 fn none() -> Q {
@@ -178,7 +209,7 @@ fn field_body<'a>(name: &str, v: &'a Value, key: &str) -> Result<FieldBody<'a>> 
 }
 
 /// Queries with a field as their key.
-const NAMES_FIELD: [&str; 13] = [
+const NAMES_FIELD: [&str; 14] = [
     "match",
     "match_phrase",
     "match_phrase_prefix",
@@ -192,6 +223,7 @@ const NAMES_FIELD: [&str; 13] = [
     "range",
     "intervals",
     "span_term",
+    "terms_set",
 ];
 
 /// Fails on options that would change the result if they were ignored.
@@ -291,7 +323,7 @@ fn min_should(v: &Value, n: usize) -> Result<usize> {
 }
 
 /// What can be asked about the objects that matched.
-const INNER_HITS: [&str; 12] = [
+pub const INNER_HITS: [&str; 13] = [
     "from",
     "size",
     "sort",
@@ -304,6 +336,7 @@ const INNER_HITS: [&str; 12] = [
     "seq_no_primary_term",
     "stored_fields",
     "explain",
+    "track_scores",
 ];
 
 /// What is common to `function_score` and `script_score`: turns a number into a score.
@@ -360,6 +393,9 @@ fn pairs<T: Copy + 'static>(
 type Distance = Arc<dyn Fn(&Col, u64) -> f64 + Send + Sync>;
 type Function = Box<dyn FnMut(DocId, Score) -> f64>;
 type OpenFunction = Arc<dyn Fn(&SegmentReader) -> tantivy::Result<Function> + Send + Sync>;
+/// Whether functions can be asked about a document.
+type Known = Box<dyn Fn(DocId) -> bool>;
+type OpenKnown = Arc<dyn Fn(&SegmentReader) -> tantivy::Result<Known> + Send + Sync>;
 
 impl<'a> Ctx<'a> {
     pub fn new(
@@ -381,9 +417,11 @@ impl<'a> Ctx<'a> {
             env: OnceCell::new(),
             path: None,
             inner: Rc::default(),
+            names: Rc::default(),
             only: None,
             stored: false,
             lenient: false,
+            tell: false,
             left: Rc::new(Cell::new(text::MOST_CLAUSES)),
         }
     }
@@ -397,10 +435,12 @@ impl<'a> Ctx<'a> {
             runtime: &[],
             stored: true,
             lenient: false,
+            tell: false,
             env: OnceCell::new(),
             zone: Zone::UTC,
             path: None,
             inner: Rc::default(),
+            names: Rc::default(),
             only: None,
             ..self.clone()
         };
@@ -420,12 +460,20 @@ impl<'a> Ctx<'a> {
     /// Leaves out what may not be seen. Changes no scores.
     pub fn visible(&self, q: Q) -> Result<Q> {
         Ok(match self.sight()? {
-            Some(f) => Box::new(BooleanQuery::new(vec![
-                (Occur::Must, q),
-                (Occur::Must, Box::new(ConstScoreQuery::new(f, 0.0))),
-            ])),
+            Some(f) => self
+                .fewer(q, |q| vec![(Occur::Must, q), (Occur::Must, Box::new(ConstScoreQuery::new(f, 0.0)))]),
             None => q,
         })
+    }
+
+    /// Leaves out some of what a query finds. Whoever asks for its reasons does not read about that.
+    fn fewer(&self, q: Q, with: impl FnOnce(Q) -> Vec<(Occur, Q)>) -> Q {
+        let query = self.tell.then(|| q.box_clone());
+        let only = Box::new(BooleanQuery::new(with(q)));
+        match query {
+            Some(query) => Box::new(why::About { only, query, one: false }),
+            None => only,
+        }
     }
 
     /// The same for the objects at a path.
@@ -519,7 +567,7 @@ impl<'a> Ctx<'a> {
         }
         let t = Term::from_field_text(self.fields.names, CHILD);
         let child = Box::new(TermQuery::new(t, IndexRecordOption::Basic));
-        Box::new(BooleanQuery::new(vec![(Occur::Must, q), (Occur::MustNot, child)]))
+        self.fewer(q, |q| vec![(Occur::Must, q), (Occur::MustNot, child)])
     }
 
     fn parse_at(&self, v: &Value, depth: usize) -> Result<Q> {
@@ -530,15 +578,39 @@ impl<'a> Ctx<'a> {
             return perr("[_na] query malformed, must be an object");
         };
         if o.is_empty() {
-            return Ok(all());
+            return Ok(if self.tell { Box::new(Every) } else { all() });
         }
         if o.len() > 1 {
             return perr("query malformed, expected one query type, use [bool] to combine several");
         }
         let (name, b) = o.iter().next().unwrap();
-        let q = self.one(name, b, depth)?;
-        // Alone it is the name of a field, where a query names one.
-        let field = NAMES_FIELD.contains(&name.as_str()) && b.as_object().is_some_and(|b| b.len() == 1);
+        let q = self.boosted(name, b, self.one(name, b, depth)?)?;
+        self.named(name, b, || q.box_clone())?;
+        Ok(q)
+    }
+
+    /// Remembers a query if it has a name.
+    fn named(&self, name: &str, b: &Value, q: impl FnOnce() -> Q) -> Result<()> {
+        let field = NAMES_FIELD.contains(&name);
+        let own = match (b.get("_name"), b.as_object()) {
+            // Alone it is the name of a field, where a query names one.
+            (Some(_), Some(o)) if field && o.len() == 1 => None,
+            (None, Some(o)) if field => o.values().next().and_then(|v| v.get("_name")),
+            (v, _) => v,
+        };
+        match own {
+            None => {}
+            Some(v @ (Value::Null | Value::Array(_) | Value::Object(_))) => {
+                return perr(format!("[{name}] unknown token [{}] after [_name]", token(v)))
+            }
+            Some(v) => self.names.borrow_mut().push((text(v), q())),
+        }
+        Ok(())
+    }
+
+    /// The query with its `boost`.
+    fn boosted(&self, name: &str, b: &Value, q: Q) -> Result<Q> {
+        let field = NAMES_FIELD.contains(&name) && b.as_object().is_some_and(|b| b.len() == 1);
         let own = b.get("boost").filter(|_| !field);
         let boost = own.or_else(|| b.as_object()?.values().next()?.get("boost"));
         let boost = match boost {
@@ -566,13 +638,70 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The query with the text that Lucene has for it, if somebody will read that.
+    fn said(&self, query: Q, text: impl FnOnce() -> String) -> Q {
+        if self.tell {
+            Box::new(why::Said { query, text: text() })
+        } else {
+            query
+        }
+    }
+
     fn one(&self, name: &str, b: &Value, depth: usize) -> Result<Q> {
+        let q = self.one_of(name, b, depth)?;
+        if !self.tell {
+            return Ok(q);
+        }
+        if q.is::<AllQuery>() {
+            return Ok(Box::new(Every));
+        }
+        if q.is::<EmptyQuery>() || q.is::<Nothing>() {
+            return Ok(Box::new(why::Never(self.why_none(name, b))));
+        }
+        Ok(match name {
+            "script" | "distance_feature" => self.said(q, || why::written(name, b)),
+            _ if name.starts_with("geo_") => self.said(q, || why::written(name, b)),
+            // They would say which words there are, also in documents that may not be seen.
+            _ if self.hides() && looks_around(name, b) => self.said(q, || why::written(name, b)),
+            _ => q,
+        })
+    }
+
+    /// Whether there are documents that may not be seen.
+    fn hides(&self) -> bool {
+        self.only.is_some_and(|o| o.get(&self.mapping.index) != Some(&Value::Null))
+    }
+
+    /// Why a query finds nothing, if that is known.
+    fn why_none(&self, name: &str, b: &Value) -> String {
+        if name == "match_none" {
+            return "User requested \"match_none\" query.".into();
+        }
+        let of = b.as_object().into_iter().flatten().map(|(k, _)| k.as_str());
+        let mut fields = of.filter(|k| !matches!(*k, "boost" | "_name"));
+        let f = match (name, fields.next(), fields.next()) {
+            ("exists", ..) => b["field"].as_str(),
+            (_, Some(f), None) => Some(f),
+            _ => None,
+        };
+        match f.filter(|f| matches!(self.resolve(f), Target::Unmapped)) {
+            Some(f) => format!("unmapped fields [{f}]"),
+            None => String::new(),
+        }
+    }
+
+    fn one_of(&self, name: &str, b: &Value, depth: usize) -> Result<Q> {
         if self.mapping.analyzed {
             if let Some(q) = self.worded(name, b, depth)? {
                 return Ok(q);
             }
         }
         match name {
+            slice::SLICE => self.slice(b),
+            why::ABOUT => {
+                let (only, query) = (self.term("_id", &b["id"])?, self.parse_at(&b["query"], depth + 1)?);
+                Ok(Box::new(why::About { only, query, one: true }))
+            }
             "match_all" => Ok(all()),
             "match_none" => Ok(none()),
             "bool" => self.bool(b, depth),
@@ -737,7 +866,7 @@ impl<'a> Ctx<'a> {
                 let fields: Vec<String> = match b.get("fields") {
                     Some(Value::Array(a)) => a.iter().map(text).collect(),
                     Some(v) => vec![text(v)],
-                    None => vec!["*".into()],
+                    None => self.mapping.usual.clone(),
                 };
                 let ty = b.get("type").and_then(Value::as_str).unwrap_or("best_fields");
                 let lenient = match b.get("lenient") {
@@ -839,6 +968,9 @@ impl<'a> Ctx<'a> {
                         a.iter().map(|f| text(f).split('^').next().unwrap_or_default().to_string()).collect(),
                     ),
                     (_, Some(f)) if text(f) != "*" => Some(vec![text(f)]),
+                    (None, None) if self.mapping.usual != ["*"] => Some(
+                        self.mapping.usual.iter().map(|f| f.split('^').next().unwrap_or_default().into()).collect(),
+                    ),
                     _ => None,
                 };
                 let zone = match b.get("time_zone").map(text) {
@@ -849,7 +981,9 @@ impl<'a> Ctx<'a> {
                     },
                 };
                 let lenient = match b.get("lenient") {
-                    None => fields.as_ref().is_none_or(|l| l.iter().any(|f| f == "*")),
+                    None => {
+                        self.mapping.lenient || fields.as_ref().is_none_or(|l| l.iter().any(|f| f == "*"))
+                    }
                     l => is_true(l),
                 };
                 let zoned = Ctx { zone, lenient, ..self.clone() };
@@ -862,6 +996,8 @@ impl<'a> Ctx<'a> {
                 }
             }
             "nested" => self.nested(b, depth),
+            "pinned" => self.pinned(b, depth),
+            "terms_set" => self.terms_set(b, depth),
             "script" => {
                 only(name, b.as_object(), &["script"])?;
                 let p = Program::new(&b["script"])?;
@@ -889,7 +1025,11 @@ impl<'a> Ctx<'a> {
                         as_score(v)
                     }) as Judge)
                 };
-                Ok(self.rescore(q, b.get("min_score").and_then(Value::as_f64), Arc::new(judge), false))
+                let min = b.get("min_score").and_then(Value::as_f64);
+                let text = why::cut(format!("script score function, computed with script: {}", b["script"]));
+                let after = || why::cut(format!(", script: {})", b["script"]));
+                let told = self.judged("script_score (", after, min, move |_, _, _| Ok((text.clone(), vec![])));
+                Ok(self.rescore(q, min, Arc::new(judge), false, told))
             }
             "function_score" => self.function_score(b, depth),
             "boosting" => {
@@ -899,12 +1039,21 @@ impl<'a> Ctx<'a> {
                 else {
                     return perr("[boosting] query requires 'positive', 'negative' and 'negative_boost'");
                 };
-                let set = self.sets(&self.parse_at(n, depth + 1)?)?;
+                let positive = self.parse_at(p, depth + 1)?;
+                let negative = self.parse_at(n, depth + 1)?;
+                let shown = if self.tell { why::shown(&*negative) } else { String::new() };
+                let after = || format!(", scored by boost(({shown})^{x:?}))");
+                let set = self.sets(&negative)?;
+                let (own, text) = (set.clone(), format!("matched boosting query ({shown})"));
+                let told = self.judged("FunctionScoreQuery(", after, None, move |r, d, _| {
+                    let part = own(r)?.contains(d).then(|| Why::real(x as f32, &text));
+                    Ok(("product of:".into(), part.into_iter().collect()))
+                });
                 let judge = move |r: &SegmentReader| {
                     let set = set(r)?;
                     Ok(Box::new(move |d, s| Some(if set.contains(d) { s * x as f32 } else { s })) as Judge)
                 };
-                Ok(self.rescore(self.parse_at(p, depth + 1)?, None, Arc::new(judge), false))
+                Ok(self.rescore(positive, None, Arc::new(judge), false, told))
             }
             "distance_feature" => {
                 only(name, b.as_object(), &["field", "origin", "pivot"])?;
@@ -1024,40 +1173,94 @@ impl<'a> Ctx<'a> {
                 let mut check = open(r)?;
                 Ok(Box::new(move |d, _| check(d)) as Judge)
             };
-            return Box::new(Rescore { inner, judge: Arc::new(judge), picks: Picks::ByDoc, under: false });
+            let q = Rescore { inner, judge: Arc::new(judge), picks: Picks::ByDoc, under: false, told: None };
+            return self.said(Box::new(q), || format!("Scan({name})"));
         }
-        if !self.mapping.has_nested() {
+        let Some(known) = self.known(false) else {
             return Box::new(Scan { name, open: Arc::new(open) });
-        }
-        let (names, path) = (self.fields.names, self.path.clone());
+        };
         let open = move |r: &SegmentReader| {
-            let (level, mut check) = (Level::open(r, names, path.as_deref())?, open(r)?);
-            Ok(Box::new(move |d| if level.contains(d) { check(d) } else { None }) as Check)
+            let (known, mut check) = (known(r)?, open(r)?);
+            Ok(Box::new(move |d| if known(d) { check(d) } else { None }) as Check)
         };
         Box::new(Scan { name, open: Arc::new(open) })
     }
 
-    fn rescore(&self, inner: Q, min: Option<f64>, judge: OpenJudge, under: bool) -> Q {
-        let Some(min) = min else {
-            return Box::new(Rescore { inner, judge, picks: Picks::All, under });
-        };
+    /// How a function is explained, if somebody will read that.
+    fn judged(
+        &self,
+        before: &str,
+        after: impl FnOnce() -> String,
+        min: Option<f64>,
+        tells: impl Fn(&SegmentReader, DocId, Score) -> tantivy::Result<(String, Vec<Why>)>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Option<Arc<Judged>> {
+        let around = || (before.to_string(), after());
+        self.tell.then(|| Arc::new(Judged { around: around(), tells: Box::new(tells), min }))
+    }
+
+    fn rescore(
+        &self,
+        inner: Q,
+        min: Option<f64>,
+        judge: OpenJudge,
+        under: bool,
+        told: Option<Arc<Judged>>,
+    ) -> Q {
+        // Other queries next to this one can lead to documents that are left out only later.
         let inner = match self.seen() {
             Some(_) => self.visible(inner).unwrap_or_else(|_| none()),
             None => inner,
         };
-        // The score of a document that is of another level is nobody's business.
-        let level = self.mapping.has_nested().then(|| (self.fields.names, self.path.clone()));
-        let judge = move |r: &SegmentReader| {
-            let mut j = judge(r)?;
-            let level = level.as_ref().map(|(n, p)| Level::open(r, *n, p.as_deref())).transpose()?;
-            Ok(Box::new(move |d, s| {
-                if level.as_ref().is_some_and(|l| !l.contains(d)) {
-                    return None;
-                }
-                j(d, s).filter(|s| f64::from(*s) >= min)
-            }) as Judge)
+        let picks = if min.is_some() { Picks::ByScore } else { Picks::All };
+        let judge: OpenJudge = match (self.known(false), min) {
+            (None, None) => judge,
+            (known, min) => Arc::new(move |r| {
+                let mut j = judge(r)?;
+                let known = known.as_ref().map(|k| k(r)).transpose()?;
+                Ok(Box::new(move |d, s| {
+                    if known.as_ref().is_some_and(|k| !k(d)) {
+                        return None;
+                    }
+                    j(d, s).filter(|s| min.is_none_or(|min| f64::from(*s) >= min))
+                }) as Judge)
+            }),
         };
-        Box::new(Rescore { inner, judge: Arc::new(judge), picks: Picks::ByScore, under })
+        Box::new(Rescore { inner, judge, picks, under, told })
+    }
+
+    /// Which documents functions can be asked about. It is nobody's business what they make of one that is of
+    /// another level, or that may not be seen: their mistakes would tell something about it. `None` means all.
+    ///
+    /// Unless `strict`, whole documents that may not be seen are left out by whoever asks.
+    fn known(&self, strict: bool) -> Option<OpenKnown> {
+        let level = self.mapping.has_nested().then(|| (self.fields.names, self.path.clone()));
+        let seen = match self.sight() {
+            Ok(q) if strict || self.path.is_some() => q.map(|q| self.sets(&q)),
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        };
+        // A mistake in the filter was or will be told elsewhere.
+        let seen = seen.map(|s| s.unwrap_or_else(|_| Arc::new(|r| Ok(BitSet::with_max_value(r.max_doc())))));
+        if level.is_none() && seen.is_none() {
+            return None;
+        }
+        Some(Arc::new(move |r| {
+            let seen = seen.as_ref().map(|s| s(r)).transpose()?;
+            let open = |path: Option<&str>| level.as_ref().map(|l| Level::open(r, l.0, path)).transpose();
+            let own = open(level.as_ref().and_then(|l| l.1.as_deref()))?;
+            let whole = if seen.is_some() { open(None)? } else { None };
+            let max = r.max_doc();
+            Ok(Box::new(move |d| {
+                own.as_ref().is_none_or(|l| l.contains(d))
+                    && seen.as_ref().is_none_or(|s| {
+                        let d = whole.as_ref().map_or(Some(d), |l| l.around(d, max));
+                        d.is_some_and(|d| s.contains(d))
+                    })
+            }) as Known)
+        }))
     }
 
     /// Which documents of a segment a query matches.
@@ -1144,6 +1347,7 @@ impl<'a> Ctx<'a> {
         let mut objects = self.inside(Some(path.clone()));
         // Those inside of it are shown with its own. Without these they are not, as in Elasticsearch.
         objects.inner = Rc::default();
+        objects.names = Rc::default();
         let query = objects.parse_at(q, depth + 1)?;
         if let Some(o) = b.get("inner_hits") {
             let mut o = o.as_object().cloned().unwrap_or_default();
@@ -1160,8 +1364,8 @@ impl<'a> Ctx<'a> {
                 let m = format!("[inner_hits] already contains an entry for key [{name}]");
                 return Err(EsError::bad("illegal_argument_exception", m).into());
             }
-            let inner = objects.inner.take();
-            all.push(Inner { name, path: path.clone(), request, query: query.box_clone(), inner });
+            let (inner, names) = (objects.inner.take(), objects.names.take());
+            all.push(Inner { name, path: path.clone(), request, query: query.box_clone(), inner, names });
         }
         Ok(Box::new(Nested { names: self.fields.names, path, around: self.path.clone(), query, join }))
     }
@@ -1191,6 +1395,7 @@ impl<'a> Ctx<'a> {
         let own = json!([b]);
         let list = b.get("functions").unwrap_or(&own).as_array().cloned().unwrap_or_default();
         let mut functions = Vec::new();
+        let mut names = Vec::new();
         for f in &list {
             let o = f.as_object().cloned().unwrap_or_default();
             if f.get("filter").is_some() || !std::ptr::eq(b, f) && b.get("functions").is_some() {
@@ -1209,7 +1414,12 @@ impl<'a> Ctx<'a> {
                 None => None,
             };
             functions.push((filter, run, weight));
+            if self.tell {
+                let named = kind.map(|(k, v)| why::written(k, v));
+                names.push((f.get("filter").map(|q| why::cut(q.to_string())), named));
+            }
         }
+        let functions = Arc::new(functions);
         let mode = |k: &str, d: &str| b.get(k).and_then(Value::as_str).unwrap_or(d).to_string();
         let (score_mode, boost_mode) = (mode("score_mode", "multiply"), mode("boost_mode", "multiply"));
         if !["multiply", "sum", "avg", "first", "max", "min"].contains(&score_mode.as_str())
@@ -1218,10 +1428,48 @@ impl<'a> Ctx<'a> {
             return perr(format!("illegal score_mode [{score_mode}] or boost_mode [{boost_mode}]"));
         }
         let max = b.get("max_boost").and_then(Value::as_f64).unwrap_or(f64::MAX);
+        let min = b.get("min_score").and_then(Value::as_f64);
+        let after = || {
+            let one =
+                |n: &(Option<String>, Option<String>)| format!("{{{}}}", n.1.as_deref().unwrap_or("weight"));
+            why::cut(format!(", functions: [{}])", names.iter().map(one).collect::<String>()))
+        };
+        let after = after();
+        let told = {
+            let (functions, how) = (functions.clone(), (score_mode.clone(), boost_mode.clone()));
+            self.judged(
+                "function score (",
+                || after,
+                min,
+                move |r, d, s| {
+                    let mut parts = Vec::new();
+                    for ((filter, run, weight), (only, name)) in functions.iter().zip(&names) {
+                        if let Some(f) = filter {
+                            if !f(r)?.contains(d) {
+                                continue;
+                            }
+                        }
+                        let v = run.as_ref().map(|f| f(r)).transpose()?.map_or(1.0, |mut f| f(d, s)) as f32;
+                        let text = name.as_deref().unwrap_or("constant score 1.0 - no function provided");
+                        let mut one = Why::real(v, text);
+                        if let Some(w) = weight {
+                            let v = (f64::from(v) * w) as f32;
+                            one = Why::yes(v, "product of:", vec![one, Why::real(*w as f32, "weight")]);
+                        }
+                        if let Some(q) = only {
+                            let own = Why::real(1.0, &format!("match filter: {q}"));
+                            one = Why::yes(one.value(), "function score, product of:", vec![own, one]);
+                        }
+                        parts.push((one, weight.unwrap_or(1.0)));
+                    }
+                    Ok(why::functions(parts, (&how.0, &how.1), max.min(f64::from(f32::MAX)) as f32))
+                },
+            )
+        };
         let failure = self.failure.clone();
         let judge = move |r: &SegmentReader| {
             let mut open = Vec::new();
-            for (filter, run, weight) in &functions {
+            for (filter, run, weight) in functions.iter() {
                 let set = filter.as_ref().map(|f| f(r)).transpose()?;
                 open.push((set, run.as_ref().map(|f| f(r)).transpose()?, *weight));
             }
@@ -1265,7 +1513,7 @@ impl<'a> Ctx<'a> {
                 as_score(v)
             }) as Judge)
         };
-        Ok(self.rescore(q, b.get("min_score").and_then(Value::as_f64), Arc::new(judge), true))
+        Ok(self.rescore(q, min, Arc::new(judge), true, told))
     }
 
     fn function(&self, kind: &str, b: &Value) -> Result<OpenFunction> {
@@ -1442,6 +1690,8 @@ impl<'a> Ctx<'a> {
         let mut top: std::collections::BinaryHeap<
             std::cmp::Reverse<(Ranked, u32, std::cmp::Reverse<DocId>)>,
         > = Default::default();
+        // Those that are equally close come in the order in which they were written.
+        let ranks = crate::storage::ranks(self.searcher)?;
         for (n, r) in self.searcher.segment_readers().iter().enumerate() {
             let Col::I(c) = Col::open(r, &Target::Vector(path.clone(), kind.clone()))? else { continue };
             let mut vectors = vector::Reader::new(c, &kind);
@@ -1453,7 +1703,7 @@ impl<'a> Ctx<'a> {
                 if limit.is_some_and(|l| s < l) {
                     return;
                 }
-                let e = std::cmp::Reverse((Ranked(s), u32::MAX - n as u32, std::cmp::Reverse(d)));
+                let e = std::cmp::Reverse((Ranked(s), u32::MAX - ranks[n], std::cmp::Reverse(d)));
                 if top.len() < keep {
                     top.push(e);
                 } else if top.peek().is_some_and(|w| e < *w) {
@@ -1497,8 +1747,9 @@ impl<'a> Ctx<'a> {
                 offer(p, s);
             }
         }
+        let segment = |rank| ranks.iter().position(|r| *r == rank).unwrap_or(0) as u32;
         let mut out: Vec<(u32, DocId, Score)> =
-            top.into_iter().map(|e| (u32::MAX - e.0 .1, e.0 .2 .0, e.0 .0 .0)).collect();
+            top.into_iter().map(|e| (segment(u32::MAX - e.0 .1), e.0 .2 .0, e.0 .0 .0)).collect();
         if !kind.exact && !join && self.path.is_none() {
             for (seg, d, s) in &mut out {
                 let (_, src) =
@@ -1512,7 +1763,8 @@ impl<'a> Ctx<'a> {
             }
             out.retain(|x| limit.is_none_or(|l| x.2 >= l));
         }
-        out.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
+        let place = |x: &(u32, DocId, Score)| (ranks[x.0 as usize], x.1);
+        out.sort_by(|a, b| b.2.total_cmp(&a.2).then(place(a).cmp(&place(b))));
         out.truncate(k);
         Ok(out)
     }
@@ -1537,7 +1789,10 @@ impl<'a> Ctx<'a> {
             b.as_object(),
             &["must", "filter", "should", "must_not", "minimum_should_match", "adjust_pure_negative"],
         )?;
+        // If several have the same name, the last one in this order has it.
         let mut must = self.list(b.get("must"), depth)?;
+        let must_not = self.list(b.get("must_not"), depth)?;
+        let should = self.list(b.get("should"), depth)?;
         let mut filter = self.list(b.get("filter"), depth)?;
         // Looking at each document is slow, so do that only for those the rest matches.
         let mut scans: Vec<(Open, bool)> = Vec::new();
@@ -1557,8 +1812,6 @@ impl<'a> Ctx<'a> {
                 None => {}
             }
         }
-        let should = self.list(b.get("should"), depth)?;
-        let must_not = self.list(b.get("must_not"), depth)?;
         let required = !must.is_empty() || !filter.is_empty();
         let min = match b.get("minimum_should_match") {
             Some(v) => min_should(v, should.len())?,
@@ -1615,7 +1868,13 @@ impl<'a> Ctx<'a> {
                 Some(s)
             }) as Judge)
         };
-        Ok(Box::new(Rescore { inner: q, judge: Arc::new(judge), picks: Picks::ByDoc, under: false }))
+        Ok(Box::new(Rescore {
+            inner: q,
+            judge: Arc::new(judge),
+            picks: Picks::ByDoc,
+            under: false,
+            told: None,
+        }))
     }
 
     /// Field names matching a pattern. Plain names are returned as they are.
@@ -1733,6 +1992,7 @@ impl<'a> Ctx<'a> {
         let s = &*text(v);
         if f == "_id" {
             let q = Box::new(TermQuery::new(Term::from_field_text(fs.id, s), IndexRecordOption::Basic));
+            let q = self.said(q, || format!("_id:({s})"));
             return Ok(if self.mapping.analyzed { Box::new(Constant(q)) } else { q });
         }
         let t = self.resolve(f);
@@ -1761,7 +2021,11 @@ impl<'a> Ctx<'a> {
                     },
                 };
                 match n {
-                    Some(t) => Box::new(RangeQuery::new(Bound::Included(t.clone()), Bound::Included(t))),
+                    Some(t) => {
+                        let (lo, hi) = (Bound::Included(t.clone()), Bound::Included(t));
+                        let q = Box::new(RangeQuery::new(lo.clone(), hi.clone()));
+                        self.said(q, || why::range(f, &lo, &hi))
+                    }
                     None => none(),
                 }
             }
@@ -1782,6 +2046,7 @@ impl<'a> Ctx<'a> {
                 let ip = fields::ip(&json!(s)).or_else(failed)?;
                 let term = |s: String| -> Box<dyn Query> {
                     let q = Box::new(TermQuery::new(str_term(fs.keyword, p, &s), IndexRecordOption::Basic));
+                    let q = self.said(q, || format!("{f}:[{s} TO {s}]"));
                     if self.mapping.analyzed { Box::new(Constant(q)) } else { q }
                 };
                 match ip {
@@ -1859,8 +2124,14 @@ impl<'a> Ctx<'a> {
             (_, Target::Text(p)) => Some(str_term(self.fields.text, p, &text(v))),
             _ => None,
         };
+        let all = |open, close| {
+            let mut l: Vec<String> = vals.iter().map(text).collect();
+            l.sort_unstable();
+            why::cut(format!("{f}:{open}{}{close}", l.join(" ")))
+        };
         if vals.iter().all(|v| t(v).is_some()) {
-            return Ok(Box::new(TermSetQuery::new(vals.iter().filter_map(t))));
+            let q = Box::new(TermSetQuery::new(vals.iter().filter_map(t)));
+            return Ok(self.said(q, || all('(', ')')));
         }
         if let Target::Runtime(b) = of {
             if b.ty == Type::Text {
@@ -1870,7 +2141,7 @@ impl<'a> Ctx<'a> {
         }
         let q = any(vals.iter().map(|v| self.term(f, v)).collect::<Result<_>>()?);
         // Which of them it is does not matter.
-        Ok(if self.mapping.analyzed { Box::new(Constant(q)) } else { q })
+        Ok(if self.mapping.analyzed { self.said(Box::new(Constant(q)), || all('{', '}')) } else { q })
     }
 
     fn range(&self, f: &str, lo: End, hi: End, format: Option<&DateFormat>, tz: Zone) -> Result<Q> {
@@ -1963,14 +2234,17 @@ impl<'a> Ctx<'a> {
                         Some((json!(self.mapping.keyword_form(p, text(v))), *incl))
                     };
                     let accept = Arc::new(within(form(&lo), form(&hi), false));
-                    let query = Box::new(RangeQuery::new(term(lo), term(hi)));
+                    let (lo, hi) = (term(lo), term(hi));
+                    let query = Box::new(RangeQuery::new(lo.clone(), hi.clone()));
+                    let query = self.said(query, || why::range(f, &lo, &hi));
                     let base = str_term(fs.keyword, p, "").serialized_value_bytes().to_vec();
                     return Ok(Box::new(Told { query, base, accept }));
                 }
                 (term(lo), term(hi))
             }
             Target::Text(p) | Target::Words(p, _) => {
-                return Ok(self.multi(fs.text, p, "", within(lo, hi, false)))
+                let text = if self.tell { why::between(f, &lo, &hi) } else { String::new() };
+                return Ok(self.said(self.multi(fs.text, p, "", within(lo, hi, false)), || text));
             }
             Target::Bool(_) | Target::Runtime(_) if self.is_bool(&of) => {
                 let end = |b: End| -> Result<Option<(bool, bool)>> {
@@ -1996,14 +2270,16 @@ impl<'a> Ctx<'a> {
                     let read = |(v, incl)| Ok((ip_num(fields::ip(&v).or_else(failed)?), incl));
                     b.map(read).transpose()
                 };
+                let text = if self.tell { why::between(f, &lo, &hi) } else { String::new() };
                 let (lo, hi) = (ip(lo)?, ip(hi)?);
-                return Ok(self.multi(fs.keyword, p, "", move |s| {
+                let q = self.multi(fs.keyword, p, "", move |s| {
                     s.parse().is_ok_and(|x| {
                         let x = ip_num(x);
                         lo.is_none_or(|(b, incl)| x > b || (incl && x == b))
                             && hi.is_none_or(|(b, incl)| x < b || (incl && x == b))
                     })
-                }));
+                });
+                return Ok(self.said(q, || text));
             }
             Target::Runtime(b) => {
                 let b = b.clone();
@@ -2054,7 +2330,8 @@ impl<'a> Ctx<'a> {
                 return perr(format!("[range] queries are not supported on the type of field [{f}]"))
             }
         };
-        Ok(Box::new(RangeQuery::new(lo, hi)))
+        let q = Box::new(RangeQuery::new(lo.clone(), hi.clone()));
+        Ok(self.said(q, || why::range(f, &lo, &hi)))
     }
 
     fn is_bool(&self, t: &Target) -> bool {
@@ -2067,6 +2344,19 @@ impl<'a> Ctx<'a> {
 
     /// Fields that hold ranges. Of several in a document, one has to fit.
     fn ranges(
+        &self,
+        of: &Target,
+        at: (&str, Span),
+        (lo, hi): (End, End),
+        how: &str,
+        format: Option<&DateFormat>,
+        tz: Zone,
+    ) -> Result<Q> {
+        let text = self.tell.then(|| why::between(at.0, &lo, &hi));
+        Ok(self.said(self.in_ranges(of, at, (lo, hi), how, format, tz)?, || text.unwrap_or_default()))
+    }
+
+    fn in_ranges(
         &self,
         of: &Target,
         (p, span): (&str, Span),
@@ -2139,6 +2429,15 @@ impl<'a> Ctx<'a> {
     }
 
     fn exists(&self, f: &str) -> Result<Q> {
+        let q = self.exists_in(f)?;
+        Ok(match self.resolve(f) {
+            Target::Unmapped | Target::Index(_) => q,
+            _ if f == "_id" => q,
+            _ => self.said(q, || format!("ConstantScore(FieldExistsQuery [field={f}])")),
+        })
+    }
+
+    fn exists_in(&self, f: &str) -> Result<Q> {
         if f == "_id" {
             return Ok(all());
         }

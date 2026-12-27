@@ -73,6 +73,7 @@ impl Plan {
 enum Listed {
     These(FxHashSet<Key>),
     Like(Filter),
+    After(Filter, Key),
 }
 
 impl Listed {
@@ -83,6 +84,9 @@ impl Listed {
                 Ok(Listed::These(keys.collect::<Result<_, _>>()?))
             }
             Filter::Regex(_) if asked.of != Of::Text => Err(format!("Aggregation [{name}] cannot support regular expression style include/exclude settings as they can only be applied to string fields. Use an array of values for include/exclude clauses")),
+            Filter::Start { after: Some(k), .. } => {
+                Ok(Listed::After(f.clone(), asked.listed(&json!(k))?.plain()))
+            }
             f => Ok(Listed::Like(f.clone())),
         }
     }
@@ -91,6 +95,7 @@ impl Listed {
         match self {
             Listed::These(l) => l.contains(&k.clone().plain()),
             Listed::Like(f) => f.matches(&k.text()),
+            Listed::After(f, a) => k.clone().plain() > *a && f.matches(&k.text()),
         }
     }
 }

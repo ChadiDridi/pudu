@@ -357,6 +357,10 @@ pub struct Mapping {
     /// When true (the default) it is only left out of the index and stays in `_source`.
     pub reject_malformed: bool,
     pub max_fields: usize,
+    /// Where texts are looked for if a query does not name fields.
+    pub usual: Vec<String>,
+    /// Whether a `query_string` leaves out what a field cannot have if it does not say so.
+    pub lenient: bool,
 }
 
 impl Default for Mapping {
@@ -386,6 +390,8 @@ impl Default for Mapping {
             strings: DynamicStrings::default(),
             reject_malformed: false,
             max_fields: DEFAULT_MAX_FIELDS,
+            usual: vec!["*".into()],
+            lenient: false,
         }
     }
 }

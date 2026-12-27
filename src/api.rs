@@ -1,6 +1,7 @@
 //! The HTTP API: the parts of the Elasticsearch REST API that shippers, clients, Grafana and the
 //! built-in UI use.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::poll_fn;
 use std::pin::Pin;
@@ -13,7 +14,6 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, Request as HttpRequest, Response as HttpResponse};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
-use tantivy::DocAddress;
 
 use crate::cluster::wire::{PartAnswer, Work};
 use crate::docs::Runtime;
@@ -23,6 +23,9 @@ use crate::filters::url_decode;
 use crate::halt::Waits;
 use crate::mapping;
 use crate::outputs::url_encode;
+use crate::query::slice::{slices, Slice};
+use crate::room::Taken;
+use crate::search::scroll::Scroll;
 use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
 use crate::shards;
@@ -34,6 +37,7 @@ mod analyze;
 mod cluster;
 mod compat;
 mod door;
+mod explain;
 mod lookup;
 mod security;
 mod snapshot;
@@ -43,17 +47,15 @@ use security::{limited, Gate};
 
 /// The Elasticsearch version whose API this follows. Clients refuse to talk to unknown ones.
 pub const ES_VERSION: &str = "8.17.0";
-const MAX_SCROLL: usize = 2_000_000;
 const MAX_CURSORS: usize = 50;
 
 /// How long other nodes keep the parts of an index that a request changes or copies page by page.
 const LONG: Duration = Duration::from_secs(300);
 
-struct Scroll {
+struct Scrolling {
     snap: Arc<Snapshot>,
-    addrs: Vec<(usize, DocAddress)>,
-    pos: usize,
-    size: usize,
+    /// Pages come one after the other.
+    scroll: Arc<Mutex<Scroll>>,
 }
 
 /// A point in time.
@@ -76,7 +78,7 @@ pub struct App {
     pub users: Users,
     pub audit: Option<audit::Audit>,
     pub pipelines: Mutex<Vec<pipeline::Running>>,
-    scrolls: Mutex<HashMap<String, Cursor<Scroll>>>,
+    scrolls: Mutex<HashMap<String, Cursor<Scrolling>>>,
     pits: Mutex<HashMap<String, Cursor<Pit>>>,
     /// Results of requests that did not want to wait for them: whose, what, and the result.
     tasks: Mutex<BTreeMap<u64, (String, String, Value)>>,
@@ -97,7 +99,7 @@ pub struct App {
     bodies_kb: u32,
     /// The same for those who are not known yet.
     lobby: tokio::sync::Semaphore,
-    pub jobs: crate::snapshots::jobs::Jobs,
+    pub jobs: Arc<crate::snapshots::jobs::Jobs>,
     /// For threads that go on after the request that started them.
     me: Weak<App>,
 }
@@ -190,6 +192,7 @@ impl App {
         self.pits.lock().retain(|_, c| c.expires > now);
         self.kept.lock().retain(|_, k| k.expires > now);
         self.tables.lock().retain(|_, c| c.expires > now);
+        crate::query::slice::tidy();
     }
 }
 
@@ -217,6 +220,29 @@ fn with(status: u16, v: Value) -> Result<Reply> {
 
 fn raw(status: u16, s: String) -> Result<Reply> {
     Ok(Reply { status, ctype: "application/json", body: s.into_bytes(), csp: false, more: vec![] })
+}
+
+/// A query for one slice, if that is what is asked for.
+fn sliced(query: &Value, slice: Option<&Value>) -> Result<Value> {
+    slice.map_or(Ok(query.clone()), |s| Ok(Slice::parse(s)?.within(query)))
+}
+
+/// How long something is kept: the value of the option `k`.
+fn alive(k: &str, v: &str) -> Result<Duration> {
+    const DAY: i64 = 86_400_000;
+    let m = match crate::dates::parse_duration(v) {
+        Some(ms) if ms <= DAY => return Ok(Duration::from_millis(ms.max(1) as u64)),
+        Some(_) => format!("Keep alive for request ({v}) is too large. It must be less than (1d)."),
+        None => format!(
+            "failed to parse setting [{k}] with value [{v}] as a time value: unit is missing or unrecognized"
+        ),
+    };
+    Err(EsError::bad("illegal_argument_exception", m).into())
+}
+
+/// A scroll or point in time that is over, was closed, never was or belongs to somebody else.
+fn gone(id: &str) -> EsError {
+    EsError::new(404, "search_context_missing_exception", format!("No search context found for id [{id}]"))
 }
 
 fn error_json(e: &EsError) -> Value {
@@ -422,6 +448,9 @@ fn only_reads(path: &str) -> bool {
                     | "_mget"
                     | "_pit"
                     | "_field_caps"
+                    | "_explain"
+                    | "_validate"
+                    | "_terms_enum"
             )
         })
 }
@@ -508,7 +537,8 @@ impl<'a> Call<'a> {
     }
 
     /// The search body, with the URL parameters that can replace parts of it.
-    fn search_body(&self, app: &App) -> Result<Value> {
+    /// The body of a request with a query, which can also be a parameter.
+    fn query_body(&self, app: &App) -> Result<Value> {
         let mut b = self.json()?;
         app.inline_all(&mut b)?;
         let named = self.path.first().filter(|i| !i.starts_with('_') || *i == "_all");
@@ -528,6 +558,12 @@ impl<'a> Call<'a> {
             }
             o.insert("query".into(), json!({ "query_string": qs }));
         }
+        Ok(b)
+    }
+
+    fn search_body(&self, app: &App) -> Result<Value> {
+        let mut b = self.query_body(app)?;
+        let Some(o) = b.as_object_mut() else { return Ok(b) };
         for k in ["size", "from", "timeout"] {
             if let Some(v) = self.param(k) {
                 o.insert(k.into(), json!(v));
@@ -541,6 +577,9 @@ impl<'a> Call<'a> {
         }
         if let Some(f) = self.source_param() {
             o.insert("_source".into(), f);
+        }
+        if self.flag("include_named_queries_score") {
+            o.insert(search::NAMED_SCORES.into(), json!(true));
         }
         Ok(b)
     }
@@ -659,26 +698,11 @@ impl<'a> Call<'a> {
             }
             ("GET" | "POST", ["_count"]) => self.count(app, "*"),
             ("GET" | "POST", [i, "_count"]) => self.count(app, i),
-            ("POST", [i, "_delete_by_query"]) => {
-                let q = self.search_body(app)?;
-                let Some(q) = q.get("query") else {
-                    return Err(
-                        EsError::bad("action_request_validation_exception", "query is missing").into()
-                    );
-                };
-                let t = Instant::now();
-                let mut n = 0;
-                let Resolved { list, sights } = self.look(app, i)?;
-                let b = json!({ "query": q });
-                let q = limited(&b, sights.as_ref());
-                for idx in list {
-                    n += idx.delete_by_query(&q["query"])?;
-                }
-                let r = json!({"took": t.elapsed().as_millis() as u64, "timed_out": false, "total": n, "deleted": n, "batches": n.div_ceil(1000), "version_conflicts": 0,
-                    "noops": 0, "retries": {"bulk": 0, "search": 0}, "throttled_millis": 0, "requests_per_second": -1.0,
-                    "throttled_until_millis": 0, "failures": []});
-                self.finish(app, "indices:data/write/delete/byquery", r)
-            }
+            ("GET" | "POST", [i, "_explain", id]) => self.explain(app, i, id),
+            ("GET" | "POST", ["_validate", "query"]) => self.validate(app, "*"),
+            ("GET" | "POST", [i, "_validate", "query"]) => self.validate(app, i),
+            ("GET" | "POST", [i, "_terms_enum"]) => self.terms_enum(app, i),
+            ("POST", [i, "_delete_by_query"]) => self.delete_by_query(app, i),
             ("POST", [i, "_update_by_query"]) => self.update_by_query(app, i),
             ("GET", ["_tasks", id]) => self.task(app, id),
             ("GET", ["_tasks"]) => ok(json!({"nodes": {}})),
@@ -1021,34 +1045,93 @@ impl<'a> Call<'a> {
 
     /// Changes documents with a script, or writes them again as they are: for a new mapping.
     fn update_by_query(&self, app: &App, index: &str) -> Result<Reply> {
+        slices(self.param("slices"))?;
         let mut b = self.search_body(app)?;
-        let known = ["query", "script", "max_docs", "conflicts"];
-        if let Some(k) = b.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
-            return Err(EsError::parsing(format!("[_update_by_query] does not support [{k}]")).into());
-        }
         app.inline(&mut b)?;
+        self.change_by_query(app, index, b, false)
+    }
+
+    /// Whether only some of the documents that a query matches are to be deleted. Those are read first, by the node
+    /// that was asked, and then deleted one by one.
+    fn deletes_some(&self, b: &Value) -> Result<bool> {
+        slices(self.param("slices"))?;
+        if b.get("query").is_none() {
+            return Err(EsError::bad("action_request_validation_exception", "query is missing").into());
+        }
+        let known = ["query", "slice", "conflicts", "max_docs"];
+        if let Some(k) = b.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
+            return Err(EsError::parsing(format!("[_delete_by_query] does not support [{k}]")).into());
+        }
+        Ok(self.param("max_docs").is_some() || ["max_docs", "slice"].iter().any(|k| b.get(*k).is_some()))
+    }
+
+    fn delete_by_query(&self, app: &App, index: &str) -> Result<Reply> {
+        let b = self.search_body(app)?;
+        // Only versions before 0.12 put into the log that it should be some, but then delete all of them. Every node
+        // has to do the same.
+        if crate::entry::index() == 0 && self.deletes_some(&b)? {
+            return self.change_by_query(app, index, b, true);
+        }
+        let Some(q) = b.get("query") else {
+            return Err(EsError::bad("action_request_validation_exception", "query is missing").into());
+        };
+        let t = Instant::now();
+        let mut n = 0;
+        let Resolved { list, sights } = self.look(app, index)?;
+        let b = json!({ "query": q });
+        let q = limited(&b, sights.as_ref());
+        for idx in list {
+            n += idx.delete_by_query(&q["query"])?;
+        }
+        let r = json!({"took": t.elapsed().as_millis() as u64, "timed_out": false, "total": n, "deleted": n,
+            "batches": n.div_ceil(1000), "version_conflicts": 0, "noops": 0, "retries": {"bulk": 0, "search": 0},
+            "throttled_millis": 0, "requests_per_second": -1.0, "throttled_until_millis": 0, "failures": []});
+        self.finish(app, "indices:data/write/delete/byquery", r)
+    }
+
+    /// The same, or deletes them one by one.
+    fn change_by_query(&self, app: &App, index: &str, b: Value, delete: bool) -> Result<Reply> {
+        let mut known = vec!["query", "max_docs", "conflicts", "slice"];
+        known.extend((!delete).then_some("script"));
+        if let Some(k) = b.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
+            let name = if delete { "_delete_by_query" } else { "_update_by_query" };
+            return Err(EsError::parsing(format!("[{name}] does not support [{k}]")).into());
+        }
         let t = Instant::now();
         let all = json!({"match_all": {}});
         let query = b.get("query").unwrap_or(&all);
         let go_on = b["conflicts"] == "proceed" || self.param("conflicts") == Some("proceed");
-        let max = b["max_docs"].as_u64().or(self.param("max_docs").and_then(|n| n.parse().ok()));
-        let mut left = max.map_or(usize::MAX, |n| n as usize);
+        let mut left = match b["max_docs"].as_u64().or(self.param("max_docs").and_then(|n| n.parse().ok())) {
+            Some(0) => {
+                let m = "[max_docs] parameter cannot be 0";
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+            Some(n) => n as usize,
+            None if self.param("max_docs").is_some() || b.get("max_docs").is_some() => {
+                let m = "[max_docs] must be a whole number that is not negative";
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+            None => usize::MAX,
+        };
         let (mut total, mut updated, mut deleted, mut noops, mut conflicts) = (0, 0, 0, 0, 0);
         let mut failures = vec![];
         let Resolved { list, sights } = self.look(app, index)?;
-        let seen = json!({ "query": query });
+        let seen = json!({ "query": sliced(query, b.get("slice"))? });
         let seen = limited(&seen, sights.as_ref());
         let query = &seen["query"];
         'all: for idx in list {
             let snap = self.fixed(app, vec![idx.clone()])?;
             let mut pages = search::Pages::new(&snap, query, left);
             while let Some((_, page)) = pages.next(1000)? {
-                Self::has_sources(&idx.name, &page).inspect_err(|_| snap.close())?;
+                if !delete {
+                    Self::has_sources(&idx.name, &page).inspect_err(|_| snap.close())?;
+                }
                 left -= page.len();
                 total += page.len();
                 let op = |d: shards::read::Row| {
                     let (id, check) = (d.id, Check { seq: Some(d.seq), external: None });
                     match b.get("script") {
+                        _ if delete => Op::Delete { id, check },
                         Some(script) => Op::Update { id, body: json!({ "script": script }), check },
                         None => Op::Index { id: Some(id), source: d.source, create: false, check },
                     }
@@ -1094,7 +1177,11 @@ impl<'a> Call<'a> {
             "retries": {"bulk": 0, "search": 0}, "throttled_millis": 0, "requests_per_second": -1.0,
             "throttled_until_millis": 0, "failures": failures
         });
-        self.finish(app, "indices:data/write/update/byquery", r)
+        self.finish(
+            app,
+            &format!("indices:data/write/{}/byquery", if delete { "delete" } else { "update" }),
+            r,
+        )
     }
 
     /// Fails if documents that are to be written again are not there.
@@ -1111,11 +1198,12 @@ impl<'a> Call<'a> {
     /// Copies documents to another index: to change the mapping, or to run a pipeline on them.
     fn reindex(&self, app: &App) -> Result<Reply> {
         let bad = |m: String| EsError::bad("illegal_argument_exception", m);
+        slices(self.param("slices"))?;
         let mut b = self.json()?;
         app.inline(&mut b)?;
         let known = [
             ("", &["source", "dest", "max_docs", "conflicts", "script"][..]),
-            ("source", &["index", "query", "size"]),
+            ("source", &["index", "query", "size", "slice", "_source"]),
             ("dest", &["index", "op_type", "pipeline"]),
         ];
         for (part, keys) in known {
@@ -1144,8 +1232,9 @@ impl<'a> Call<'a> {
         let create = b["dest"]["op_type"] == "create";
         let max = b["max_docs"].as_u64().map_or(usize::MAX, |n| n as usize);
         let (mut created, mut updated, mut noops, mut conflicts, mut failures) = (0, 0, 0, 0, vec![]);
+        let filter = SourceFilter::parse(b["source"].get("_source"));
         let Resolved { list: sources, sights } = self.look(app, &from)?;
-        let seen = json!({ "query": query });
+        let seen = json!({ "query": sliced(query, b["source"].get("slice"))? });
         let seen = limited(&seen, sights.as_ref());
         let query = &seen["query"];
         if let Some(x) = sources.iter().find(|x| x.name == dest) {
@@ -1162,6 +1251,9 @@ impl<'a> Call<'a> {
             let mut ops = Vec::with_capacity(page.len());
             for d in page {
                 let (mut id, mut source) = (d.id, d.source);
+                if filter != SourceFilter::All {
+                    source = filter.apply(&serde_json::from_str(&source)?).to_string();
+                }
                 if let Some(script) = b.get("script") {
                     let meta =
                         json!({"_index": dest, "_id": id, "op": "index", "_now": crate::dates::now_ms()});
@@ -1416,44 +1508,85 @@ impl<'a> Call<'a> {
 
     fn ttl(&self, k: &str) -> Result<Duration> {
         let v = self.param(k).map(str::to_string).or(self.json()?[k].as_str().map(str::to_string));
-        match v.as_deref().and_then(crate::dates::parse_duration) {
-            Some(ms) => Ok(Duration::from_millis(ms.clamp(1, 86_400_000) as u64)),
-            None => Err(EsError::bad(
-                "illegal_argument_exception",
-                format!("[{k}] must be a duration such as 1m"),
-            )
-            .into()),
+        match v {
+            Some(v) => alive(k, &v),
+            None => {
+                let m = format!("[{k}] must be a duration such as 1m");
+                Err(EsError::bad("illegal_argument_exception", m).into())
+            }
         }
     }
 
     fn search(&self, app: &App, index: &str) -> Result<Reply> {
-        let b = self.search_body(app)?;
-        if self.param("scroll").is_some() {
-            return self.scroll_start(app, index, b);
+        let mut b = self.search_body(app)?;
+        for k in ["explain", "version", "seq_no_primary_term", "track_scores"] {
+            if let Some(v) = self.param(k) {
+                b[k] = json!(if v.is_empty() { "true" } else { v });
+            }
         }
-        raw(200, self.run_search(app, index, &b)?)
+        for k in ["docvalue_fields", "stored_fields"] {
+            if let Some(v) = self.param(k) {
+                b[k] = v.split(',').map(|f| json!(f)).collect();
+            }
+        }
+        if self.param("scroll").is_some() {
+            self.valid(&b)?;
+            return self.scroll_start(app, index, &b);
+        }
+        raw(200, self.run_search(app, index, &b)?.0)
     }
 
-    fn run_search(&self, app: &App, index: &str, b: &Value) -> Result<String> {
-        let show = match (b.get("track_total_hits"), self.flag("rest_total_hits_as_int")) {
+    /// The names in `indices_boost` can be patterns and aliases. For each index that is searched, the first one that
+    /// stands for it counts.
+    fn weighed<'b>(&self, app: &App, b: &'b Value, snap: &Snapshot) -> Result<Cow<'b, Value>> {
+        let Some(l) = b.get("indices_boost").and_then(Value::as_array).filter(|l| !l.is_empty()) else {
+            return Ok(Cow::Borrowed(b));
+        };
+        let mut out: Vec<(&str, &Value)> = Vec::new();
+        for (name, much) in l.iter().filter_map(Value::as_object).flatten() {
+            let found = self.around(app, None, name)?;
+            if found.list.is_empty() && !name.contains('*') && !self.flag("ignore_unavailable") {
+                return Err(EsError::index_not_found(name).into());
+            }
+            for i in snap.indices().filter(|i| found.list.iter().any(|f| f.name == **i)) {
+                if !out.iter().any(|x| x.0 == i) {
+                    out.push((i, much));
+                }
+            }
+        }
+        let l = out.into_iter().map(|(i, much)| json!({ i: much }));
+        let mut b = b.clone();
+        b["indices_boost"] = l.collect();
+        Ok(Cow::Owned(b))
+    }
+
+    /// How to show how many hits there are.
+    fn total(&self, b: &Value) -> search::Total {
+        match (b.get("track_total_hits"), self.flag("rest_total_hits_as_int")) {
             (Some(Value::Bool(false)), _) => search::Total::Hidden,
             (_, true) => search::Total::Number,
             _ => search::Total::Object,
-        };
+        }
+    }
+
+    fn run_search(&self, app: &App, index: &str, b: &Value) -> Result<(String, Taken)> {
+        self.valid(b)?;
+        let show = self.total(b);
         if let Some(id) = b["pit"]["id"].as_str() {
+            let ttl = Some(&b["pit"]["keep_alive"]).filter(|t| !t.is_null());
+            let ttl = ttl.map(|t| alive("keep_alive", &crate::fields::text(t))).transpose()?;
             let (snap, sights) = {
                 let mut p = app.pits.lock();
                 let Some(c) = p.get_mut(id).filter(|c| c.owner == self.who.mark()) else {
-                    return Err(EsError::new(
-                        404,
-                        "search_context_missing_exception",
-                        format!("No search context found for id [{id}]"),
-                    )
-                    .into());
+                    return Err(gone(id).into());
                 };
+                c.ttl = ttl.unwrap_or(c.ttl);
                 c.expires = Instant::now() + c.ttl;
+                c.state.snap.last(c.ttl);
                 (c.state.snap.clone(), c.state.sights.clone())
             };
+            Request::parse(b)?;
+            let b = &*self.weighed(app, b, &snap)?;
             let b = &*limited(b, sights.as_ref());
             let mut r = search::run(&snap, &Request::parse(b)?, b)?;
             self.partial(&r.shards)?;
@@ -1463,11 +1596,12 @@ impl<'a> Call<'a> {
         // What is wrong with the request comes first.
         let mut req = Request::parse(b)?;
         let Resolved { list, sights } = self.look(app, index)?;
-        let b = &*limited(b, sights.as_ref());
-        if sights.is_some() {
+        let snap = search::snapshot(&app.engine, list)?;
+        let weighed = self.weighed(app, b, &snap)?;
+        let b = &*limited(&weighed, sights.as_ref());
+        if sights.is_some() || matches!(weighed, Cow::Owned(_)) {
             req = Request::parse(b)?;
         }
-        let snap = search::snapshot(&app.engine, list)?;
         let mut r = search::run(&snap, &req, b)?;
         self.partial(&r.shards)?;
         r.show = show;
@@ -1490,8 +1624,10 @@ impl<'a> Call<'a> {
         // An empty header line is allowed, so lines cannot simply be filtered.
         let lines: Vec<&str> = self.text()?.trim_end().split('\n').collect();
         let mut out = Vec::new();
+        // All answers wait for the last one.
+        let mut taken = Vec::new();
         for c in lines.chunks(2) {
-            let run = || -> Result<String> {
+            let run = || -> Result<(String, Taken)> {
                 let head: Value =
                     if c[0].trim().is_empty() { json!({}) } else { serde_json::from_str(c[0])? };
                 let index = match &head["index"] {
@@ -1509,77 +1645,119 @@ impl<'a> Call<'a> {
                 self.run_search(app, &index, &body)
             };
             out.push(match run() {
-                Ok(s) => format!("{},\"status\":200}}", &s[..s.len() - 1]),
+                Ok((mut s, t)) => {
+                    taken.push(t);
+                    s.pop();
+                    s.push_str(",\"status\":200}");
+                    s
+                }
                 Err(e) => String::from_utf8(failure(&e).body)?,
             });
         }
         raw(200, format!("{{\"took\":{},\"responses\":[{}]}}", t.elapsed().as_millis(), out.join(",")))
     }
 
-    fn scroll_start(&self, app: &App, index: &str, mut b: Value) -> Result<Reply> {
+    /// Fails if a search asks for things that do not go together.
+    fn valid(&self, b: &Value) -> Result<()> {
+        let mut wrong = Vec::new();
+        let set = |k: &str| b.get(k).is_some_and(|v| !v.is_null());
+        let number = |k: &str| b.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        if self.param("scroll").is_some() {
+            if set("track_total_hits") && b["track_total_hits"] != true {
+                wrong.push("disabling [track_total_hits] is not allowed in a scroll context");
+            }
+            if number("from").is_some_and(|n| n > 0.0) {
+                wrong.push("using [from] is not allowed in a scroll context");
+            }
+            if number("size") == Some(0.0) {
+                wrong.push("[size] cannot be [0] in a scroll context");
+            }
+            if set("rescore") && b["rescore"] != json!([]) {
+                wrong.push("using [rescore] is not allowed in a scroll context");
+            }
+            if set("search_after") {
+                wrong.push("[search_after] cannot be used in a scroll context");
+            }
+            if set("collapse") {
+                wrong.push("cannot use `collapse` in a scroll context");
+            }
+            if self.flag("request_cache") {
+                wrong.push("[request_cache] cannot be used in a scroll context");
+            }
+            if set("pit") {
+                wrong.push("using [point in time] is not allowed in a scroll context");
+            }
+        } else {
+            if set("slice") && !set("pit") {
+                wrong.push("[slice] can only be used with [scroll] or [point-in-time] requests");
+            }
+            if set("search_after") && number("from").is_some_and(|n| n > 0.0) {
+                wrong.push("[from] parameter must be set to 0 when [search_after] is used");
+            }
+        }
+        if wrong.is_empty() {
+            return Ok(());
+        }
+        let l = wrong.iter().enumerate().map(|(n, m)| format!("{}: {m};", n + 1));
+        let m = format!("Validation Failed: {}", l.collect::<String>());
+        Err(EsError::bad("action_request_validation_exception", m).into())
+    }
+
+    fn scroll_start(&self, app: &App, index: &str, b: &Value) -> Result<Reply> {
         let ttl = self.ttl("scroll")?;
-        if b.get("sort").is_none() {
-            b["sort"] = json!(["_doc"]);
+        let full = || {
+            let m = "too many open scrolls, close those that are not needed with DELETE _search/scroll";
+            EsError::new(429, "too_many_scroll_contexts_exception", m)
+        };
+        if app.scrolls.lock().len() >= MAX_CURSORS {
+            return Err(full().into());
         }
-        let aggs = b.get("aggs").or_else(|| b.get("aggregations")).is_some();
-        if aggs {
-            return Err(EsError::bad(
-                "illegal_argument_exception",
-                "aggregations are not supported with scroll",
-            )
-            .into());
-        }
+        // What is wrong with the request comes first.
+        Request::parse(b)?;
         let Resolved { list, sights } = self.look(app, index)?;
-        let b = limited(&b, sights.as_ref());
-        let req = Request::parse(&b)?;
         let mut snap = search::snapshot(&app.engine, list)?;
-        search::check_window(&snap, &req)?;
+        let b = self.weighed(app, b, &snap)?;
+        let b = limited(&b, sights.as_ref());
         snap.keep(ttl)?;
-        let addrs = search::all_matches(&snap, &req, &b, MAX_SCROLL)?;
+        let snap = Arc::new(snap);
+        let (scroll, mut r) = Scroll::new(snap.clone(), &b).inspect_err(|_| snap.close())?;
+        r.show = self.total(&b);
         let id = app.own_id();
+        let state = Scrolling { snap: snap.clone(), scroll: Arc::new(Mutex::new(scroll)) };
         let mut s = app.scrolls.lock();
         if s.len() >= MAX_CURSORS {
-            return Err(
-                EsError::new(429, "too_many_scroll_contexts_exception", "too many open scrolls").into()
-            );
+            snap.close();
+            return Err(full().into());
         }
-        s.insert(
-            id.clone(),
-            Cursor {
-                expires: Instant::now() + ttl,
-                ttl,
-                state: Scroll { snap: Arc::new(snap), addrs, pos: 0, size: req.size.max(1) },
-                owner: self.who.mark(),
-            },
-        );
+        s.insert(id.clone(), Cursor { expires: Instant::now() + ttl, ttl, state, owner: self.who.mark() });
         drop(s);
-        self.scroll_page(app, &id)
+        raw(200, r.to_json(&format!("\"_scroll_id\":{},", json!(id))).0)
     }
 
     fn scroll_next(&self, app: &App, id: Option<&str>) -> Result<Reply> {
         let b = self.json()?;
-        let id = id.or(self.param("scroll_id")).or(b["scroll_id"].as_str()).unwrap_or("").to_string();
-        self.scroll_page(app, &id)
-    }
-
-    fn scroll_page(&self, app: &App, id: &str) -> Result<Reply> {
-        let mut s = app.scrolls.lock();
-        let Some(c) = s.get_mut(id).filter(|c| c.owner == self.who.mark()) else {
-            return Err(EsError::new(
-                404,
-                "search_context_missing_exception",
-                format!("No search context found for id [{id}]"),
-            )
-            .into());
+        let id = id.or(self.param("scroll_id")).or(b["scroll_id"].as_str()).unwrap_or("");
+        let ttl = match self.param("scroll").is_some() || !b["scroll"].is_null() {
+            true => Some(self.ttl("scroll")?),
+            false => None,
         };
-        c.expires = Instant::now() + c.ttl;
-        let st = &mut c.state;
-        let end = (st.pos + st.size).min(st.addrs.len());
-        let (snap, page, total) = (st.snap.clone(), st.addrs[st.pos..end].to_vec(), st.addrs.len());
-        st.pos = end;
-        drop(s);
-        let r = search::fetch(&snap, &page, total as u64)?;
-        raw(200, r.to_json(&format!("\"_scroll_id\":{},", json!(id))))
+        let (snap, scroll, ttl) = {
+            let mut s = app.scrolls.lock();
+            let Some(c) = s.get_mut(id).filter(|c| c.owner == self.who.mark()) else {
+                return Err(gone(id).into());
+            };
+            c.ttl = ttl.unwrap_or(c.ttl);
+            c.expires = Instant::now() + c.ttl;
+            (c.state.snap.clone(), c.state.scroll.clone(), c.ttl)
+        };
+        snap.last(ttl);
+        let mut r = scroll.lock().turn()?;
+        // It may have taken longer than that.
+        if let Some(c) = app.scrolls.lock().get_mut(id) {
+            c.expires = c.expires.max(Instant::now() + ttl);
+        }
+        r.show = self.total(&Value::Null);
+        raw(200, r.to_json(&format!("\"_scroll_id\":{},", json!(id))).0)
     }
 
     fn count(&self, app: &App, index: &str) -> Result<Reply> {
@@ -1630,13 +1808,24 @@ impl<'a> Call<'a> {
             let (i, sights) = i.as_ref().ok()?;
             Some((i.clone(), id.as_str(), sights.clone()))
         });
-        let mut found = self.docs(app, &there.collect::<Vec<_>>())?.into_iter();
+        let there: Vec<_> = there.collect();
+        // Not all at once, because they can be large.
+        let mut later = there.chunks(100);
+        let mut found = Vec::new().into_iter();
         let mut out = Vec::with_capacity(asked.len());
+        let mut taken = app.engine.room.start();
         for (idx, index, id, source) in &asked {
-            out.push(match idx {
-                Ok((i, _)) => Self::show_doc(i, id, found.next().flatten(), source)?,
+            let shown = match idx {
+                Ok((i, _)) => {
+                    if found.len() == 0 {
+                        found = self.docs(app, later.next().unwrap_or_default())?.into_iter();
+                    }
+                    Self::show_doc(i, id, found.next().flatten(), source)?
+                }
                 Err(e) => json!({"_index": index, "_id": id, "error": error_json(&to_es(e))}),
-            });
+            };
+            taken.add_value(&shown)?;
+            out.push(shown);
         }
         ok(json!({"docs": out}))
     }

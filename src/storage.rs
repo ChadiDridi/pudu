@@ -31,6 +31,7 @@ use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
 use crate::mapping::{self, DynamicStrings, Flat, Mapping, Target, IGNORED, SEQ_NO, VERSION};
+use crate::room::Room;
 use crate::search::SourceFilter;
 use crate::security::rights::{self, Sight};
 use crate::shards::plan::Plan;
@@ -1035,15 +1036,8 @@ impl Idx {
     /// The place of every segment when they are put in the order they were written, so that
     /// documents that are sorted alike come in that order. Tantivy puts the largest first.
     pub fn ranks(&self, s: &Searcher) -> tantivy::Result<Vec<u32>> {
-        let mut first = Vec::new();
-        for (n, r) in s.segment_readers().iter().enumerate() {
-            let c = self.stamp_columns(r)?;
-            first.push((c.0.as_ref().map_or(0, |c| c.min_value()), n));
-        }
-        first.sort_unstable();
-        let mut ranks = vec![0; first.len()];
-        first.iter().enumerate().for_each(|(rank, (_, n))| ranks[*n] = rank as u32);
-        Ok(ranks)
+        let first = |r| Ok(self.stamp_columns(r)?.0.as_ref().map_or(0, |c| c.min_value()));
+        Ok(in_order(s.segment_readers().iter().map(first).collect::<tantivy::Result<_>>()?))
     }
 
     /// The new source of a partially updated document, `None` if nothing changes.
@@ -1343,6 +1337,7 @@ impl Idx {
             cur.reject_malformed = m.reject_malformed;
             cur.ignore_beyond = m.ignore_beyond;
             cur.coerce = m.coerce;
+            (cur.usual, cur.lenient) = (m.usual, m.lenient);
         }
         self.changed();
         self.save_meta()
@@ -1524,6 +1519,24 @@ pub fn deep_merge(a: &mut Value, b: &Value) {
     }
 }
 
+/// The place of each of some numbers when they are sorted.
+fn in_order(l: Vec<i64>) -> Vec<u32> {
+    let mut first: Vec<_> = l.into_iter().zip(0..).collect();
+    first.sort_unstable();
+    let mut ranks = vec![0; first.len()];
+    first.iter().enumerate().for_each(|(rank, (_, n))| ranks[*n as usize] = rank as u32);
+    ranks
+}
+
+/// The same as `Idx::ranks` for those who only have a searcher.
+pub fn ranks(s: &Searcher) -> tantivy::Result<Vec<u32>> {
+    let first = |r| match Col::open(r, &Target::Long(SEQ_NO.into()))? {
+        Col::I(c) => Ok(c.min_value()),
+        _ => Ok(0),
+    };
+    Ok(in_order(s.segment_readers().iter().map(first).collect::<tantivy::Result<_>>()?))
+}
+
 fn find_id(s: &Searcher, field: Field, id: &str) -> Result<Option<DocAddress>> {
     let term = Term::from_field_text(field, id);
     for (ord, seg) in s.segment_readers().iter().enumerate() {
@@ -1676,6 +1689,12 @@ pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Result<Mapping
     m.ignore_beyond = is("mapping.total_fields.ignore_dynamic_beyond_limit", "true");
     let reads = settings.get(READS).and_then(Value::as_u64).unwrap_or(1);
     (m.modern, m.analyzed) = (reads >= 2, reads >= 3);
+    match setting(settings, "query.default_field") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(l)) => m.usual = l.iter().map(text).collect(),
+        Some(v) => m.usual = text(v).split(',').map(|f| f.trim().to_string()).collect(),
+    }
+    m.lenient = is("query_string.lenient", "true");
     if m.analyzed {
         let a = Analysis::new(settings);
         m.analysis = a.map_err(|e| EsError::bad("illegal_argument_exception", format!("{e:#}")))?;
@@ -1729,6 +1748,8 @@ pub struct Engine {
     /// What the state says about the groups of nodes, as it was last looked at.
     plan: Mutex<Option<Arc<Plan>>>,
     exec: Executor,
+    /// For the documents of answers.
+    pub room: Arc<Room>,
     /// In a cluster, the state is written once for each entry of the log, when all of it is done.
     changed: AtomicBool,
     /// Goes up whenever users, roles or API keys change.
@@ -1899,6 +1920,7 @@ impl Engine {
             about.entry("indices".into()).or_insert_with(|| uuids(&indices));
         }
         let e = Engine {
+            room: Room::new(cfg.storage.search_memory()),
             cfg,
             server: Default::default(),
             started: Instant::now(),
@@ -1980,6 +2002,11 @@ impl Engine {
             return "_na_".into();
         }
         self.own_uuid()
+    }
+
+    /// What this server is called in answers.
+    pub fn node_id(&self) -> String {
+        self.cfg.cluster.as_ref().map_or_else(|| self.cluster_uuid(), |c| c.name.clone())
     }
 
     pub fn own_uuid(&self) -> String {

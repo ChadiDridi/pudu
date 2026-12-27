@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tantivy::query::{BooleanQuery, Occur, Query};
 use tantivy::Term;
 
-use super::{term_word, MultiTerm, Told};
+use super::{term_word, why::Said, MultiTerm, Told};
 use crate::analysis::{PAIRS, STARTS};
 use crate::scan::{Nested, Rescore};
 use crate::score::{
@@ -147,6 +147,8 @@ pub fn looks_into_objects(q: &dyn Query) -> bool {
         q.list.iter().any(one)
     } else if let Some(b) = q.downcast_ref::<BooleanQuery>() {
         b.clauses().iter().any(|c| one(&c.1))
+    } else if let Some(q) = q.downcast_ref::<Said>() {
+        one(&q.query)
     } else {
         q.is::<Nested>()
     }
@@ -183,6 +185,8 @@ impl Shown<'_> {
             self.find(&*q.inner, held, out);
         } else if let Some(q) = q.downcast_ref::<Nested>() {
             self.find(&*q.query, true, out);
+        } else if let Some(q) = q.downcast_ref::<Said>() {
+            self.look(&*q.query, held, counts, out);
         } else if let Some(b) = q.downcast_ref::<Bool>() {
             // For a list of which any will do, each part says itself whether there is something.
             let any = b.must.len() + b.filter.len() + b.not.len() == 0 && b.least < 2;

@@ -1,0 +1,117 @@
+# Searching
+
+The body of a search is that of Elasticsearch 8.17. This page is about the parts where it helps to know how Pudu does
+them. An option that is not known is an error.
+
+## Reading everything
+
+A scroll gives all that a search finds, page by page, as it was when the scroll began:
+
+```sh
+curl 'localhost:9200/logs/_search?scroll=1m' -H 'Content-Type: application/json' \
+  -d '{"size": 1000, "sort": ["_doc"], "query": {"match": {"level": "error"}}}'
+curl localhost:9200/_search/scroll -H 'Content-Type: application/json' -d '{"scroll": "1m", "scroll_id": "..."}'
+```
+
+Each page has everything that was asked for: scores, sort values, highlighting, `fields`, `inner_hits`, the names of
+queries. Aggregations come with the first one.
+
+With `"sort": ["_doc"]`, and also without `sort` if all scores are the same (`match_all`, `constant_score`, a `bool`
+of filters only), the next page begins where the last one stopped, so a page always costs the same. In any
+other order the search runs again every 10,000 to 50,000 hits, and those that are found then wait in memory. So use
+`_doc` to copy an index.
+
+A page that would miss something, because a script failed or a node is gone, is an error. `timeout` has no effect,
+because half a page would look like the last one.
+
+Several workers can share the work with `"slice": {"id": 0, "max": 4}`, in a scroll or in a point in time, up to
+1,024 of them (`index.max_slices_per_scroll`). Without a `field`, a document belongs to a slice of a scroll by its
+`_id`, and to one of a point in time by where it was written. Together the slices have every document once, but which
+one has it is not the same as in Elasticsearch. `_delete_by_query`, `_update_by_query` and `_reindex` take `slice`
+too, and `slices` is accepted there but does nothing: they are done by one thread.
+
+## A second look
+
+`rescore` asks an expensive query about the best hits only:
+
+```json
+{"query": {"match": {"title": "slow login"}},
+ "rescore": {"window_size": 50, "query": {
+   "rescore_query": {"match_phrase": {"title": {"query": "slow login", "slop": 2}}}, "rescore_query_weight": 2}}}
+```
+
+Each part of a divided index looks at `window_size` of its own hits, as each shard does in Elasticsearch. Several
+of them in a list run one after the other. It cannot be used together with `sort` or `collapse`.
+
+## Which query was it?
+
+Give queries a `_name`, and every hit has a list `matched_queries`, or with `?include_named_queries_score=true` how
+much each of them counts. That also works in `post_filter`, `rescore`, `knn` and for `inner_hits`.
+
+`"explain": true` shows with every hit how its score came about: how often a word is in it, how rare the word is,
+how long the text is, and how that was put together. `GET /logs/_explain/<id>` with a query does that for one
+document, also if the query does not match it, and says why not. The values are those of Elasticsearch. Texts are the
+same for words, phrases, spans and what combines them, and shorter for scripts, functions and shapes.
+
+`GET /logs/_validate/query?explain=true` tells whether a query is right and how it was understood, without running it.
+
+If you may only see some of the documents (by a role or an alias), numbers such as how many documents have a
+word are about all of them, as in Elasticsearch. Which words others have is not shown: queries that would tell, such as
+prefixes, are explained as they were written.
+
+## Values that begin with something
+
+`POST /logs/_terms_enum` with `{"field": "host.name", "string": "web"}` lists the values of a `keyword` and similar
+fields that begin so, in their order, for the search box of an application. `case_insensitive`, `size` (at most
+10,000), `index_filter`, `search_after` and `timeout` are known. Only values of documents that the user may see
+are listed.
+
+## Some first, or some of them
+
+- `pinned` puts up to 100 documents, by `ids` or `docs`, before all others.
+- `terms_set` finds documents with at least as many of the words as a number, a field of the document or a script says.
+- `collapse` shows the best hit for each value of a field, with `inner_hits` for the others.
+- `indices_boost` lets the hits of some indices count more.
+- `index.query.default_field` says where `query_string`, `simple_query_string` and `multi_match` look if they do not
+  say it.
+- `max_docs` limits how many documents `_delete_by_query` and `_update_by_query` change.
+
+## How much at once
+
+An answer has at most 10,000 hits (`index.max_result_window`), which can still be a lot if documents are large. All
+answers that are put together at the same time share a quarter of the memory of the machine or container, or what
+`storage.search_memory_mb` says. What needs more is refused with the status 429 and `circuit_breaking_exception`. The
+same goes for `_msearch`, `_mget`, `top_hits` and `inner_hits`. Pages of a scroll with a smaller `size`, or only the
+fields that are needed with `_source`, are the way out.
+
+## Where the answers differ
+
+[diff_options.py](../bench/diff_options.py) asks Elasticsearch 8.17.4 and Pudu random searches that combine these options
+and compares hits, order, scores, sort values, names, groups, reasons and all pages of scrolls. Of 8,000, 6 differ, for
+the first two reasons in this table. It leaves out most of what is known to differ:
+
+| | Elasticsearch | Pudu |
+| --- | --- | --- |
+| A `boost` of the `organic` query of `pinned` | is forgotten, also the one of a word that is asked for twice | counts |
+| Scores that become infinite in `function_score` and `script_score` | no order | an error |
+| A `slice` without `max` or `id`, `indices_boost` below 0 | something is guessed, or an error later | an error |
+| `collapse` on a date | an error | works |
+| `explain` with a `filter` | says that it matched | also what it would count |
+| `explain` with a `rescore` by `min` or `max` | knows whether a hit was looked at again | assumes that it was if both scores fit |
+| Several `knn` at once, and vectors with 8 bits | finds other neighbours, because it does not compare all | the closest ones |
+| `profile` | where the time went | is accepted and shows nothing |
+
+## Changes in version 0.12
+
+- **`_delete_by_query` did not know `max_docs` before, and deleted everything that matched.** It now follows it, and
+  options that are not known are errors, there and in `_update_by_query`.
+- **Scripts could be asked about documents that a role or the filter of an alias hides.** Whether such a script failed told
+  something about their content: up to 0.9 in scripts next to other queries, up to 0.11 in scripts within `nested`.
+  They are not asked any more. Update if you use document filters with users you do not trust.
+- Scrolls ignored `min_score`, `post_filter`, `_source`, highlighting and scores after the first page. They do not any more.
+- `from` together with `search_after` is an error, and so is a `search_after` that does not fit the `sort`, as in
+  Elasticsearch.
+- `term` on a field of type `ip` counts 1, as in Elasticsearch, instead of more for rare addresses.
+- While the nodes of a cluster have different versions, scrolls through [divided indices](CLUSTER.md#divide-the-indices)
+  with more than 10,000 hits, `_explain` and `_terms_enum` can fail, and the options above are refused where an old node
+  has a part of the index.

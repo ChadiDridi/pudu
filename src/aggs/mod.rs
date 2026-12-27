@@ -43,8 +43,12 @@ pub fn tops(l: &[Agg], out: &mut Vec<Arc<Request>>) {
 
 /// Whether the documents are needed again when the results are there.
 pub fn looks_back(l: &[Agg]) -> bool {
-    let own = |a: &Agg| matches!(a.kind, Kind::TopHits(_) | Kind::Terms { pick: Pick::Significant, .. });
-    l.iter().any(|a| own(a) || looks_back(&a.subs))
+    counts(l) || l.iter().any(|a| looks_back(&a.subs))
+}
+
+/// Whether any of them says how many documents it has seen.
+pub fn counts(l: &[Agg]) -> bool {
+    l.iter().any(|a| matches!(a.kind, Kind::TopHits(_) | Kind::Terms { pick: Pick::Significant, .. }))
 }
 
 /// Same default as `search.max_buckets`.
@@ -170,7 +174,16 @@ enum Filter {
     List(Vec<Value>),
     /// One of several parts of all values.
     Part(u64, u64),
+    /// How they begin, whether small and capital letters are the same, and what they come after.
+    Start {
+        start: String,
+        fold: bool,
+        after: Option<String>,
+    },
 }
+
+/// Only `_terms_enum` asks for values that begin with something.
+pub const START: &str = "pudu_start";
 
 impl Filter {
     fn parse(v: &Value) -> Result<Filter> {
@@ -179,6 +192,11 @@ impl Filter {
                 regex::Regex::new(&format!("^(?:{s})$")).map_err(|e| EsError::parsing(e.to_string()))?,
             )),
             Value::Array(a) => Ok(Filter::List(a.clone())),
+            Value::Object(o) if o.contains_key(START) => Ok(Filter::Start {
+                start: plain(&o[START]),
+                fold: o.get("fold") == Some(&Value::Bool(true)),
+                after: o.get("after").and_then(Value::as_str).map(Into::into),
+            }),
             Value::Object(o) => match (o.get("partition"), o.get("num_partitions")) {
                 (Some(p), Some(n)) if n.as_u64() > p.as_u64() => {
                     Ok(Filter::Part(p.as_u64().unwrap_or(0), n.as_u64().unwrap_or(1)))
@@ -194,6 +212,10 @@ impl Filter {
             Filter::Regex(r) => r.is_match(s),
             Filter::List(l) => l.iter().any(|x| plain(x) == s),
             Filter::Part(p, n) => crate::sketch::hash_bytes(s.as_bytes()) % n == *p,
+            Filter::Start { start, fold, .. } => {
+                let s = s.as_bytes().get(..start.len());
+                s.is_some_and(|s| s == start.as_bytes() || *fold && s.eq_ignore_ascii_case(start.as_bytes()))
+            }
         }
     }
 }

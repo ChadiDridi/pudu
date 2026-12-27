@@ -23,18 +23,33 @@ use crate::asked::{self, Asked, Of};
 use crate::columns::{self, Col};
 use crate::dates::{self, Zone};
 use crate::docs::{self, Bound, DocHost, Failure, Program, Runtime, Type};
-use crate::error::EsError;
+use crate::error::{token, EsError};
 use crate::fields;
 use crate::formats::Format;
 use crate::geo;
 use crate::halt::{self, Halt};
 use crate::highlight::{self, Highlight};
 use crate::mapping::{FieldType, Mapping, Seen, Span, Target, IGNORED};
+use crate::query::slice::{self, Slice};
+use crate::query::why::{self, Why};
 use crate::query::{self, term_word, Ctx, Inner, KNN};
+use crate::room::{Room, Taken};
 use crate::scan::{self, Level};
+use crate::score::{Boosted, Q};
 use crate::shards::read::{Far, Row, Visit};
 use crate::storage::{analyzer, glob, setting, stored, Engine, Idx};
 use crate::table;
+
+mod collapse;
+mod named;
+mod rescore;
+pub mod scroll;
+
+use collapse::Collapse;
+pub use named::SCORES as NAMED_SCORES;
+use named::{Named, Names};
+use rescore::Rescore;
+use scroll::{Edge, EDGE};
 
 /// Same default as `index.max_result_window`.
 pub const MAX_WINDOW: usize = 10_000;
@@ -48,6 +63,8 @@ pub struct Place {
     pub searcher: Searcher,
     /// What has the documents of a divided index, which itself has none.
     part: Option<Arc<Idx>>,
+    /// Which part of the index it is.
+    number: usize,
 }
 
 impl Place {
@@ -72,6 +89,10 @@ pub struct Snapshot {
     names: Vec<(String, usize)>,
     /// The parts of divided indices.
     far: Option<Far>,
+    /// What this server is called.
+    node: String,
+    /// For the hits that are shown.
+    room: Arc<Room>,
 }
 
 impl Snapshot {
@@ -82,7 +103,7 @@ impl Snapshot {
 }
 
 pub fn snapshot(e: &Engine, indices: Vec<Arc<Idx>>) -> Result<Snapshot> {
-    let mut s = Snapshot::default();
+    let mut s = Snapshot::on(e);
     let (mut divided, mut end) = (Vec::new(), 0);
     for i in indices {
         let at = end;
@@ -94,7 +115,7 @@ pub fn snapshot(e: &Engine, indices: Vec<Arc<Idx>>) -> Result<Snapshot> {
             None => 1,
         };
         s.names.push((i.name.clone(), end));
-        s.here.push(Place { at, searcher: i.searcher()?, idx: i, part: None });
+        s.here.push(Place { at, searcher: i.searcher()?, idx: i, part: None, number: 0 });
     }
     if !divided.is_empty() {
         s.far = Some(Far::new(e, &divided)?);
@@ -103,9 +124,14 @@ pub fn snapshot(e: &Engine, indices: Vec<Arc<Idx>>) -> Result<Snapshot> {
 }
 
 impl Snapshot {
-    /// Adds a part of an index on this node.
-    pub fn add(&mut self, at: usize, idx: Arc<Idx>, part: Arc<Idx>, searcher: Searcher) {
-        self.here.push(Place { at, idx, searcher, part: Some(part) });
+    /// Without any index.
+    pub fn on(e: &Engine) -> Snapshot {
+        Snapshot { node: e.node_id(), room: e.room.clone(), ..Snapshot::default() }
+    }
+
+    /// Adds a part of an index on this node, with its number and which part it is.
+    pub fn add(&mut self, (at, number): (usize, usize), idx: Arc<Idx>, part: Arc<Idx>, searcher: Searcher) {
+        self.here.push(Place { at, idx, searcher, part: Some(part), number });
     }
 
     /// Everything on this node.
@@ -134,6 +160,11 @@ impl Snapshot {
     /// Stays as it is on other nodes too, as long as it is used at least this often.
     pub fn keep(&mut self, ttl: Duration) -> Result<()> {
         self.far.as_mut().map_or(Ok(()), |f| f.keep(ttl))
+    }
+
+    /// Says how often it is used from now on, for one that is kept.
+    pub fn last(&self, ttl: Duration) {
+        self.far.iter().for_each(|f| f.last(ttl));
     }
 
     /// The number after the last place.
@@ -371,7 +402,7 @@ pub struct Request {
     pub size: usize,
     sort: Vec<Sort>,
     explicit_sort: bool,
-    after: Option<Vec<Value>>,
+    after: Option<After>,
     aggs: Vec<aggs::Agg>,
     /// `global` aggregations, which look at all documents and need a run of their own.
     globals: Vec<aggs::Agg>,
@@ -382,16 +413,37 @@ pub struct Request {
     runtime: Vec<Arc<Runtime>>,
     knn: Vec<Value>,
     post_filter: Option<Value>,
-    collapse: Option<String>,
+    /// More looks at the best hits.
+    rescore: Vec<Rescore>,
+    /// Only a part of what matches, and whether the others are of the same point in time.
+    slice: Option<(Slice, bool)>,
+    /// How much each index counts, by its name.
+    boosts: Vec<(String, f32)>,
+    /// Whether hits say how much the queries that have a name count.
+    names: Names,
+    collapse: Option<Collapse>,
     min_score: Option<f32>,
     /// How long to look. What was found until then is the answer.
     timeout: Option<Duration>,
+    /// Show why hits count what they do.
+    explain: bool,
+    /// Whether that is so for them or for something in them.
+    tell: bool,
     /// Show `_version`, and `_seq_no` with `_primary_term`.
     version: bool,
     /// Hits have a score even if they are sorted by something else.
     track_scores: bool,
     seq_no: bool,
     now: i64,
+}
+
+/// Where hits begin.
+#[derive(Clone)]
+enum After {
+    /// After what these values are sorted to.
+    Values(Vec<Value>),
+    /// After this hit, also among those that are sorted alike.
+    Hit(Box<Edge>),
 }
 
 /// A field to show, or a pattern for several.
@@ -465,6 +517,7 @@ impl Request {
                 "query" | "from" | "size" | "sort" | "search_after" | "aggs" | "aggregations" | "_source" | "highlight"
                     | "fields" | "docvalue_fields" | "min_score" | "pit" | "script_fields" | "runtime_mappings"
                     | "knn" | "post_filter" | "collapse" | "timeout" | "version" | "track_scores"
+                    | "rescore" | "indices_boost" | "slice" | named::SCORES | EDGE
                     // These change nothing here: totals are always exact.
                     | "track_total_hits" | "terminate_after"
                     | "seq_no_primary_term" | "stored_fields" | "explain" | "profile" | "stats"
@@ -488,14 +541,39 @@ impl Request {
                 None => perr(format!("[{k}] must be a positive integer")),
             },
         };
+        let on = |k: &str| match o.get(k) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(v) => match fields::text(v).as_str() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                v => {
+                    let m = format!("Failed to parse value [{v}] as only [true] or [false] are allowed.");
+                    Err(EsError::bad("illegal_argument_exception", m))
+                }
+            },
+        };
         let (from, size) = (num("from", 0)?, num("size", 10)?);
         let mut sort = parse_sort(o.get("sort"))?;
-        let explicit_sort = !sort.is_empty();
-        if !explicit_sort {
+        let after_values = match o.get("search_after") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(l)) if l.is_empty() => {
+                let m = "Values must contains at least one value.";
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+            Some(Value::Array(l)) => match l.iter().find(|v| v.is_array() || v.is_object()) {
+                Some(v) => return perr(format!("Expected [VALUE_STRING] or [VALUE_NUMBER] or [VALUE_BOOLEAN] or [VALUE_NULL] but found [{}] inside search_after.", token(v))),
+                None => Some(l),
+            },
+            Some(v) => return perr(format!("Unknown key for a {} in [search_after].", token(v))),
+        };
+        // The best first is what happens anyway.
+        let explicit_sort = !matches!(&sort[..], [] | [Sort { by: SortBy::Score, desc: true, .. }]);
+        if sort.is_empty() {
             sort.push(Sort::by(SortBy::Score, true));
         }
-        let after = match o.get("search_after") {
-            Some(Value::Array(a)) => {
+        let after = match after_values {
+            Some(a) => {
                 if a.len() != sort.len() {
                     return perr(format!(
                         "search_after has {} value(s) but sort has {}.",
@@ -503,10 +581,19 @@ impl Request {
                         sort.len()
                     ));
                 }
-                Some(a.clone())
+                Some(After::Values(a.clone()))
             }
-            _ => None,
+            _ => match o.get(EDGE).map(Edge::parse).transpose()? {
+                Some(e) if e.sort.len() == sort.len() => Some(After::Hit(Box::new(e))),
+                Some(_) => return perr(format!("[{EDGE}] is only for Pudu itself")),
+                None => None,
+            },
         };
+        let rescore = Rescore::parse_all(o.get("rescore"))?;
+        if !rescore.is_empty() && (sort.len() > 1 || sort[0].by != SortBy::Score || !sort[0].desc) {
+            let m = "Cannot use [sort] option in conjunction with [rescore].";
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
         let mut fields = Vec::new();
         for k in ["fields", "docvalue_fields"] {
             for f in o.get(k).and_then(Value::as_array).into_iter().flatten() {
@@ -547,16 +634,13 @@ impl Request {
                 return perr(format!("[knn] does not support [{k}]"));
             }
         }
-        let collapse = match o.get("collapse").filter(|c| !c.is_null()) {
-            Some(c) if c.get("inner_hits").is_some() => {
-                return perr("[collapse] does not support [inner_hits]")
+        let collapse = o.get("collapse").map(Collapse::parse).transpose()?;
+        if let (Some(c), Some(After::Values(_))) = (&collapse, &after) {
+            if !matches!(&sort[..], [s] if s.by == SortBy::Field(c.field.clone())) {
+                let m = "Cannot use [collapse] in conjunction with [search_after] unless the search is sorted on the same field. Multiple sort fields are not allowed.";
+                return Err(EsError::bad("illegal_argument_exception", m).into());
             }
-            Some(c) => match c["field"].as_str() {
-                Some(f) => Some(f.to_string()),
-                None => return perr("[collapse] requires a [field]"),
-            },
-            None => None,
-        };
+        }
         let source = match o.get("_source") {
             // Asking for computed fields only is asking for just those.
             None if !script_fields.is_empty() || !stored_source => SourceFilter::None,
@@ -568,7 +652,12 @@ impl Request {
         };
         let query = query_in(o);
         let (only, query) = query::limits(&query);
+        let explain = on("explain")?;
         Ok(Request {
+            explain,
+            tell: explain
+                || explains(query)
+                || ["aggs", "aggregations"].iter().any(|k| o.get(*k).is_some_and(explains)),
             query: query.clone(),
             only: only.cloned(),
             from,
@@ -585,6 +674,13 @@ impl Request {
             runtime: Runtime::parse_all(o.get("runtime_mappings"))?,
             knn,
             post_filter: o.get("post_filter").filter(|q| !q.is_null()).cloned(),
+            rescore,
+            slice: match o.get("slice") {
+                Some(s) => Some((Slice::parse(s)?, o.contains_key("pit"))),
+                None => None,
+            },
+            boosts: boosts(o.get("indices_boost"))?,
+            names: Names::wanted(o),
             collapse,
             min_score: o.get("min_score").and_then(Value::as_f64).map(|s| s as f32),
             timeout: match o.get("timeout").filter(|t| !t.is_null()) {
@@ -598,12 +694,52 @@ impl Request {
                     }
                 },
             },
-            version: o.get("version") == Some(&json!(true)),
-            track_scores: o.get("track_scores") == Some(&json!(true)),
-            seq_no: o.get("seq_no_primary_term") == Some(&json!(true)),
+            version: on("version")?,
+            track_scores: on("track_scores")?,
+            seq_no: on("seq_no_primary_term")?,
             now,
         })
     }
+}
+
+/// Whether hits somewhere in it are to be explained.
+fn explains(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => o.iter().any(|(k, v)| k == "explain" && *v == json!(true) || explains(v)),
+        Value::Array(l) => l.iter().any(explains),
+        _ => false,
+    }
+}
+
+/// `indices_boost`, where names stand for exactly one index.
+fn boosts(v: Option<&Value>) -> Result<Vec<(String, f32)>> {
+    let l = match v {
+        None => return Ok(vec![]),
+        Some(Value::Array(l)) => l,
+        Some(v) => return perr(format!("Unknown key for a {} in [indices_boost].", token(v))),
+    };
+    let mut out = Vec::new();
+    for v in l {
+        let Some(o) = v.as_object() else {
+            return perr(format!("Expected [START_OBJECT] in [null] but found [{}]", token(v)));
+        };
+        let mut o = o.iter();
+        let Some((name, much)) = o.next() else {
+            return perr("Expected [FIELD_NAME] in [indices_boost] but found [END_OBJECT]");
+        };
+        let Some(x) = much.as_f64().filter(|_| much.is_number()) else {
+            return perr(format!("Expected [VALUE_NUMBER] in [indices_boost] but found [{}]", token(much)));
+        };
+        if o.next().is_some() {
+            return perr("Expected [END_OBJECT] in [indices_boost] but found [FIELD_NAME]");
+        }
+        if x < 0.0 {
+            let m = format!("[indices_boost] of [{name}] is negative");
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
+        out.push((name.clone(), x as f32));
+    }
+    Ok(out)
 }
 
 /// The query of a search body, also if it has none.
@@ -626,6 +762,7 @@ fn ctx_of<'a>(
 ) -> Ctx<'a> {
     let mut c = Ctx::new(idx.fields, mapping, s, &req.runtime, req.now, failure.clone());
     c.only = req.only.as_ref();
+    c.tell = req.tell;
     c
 }
 
@@ -876,6 +1013,7 @@ impl SortColumn {
         let r = match (v, &self.by, &self.col) {
             (SortVal::Null, ..) => return Ok(self.missing),
             (_, SortBy::Score | SortBy::Distance(..), _) => rank_f(f(v)),
+            (SortVal::I(n), SortBy::Doc, _) => rank_i(*n),
             (_, SortBy::Doc, _) => rank_i(f(v) as i64),
             // No document has a value, so all that counts is what stands for that.
             (v, _, Col::Empty) => match self.given.as_ref().map(|g| v.cmp(g)) {
@@ -951,6 +1089,8 @@ struct Main {
     sort: Vec<SortPlan>,
     top: usize,
     after: Option<Vec<SortVal>>,
+    /// The place of the hit that all others come after.
+    edge: Option<(usize, u32, DocId)>,
     aggs: Arc<Vec<Plan>>,
     min_score: Option<f32>,
     /// Hits have to be in here, but documents that are not still count for aggregations.
@@ -984,6 +1124,8 @@ struct SegMain {
     top: usize,
     sort: Vec<SortColumn>,
     after: Option<RankKey>,
+    /// Those that are sorted like `after` count from this document on.
+    from: Option<DocId>,
     heap: BinaryHeap<Ranked>,
     /// The best score of all, if they are to have one whatever they are sorted by.
     best: Option<f32>,
@@ -1210,6 +1352,11 @@ impl Collector for Main {
             top: self.top,
             sort,
             after,
+            from: self.edge.and_then(|(index, seg, doc)| match (at.index, at.rank).cmp(&(index, seg)) {
+                Ordering::Less => None,
+                Ordering::Equal => Some(doc + 1),
+                Ordering::Greater => Some(0),
+            }),
             heap: BinaryHeap::new(),
             best: None,
             track_scores: self.track_scores,
@@ -1270,11 +1417,15 @@ impl SegMain {
         }
         let keys = &mut self.keys;
         rank(&self.sort, docs, scores, keys);
+        let (after, from) = (self.after, self.from);
+        let before = |k: &RankKey, d: DocId| {
+            after.is_some_and(|a| *k < a || *k == a && from.is_none_or(|from| d < from))
+        };
         if let Some((col, groups)) = &mut self.groups {
             let mut of = [None; 64];
             col.each(docs, |i, raw| of[i] = of[i].or(Some(raw)));
             for (i, ((k, &d), g)) in keys.iter().zip(docs).zip(of).enumerate() {
-                if self.after.is_some_and(|a| *k <= a) {
+                if before(k, d) {
                     continue;
                 }
                 let e = (*k, d, bits(scores, i));
@@ -1284,7 +1435,7 @@ impl SegMain {
             return;
         }
         for (i, (k, &d)) in keys.iter().zip(docs).enumerate() {
-            if self.after.is_some_and(|a| *k <= a) {
+            if before(k, d) {
                 continue;
             }
             let e = (*k, d, bits(scores, i));
@@ -1390,6 +1541,8 @@ pub struct Response {
     /// Rendered hits: `_source` is copied as stored, without parsing it.
     pub hits: Vec<String>,
     pub aggs: Option<Value>,
+    /// What these need.
+    pub taken: Taken,
 }
 
 /// How many places were searched, how many of them could not be, and why.
@@ -1436,23 +1589,42 @@ pub enum Total {
 }
 
 impl Response {
-    /// `extra` is put first: `"_scroll_id":"x",` for instance.
-    pub fn to_json(&self, extra: &str) -> String {
+    /// The hits as those inside of another one.
+    fn inner(&self) -> Result<Value> {
+        let l = self.hits.iter().map(|h| serde_json::from_str(h)).collect::<Result<Vec<Value>, _>>()?;
+        let max = self.max_score.map(fields::score);
+        Ok(json!({"hits": {"total": {"value": self.total, "relation": "eq"}, "max_score": max, "hits": l}}))
+    }
+
+    /// `extra` is put first: `"_scroll_id":"x",` for instance. What the text takes is given with it.
+    pub fn to_json(self, extra: &str) -> (String, Taken) {
         let max = json!(self.max_score.map(fields::score));
         let total = match self.show {
             Total::Object => format!("\"total\":{{\"value\":{},\"relation\":\"eq\"}},", self.total),
             Total::Number => format!("\"total\":{},", self.total),
             Total::Hidden => String::new(),
         };
-        let mut s = format!(
-            "{{{extra}\"took\":{},\"timed_out\":{},\"_shards\":{},\"hits\":{{{total}\"max_score\":{max},\"hits\":[{}]}}",
-            self.took, self.late, self.shards.json(), self.hits.join(",")
+        let aggs = self.aggs.map(|a| a.to_string());
+        let long =
+            self.hits.iter().map(|h| h.len() + 1).sum::<usize>() + aggs.as_ref().map_or(0, String::len);
+        let mut s = String::with_capacity(long + extra.len() + 300);
+        let _ = write!(
+            s,
+            "{{{extra}\"took\":{},\"timed_out\":{},\"_shards\":{},\"hits\":{{{total}\"max_score\":{max},\"hits\":[",
+            self.took, self.late, self.shards.json()
         );
-        if let Some(a) = &self.aggs {
-            let _ = write!(s, ",\"aggregations\":{a}");
+        // Each is given back as soon as it is there, because all of them can be a lot.
+        for (n, h) in self.hits.into_iter().enumerate() {
+            s.extend((n > 0).then_some(','));
+            s.push_str(&h);
+        }
+        s.push_str("]}");
+        if let Some(a) = aggs {
+            s.push_str(",\"aggregations\":");
+            s.push_str(&a);
         }
         s.push('}');
-        s
+        (s, self.taken)
     }
 }
 
@@ -1586,6 +1758,17 @@ pub fn query_for(idx: &Idx, s: &Searcher, q: &Value) -> Result<(Box<dyn Query>, 
     Ok((q, failure))
 }
 
+/// How Lucene would write a query on an index. Fails if there is something wrong with it. If not all documents may be
+/// seen, it says nothing about the words that there are.
+pub fn said(idx: &Idx, q: &Value, hidden: bool) -> Result<String> {
+    let s = idx.searcher()?;
+    let m = idx.mapping.read();
+    let mut ctx = Ctx::new(idx.fields, &m, &s, &[], dates::now_ms(), Failure::default());
+    ctx.tell = true;
+    let q = ctx.parse(q)?;
+    Ok(if hidden { "the query is valid".into() } else { query::why::shown(&*q) })
+}
+
 /// The documents of a place that match a query, up to a number of them, in the order they were
 /// written. That is the same on every node of a cluster.
 pub fn written(p: &Place, q: &Value, max: usize) -> Result<Vec<DocAddress>> {
@@ -1671,6 +1854,8 @@ struct Objects<'a> {
 
 /// What a hit needs from its index to be rendered.
 struct Shown<'a> {
+    /// The number of the place.
+    at: usize,
     idx: &'a Idx,
     searcher: &'a Searcher,
     mapping: Mapping,
@@ -1687,6 +1872,22 @@ struct Shown<'a> {
     /// For each field that is sorted by, whether it is a `date_nanos`.
     nanos: Vec<bool>,
     open: RefCell<BTreeMap<u32, Opened>>,
+    names: Named,
+    /// Only if hits are to be explained.
+    reasons: Option<Reasons>,
+}
+
+/// Where the scores of hits come from.
+#[derive(Default)]
+struct Reasons {
+    /// Which part of the index it is, and on which node.
+    shard: usize,
+    node: String,
+    /// The query without the closest vectors.
+    query: Option<Q>,
+    boost: f32,
+    /// One for each `rescore`.
+    again: Vec<Q>,
 }
 
 /// What it takes to show the documents of a segment.
@@ -1826,21 +2027,51 @@ struct Look<'a> {
     info: aggs::Info,
 }
 
-/// What a request looks for, without the closest vectors.
-fn query_of(ctx: &Ctx<'_>, req: &Request) -> Result<(Box<dyn Query>, Vec<Inner>)> {
-    let q = ctx.parse(&req.query)?;
-    Ok((q, std::mem::take(&mut *ctx.inner.borrow_mut())))
+/// The queries of a request for one index.
+struct Asks {
+    /// What it looks for, without the closest vectors.
+    query: Q,
+    post: Option<Q>,
+    /// One for each `rescore`.
+    again: Vec<Q>,
+    /// The objects to show with each hit.
+    inner: Vec<Inner>,
+    /// Those that have a name, in any of the others.
+    names: Vec<(String, Q)>,
+}
+
+fn asks(ctx: &Ctx<'_>, req: &Request) -> Result<Asks> {
+    let query = ctx.parse(&req.query)?;
+    let post = req.post_filter.as_ref().map(|q| ctx.parse(q)).transpose()?;
+    let inner = ctx.inner.take();
+    let again = req.rescore.iter().map(|r| ctx.parse(&r.query)).collect::<Result<_>>()?;
+    ctx.inner.borrow_mut().clear();
+    Ok(Asks { query, post, again, inner, names: ctx.names.take() })
+}
+
+/// Lets hits know which of the searches for vectors that have a name found them, and how much each of these counts.
+fn name_vectors(hits: &mut [Hit], near: &[Vec<Near>], knn: &[Value]) {
+    for (l, b) in near.iter().zip(knn) {
+        let Some(name) = b.get("_name").map(fields::text) else { continue };
+        let boost = b.get("boost").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        for n in l {
+            let place = (n.at, n.segment, n.doc);
+            let own = hits.iter_mut().filter(|h| (h.index, h.addr.segment_ord, h.addr.doc_id) == place);
+            own.for_each(|h| h.extra.push(json!([name, n.score * boost])));
+        }
+    }
 }
 
 fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Failure) -> Result<Look<'a>> {
     let mut out = Fruit::default();
     let mut shown = BTreeMap::new();
     let mut info = aggs::Info::new(req.now, req.only.clone());
-    for Place { at, idx, searcher: s, part } in &snap.here {
-        let (main, q) = {
+    for p @ Place { at, idx, searcher: s, part, .. } in &snap.here {
+        let (main, q, again) = {
             let m = idx.mapping.read();
             let ctx = ctx_of(idx, &m, s, req, failure);
-            let (mut q, inner) = query_of(&ctx, req)?;
+            let Asks { query: mut q, post, again, inner, names } = asks(&ctx, req)?;
+            let reasons = req.tell.then(|| Reasons::new(snap, p, req, &q, &again));
             if !near.is_empty() {
                 let own = near.iter().zip(&req.knn).map(|(l, b)| {
                     let boost = b.get("boost").and_then(Value::as_f64).unwrap_or(1.0) as f32;
@@ -1851,19 +2082,24 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                 });
                 q = Box::new(BooleanQuery::union(std::iter::once(q).chain(own).collect()));
             }
-            let post = match &req.post_filter {
-                Some(f) => Some(sets(&*ctx.parse(f)?, s)?),
-                None => None,
-            };
+            if let Some((_, b)) = req.boosts.iter().find(|b| b.0 == idx.name) {
+                q = Box::new(Boosted(q, *b));
+            }
+            if let Some((part, still)) = &req.slice {
+                q = ctx.only_slice(q, part, *still)?;
+            }
+            let post = post.map(|p| sets(&*p, s)).transpose()?;
             let mut sort = Vec::new();
             for s in &req.sort {
                 sort.push(plan_sort(&ctx, s, idx.fields.names)?);
             }
-            let after = match &req.after {
-                Some(a) => {
-                    Some(a.iter().zip(&sort).map(|(v, p)| p.next(&ctx, v)).collect::<Result<Vec<_>>>()?)
+            let (after, edge) = match &req.after {
+                Some(After::Values(a)) => {
+                    let a = a.iter().zip(&sort).map(|(v, p)| p.next(&ctx, v)).collect::<Result<Vec<_>>>()?;
+                    (Some(a), None)
                 }
-                None => None,
+                Some(After::Hit(e)) => (Some(e.sort.clone()), Some((e.index, e.rank, e.doc))),
+                None => (None, None),
             };
             let plans = aggs::plan(&req.aggs, &ctx, &mut info)?;
             if !req.globals.is_empty() {
@@ -1874,6 +2110,7 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                     sort: vec![],
                     top: 0,
                     after: None,
+                    edge: None,
                     aggs: Arc::new(plans),
                     min_score: None,
                     post: None,
@@ -1893,10 +2130,11 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                 sort,
                 top: req.top(),
                 after,
+                edge,
                 aggs: Arc::new(plans),
                 min_score: req.min_score,
                 post,
-                collapse: match &req.collapse {
+                collapse: match req.collapse.as_ref().map(|c| &c.field) {
                     Some(f) => match ctx.resolve(f) {
                         Target::Text(_) | Target::Geo(_) | Target::Vector(..) | Target::Range(..) => {
                             let ty = ctx.mapping.type_name(ctx.mapping.real(f));
@@ -1911,8 +2149,11 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                 halt: halt::own(),
                 track_scores: req.track_scores,
             };
-            shown.insert(*at, Shown::new(&ctx, (idx, s), req, q.box_clone(), inner)?);
-            (main, ctx.visible(q)?)
+            let mut own = Shown::new(&ctx, (*at, idx, s), req, q.box_clone(), (inner, names))?;
+            own.name(req.names);
+            own.explain(reasons);
+            shown.insert(*at, own);
+            (main, ctx.visible(q)?, again)
         };
         if req.size == 0 && req.aggs.is_empty() && req.min_score.is_none() && main.post.is_none() {
             let n = q.count(s)? as u64;
@@ -1922,9 +2163,31 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
             }
             continue;
         }
+        if main.edge.is_some() && req.in_order() {
+            // Nothing behind these can come before them.
+            if out.hits.len() < req.top() {
+                out.add(scroll::ahead(&main, &*q, s)?);
+            }
+            continue;
+        }
         let f = s.search(&q, &main);
         halt::check()?;
-        out.add(f?);
+        let mut f = f?;
+        if !again.is_empty() {
+            f.sort(req);
+            f.hits.truncate(req.top());
+            for (r, q) in req.rescore.iter().zip(&again) {
+                r.run(&mut f.hits, &**q, s)?;
+            }
+            f.best = None;
+        }
+        name_vectors(&mut f.hits, near, &req.knn);
+        out.add(f);
+        // With many indices this can be a lot of hits, of which few are needed.
+        if out.hits.len() > 2 * req.top() + 1000 {
+            out.sort(req);
+            out.hits.truncate(req.top());
+        }
     }
     halt::check()?;
     failure.check()?;
@@ -1946,8 +2209,10 @@ pub fn run_part(
     fruit.hits.truncate(req.top());
     let mut texts = Vec::new();
     if show {
+        shown.values().try_for_each(|s| s.prepare(&fruit.hits))?;
+        let mut taken = snap.room.start();
         for h in &fruit.hits {
-            texts.push(render_hit(shown.get(&h.index), req, h)?);
+            texts.push(render_hit(shown.get(&h.index), req, h, &mut taken)?);
         }
     }
     failure.check()?;
@@ -1958,28 +2223,104 @@ pub fn run_part(
 pub fn show(snap: &Snapshot, req: &Request, top: Option<usize>, hits: Vec<Hit>) -> Result<Vec<String>> {
     if let Some(n) = top {
         let Some(r) = req.tops().get(n).cloned() else { return perr("there are not as many top_hits") };
-        let l = Renderer::new(snap, r, req.now)?.render(hits.into_iter())?;
+        let l = Renderer::new(snap, r, req)?.render(hits, &mut snap.room.start())?;
         return Ok(l.into_iter().map(|v| v.to_string()).collect());
     }
     let failure = Failure::new(req.only.is_some());
-    let mut shown = BTreeMap::new();
-    for p in snap.here.iter().filter(|p| hits.iter().any(|h| h.index == p.at)) {
-        let m = p.idx.mapping.read();
-        let ctx = ctx_of(&p.idx, &m, &p.searcher, req, &failure);
-        let (q, inner) = query_of(&ctx, req)?;
-        shown.insert(p.at, Shown::new(&ctx, (&p.idx, &p.searcher), req, q, inner)?);
-    }
-    let l = hits.iter().map(|h| render_hit(shown.get(&h.index), req, h)).collect::<Result<_>>()?;
+    let shown = showing(snap, req, &hits, &failure)?;
+    let mut taken = snap.room.start();
+    let one = |h: &Hit| render_hit(shown.get(&h.index), req, h, &mut taken);
+    let l = hits.iter().map(one).collect::<Result<_>>()?;
     failure.check()?;
     Ok(l)
 }
 
+/// What it takes to show those of some hits that are on this node.
+fn showing<'a>(
+    snap: &'a Snapshot,
+    req: &Request,
+    hits: &[Hit],
+    failure: &Failure,
+) -> Result<BTreeMap<usize, Shown<'a>>> {
+    let mut shown = BTreeMap::new();
+    for p in snap.here.iter().filter(|p| !snap.is_far(p.at) && hits.iter().any(|h| h.index == p.at)) {
+        let m = p.idx.mapping.read();
+        let ctx = ctx_of(&p.idx, &m, &p.searcher, req, failure);
+        let a = asks(&ctx, req)?;
+        let reasons = req.tell.then(|| Reasons::new(snap, p, req, &a.query, &a.again));
+        let mut own = Shown::new(&ctx, (p.at, &p.idx, &p.searcher), req, a.query, (a.inner, a.names))?;
+        own.name(req.names);
+        own.explain(reasons);
+        own.prepare(hits)?;
+        shown.insert(p.at, own);
+    }
+    Ok(shown)
+}
+
+/// Shows hits from everywhere, in their order. Those of a node that is gone are left out.
+fn texts(
+    snap: &Snapshot,
+    req: &Request,
+    body: &str,
+    visit: &mut Option<Visit<'_>>,
+    shown: &BTreeMap<usize, Shown<'_>>,
+    hits: &[Hit],
+) -> Result<(Vec<String>, Taken)> {
+    let mut far = vec![];
+    if let Some(v) = visit {
+        let l = hits.iter().filter(|h| snap.is_far(h.index)).cloned().collect();
+        far = v.show((body, req.now), None, l)?;
+    }
+    let mut taken = snap.room.start();
+    far.iter().flatten().try_for_each(|h| taken.add(h.len()))?;
+    let mut far = far.into_iter();
+    let mut out = Vec::with_capacity(hits.len());
+    for h in hits {
+        match snap.is_far(h.index) {
+            true => out.extend(far.next().flatten()),
+            false => out.push(render_hit(shown.get(&h.index), req, h, &mut taken)?),
+        }
+    }
+    Ok((out, taken))
+}
+
+/// A setting of an index that is the most there may be of something.
+fn most(idx: &Idx, name: &str, usual: usize) -> usize {
+    let own = setting(&idx.settings.read(), name).and_then(fields::whole);
+    own.map_or(usual, |n| n.max(1) as usize)
+}
+
+fn check_slices(snap: &Snapshot, req: &Request) -> Result<()> {
+    let Some((s, still)) = &req.slice else { return Ok(()) };
+    let (n, name) = (s.max.into(), if *still { "max_slices_per_pit" } else { "max_slices_per_scroll" });
+    match snap.here.iter().map(|p| most(&p.idx, name, slice::MOST)).find(|most| n > *most) {
+        Some(most) => Err(slice::too_many(n, most).into()),
+        None => Ok(()),
+    }
+}
+
 /// Fails if more hits are wanted than an index gives at once.
-pub fn check_window(snap: &Snapshot, req: &Request) -> Result<()> {
+fn check_window(snap: &Snapshot, req: &Request) -> Result<()> {
+    check_slices(snap, req)?;
+    if let Some(Collapse { field, .. }) = &req.collapse {
+        let failure = Failure::new(req.only.is_some());
+        let unknown = |p: &Place| {
+            let m = p.idx.mapping.read();
+            matches!(ctx_of(&p.idx, &m, &p.searcher, req, &failure).resolve(field), Target::Unmapped)
+        };
+        if !snap.here.is_empty() && snap.here.iter().all(unknown) {
+            let m = format!("no mapping found for `{field}` in order to collapse on");
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
+    }
     for p in &snap.here {
-        let own = |s: &Value| crate::storage::setting(s, "max_result_window").and_then(crate::fields::whole);
-        let most = own(&p.idx.settings.read()).map_or(MAX_WINDOW, |n| n.max(1) as usize);
-        req.within(most)?;
+        let hits = most(&p.idx, "max_result_window", MAX_WINDOW);
+        req.within(hits)?;
+        let again = most(&p.idx, "max_rescore_window", hits);
+        if let Some(r) = req.rescore.iter().find(|r| r.window > again) {
+            let m = format!("Rescore window [{}] is too large. It must be less than [{again}]. This prevents allocating massive heaps for storing the results to be rescored. This limit can be set by changing the [index.max_rescore_window] index level setting.", r.window);
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
     }
     Ok(())
 }
@@ -1992,6 +2333,11 @@ pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
 }
 
 fn run_now(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
+    Ok(run_some(snap, req, body, req.size)?.0)
+}
+
+/// Shows only the first hits, and gives back the others.
+fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Result<(Response, Vec<Hit>)> {
     let halt = halt::own();
     let t0 = Instant::now();
     let failure = Failure::new(req.only.is_some());
@@ -2016,7 +2362,8 @@ fn run_now(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
             // Only what is not divided takes time here.
             let empty = snap.here.iter().all(|p| p.searcher.num_docs() == 0);
             let more = aggs::looks_back(&req.aggs) || aggs::looks_back(&req.globals);
-            let go = |v: &mut Visit<'_>| v.search((&text, req.now), &near, (req.from, req.size), more, empty);
+            let size = (req.from, req.size, first < req.size);
+            let go = |v: &mut Visit<'_>| v.search((&text, req.now), &near, size, more, empty);
             let l;
             if empty {
                 // What is wrong with a request shows here already.
@@ -2035,33 +2382,32 @@ fn run_now(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
         }
     }
     out.sort(req);
-    let max_score = out.best.or_else(|| out.hits.iter().filter_map(|h| h.score).reduce(f32::max));
-    let page: Vec<Hit> = out.hits.into_iter().skip(req.from).take(req.size).collect();
-    let mut hits = Vec::with_capacity(page.len());
-    let mut far = vec![];
-    if let Some(v) = &mut visit {
-        let l = page.iter().filter(|h| snap.is_far(h.index)).cloned().collect();
-        far = v.show((&text, req.now), None, l)?;
-    }
-    let mut far = far.into_iter();
-    for h in &page {
-        match snap.is_far(h.index) {
-            true => hits.extend(far.next().flatten()),
-            false => hits.push(render_hit(shown.get(&h.index), req, h)?),
-        }
+    let best = || out.hits.iter().filter_map(|h| h.score).reduce(f32::max);
+    // The best of all is only known if they are sorted by their scores, or if it was asked for.
+    let max_score = out.best.or_else(|| if req.explicit_sort && !req.track_scores { None } else { best() });
+    let mut page: Vec<Hit> = out.hits.into_iter().skip(req.from).take(req.size).collect();
+    let left = page.split_off(first.min(page.len()));
+    // The others are prepared by the node that has them.
+    let own = shown.iter().filter(|x| !snap.is_far(*x.0));
+    own.map(|x| x.1).try_for_each(|s| s.prepare(&page))?;
+    let (mut hits, mut taken) = texts(snap, req, &text, &mut visit, &shown, &page)?;
+    if let Some(c) = &req.collapse {
+        c.expand(snap, (req, body), &page, &mut hits, &mut taken)?;
     }
     let mut aggs = None;
     for (defs, parts, total) in [(&req.aggs, out.aggs, out.count), (&req.globals, out.globals, 0)] {
         if !defs.is_empty() {
             info.total = total;
+            if req.post_filter.is_some() && total == out.count && aggs::counts(defs) {
+                info.total = unfiltered(snap, req, body)?;
+            }
             let more = visit.as_mut().map(|v| aggs::More { visit: v, body: &text, tops: req.tops() });
-            let v = aggs::finish(defs, parts, &info, snap, more)?;
+            let v = aggs::finish(defs, parts, &info, (snap, req), more, &mut taken)?;
             aggs.get_or_insert_with(Map::new).extend(v);
         }
     }
     failure.check()?;
-    let aggs = aggs.map(Value::Object);
-    Ok(Response {
+    let r = Response {
         show: Total::default(),
         took: t0.elapsed().as_millis(),
         total: out.count,
@@ -2069,8 +2415,24 @@ fn run_now(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
         shards: Shards::new(snap, visit.as_ref())?,
         max_score,
         hits,
-        aggs,
-    })
+        aggs: aggs.map(Value::Object),
+        taken,
+    };
+    Ok((r, left))
+}
+
+/// How many documents there are for aggregations, which do not care about `post_filter`.
+fn unfiltered(snap: &Snapshot, req: &Request, body: &Value) -> Result<u64> {
+    let mut b = body.clone();
+    if let Some(o) = b.as_object_mut() {
+        o.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "query" | "knn" | "min_score" | "runtime_mappings" | "size" | "slice" | "pit"
+            )
+        });
+    }
+    Ok(run_some(snap, &Request::parse_at(&b, req.now)?, &b, 0)?.0.total)
 }
 
 impl Request {
@@ -2079,7 +2441,7 @@ impl Request {
         if self.size == 0 {
             0
         } else {
-            self.from + self.size
+            self.rescore.iter().map(|r| r.window).max().unwrap_or(0).max(self.from + self.size)
         }
     }
 
@@ -2091,8 +2453,8 @@ impl Request {
     /// Of the closest vectors in several places, those that are the closest of all.
     fn closest(&self, mut l: Vec<Vec<Near>>) -> Vec<Vec<Near>> {
         for (l, b) in l.iter_mut().zip(&self.knn) {
-            let place = |n: &Near| (n.at, n.segment, n.doc);
-            l.sort_by(|a, b| b.score.total_cmp(&a.score).then(place(a).cmp(&place(b))));
+            // Those of one index are in order already.
+            l.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.at.cmp(&b.at)));
             l.truncate(self.neighbors(b));
         }
         l
@@ -2106,12 +2468,17 @@ impl Request {
     }
 }
 
-fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> {
+fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken) -> Result<String> {
     let on = on.ok_or_else(|| anyhow::anyhow!("a hit of an index that was not searched"))?;
     let (idx, s) = (on.idx, on.searcher);
     let (id, src) = stored(s, &idx.fields, h.addr)?;
-    let score = json!(h.score.map(fields::score));
-    let mut o = format!("{{\"_index\":{},\"_id\":{},\"_score\":{score}", json!(idx.name), json!(id));
+    let score = h.score.map_or(Value::Null, fields::score_of);
+    let mut o = String::from("{");
+    if let Some(r) = on.reasons.as_ref().filter(|_| req.explain) {
+        let shard = format!("[{}][{}]", idx.name, r.shard);
+        let _ = write!(o, "\"_shard\":{},\"_node\":{},", json!(shard), json!(r.node));
+    }
+    let _ = write!(o, "\"_index\":{},\"_id\":{},\"_score\":{score}", json!(idx.name), json!(id));
     if req.version || req.seq_no {
         let st = idx.stamp(s, h.addr)?;
         if req.version {
@@ -2154,8 +2521,8 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> 
     if let Some(l) = fields.shift_remove(IGNORED_VALUES) {
         let _ = write!(o, ",\"ignored_field_values\":{l}");
     }
-    if let (Some(f), Some(g)) = (&req.collapse, h.group.as_ref().filter(|g| !matches!(g, SortVal::Null))) {
-        fields.entry(f.as_str()).or_insert_with(|| json!([g.json()]));
+    if let (Some(c), Some(g)) = (&req.collapse, h.group.as_ref().filter(|g| !matches!(g, SortVal::Null))) {
+        fields.entry(c.field.as_str()).or_insert_with(|| json!([g.json()]));
     }
     if !fields.is_empty() {
         let _ = write!(o, ",\"fields\":{}", Value::Object(fields));
@@ -2176,8 +2543,32 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit) -> Result<String> 
     if req.explicit_sort {
         let _ = write!(o, ",\"sort\":{}", req.shown_sort(h, &on.nanos));
     }
+    if let Some(l) = on.names.show.show(on.names_of(h)) {
+        let _ = write!(o, ",\"matched_queries\":{l}");
+    }
+    if let Some(w) = if req.explain { on.why(req, h)? } else { None } {
+        if on.reasons.as_ref().is_some_and(|r| r.query.as_ref().is_some_and(|q| why::is_about_one(&**q))) {
+            let _ = write!(o, ",\"matched\":{}", w.matched);
+        }
+        let _ = write!(o, ",\"_explanation\":{}", w.json());
+    }
     o.push('}');
+    // Many of them wait for the others.
+    o.shrink_to_fit();
+    taken.add(o.len())?;
     Ok(o)
+}
+
+impl Reasons {
+    fn new(snap: &Snapshot, p: &Place, req: &Request, q: &Q, again: &[Q]) -> Reasons {
+        Reasons {
+            shard: p.number,
+            node: snap.node.clone(),
+            query: Some(q.box_clone()),
+            boost: req.boosts.iter().find(|b| b.0 == p.idx.name).map_or(1.0, |b| b.1),
+            again: again.iter().map(|q| q.box_clone()).collect(),
+        }
+    }
 }
 
 /// Renders the hits of a request that is part of another one: `top_hits`.
@@ -2188,26 +2579,35 @@ pub struct Renderer<'a> {
 }
 
 impl<'a> Renderer<'a> {
-    pub fn new(snap: &'a Snapshot, request: Arc<Request>, now: i64) -> Result<Renderer<'a>> {
-        let failure = Failure::default();
+    /// `main` is the request around it, whose query matched the hits.
+    pub fn new(snap: &'a Snapshot, request: Arc<Request>, main: &Request) -> Result<Renderer<'a>> {
+        let failure = Failure::new(main.only.is_some());
         let mut shown = BTreeMap::new();
         for p in &snap.here {
             let m = p.idx.mapping.read();
-            let ctx = Ctx::new(p.idx.fields, &m, &p.searcher, &request.runtime, now, failure.clone());
-            let all = Box::new(AllQuery);
-            shown.insert(p.at, Shown::new(&ctx, (&p.idx, &p.searcher), &request, all, vec![])?);
+            let ctx = ctx_of(&p.idx, &m, &p.searcher, main, &failure);
+            let Asks { query, names, again, .. } = asks(&ctx, main)?;
+            let reasons = main.tell.then(|| Reasons::new(snap, p, main, &query, &again));
+            let place = (p.at, &*p.idx, &p.searcher);
+            let mut own = Shown::new(&ctx, place, &request, query, (vec![], names))?;
+            own.name(main.names);
+            own.explain(reasons);
+            shown.insert(p.at, own);
         }
         Ok(Renderer { request, shown, failure })
     }
 
-    pub fn render(&self, hits: impl Iterator<Item = Hit>) -> Result<Vec<Value>> {
+    pub fn render(&self, hits: Vec<Hit>, taken: &mut Taken) -> Result<Vec<Value>> {
         let mut out = Vec::new();
+        self.shown.values().try_for_each(|s| s.prepare(&hits))?;
         for h in hits {
             let on = self.shown.get(&h.index);
-            out.push(match on.map(|on| on.nested(&self.request, &h)).transpose()?.flatten() {
+            let v = match on.map(|on| on.nested(&self.request, &h)).transpose()?.flatten() {
                 Some(v) => v,
-                None => serde_json::from_str(&render_hit(on, &self.request, &h)?)?,
-            });
+                None => serde_json::from_str(&render_hit(on, &self.request, &h, &mut Taken::default())?)?,
+            };
+            taken.add_value(&v)?;
+            out.push(v);
         }
         self.failure.check()?;
         Ok(out)
@@ -2217,15 +2617,15 @@ impl<'a> Renderer<'a> {
 impl<'a> Shown<'a> {
     fn new(
         ctx: &Ctx<'_>,
-        (idx, searcher): (&'a Idx, &'a Searcher),
+        (at, idx, searcher): (usize, &'a Idx, &'a Searcher),
         req: &Request,
-        query: Box<dyn Query>,
-        inner: Vec<Inner>,
+        query: Q,
+        (inner, names): (Vec<Inner>, Vec<(String, Q)>),
     ) -> Result<Shown<'a>> {
         check_formats(ctx, &req.fields)?;
-        let names = ctx.mapping.runtime.values().chain(&req.runtime);
+        let runtime = ctx.mapping.runtime.values().chain(&req.runtime);
         let asked = req.fields.iter().filter(|w| w.from != Whence::Stored);
-        let wanted = names.filter(|r| asked.clone().any(|w| glob(&w.name, &r.name)));
+        let wanted = runtime.filter(|r| asked.clone().any(|w| glob(&w.name, &r.name)));
         let computed: BTreeMap<_, _> = wanted
             .filter_map(|r| match ctx.resolve(&r.name) {
                 Target::Runtime(b) => Some((r.name.clone(), b)),
@@ -2241,10 +2641,11 @@ impl<'a> Shown<'a> {
         for i in inner {
             let ctx = ctx.inside(Some(i.path.clone()));
             let sort = i.request.plan_sort(&ctx)?;
-            let shown = Shown::new(&ctx, (idx, searcher), &i.request, i.query, i.inner)?;
+            let shown = Shown::new(&ctx, (at, idx, searcher), &i.request, i.query, (i.inner, i.names))?;
             objects.push(Objects { name: i.name, path: i.path, request: i.request, sort, shown });
         }
         Ok(Shown {
+            at,
             idx,
             searcher,
             columns: columns_of(ctx, &req.fields, idx)?,
@@ -2265,7 +2666,64 @@ impl<'a> Shown<'a> {
                 .map(|s| matches!(&s.by, SortBy::Field(f) if ctx.rules(&ctx.resolve(f)).nanos))
                 .collect(),
             open: RefCell::default(),
+            names: Named::new(names),
+            reasons: None,
         })
+    }
+
+    /// Lets hits know what it takes to explain them, also the objects inside.
+    fn explain(&mut self, r: Option<Reasons>) {
+        let Some(r) = r else { return };
+        for o in &mut self.inner {
+            let query = Some(o.shown.query.box_clone());
+            o.shown.explain(Some(Reasons {
+                node: r.node.clone(),
+                query,
+                boost: 1.0,
+                shard: r.shard,
+                again: vec![],
+            }));
+        }
+        self.reasons = Some(r);
+    }
+
+    /// Why a hit counts what it does, and whether that is what a query for just this document asks.
+    fn why(&self, req: &Request, h: &Hit) -> Result<Option<Why>> {
+        let Some(Reasons { query: Some(q), boost, again, .. }) = &self.reasons else { return Ok(None) };
+        let reader = self.searcher.segment_reader(h.addr.segment_ord);
+        let at = why::At { searcher: self.searcher, reader, doc: h.addr.doc_id };
+        let mut w = at.why(&**q, *boost)?;
+        if let Some(s) = h.score.filter(|_| !req.knn.is_empty()) {
+            w = w.with_vectors(s);
+        }
+        let now = again.iter().map(|q| at.why(&**q, 1.0)).collect::<Result<Vec<_>, _>>()?;
+        let steps: Vec<_> =
+            req.rescore.iter().zip(&now).map(|(r, n)| (r, n.matched.then(|| n.value()))).collect();
+        // Only what was among the best has the new score.
+        let looked = Rescore::looked(&steps, w.value(), h.score);
+        for ((r, now), looked) in req.rescore.iter().zip(now).zip(looked) {
+            w = r.why(w, looked.then_some(now));
+        }
+        Ok(Some(w))
+    }
+
+    /// Says how the names of queries are shown, also in the objects inside.
+    fn name(&mut self, how: Names) {
+        self.names.show = how;
+        self.inner.iter_mut().for_each(|o| o.shown.name(how));
+    }
+
+    /// Has to be called with the hits that are to be shown.
+    fn prepare(&self, hits: &[Hit]) -> Result<()> {
+        self.names.look(self.at, self.searcher, hits)
+    }
+
+    /// Which queries match, and what they count.
+    fn names_of(&self, h: &Hit) -> Vec<(String, Score)> {
+        let mut l = self.names.of(h.addr);
+        // The closest vectors are only known where they were compared.
+        l.extend(h.extra.iter().filter_map(|v| Some((v[0].as_str()?.to_string(), v[1].as_f64()? as Score))));
+        l
     }
 
     /// A hit that is an object in a `nested` field.
@@ -2612,7 +3070,16 @@ impl<'a> Shown<'a> {
         let around = [self.idx.mapping.read().nested_around(path), vec![path.to_string()]].concat();
         let first = Level::open(r, names, None)?.start(root);
         let (nested, v) = self.object(r, &around, first, root, h.addr.doc_id, source.clone())?;
-        let mut o = json!({"_index": self.idx.name, "_id": id, "_nested": nested, "_score": h.score.map(fields::score)});
+        let mut o = json!({"_index": self.idx.name, "_id": id, "_nested": nested, "_score": h.score.map(fields::score_of)});
+        self.prepare(std::slice::from_ref(h))?;
+        if let Some(l) = self.names.show.show(self.names.of(h.addr)) {
+            o["matched_queries"] = l;
+        }
+        if let (true, Some(r)) = (req.explain, &self.reasons) {
+            o["_shard"] = json!(format!("[{}][{}]", self.idx.name, r.shard));
+            o["_node"] = json!(r.node);
+            o["_explanation"] = self.why(req, h)?.map_or(Value::Null, |w| w.json());
+        }
         if req.source != SourceFilter::None && self.idx.keeps_source() {
             o["_source"] = req.source.within(path, &v);
         }
@@ -2797,7 +3264,7 @@ fn object_at(v: &Value, path: &str, n: usize) -> Value {
     visit(v, &path.split('.').collect::<Vec<_>>(), &mut left).cloned().unwrap_or(Value::Null)
 }
 
-/// Every match on this node: no window limit.
+/// Every match on this node: no window limit. Only versions before 0.12 ask for it.
 pub fn all_hits(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
     let failure = Failure::new(req.only.is_some());
@@ -2815,6 +3282,7 @@ pub fn all_hits(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<Hit>
             sort,
             top: limit + 1,
             after: None,
+            edge: None,
             aggs: Arc::new(vec![]),
             min_score: None,
             post: None,
@@ -2837,43 +3305,6 @@ fn few(n: usize, limit: usize) -> Result<()> {
         return Err(EsError::bad("illegal_argument_exception", m).into());
     }
     Ok(())
-}
-
-/// Every match in the requested order, for the scroll API. The snapshot has to be kept.
-pub fn all_matches(
-    snap: &Snapshot,
-    req: &Request,
-    body: &Value,
-    limit: usize,
-) -> Result<Vec<(usize, DocAddress)>> {
-    let mut hits = all_hits(snap, req, limit)?;
-    if let Some(f) = &snap.far {
-        hits.extend(f.visit().matches((&body.to_string(), req.now), limit)?);
-        few(hits.len(), limit)?;
-    }
-    hits.sort_by(|a, b| compare(&req.sort, a, b));
-    Ok(hits.into_iter().map(|h| (h.index, h.addr)).collect())
-}
-
-/// Renders documents found by [`all_matches`].
-pub fn fetch(snap: &Snapshot, addrs: &[(usize, DocAddress)], total: u64) -> Result<Response> {
-    let t0 = Instant::now();
-    let mut visit = snap.far.as_ref().map(Far::visit);
-    let rows = rows(snap, &mut visit, addrs)?;
-    let hits = addrs.iter().zip(rows).map(|((at, _), r)| {
-        let index = json!(snap.names[snap.index_of(*at)].0);
-        format!("{{\"_index\":{index},\"_id\":{},\"_score\":null,\"_source\":{}}}", json!(r.id), r.source)
-    });
-    Ok(Response {
-        show: Total::default(),
-        took: t0.elapsed().as_millis(),
-        total,
-        late: false,
-        hits: hits.collect(),
-        shards: Shards::new(snap, None)?,
-        max_score: None,
-        aggs: None,
-    })
 }
 
 /// The `_source` option of searches and gets.

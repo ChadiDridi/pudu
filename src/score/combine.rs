@@ -168,7 +168,7 @@ impl Clone for Bool {
 impl fmt::Debug for Bool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut l = Vec::new();
-        for (sign, part) in [("+", &self.must), ("#", &self.filter), ("", &self.should), ("-", &self.not)] {
+        for (sign, part) in [("+", &self.must), ("-", &self.not), ("", &self.should), ("#", &self.filter)] {
             for q in part {
                 let inner = q.downcast_ref::<Bool>().is_some();
                 l.push(if inner { format!("{sign}({q:?})") } else { format!("{sign}{q:?}") });
@@ -183,7 +183,7 @@ impl fmt::Debug for Bool {
 
 impl Bool {
     /// The part of a list that has just one, and that one counts.
-    fn only(&self) -> Option<&Q> {
+    pub fn only(&self) -> Option<&Q> {
         if self.filter.len() + self.not.len() > 0 || self.least > self.should.len() {
             return None;
         }

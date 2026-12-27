@@ -252,7 +252,10 @@ impl App {
                 eprintln!("error: {} [{}:{}]: {}", j.kind, j.repository, j.snapshot, e.reason);
                 e
             });
-            app.jobs.leave(&j);
+            // Whoever waits for it may be about to open the same data again.
+            let jobs = app.jobs.clone();
+            drop(app);
+            jobs.leave(&j);
             let mut s = j.state.lock();
             (s.end, s.result) = (now_ms(), Some(r));
             j.changed.notify_all();

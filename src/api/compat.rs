@@ -454,7 +454,7 @@ impl Call<'_> {
     fn async_start(&self, app: &App, index: &str) -> Result<Reply> {
         let start = now_ms();
         let b = self.search_body(app)?;
-        let body = self.run_search(app, index, &b)?;
+        let (body, _taken) = self.run_search(app, index, &b)?;
         self.finished(app, start, body, false)
     }
 

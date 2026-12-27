@@ -1,6 +1,7 @@
 //! Asks the groups for what their parts of indices have, and answers such questions.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,7 +87,7 @@ enum What {
     Terms(String, Vec<Key>, Option<String>, i64),
     /// Matches of a query, with runtime fields.
     Count(String, String, i64),
-    /// Where all matches are.
+    /// Where all matches are. Only versions before 0.12 ask this.
     All(String, i64, usize),
     /// Matches of a query in one part, in the order they were written, up to a number of them.
     Written(usize, String, usize),
@@ -199,6 +200,8 @@ pub struct Far {
     shards: Arc<Shards>,
     need: u64,
     groups: Vec<Group>,
+    /// For how many milliseconds the nodes keep what they have, each time that they are asked.
+    keep: AtomicU64,
     /// When all groups were last asked to keep what they have.
     touched: Mutex<Instant>,
 }
@@ -208,7 +211,6 @@ struct Group {
     parts: Vec<Part>,
     /// The node that keeps them, and under which name.
     kept: Option<(String, String)>,
-    keep: Duration,
 }
 
 impl Far {
@@ -222,13 +224,11 @@ impl Far {
                 let part = Part { at: first + n, name: i.name.clone(), uuid: i.uuid.clone() };
                 match groups.iter_mut().find(|x| x.number == g) {
                     Some(x) => x.parts.push(part),
-                    None => {
-                        groups.push(Group { number: g, parts: vec![part], kept: None, keep: Duration::ZERO })
-                    }
+                    None => groups.push(Group { number: g, parts: vec![part], kept: None }),
                 }
             }
         }
-        Ok(Far { shards, need, groups, touched: Mutex::new(Instant::now()) })
+        Ok(Far { shards, need, groups, keep: AtomicU64::new(0), touched: Mutex::new(Instant::now()) })
     }
 
     pub fn has(&self, at: usize) -> bool {
@@ -255,23 +255,32 @@ impl Far {
         for (g, a) in self.groups.iter_mut().zip(l) {
             let (node, a) = a?;
             g.kept = a.kept.map(|k| (node, k));
-            g.keep = ttl;
         }
+        self.keep.store(ttl.as_millis() as u64, Relaxed);
         Ok(())
+    }
+
+    /// Lets the nodes keep it for another time from now on.
+    pub fn last(&self, ttl: Duration) {
+        if self.keep.swap(ttl.as_millis() as u64, Relaxed) != ttl.as_millis() as u64 {
+            self.touch_all();
+        }
     }
 
     /// Some groups may not be asked for a while, but have to keep what they have.
     fn touch(&self) {
-        let ttl = self.groups.iter().map(|g| g.keep).max().unwrap_or_default();
-        let mut t = self.touched.lock();
-        if ttl.is_zero() || t.elapsed() < ttl / 4 {
-            return;
+        let ttl = Duration::from_millis(self.keep.load(Relaxed));
+        if !ttl.is_zero() && self.touched.lock().elapsed() >= ttl / 4 {
+            self.touch_all();
         }
-        *t = Instant::now();
-        drop(t);
+    }
+
+    fn touch_all(&self) {
+        *self.touched.lock() = Instant::now();
+        let keep = self.keep.load(Relaxed);
         let l = self.groups.iter().filter_map(|g| Some((g.number, g.kept.as_ref()?)));
         parallel(l.collect(), |(g, (node, id))| {
-            let on = On::Kept { id: id.clone(), keep: ttl.as_millis() as u64 };
+            let on = On::Kept { id: id.clone(), keep };
             let _ = self.shards.ask(g, Some(node), on, What::Nothing);
         });
     }
@@ -316,7 +325,7 @@ impl Visit<'_> {
             let moment = if again { MOMENT.as_millis() as u64 } else { 0 };
             let (node, on) = match &me.kept[g] {
                 Some((node, id)) => {
-                    let keep = moment.max(group.keep.as_millis() as u64);
+                    let keep = moment.max(me.far.keep.load(Relaxed));
                     (Some(node.as_str()), On::Kept { id: id.clone(), keep })
                 }
                 None => (None, On::Now { need: me.far.need, parts: group.parts.clone(), keep: moment }),
@@ -366,17 +375,17 @@ impl Visit<'_> {
     }
 
     /// Searches all parts. `more` if there will be questions about what was found, besides showing
-    /// some of the hits. `alone` if nothing else is searched.
+    /// some of the hits. `alone` if nothing else is searched, and `later` if not all hits are shown now.
     pub fn search(
         &mut self,
         (body, now): (&str, i64),
         near: &[Vec<Near>],
-        (from, size): (usize, usize),
+        (from, size, later): (usize, usize, bool),
         more: bool,
         alone: bool,
     ) -> Result<Vec<Fruit>> {
         let all = from == 0 && alone && self.far.groups.len() == 1;
-        let show = size > 0 && (from + size <= FEW || all);
+        let show = size > 0 && !later && (from + size <= FEW || all);
         let what = || What::Search { body: body.into(), now, near: near.to_vec(), show };
         let l = self.all(what, more || size > 0 && !show)?;
         let mut out = Vec::new();
@@ -461,13 +470,6 @@ impl Visit<'_> {
         let (q, runtime) = (q.to_string(), runtime.unwrap_or(&Value::Null).to_string());
         let l = self.all(|| What::Count(q.clone(), runtime.clone(), now), again)?;
         Ok(l.into_iter().flat_map(|(_, f)| if let Found::Matches(l) = f { l } else { vec![] }).collect())
-    }
-
-    /// Where all matches of a search are.
-    pub fn matches(&mut self, (body, now): (&str, i64), limit: usize) -> Result<Vec<Hit>> {
-        let l = self.all(|| What::All(body.into(), now, limit), true)?;
-        self.complete()?;
-        Ok(l.into_iter().flat_map(|(_, f)| if let Found::Hits(l) = f { l } else { vec![] }).collect())
     }
 
     /// Where the matches of a query are in one part, in the order they were written.
@@ -660,7 +662,7 @@ impl Shards {
                     Fresh::Yes => {}
                     _ => return Err("it does not have all data yet".into()),
                 }
-                let mut l = Snapshot::default();
+                let mut l = Snapshot::on(&self.engine);
                 for p in parts {
                     // Without documents there is no part yet.
                     let there = self.engine.index(&p.name).filter(|i| i.uuid == p.uuid);
@@ -672,7 +674,8 @@ impl Shards {
                             Err(e) => return fail(e),
                         },
                     };
-                    l.add(p.at, idx, part, s);
+                    let number = idx.groups().and_then(|l| l.iter().position(|g| *g == q.group)).unwrap_or(0);
+                    l.add((p.at, number), idx, part, s);
                 }
                 let l = Arc::new(l);
                 (l.clone(), (*keep > 0).then(|| self.keep(l, Duration::from_millis(*keep))))

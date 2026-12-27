@@ -50,15 +50,37 @@ impl fmt::Debug for Phrase {
     }
 }
 
+impl Phrase {
+    /// The words in it, in their order.
+    pub fn words(&self) -> impl Iterator<Item = (&Arc<Place>, &str)> {
+        self.slots.iter().flat_map(|s| s.words.iter().map(|w| (&w.0, &*w.1)))
+    }
+}
+
+/// How often one of the queries of this kind is found in a document.
+pub fn frequency(q: &dyn Query, r: &SegmentReader, d: DocId) -> tantivy::Result<f32> {
+    let shape = if let Some(q) = q.downcast_ref::<Phrase>() {
+        Shape::Slots(q.clone())
+    } else if let Some(q) = q.downcast_ref::<Spans>() {
+        Shape::Spans(q.clone())
+    } else if let Some(q) = q.downcast_ref::<Intervals>() {
+        Shape::Intervals(q.clone())
+    } else {
+        return Ok(0.0);
+    };
+    let w = PhraseWeight { shape, worth: Worth::Share };
+    let Some(mut s) = w.open(r, 1.0)? else { return Ok(0.0) };
+    let there = s.doc == d || s.doc < d && s.seek(d) == d;
+    Ok(if there { s.freq } else { 0.0 })
+}
+
 impl Query for Phrase {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let counts = match scoring {
-            EnableScoring::Enabled { searcher, .. } => {
-                match counts(&self.place, searcher, self.slots.iter().flat_map(|s| &s.words))? {
-                    Some(c) => Worth::Counts(c),
-                    None => return Ok(Box::new(EmptyWeight)),
-                }
-            }
+            EnableScoring::Enabled { searcher, .. } => match counts(&self.place, searcher, self.words())? {
+                Some(c) => Worth::Counts(c),
+                None => return Ok(Box::new(EmptyWeight)),
+            },
             _ if self.slop == 0 && self.slots.len() > 1 && self.slots.iter().all(|s| s.words.len() == 1) => {
                 let one = |s: &Slot| (s.at as usize, s.words[0].0.term(&s.words[0].1));
                 return PhraseQuery::new_with_offset(self.slots.iter().map(one).collect()).weight(scoring);
@@ -73,7 +95,7 @@ impl Query for Phrase {
 fn counts<'a>(
     place: &Arc<Place>,
     s: &Searcher,
-    words: impl IntoIterator<Item = &'a (Arc<Place>, String)>,
+    words: impl IntoIterator<Item = (&'a Arc<Place>, &'a str)>,
 ) -> tantivy::Result<Option<Counts>> {
     let mut docs = Vec::new();
     for (p, w) in words {
@@ -91,12 +113,8 @@ fn counts<'a>(
 
 impl Query for Spans {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let mut words = Vec::new();
-        self.span.words(&mut words);
-        words.sort_by(|a, b| (&a.0.path, &a.1).cmp(&(&b.0.path, &b.1)));
-        words.dedup_by(|a, b| a.0.path == b.0.path && a.1 == b.1);
         let counts = match scoring {
-            EnableScoring::Enabled { searcher, .. } => match counts(&self.place, searcher, words)? {
+            EnableScoring::Enabled { searcher, .. } => match counts(&self.place, searcher, self.words())? {
                 Some(c) => Worth::Counts(c),
                 None => return Ok(Box::new(EmptyWeight)),
             },
@@ -140,8 +158,8 @@ struct PhraseWeight {
     worth: Worth,
 }
 
-impl Weight for PhraseWeight {
-    fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+impl PhraseWeight {
+    fn open(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Option<PhraseScorer>> {
         let says = match &self.worth {
             Worth::Nothing => Says::Nothing,
             Worth::Counts(c) => Says::Judge(c.judge(r, boost)?),
@@ -156,7 +174,7 @@ impl Weight for PhraseWeight {
                         words.extend(place.postings(r, w, WithFreqsAndPositions)?);
                     }
                     if words.is_empty() {
-                        return Ok(Box::new(EmptyScorer));
+                        return Ok(None);
                     }
                     slots.push(OpenSlot { at: s.at.into(), words, places: vec![] });
                 }
@@ -167,13 +185,19 @@ impl Weight for PhraseWeight {
             }
             Shape::Spans(s) => match Spot::of(&s.span, r)? {
                 Some(s) => Found::Spans(s),
-                None => return Ok(Box::new(EmptyScorer)),
+                None => return Ok(None),
             },
             Shape::Intervals(i) => Found::Intervals(Reading::of(i, r)?),
         };
         let mut s = PhraseScorer { found, says, doc: 0, freq: 0.0 };
         s.settle(0);
-        Ok(Box::new(s))
+        Ok(Some(s))
+    }
+}
+
+impl Weight for PhraseWeight {
+    fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(self.open(r, boost)?.map_or_else(|| Box::new(EmptyScorer) as _, |s| Box::new(s) as _))
     }
 
     fn explain(&self, r: &SegmentReader, d: DocId) -> tantivy::Result<Explanation> {

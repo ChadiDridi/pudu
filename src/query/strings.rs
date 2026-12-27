@@ -176,12 +176,13 @@ impl<'a> Ctx<'a> {
                 l.iter().map(|f| weighed(&text(f))).collect::<Result<_>>()?
             }
             (_, Some(f)) => vec![weighed(&text(f))?],
-            _ => vec![("*".to_string(), 1.0)],
+            _ => self.usual()?,
         };
         let every = named.iter().any(|f| f.0 == "*");
         let prefix = o.number("fuzzy_prefix_length")?.unwrap_or(0).max(0) as usize;
         let expansions = o.number("fuzzy_max_expansions")?.unwrap_or(50).max(0) as usize;
-        let ctx = self.forgiving(o.on("lenient", every)?);
+        let usual = every || o.query == "query_string" && self.mapping.lenient;
+        let ctx = self.forgiving(o.on("lenient", usual)?);
         Ok(Strings {
             fields: self.weighed_fields(named)?,
             ctx,

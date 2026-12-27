@@ -192,19 +192,18 @@ impl Found {
             }
         }
     }
+}
 
-    /// As a `HashMap` of Java lists them.
-    fn in_java(mut self) -> Vec<(String, u64)> {
-        let mut size = 16u32;
-        while self.list.len() as f64 > f64::from(size) * 0.75 {
-            size *= 2;
-        }
-        self.list.sort_by_cached_key(|(w, _)| {
-            let h = w.encode_utf16().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c.into()));
-            (h ^ (h >> 16)) & (size - 1)
-        });
-        self.list
+/// Puts a list in the order in which a `HashMap` of Java has these names.
+pub fn in_java<T>(list: &mut [T], name: impl Fn(&T) -> &str) {
+    let mut size = 16u32;
+    while list.len() as f64 > f64::from(size) * 0.75 {
+        size *= 2;
     }
+    list.sort_by_cached_key(|x| {
+        let h = name(x).encode_utf16().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c.into()));
+        (h ^ (h >> 16)) & (size - 1)
+    });
 }
 
 /// What a query says about the words it wants.
@@ -232,8 +231,9 @@ impl Taste {
 }
 
 const UNKNOWN: &str =
-    "[more_like_this] query cannot infer the field to analyze the free text, you should set the \
-                       [fields] option in the query.";
+    "[more_like_this] query cannot infer the field to analyze the free text, you should update the \
+     [index.query.default_field] index setting to a field that exists in the mapping or set the [fields] \
+     option in the query.";
 
 /// The type of a field, whose place in the index is known.
 fn kind<'m>(m: &'m Mapping, name: &'m str, at: &Target) -> &'m str {
@@ -338,9 +338,13 @@ impl Ctx<'_> {
                 }
             }
             None if like.texts.is_empty() && unlike.texts.is_empty() => {}
-            None => return refused(UNKNOWN),
+            None => match self.mapping.usual.first() {
+                None => return Ok(Box::new(Nothing)),
+                Some(f) if self.asked(f).place.is_none() => return refused(UNKNOWN),
+                Some(_) => {}
+            },
         }
-        let first = taste.fields.first().cloned().unwrap_or_default();
+        let first = taste.fields.first().or(self.mapping.usual.first()).cloned().unwrap_or_default();
         let analyzer = said.get("analyzer").and_then(|a| self.mapping.analysis.analyzer(&super::text(a)));
         let cut = |texts: &[String], f: &mut dyn FnMut(&str)| {
             // An analyzer that is named does not need the field to be there.
@@ -392,7 +396,9 @@ impl Ctx<'_> {
                 }
             });
             let mut b = Bool::default();
-            self.telling(&taste, found, &taste.fields, &mut b.should)?;
+            let own = std::slice::from_ref(&first);
+            let fields = if taste.fields.is_empty() { own } else { &taste.fields };
+            self.telling(&taste, found, fields, &mut b.should)?;
             both.should.extend(taste.enough(b)?);
         }
         if both.should.is_empty() {
@@ -407,14 +413,15 @@ impl Ctx<'_> {
     }
 
     /// Adds the words that say most, each in that one of the fields where most documents have it.
-    fn telling(&self, t: &Taste, words: Found, fields: &[String], out: &mut Vec<Q>) -> Result<()> {
+    fn telling(&self, t: &Taste, mut words: Found, fields: &[String], out: &mut Vec<Q>) -> Result<()> {
         let places: Vec<_> = fields.iter().filter_map(|f| self.asked(f).place).collect();
         let Some(first) = places.first() else { return Ok(()) };
         let all = self.searcher.num_docs();
         let most = t.most.min(words.list.len());
         let mut kept: Vec<(String, usize, f32)> = Vec::new();
         let mut heap = Heap::default();
-        for (word, n) in words.in_java() {
+        in_java(&mut words.list, |w| &w.0);
+        for (word, n) in words.list {
             if t.freq > 0 && (n as i64) < t.freq {
                 continue;
             }

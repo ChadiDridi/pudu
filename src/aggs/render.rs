@@ -22,6 +22,7 @@ use crate::fields;
 use crate::formats::{DateFormat, Decimal, Format};
 use crate::geo;
 use crate::halt;
+use crate::room::Taken;
 use crate::script::V;
 use crate::search::{Hit, Renderer, Request, Snapshot};
 use crate::shards::read::Visit;
@@ -99,9 +100,13 @@ pub struct More<'a, 'b> {
 struct State<'a, 'b> {
     info: &'a Info,
     snap: &'a Snapshot,
+    /// The whole request.
+    main: &'a Request,
     more: Option<More<'a, 'b>>,
     /// Hits that others will show, all at once, and which of the `top_hits` they are for.
     later: Vec<(usize, Hit)>,
+    /// What the hits need.
+    taken: &'a mut Taken,
     /// Buckets that may still be made.
     budget: usize,
     /// By the address of the request they are for.
@@ -118,14 +123,24 @@ pub fn finish<'a>(
     aggs: &[Agg],
     mut parts: Vec<Partial>,
     info: &'a Info,
-    snap: &'a Snapshot,
+    (snap, main): (&'a Snapshot, &'a Request),
     more: Option<More<'a, '_>>,
+    taken: &'a mut Taken,
 ) -> Result<Map<String, Value>> {
     if parts.is_empty() {
         parts = aggs.iter().map(|a| Partial::empty(&a.kind)).collect();
     }
-    let mut state =
-        State { info, snap, more, later: vec![], budget: MAX_BUCKETS, tops: HashMap::new(), span: None };
+    let mut state = State {
+        info,
+        snap,
+        main,
+        more,
+        later: vec![],
+        taken,
+        budget: MAX_BUCKETS,
+        tops: HashMap::new(),
+        span: None,
+    };
     let (real, pipes): (Vec<&Agg>, Vec<&Agg>) = aggs.iter().partition(|a| !a.name.is_empty());
     let mut out = state.all(real.into_iter(), parts, info.total)?;
     for p in pipes {
@@ -750,14 +765,14 @@ impl<'a> State<'a, '_> {
                 }
                 let key = Arc::as_ptr(req) as usize;
                 if !self.tops.contains_key(&key) {
-                    self.tops.insert(key, Renderer::new(self.snap, req.clone(), self.info.now)?);
+                    self.tops.insert(key, Renderer::new(self.snap, req.clone(), self.main)?);
                 }
                 let page = hits.into_iter().skip(req.from).take(req.size);
                 let (far, here): (Vec<_>, Vec<_>) =
                     page.enumerate().partition(|(_, h)| self.snap.is_far(h.index));
                 let mut shown: BTreeMap<usize, Value> = BTreeMap::new();
                 let places: Vec<usize> = here.iter().map(|x| x.0).collect();
-                let texts = self.tops[&key].render(here.into_iter().map(|x| x.1))?;
+                let texts = self.tops[&key].render(here.into_iter().map(|x| x.1).collect(), self.taken)?;
                 shown.extend(places.into_iter().zip(texts));
                 let same = |m: &More| m.tops.iter().position(|t| Arc::ptr_eq(t, req));
                 let top = self.more.as_ref().and_then(same).unwrap_or(0);
@@ -1272,6 +1287,7 @@ impl<'a> State<'a, '_> {
             let texts = m.visit.show((m.body, self.info.now), Some(top), hits)?;
             for (n, t) in places.into_iter().zip(texts) {
                 out[n] = t.map(|t| serde_json::from_str(&t)).transpose()?;
+                out[n].iter().try_for_each(|v| self.taken.add_value(v))?;
             }
         }
         Ok(out)

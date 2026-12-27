@@ -62,6 +62,9 @@ pub struct Storage {
     pub dynamic_strings: String,
     /// Largest accepted HTTP request body.
     pub max_body_mb: usize,
+    /// What the documents of all answers may take that are put together at the same time. 0 means a quarter of the
+    /// memory of the machine or container.
+    pub search_memory_mb: usize,
 }
 
 impl Default for Storage {
@@ -76,6 +79,7 @@ impl Default for Storage {
             zstd_level: 3,
             dynamic_strings: "text_keyword".into(),
             max_body_mb: 100,
+            search_memory_mb: 0,
         }
     }
 }
@@ -505,6 +509,14 @@ impl Storage {
     /// for each, and may use a quarter of what there is.
     pub fn merge_docs(&self) -> usize {
         (available_memory() / 4 / 30).clamp(500_000, 50_000_000) as usize
+    }
+
+    /// In bytes.
+    pub fn search_memory(&self) -> u64 {
+        match self.search_memory_mb {
+            0 => (available_memory() / 4).max(32 << 20),
+            mb => (mb as u64) << 20,
+        }
     }
 
     pub fn writer_memory(&self) -> usize {

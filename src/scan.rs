@@ -11,6 +11,7 @@ use tantivy::{BitSet, DocId, DocSet, Score, SeekDangerResult, SegmentReader, Ter
 
 use crate::halt::{self, Halt};
 use crate::mapping::{child_of, CHILD};
+use crate::query::why::Why;
 
 /// After how many documents to look whether somebody still waits.
 const TURNS: u32 = 8;
@@ -172,17 +173,35 @@ pub struct Rescore {
     pub picks: Picks,
     /// Whether a boost is for the scores that the judge gets, instead of for the ones it gives.
     pub under: bool,
+    /// How that is explained. It is only made where somebody will read it.
+    pub told: Option<Arc<Judged>>,
+}
+
+/// What a function adds to the reasons why a document counts what it does: a text, and parts of its own, given the
+/// score of the query inside.
+pub type Tells =
+    Box<dyn Fn(&SegmentReader, DocId, Score) -> tantivy::Result<(String, Vec<Why>)> + Send + Sync>;
+
+pub struct Judged {
+    /// How the query is written, before and after the one inside.
+    pub around: (String, String),
+    pub tells: Tells,
+    /// Lower scores do not count.
+    pub min: Option<f64>,
 }
 
 impl Clone for Rescore {
     fn clone(&self) -> Self {
-        Rescore { inner: self.inner.box_clone(), judge: self.judge.clone(), ..*self }
+        Rescore { inner: self.inner.box_clone(), judge: self.judge.clone(), told: self.told.clone(), ..*self }
     }
 }
 
 impl std::fmt::Debug for Rescore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Rescore({:?})", self.inner)
+        match &self.told {
+            Some(t) => write!(f, "{}{:?}{}", t.around.0, self.inner, t.around.1),
+            None => write!(f, "Rescore({:?})", self.inner),
+        }
     }
 }
 
@@ -352,10 +371,16 @@ impl Scorer for Listed {
 }
 
 /// Documents found before, by segment. For the results of a vector search.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Found(pub Arc<Vec<InSegment>>);
 
 pub type InSegment = (tantivy::index::SegmentId, Vec<(DocId, Score)>);
+
+impl std::fmt::Debug for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KnnVectorQuery[{}]", self.0.iter().map(|s| s.1.len()).sum::<usize>())
+    }
+}
 
 impl Query for Found {
     fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {

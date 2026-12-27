@@ -461,6 +461,60 @@ fn hidden_documents() {
     let trap = "if (doc['word'].value.startsWith('hidden')) { throw new Exception('found ' + doc['word'].value) } return true";
     let r = hides("trap", ann.raw("POST", "/people/_search", json!({"query": {"script": {"script": trap}}})));
     assert!(!r.1.contains("found"), "{r:?}");
+    // The same for scripts that say how much a document counts, next to queries that all match, with objects and
+    // without them.
+    let root = of(&t, "root");
+    root.ok(
+        "PUT",
+        "/people-flat",
+        json!({"mappings": {"properties": {"team": {"type": "keyword"}, "word": {"type": "keyword"}}}}),
+    );
+    root.ok("POST", "/_reindex?refresh=true", json!({"source": {"index": "people", "_source": ["n", "team", "word"]}, "dest": {"index": "people-flat"}}));
+    let all = json!({"match_all": {}});
+    let trap =
+        trap.replace("return true", "return 1").replace("hidden", "hid").replace("'found '", "'fou' + 'nd '");
+    let functions = [
+        json!({"script_score": {"query": all, "script": trap}}),
+        json!({"script_score": {"query": all, "script": trap, "min_score": 0.5}}),
+        json!({"function_score": {"query": all, "script_score": {"script": trap}}}),
+        json!({"function_score": {"query": all, "script_score": {"script": trap}, "min_score": 0.5}}),
+        json!({"function_score": {"query": all, "functions": [{"filter": {"script": {"script": trap}}, "weight": 2}]}}),
+        json!({"terms_set": {"word": {"terms": ["open-1", "hidden-2"], "minimum_should_match_script": {"source": trap}}}}),
+    ];
+    // Written for the objects inside.
+    let within = |q: Value| -> Value {
+        let q = q.to_string().replace("doc['word']", "doc['in.word']").replace("{\"word\"", "{\"in.word\"");
+        json!({"nested": {"path": "in", "query": serde_json::from_str::<Value>(&q).unwrap()}})
+    };
+    for (index, f) in functions.iter().flat_map(|f| [("people", f), ("people-flat", f)]) {
+        let mut l = vec![
+            f.clone(),
+            json!({"dis_max": {"queries": [f, all]}}),
+            json!({"dis_max": {"queries": [all, f], "tie_breaker": 0.5}}),
+            json!({"bool": {"should": [f, all]}}),
+            json!({"bool": {"should": [all, f, {"term": {"team": "b"}}], "minimum_should_match": 2}}),
+            json!({"bool": {"must": [{"dis_max": {"queries": [f, all]}}], "must_not": [{"term": {"n": 77}}]}}),
+            json!({"boosting": {"positive": {"dis_max": {"queries": [f, all]}}, "negative": f, "negative_boost": 0.5}}),
+            json!({"pinned": {"ids": ["1"], "organic": f}}),
+        ];
+        if index == "people" {
+            l.push(within(f.clone()));
+            l.push(json!({"dis_max": {"queries": [all, within(json!({"dis_max": {"queries": [f, all]}}))]}}));
+        }
+        for q in l {
+            for b in [
+                json!({"query": q}),
+                json!({"query": q, "size": 0, "aggs": {"m": {"max": {"script": "_score"}}}}),
+                json!({"query": all, "rescore": {"window_size": 100, "query": {"rescore_query": q}}}),
+                json!({"query": q, "sort": ["n"], "track_scores": true, "explain": true}),
+            ] {
+                // That it fails would tell as much as how.
+                let r = ann.raw("POST", &format!("/{index}/_search"), b.clone());
+                assert!(r.0 == 200 && !r.1.contains("found"), "{b}: {r:?}");
+            }
+        }
+    }
+    root.ok("DELETE", "/people-flat", Value::Null);
 
     // One at a time.
     for n in 1..=10 {
@@ -1529,6 +1583,143 @@ fn words_of_hidden_documents() {
     let h = &r["hits"]["hits"][0]["highlight"];
     assert_eq!(h["m"], json!(["foxes <em>jumped</em> over apples"]), "{r}");
     assert!(h.get("secret").is_none() && h.get("team").is_none(), "{r}");
+}
+
+#[test]
+fn reasons_and_values_of_hidden_documents() {
+    let t = server(|_| {});
+    let root = of(&t, "root");
+    let p = json!({
+        "n": {"type": "long"}, "team": {"type": "keyword"}, "m": {"type": "text"}, "k": {"type": "keyword"},
+        "l": {"type": "nested", "properties": {"w": {"type": "text"}}}});
+    root.ok("PUT", "/x", json!({"mappings": {"properties": p}}));
+    root.ok("PUT", "/open", json!({"mappings": {"properties": p}}));
+    for n in 0..12 {
+        let (team, m) = if n % 2 == 0 { ("a", "fox jumped") } else { ("sesame", "foxglove burned fog") };
+        let d = json!({"n": n, "team": team, "m": m, "k": m, "l": [{"w": m}]});
+        root.ok("PUT", &format!("/x/_doc/{n}"), d.clone());
+        root.ok("PUT", &format!("/open/_doc/{n}"), d);
+    }
+    root.ok("POST", "/x,open/_refresh", Value::Null);
+    let filter = json!({"bool": {"must_not": [{"term": {"team": "sesame"}}]}});
+    add(
+        &t,
+        "ann",
+        json!({"indices": [
+            {"names": ["x"], "privileges": ["read"], "query": filter},
+            {"names": ["open"], "privileges": ["read"]}
+        ]}),
+    );
+    let ann = of(&t, "ann");
+    let all = json!({"match_all": {}});
+    // Neither other words nor the filter are told.
+    let quiet = |v: &Value, about: &str| {
+        let s = v.to_string();
+        assert!(!["foxglove", "burned", "fog", "sesame"].iter().any(|w| s.contains(w)), "{about}: {s}");
+    };
+    for q in [
+        all.clone(),
+        json!({"match": {"m": "fox"}}),
+        json!({"match": {"m": {"query": "fox", "fuzziness": 1}}}),
+        json!({"match": {"m": {"query": "fxx", "fuzziness": 2}}}),
+        json!({"match_phrase_prefix": {"m": "fo"}}),
+        json!({"match_phrase_prefix": {"m": "fox ju"}}),
+        json!({"match_bool_prefix": {"m": "jumped fo"}}),
+        json!({"multi_match": {"query": "fo", "fields": ["m", "l.w"], "type": "phrase_prefix"}}),
+        json!({"multi_match": {"query": "fxx", "fields": ["m"], "fuzziness": "AUTO"}}),
+        json!({"fuzzy": {"m": "fxx"}}),
+        json!({"fuzzy": {"k": {"value": "fox jumpee", "fuzziness": 2}}}),
+        json!({"prefix": {"m": "fo"}}),
+        json!({"wildcard": {"m": "f*"}}),
+        json!({"regexp": {"m": "f.*"}}),
+        json!({"query_string": {"query": "m:fo* OR m:fxx~ OR m:/f.x/"}}),
+        json!({"query_string": {"query": "\"fox jum\"~2 fo*", "default_field": "m"}}),
+        json!({"simple_query_string": {"query": "fo* fxx~1", "fields": ["m"]}}),
+        json!({"span_multi": {"match": {"prefix": {"m": "fo"}}}}),
+        json!({"span_near": {"clauses": [{"span_multi": {"match": {"prefix": {"m": "fo"}}}}, {"span_term": {"m": "jumped"}}], "slop": 1}}),
+        json!({"intervals": {"m": {"prefix": {"prefix": "fo"}}}}),
+        json!({"intervals": {"m": {"fuzzy": {"term": "fxx"}}}}),
+        json!({"more_like_this": {"fields": ["m"], "like": "fox jumped", "min_term_freq": 1, "min_doc_freq": 1}}),
+        json!({"nested": {"path": "l", "query": {"match_phrase_prefix": {"l.w": "fo"}}}}),
+        json!({"function_score": {"query": {"fuzzy": {"m": "fxx"}}, "functions": [{"weight": 2}], "min_score": 0}}),
+        json!({"script_score": {"query": {"prefix": {"m": "fo"}}, "script": "1", "min_score": 0.5}}),
+        json!({"script": {"script": "doc['n'].value >= 0"}}),
+    ] {
+        let r = ann.ok("POST", "/x/_search", json!({"query": q, "explain": true, "size": 20}));
+        assert!(r["hits"]["total"]["value"] == 6, "{q}: {r}");
+        assert!(r["hits"]["hits"][0]["_explanation"].is_object(), "{q}: {r}");
+        quiet(&r, &q.to_string());
+        let r = ann.ok("POST", "/x/_explain/2", json!({ "query": q }));
+        assert_eq!(r["matched"], true, "{q}");
+        quiet(&r, &q.to_string());
+        // As if it was not there.
+        for id in ["3", "99"] {
+            let r = ann.req("POST", &format!("/x/_explain/{id}?_source=true"), json!({ "query": q }));
+            assert_eq!(r, (404, json!({"_index": "x", "_id": id, "matched": false})), "{q}");
+        }
+        let r = ann.ok("POST", "/x/_validate/query?explain=true&rewrite=true", json!({ "query": q }));
+        assert_eq!(r["valid"], true, "{q}: {r}");
+        quiet(&r, &q.to_string());
+        // Where nothing is hidden, everything is told.
+        let r = ann.ok("POST", "/open/_explain/3", json!({ "query": q }));
+        assert!(r["explanation"].is_object(), "{q}: {r}");
+    }
+    // Nobody else has to ask in this way, and it helps nobody.
+    let b = json!({"query": {"pudu_about": {"id": "3", "query": all}}, "explain": true});
+    assert_eq!(ann.ok("POST", "/x/_search", b)["hits"]["total"]["value"], 0);
+
+    let values = |i: &str, b: Value| ann.ok("POST", &format!("/{i}/_terms_enum"), b)["terms"].clone();
+    assert_eq!(values("x", json!({"field": "k", "string": "fo"})), json!(["fox jumped"]));
+    assert_eq!(values("x", json!({"field": "team"})), json!(["a"]));
+    assert_eq!(values("open", json!({"field": "team"})), json!(["a", "sesame"]));
+    assert_eq!(
+        values("x*", json!({"field": "team", "index_filter": {"term": {"team": "sesame"}}})),
+        json!([])
+    );
+
+    add(&t, "bob", can(&["y"], &["read"]));
+    add(&t, "eve", can(&["x"], &["view_index_metadata", "monitor", "write"]));
+    for who in ["bob", "eve"] {
+        let u = of(&t, who);
+        u.no("POST", "/x/_explain/2", json!({ "query": all }));
+        u.no("POST", "/x/_validate/query", json!({ "query": all }));
+        u.no("POST", "/x/_terms_enum", json!({"field": "k"}));
+        assert_eq!(
+            u.req("POST", "/_validate/query?explain=true", json!({ "query": all })).1["explanations"],
+            Value::Null
+        );
+    }
+
+    // The pages of a scroll belong to whoever began it, and are narrowed as well.
+    let first = ann.ok(
+        "POST",
+        "/x/_search?scroll=1m",
+        json!({"size": 4, "sort": ["n"], "aggs": {"t": {"terms": {"field": "team"}}}}),
+    );
+    assert_eq!(ns(&first), [0, 2, 4, 6]);
+    quiet(&first["aggregations"], "aggregations");
+    let id = json!({"scroll_id": first["_scroll_id"], "scroll": "1m"});
+    for who in ["bob", "root"] {
+        assert_eq!(of(&t, who).req("POST", "/_search/scroll", id.clone()).0, 404, "{who}");
+        assert_eq!(of(&t, who).ok("DELETE", "/_search/scroll", id.clone())["num_freed"], 0, "{who}");
+    }
+    assert_eq!(ns(&ann.ok("POST", "/_search/scroll", id.clone())), [8, 10]);
+    for n in 0..2 {
+        let b = json!({"slice": {"id": n, "max": 2}, "size": 20});
+        assert!(ns(&ann.ok("POST", "/x/_search?scroll=1m", b)).iter().all(|n| n % 2 == 0));
+    }
+    let r = ann.ok("POST", "/x/_search", json!({"query": all, "rescore": {"query": {"rescore_query": {"script_score": {"query": all, "script": "doc['n'].value"}}}}, "size": 20}));
+    assert_eq!(ns(&r), [0, 2, 4, 6, 8, 10]);
+    let r = ann.ok(
+        "POST",
+        "/x/_search",
+        json!({"query": {"pinned": {"ids": ["3", "4"], "organic": all}}, "size": 20}),
+    );
+    assert_eq!((ns(&r), &r["hits"]["hits"][0]["_id"]), (vec![0, 2, 4, 6, 8, 10], &json!("4")));
+    let groups = json!({"collapse": {"field": "k", "inner_hits": {"name": "i", "size": 20}}});
+    let r = ann.ok("POST", "/x/_search", groups);
+    assert_eq!(ns(&r["hits"]["hits"][0]["inner_hits"]["i"]), [0, 2, 4, 6, 8, 10]);
+    quiet(&r, "groups");
 }
 
 #[test]

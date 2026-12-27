@@ -655,6 +655,15 @@ pub fn score(s: f32) -> f64 {
     short(s.into())
 }
 
+/// The same for whoever reads it, also if it became too much for a number.
+pub fn score_of(s: f32) -> Value {
+    match s {
+        f32::INFINITY => json!("Infinity"),
+        f32::NEG_INFINITY => json!("-Infinity"),
+        s => json!(score(s)),
+    }
+}
+
 pub fn text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

@@ -36,6 +36,7 @@ pub mod outputs;
 pub mod pipeline;
 pub mod qstring;
 pub mod query;
+pub mod room;
 pub mod scan;
 pub mod score;
 mod scram;

@@ -26,6 +26,9 @@ zstd_level = 3
 dynamic_strings = "text_keyword"
 # Largest accepted request.
 max_body_mb = 100
+# What the documents of all answers may take that are put together at the same time. A search that needs more is
+# refused. 0 means a quarter of the memory of the machine or container.
+search_memory_mb = 0
 
 [auth]
 # Needed to listen on other than local addresses without users. Anyone who can connect can then

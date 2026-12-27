@@ -499,14 +499,14 @@ impl<'a> Ctx<'a> {
             return wrong("[slop] not allowed for type [bool_prefix]");
         }
         let fields = match b.get("fields") {
-            None | Some(Value::Null) => vec![],
+            None | Some(Value::Null) => self.usual()?,
+            Some(Value::Array(a)) if a.is_empty() => self.usual()?,
             Some(Value::Array(a)) => a.iter().map(|f| weighed(&text(f))).collect::<Result<_>>()?,
             Some(Value::Object(_)) => return wrong("[multi_match] query does not support [fields]"),
             Some(f) => vec![weighed(&text(f))?],
         };
-        let every = fields.is_empty() || fields.iter().any(|f| f.0 == "*");
-        let lenient = o.on("lenient", every)?;
-        let fields = self.weighed_fields(if fields.is_empty() { vec![("*".into(), 1.0)] } else { fields })?;
+        let lenient = o.on("lenient", fields.iter().any(|f| f.0 == "*"))?;
+        let fields = self.weighed_fields(fields)?;
         let how = self.how(&o, kind.form())?;
         let tie = o.real("tie_breaker")?.unwrap_or(kind.tie());
         let ctx = self.forgiving(lenient);
@@ -693,6 +693,11 @@ impl<'a> Ctx<'a> {
         Ok(or_blank(q, how.blank))
     }
 
+    /// Where a text is looked for if no fields are named.
+    pub fn usual(&self) -> Result<Vec<Weighed>> {
+        self.mapping.usual.iter().map(|f| weighed(f)).collect()
+    }
+
     /// The fields that patterns stand for. One that is named more than once counts more.
     pub fn weighed_fields(&self, l: Vec<Weighed>) -> Result<Vec<Weighed>> {
         let mut out = indexmap::IndexMap::<String, f32>::new();
@@ -744,11 +749,12 @@ impl<'a> Ctx<'a> {
     fn bool_of(&self, b: &Value, depth: usize) -> Result<Q> {
         let o = Options::new("bool", b.as_object());
         o.fields(&["must", "filter", "should", "must_not", "minimum_should_match", "adjust_pure_negative"])?;
+        // If several have the same name, the last one in this order has it.
         let mut q = Bool {
             must: self.list(b.get("must"), depth)?,
-            filter: self.list(b.get("filter"), depth)?,
-            should: self.list(b.get("should"), depth)?,
             not: self.list(b.get("must_not"), depth)?,
+            should: self.list(b.get("should"), depth)?,
+            filter: self.list(b.get("filter"), depth)?,
             ..Bool::default()
         };
         let parts = q.must.len() + q.filter.len() + q.should.len() + q.not.len();

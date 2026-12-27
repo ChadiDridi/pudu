@@ -79,6 +79,11 @@ impl Place {
         r.fast_fields().column_opt::<i64>(&format!("n.{of}{}", self.path))
     }
 
+    /// How many words the field has in a document that has it.
+    pub fn length(self: &Arc<Self>, r: &SegmentReader, d: DocId) -> tantivy::Result<u32> {
+        Ok(Counts::with(self, 1.0, 1.0).judge(r, 1.0)?.length(d))
+    }
+
     /// In how many documents a word is.
     pub fn docs(&self, s: &Searcher, word: &str) -> tantivy::Result<u64> {
         s.doc_freq(&self.term(word))
@@ -192,7 +197,7 @@ impl Place {
 }
 
 /// How rare a word is.
-fn rarity(docs: u64, all: u64) -> f32 {
+pub fn rarity(docs: u64, all: u64) -> f32 {
     let (docs, all) = (docs as f64, all as f64);
     (1.0 + (all - docs + 0.5) / (docs + 0.5)).ln() as f32
 }

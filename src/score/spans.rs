@@ -362,6 +362,17 @@ pub struct Spans {
     pub span: Span,
 }
 
+impl Spans {
+    /// The words in it, each of them once.
+    pub fn words(&self) -> Vec<(&Arc<Place>, &str)> {
+        let mut l = Vec::new();
+        self.span.words(&mut l);
+        l.sort_by(|a, b| (&a.0.path, &a.1).cmp(&(&b.0.path, &b.1)));
+        l.dedup_by(|a, b| a.0.path == b.0.path && a.1 == b.1);
+        l.into_iter().map(|w| (&w.0, &*w.1)).collect()
+    }
+}
+
 impl fmt::Debug for Spans {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.span.show(&self.place.path))

@@ -144,6 +144,9 @@ impl Ctx<'_> {
                 format!("{of} {k} as a nested span clause can't have non-default boost value [{boost:?}]");
             return wrong(m);
         }
+        if let Some(place) = &p.place {
+            self.named(name, b, || Box::new(Spans { place: place.clone(), span: p.span.clone() }))?;
+        }
         Ok(p)
     }
 

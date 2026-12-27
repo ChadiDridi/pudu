@@ -8,7 +8,7 @@ use tantivy::query::{
     BooleanQuery, EmptyScorer, EmptyWeight, EnableScoring, Explanation, Query, Scorer, TermQuery, Weight,
 };
 use tantivy::schema::IndexRecordOption;
-use tantivy::{DocId, DocSet, Score, SegmentReader, Term, TERMINATED};
+use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term, TERMINATED};
 
 use super::stats::{length, rounded, Counts, Judge, Place, Totals};
 use super::Q;
@@ -26,6 +26,20 @@ pub struct AnyOf {
 impl AnyOf {
     pub fn one(place: &Arc<Place>, word: &str) -> AnyOf {
         AnyOf { place: place.clone(), words: vec![(word.to_string(), 1.0)], docs: None }
+    }
+}
+
+impl AnyOf {
+    /// How often they are in a document.
+    pub fn frequency(&self, r: &SegmentReader, d: DocId) -> tantivy::Result<f32> {
+        let (mut sum, freqs) = (0.0, self.place.has_freqs());
+        for (w, much) in &self.words {
+            let Some(mut p) = self.place.postings(r, w, detail(&self.place))? else { continue };
+            if p.doc() == d || p.doc() < d && p.seek(d) == d {
+                sum += if freqs { p.term_freq() as f32 * much } else { *much };
+            }
+        }
+        Ok(sum)
     }
 }
 
@@ -233,26 +247,63 @@ impl fmt::Debug for Combined {
 
 impl Query for Combined {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let all = self.parts.iter().flat_map(|p| self.words.iter().map(move |w| (p, w)));
         let EnableScoring::Enabled { searcher, .. } = scoring else {
-            return plain(all.map(|(p, w)| p.place.term(w)), scoring);
+            return plain(self.all().map(|(p, w)| p.place.term(w)), scoring);
         };
-        let mut most = 0;
-        for (p, w) in all {
-            most = most.max(p.place.docs(searcher, w)?);
-        }
+        let (most, one) = self.known(searcher)?;
         if most == 0 {
             return Ok(Box::new(EmptyWeight));
         }
+        let counts = Counts::of(&self.parts[0].place, one, [most]);
+        Ok(Box::new(CombinedWeight { query: self.clone(), counts }))
+    }
+}
+
+/// What there is to know about words in some fields and one document.
+pub struct Told {
+    pub totals: Totals,
+    /// In how many documents they are.
+    pub docs: u64,
+    /// How often they are in this one, and how long it is.
+    pub freq: f32,
+    pub length: u32,
+}
+
+impl Combined {
+    fn all(&self) -> impl Iterator<Item = (&Part, &String)> {
+        self.parts.iter().flat_map(|p| self.words.iter().map(move |w| (p, w)))
+    }
+
+    /// In how many documents a word is, and what there is of the fields.
+    fn known(&self, s: &Searcher) -> tantivy::Result<(u64, Totals)> {
+        let mut most = 0;
+        for (p, w) in self.all() {
+            most = most.max(p.place.docs(s, w)?);
+        }
         let (mut one, mut words) = (Totals::default(), 0i64);
         for p in &self.parts {
-            let t = p.place.totals(searcher)?;
+            let t = p.place.totals(s)?;
             one.docs = one.docs.max(t.docs);
             words = (words as f64 + f64::from(p.much) * t.words as f64) as i64;
         }
         one.words = words.max(0) as u64;
-        let counts = Counts::of(&self.parts[0].place, one, [most]);
-        Ok(Box::new(CombinedWeight { query: self.clone(), counts }))
+        Ok((most, one))
+    }
+
+    /// `None` if the document has none of the words.
+    pub fn told(&self, s: &Searcher, r: &SegmentReader, d: DocId) -> tantivy::Result<Option<Told>> {
+        let (docs, totals) = self.known(s)?;
+        if docs == 0 {
+            return Ok(None);
+        }
+        let counts = Counts::of(&self.parts[0].place, totals, [docs]);
+        let w = CombinedWeight { query: self.clone(), counts };
+        let Some(mut t) = w.open(r, 1.0)? else { return Ok(None) };
+        if t.doc != d && (t.doc > d || t.seek(d) != d) {
+            return Ok(None);
+        }
+        let (freq, length) = t.counted();
+        Ok(Some(Told { totals, docs, freq, length }))
     }
 }
 
@@ -263,6 +314,16 @@ struct CombinedWeight {
 
 impl Weight for CombinedWeight {
     fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(self.open(r, boost)?.map_or_else(|| Box::new(EmptyScorer) as _, |s| Box::new(s) as _))
+    }
+
+    fn explain(&self, r: &SegmentReader, d: DocId) -> tantivy::Result<Explanation> {
+        explained(self, &self.query, r, d)
+    }
+}
+
+impl CombinedWeight {
+    fn open(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Option<Together>> {
         let (mut list, mut parts) = (Vec::new(), Vec::new());
         for p in &self.query.parts {
             for w in &self.query.words {
@@ -280,19 +341,13 @@ impl Weight for CombinedWeight {
         let parts =
             parts.into_iter().map(|(t, much, j)| Ok((t, much, j?))).collect::<tantivy::Result<Vec<_>>>()?;
         if list.is_empty() {
-            return Ok(Box::new(EmptyScorer));
+            return Ok(None);
         }
         let mut s = Together { list, parts, doc: 0, judge: self.counts.judge(r, boost)? };
         s.settle();
-        Ok(Box::new(s))
+        Ok(Some(s))
     }
 
-    fn explain(&self, r: &SegmentReader, d: DocId) -> tantivy::Result<Explanation> {
-        explained(self, &self.query, r, d)
-    }
-}
-
-impl CombinedWeight {
     /// One that knows how long the texts of a part are.
     fn judge_of(&self, p: &Part, r: &SegmentReader) -> tantivy::Result<Judge> {
         Counts::with(&p.place, 1.0, 1.0).judge(r, 1.0)
@@ -312,6 +367,25 @@ impl Together {
     fn settle(&mut self) -> DocId {
         self.doc = self.list.iter().map(|p| p.0.doc()).min().unwrap_or(TERMINATED);
         self.doc
+    }
+
+    /// How often the words are in this document, and how long it is.
+    fn counted(&mut self) -> (f32, u32) {
+        let d = self.doc;
+        let here = self.list.iter().filter(|p| p.0.doc() == d);
+        let freq =
+            here.map(|(p, much, freqs)| if *freqs { p.term_freq() as f32 * much } else { *much }).sum();
+        let (mut all, mut found) = (0.0, false);
+        for (there, much, judge) in &mut self.parts {
+            if there.doc() < d {
+                there.seek(d);
+            }
+            if there.doc() == d {
+                all += *much * length(rounded(judge.length(d))) as f32;
+                found = true;
+            }
+        }
+        (freq, if found { (all + 0.5).floor() as u32 } else { 1 })
     }
 }
 
@@ -345,20 +419,7 @@ impl DocSet for Together {
 
 impl Scorer for Together {
     fn score(&mut self) -> Score {
-        let d = self.doc;
-        let here = self.list.iter().filter(|p| p.0.doc() == d);
-        let freq =
-            here.map(|(p, much, freqs)| if *freqs { p.term_freq() as f32 * much } else { *much }).sum();
-        let (mut all, mut found) = (0.0, false);
-        for (there, much, judge) in &mut self.parts {
-            if there.doc() < d {
-                there.seek(d);
-            }
-            if there.doc() == d {
-                all += *much * length(rounded(judge.length(d))) as f32;
-                found = true;
-            }
-        }
-        self.judge.of(freq, if found { (all + 0.5).floor() as u32 } else { 1 })
+        let (freq, length) = self.counted();
+        self.judge.of(freq, length)
     }
 }

@@ -177,6 +177,13 @@ impl Call<'_> {
                 return Some(Err(e));
             }
         }
+        if let ("POST", [_, "_delete_by_query"]) = (m, p) {
+            match self.search_body(app).and_then(|b| self.deletes_some(&b)) {
+                Ok(false) => {}
+                Ok(true) => return None,
+                Err(e) => return Some(Err(e)),
+            }
+        }
         self.is_shared(m, p).then(|| self.share(app, c, m, p))
     }
 
@@ -210,7 +217,7 @@ impl Call<'_> {
         }
         let alone = match api {
             "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
-            | "_async_search" | "_query" | "_sql" => true,
+            | "_async_search" | "_query" | "_sql" | "_explain" | "_validate" | "_terms_enum" => true,
             "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
             "_monitoring" | "_tasks" | "_security" => true,
             "_cluster" => p != ["_cluster", "settings"],
