@@ -41,7 +41,7 @@ const FEATURES: [(&str, bool, bool); 27] = [
     ("ccr", false, true),
     ("data_streams", true, true),
     ("data_tiers", true, false),
-    ("enrich", true, false),
+    ("enrich", true, true),
     ("enterprise_search", false, true),
     ("eql", true, false),
     ("esql", true, true),
@@ -229,10 +229,7 @@ impl Call<'_> {
             // Kibana sends its own measurements, which Elasticsearch ignores too unless told not to.
             ("POST", ["_monitoring", "bulk"]) => ok(json!({"took": 0, "ignored": true, "errors": false})),
             ("GET", [_, "_ccr", "info"]) => ok(json!({"follower_indices": []})),
-            (
-                "GET",
-                ["_rollup", "data", _] | [_, "_rollup", "data"] | ["_remote", "info"] | ["_enrich", ..],
-            ) => ok(json!({})),
+            ("GET", ["_rollup", "data", _] | [_, "_rollup", "data"] | ["_remote", "info"]) => ok(json!({})),
             ("GET", ["_ml", "anomaly_detectors", ..]) => ok(json!({"count": 0, "jobs": []})),
             ("GET", ["_resolve", "index", x]) => self.resolve_index(app, x),
             ("GET", ["_resolve", "cluster", rest @ ..]) => {

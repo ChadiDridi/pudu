@@ -10,6 +10,7 @@ mod pipes;
 mod render;
 mod run;
 mod sums;
+mod typed;
 
 use std::sync::Arc;
 
@@ -30,6 +31,7 @@ use sums::Compared;
 pub use crate::asked::Key;
 pub use render::{finish, Info, More};
 pub use run::{merge, plan, Partial, Plan, Run};
+pub use typed::{typed, Kind as Named};
 
 /// Collects all `top_hits` among some aggregations.
 pub fn tops(l: &[Agg], out: &mut Vec<Arc<Request>>) {

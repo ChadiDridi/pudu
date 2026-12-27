@@ -187,3 +187,4 @@ and `JSON`. What does not: classes, lambdas, splat arguments, global variables, 
 
 Processors can have an `if` and an `on_failure`. `script` runs [Painless](SCRIPTS.md) with `ctx`.
 A pipeline may change `_index` to send a document elsewhere, and may call others with `pipeline`.
+`enrich` adds what [other indices know](ENRICH.md).

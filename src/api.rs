@@ -37,6 +37,7 @@ mod analyze;
 mod cluster;
 mod compat;
 mod door;
+mod enrich;
 mod explain;
 mod lookup;
 mod security;
@@ -100,6 +101,8 @@ pub struct App {
     /// The same for those who are not known yet.
     lobby: tokio::sync::Semaphore,
     pub jobs: Arc<crate::snapshots::jobs::Jobs>,
+    /// The enrich policies that this node executes.
+    enriching: Mutex<BTreeSet<String>>,
     /// For threads that go on after the request that started them.
     me: Weak<App>,
 }
@@ -129,6 +132,7 @@ impl App {
             bodies_kb,
             lobby: tokio::sync::Semaphore::new(4 << 10),
             jobs: Default::default(),
+            enriching: Mutex::default(),
             me: me.clone(),
         }))
     }
@@ -173,6 +177,7 @@ impl App {
         if !self.leads() {
             return;
         }
+        self.tidy_copies();
         let jobs = match lifecycle::jobs(&self.engine, crate::dates::now_ms()) {
             Ok(j) => j,
             Err(e) => return eprintln!("error: lifecycle: {e:#}"),
@@ -581,7 +586,38 @@ impl<'a> Call<'a> {
         if self.flag("include_named_queries_score") {
             o.insert(search::NAMED_SCORES.into(), json!(true));
         }
+        if let Some(s) = self.suggestion()? {
+            o.insert("suggest".into(), s);
+        }
         Ok(b)
+    }
+
+    /// One `term` suggester can be asked for with parameters.
+    fn suggestion(&self) -> Result<Option<Value>> {
+        let wrong = |m: String| EsError::bad("illegal_argument_exception", m);
+        let Some(field) = self.param("suggest_field") else {
+            return match ["suggest_text", "suggest_size", "suggest_mode"]
+                .iter()
+                .find(|k| self.param(k).is_some())
+            {
+                Some(k) => {
+                    let m = format!(
+                        "request [/{}] contains parameters [{k}] but missing 'suggest_field' parameter.",
+                        self.path.join("/")
+                    );
+                    Err(wrong(m).into())
+                }
+                None => Ok(None),
+            };
+        };
+        let Some(text) = self.param("suggest_text").or(self.param("q")) else {
+            return Err(wrong("[suggest_field] needs [suggest_text] or [q]".into()).into());
+        };
+        let mut o = json!({"field": field, "suggest_mode": self.param("suggest_mode").unwrap_or("missing")});
+        if let Some(n) = self.param("suggest_size") {
+            o["size"] = json!(n);
+        }
+        Ok(Some(json!({ field: {"text": text, "term": o} })))
     }
 
     fn source_param(&self) -> Option<Value> {
@@ -622,6 +658,7 @@ impl<'a> Call<'a> {
 
     /// Does what a request asks for, after it is clear that it may.
     fn carry_out(&self, app: &App, m: &str, p: &[&str]) -> Result<Reply> {
+        self.may_enrich(app, m, p)?;
         if let Some(c) = app.engine.cluster() {
             if let Some(r) = self.everywhere(app, &c, m, p) {
                 return r;
@@ -629,8 +666,8 @@ impl<'a> Call<'a> {
         } else if let Some(r) = self.entry_only(app, m, p) {
             return r;
         }
-        let r =
-            self.compat(app, m, p).or_else(|| self.snapshots(app, m, p)).or_else(|| self.tables(app, m, p));
+        let r = self.compat(app, m, p).or_else(|| self.snapshots(app, m, p));
+        let r = r.or_else(|| self.tables(app, m, p)).or_else(|| self.enrich(app, m, p));
         if let Some(r) = r.or_else(|| self.security(app, m, p)) {
             return r;
         }
@@ -734,6 +771,11 @@ impl<'a> Call<'a> {
             ("GET", [i, "_source", id]) => {
                 let (idx, sights) = self.single(app, i)?;
                 self.check_routing(app, i, Some(id))?;
+                let filter = SourceFilter::parse(self.source_param().as_ref());
+                if filter == SourceFilter::None {
+                    let m = "Validation Failed: 1: fetching source can not be disabled;";
+                    return Err(EsError::bad("action_request_validation_exception", m).into());
+                }
                 match self.docs(app, &[(idx, id, sights)])?.remove(0) {
                     Some(d) if d.source.is_empty() => Err(EsError::new(
                         404,
@@ -741,6 +783,7 @@ impl<'a> Call<'a> {
                         format!("Source not found [{i}]/[{id}]"),
                     )
                     .into()),
+                    Some(d) if filter.needs_parsing() => ok(filter.apply(&serde_json::from_str(&d.source)?)),
                     Some(d) => raw(200, d.source),
                     None => Err(EsError::new(
                         404,
@@ -798,6 +841,8 @@ impl<'a> Call<'a> {
 
             ("GET", ["_mapping" | "_mappings"]) => self.mappings(app, ""),
             ("GET", [i, "_mapping" | "_mappings"]) => self.mappings(app, i),
+            ("GET", ["_mapping" | "_mappings", "field", f]) => self.field_mappings(app, "", f),
+            ("GET", [i, "_mapping" | "_mappings", "field", f]) => self.field_mappings(app, i, f),
             ("PUT" | "POST", [i, "_mapping" | "_mappings"]) => {
                 let b = self.json()?;
                 self.indices(app, i)?.iter().try_for_each(|x| x.put_mapping(&b))?;
@@ -1560,6 +1605,16 @@ impl<'a> Call<'a> {
         Ok(Cow::Owned(b))
     }
 
+    /// A search with the limits of what may be seen.
+    fn limited<'b>(&self, b: &'b Value, snap: &Snapshot, sights: Option<&Value>) -> Cow<'b, Value> {
+        let mut b = limited(b, sights);
+        if sights.is_some() && b.get("suggest").is_some_and(|s| !s.is_null()) {
+            let open = snap.indices().filter(|i| self.may(i) == Some(None)).map(str::to_string);
+            crate::query::with_open(&mut b.to_mut()["query"], open.collect());
+        }
+        b
+    }
+
     /// How to show how many hits there are.
     fn total(&self, b: &Value) -> search::Total {
         match (b.get("track_total_hits"), self.flag("rest_total_hits_as_int")) {
@@ -1587,10 +1642,13 @@ impl<'a> Call<'a> {
             };
             Request::parse(b)?;
             let b = &*self.weighed(app, b, &snap)?;
-            let b = &*limited(b, sights.as_ref());
+            let b = &*self.limited(b, &snap, sights.as_ref());
             let mut r = search::run(&snap, &Request::parse(b)?, b)?;
             self.partial(&r.shards)?;
             r.show = show;
+            if self.flag("typed_keys") {
+                r.with_types(&snap, b);
+            }
             return Ok(r.to_json(&format!("\"pit_id\":{},", json!(id))));
         }
         // What is wrong with the request comes first.
@@ -1598,7 +1656,7 @@ impl<'a> Call<'a> {
         let Resolved { list, sights } = self.look(app, index)?;
         let snap = search::snapshot(&app.engine, list)?;
         let weighed = self.weighed(app, b, &snap)?;
-        let b = &*limited(&weighed, sights.as_ref());
+        let b = &*self.limited(&weighed, &snap, sights.as_ref());
         if sights.is_some() || matches!(weighed, Cow::Owned(_)) {
             req = Request::parse(b)?;
         }
@@ -1607,6 +1665,9 @@ impl<'a> Call<'a> {
         r.show = show;
         if snap.is_empty() {
             r.aggs = None;
+        }
+        if self.flag("typed_keys") {
+            r.with_types(&snap, b);
         }
         Ok(r.to_json(""))
     }
@@ -1717,11 +1778,14 @@ impl<'a> Call<'a> {
         let Resolved { list, sights } = self.look(app, index)?;
         let mut snap = search::snapshot(&app.engine, list)?;
         let b = self.weighed(app, b, &snap)?;
-        let b = limited(&b, sights.as_ref());
+        let b = self.limited(&b, &snap, sights.as_ref());
         snap.keep(ttl)?;
         let snap = Arc::new(snap);
         let (scroll, mut r) = Scroll::new(snap.clone(), &b).inspect_err(|_| snap.close())?;
         r.show = self.total(&b);
+        if self.flag("typed_keys") {
+            r.with_types(&snap, &b);
+        }
         let id = app.own_id();
         let state = Scrolling { snap: snap.clone(), scroll: Arc::new(Mutex::new(scroll)) };
         let mut s = app.scrolls.lock();
@@ -1757,11 +1821,16 @@ impl<'a> Call<'a> {
             c.expires = c.expires.max(Instant::now() + ttl);
         }
         r.show = self.total(&Value::Null);
+        r.typed = self.flag("typed_keys");
         raw(200, r.to_json(&format!("\"_scroll_id\":{},", json!(id))).0)
     }
 
     fn count(&self, app: &App, index: &str) -> Result<Reply> {
-        let b = self.search_body(app)?;
+        let b = self.query_body(app)?;
+        let known = |k: &&String| matches!(k.as_str(), "query" | "runtime_mappings");
+        if let Some(k) = b.as_object().and_then(|o| o.keys().find(|k| !known(k))) {
+            return Err(EsError::parsing(format!("request does not support [{k}]")).into());
+        }
         let q = json!({"query": b.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
         let Resolved { list, sights } = self.look(app, index)?;
         let q = limited(&q, sights.as_ref());
@@ -1879,6 +1948,22 @@ impl<'a> Call<'a> {
             .map(|i| (i.name.clone(), json!({"mappings": i.mapping.read().to_json()})))
             .collect::<Map<_, _>>()
             .into())
+    }
+
+    /// The definitions of some fields, without the objects around them.
+    fn field_mappings(&self, app: &App, expr: &str, wanted: &str) -> Result<Reply> {
+        let mut out = Map::new();
+        for i in self.indices(app, expr)? {
+            let mut l = Map::new();
+            for (name, def) in i.mapping.read().definitions() {
+                if wanted.split(',').any(|w| glob(w, &name)) {
+                    let last = name.rsplit('.').next().unwrap_or_default().to_string();
+                    l.insert(name.clone(), json!({"full_name": name, "mapping": {last: def}}));
+                }
+            }
+            out.insert(i.name.clone(), json!({"mappings": l}));
+        }
+        ok(out.into())
     }
 
     fn settings(&self, app: &App, expr: &str) -> Result<Reply> {
@@ -2422,14 +2507,14 @@ impl<'a> Call<'a> {
                     .into());
                 }
                 e.state_put("script", id, Some(b))?;
-                ingest::forget();
+                ingest::forget(e);
                 acknowledged()
             }
             "DELETE" => {
                 if !e.state_put("script", id, None)? {
                     return Err(missing().into());
                 }
-                ingest::forget();
+                ingest::forget(e);
                 acknowledged()
             }
             _ => match e.state_get("script", id) {
@@ -2448,10 +2533,13 @@ impl<'a> Call<'a> {
                     .map_err(|e| EsError::bad("parse_exception", format!("{e:#}")))?,
             ),
         };
+        // Those who only may look at pipelines would see what these know otherwise.
+        let sees = self.who.cluster(rights::cluster::ENRICH_READ | rights::cluster::PIPES);
         let docs = b["docs"].as_array().into_iter().flatten().map(|d| {
             let get = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or(k).to_string();
             let doc = d["_source"].as_object().cloned().unwrap_or_default();
-            match p.run(crate::filters::ingested(doc, &get("_index"), Some(&get("_id")))) {
+            let run = || p.run(crate::filters::ingested(doc, &get("_index"), Some(&get("_id"))));
+            match if sees { run() } else { crate::enrich::without(run) } {
                 Ok(Some(mut e)) => {
                     let m = |e: &mut crate::event::Event, k| e.meta.shift_remove(k).unwrap_or_default();
                     json!({"doc": {"_index": m(&mut e, "_index"), "_id": m(&mut e, "_id"), "_ingest": m(&mut e, "_ingest"), "_source": e.data}})

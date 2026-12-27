@@ -24,7 +24,7 @@ curl -XPUT localhost:9200/orders -H 'Content-Type: application/json' -d '{
 | --- | --- |
 | Texts | `text`, `match_only_text`, `search_as_you_type`, `keyword`, `constant_keyword`, `wildcard`, `version`, `token_count` |
 | Numbers | `long`, `integer`, `short`, `byte`, `unsigned_long`, `double`, `float`, `half_float`, `scaled_float` |
-| Others | `date`, `date_nanos`, `boolean`, `ip`, `binary`, `geo_point`, `dense_vector`, `flattened`, `alias` |
+| Others | `date`, `date_nanos`, `boolean`, `ip`, `binary`, `geo_point`, `dense_vector`, `flattened`, `alias`, [`completion`](SEARCH.md#while-somebody-is-typing) |
 | Ranges | `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range` |
 | Objects | `object`, `nested` |
 

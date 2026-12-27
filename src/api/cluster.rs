@@ -225,6 +225,7 @@ impl Call<'_> {
             "_index_template" => p.get(1).is_some_and(|p| p.starts_with("_simulate")),
             "_scripts" => p.last() == Some(&"_execute"),
             "_ilm" => p.last() == Some(&"retry"),
+            "_enrich" => p.last() == Some(&"_execute"),
             "_pudu" => matches!(p, ["_pudu", "lifecycle"] | ["_pudu", "alert", "_test"]),
             _ => false,
         };

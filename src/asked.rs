@@ -169,6 +169,7 @@ fn kind(ctx: &Ctx<'_>, t: &Target, other: Type) -> Of {
         | Target::Index(_)
         | Target::Text(_)
         | Target::Range(..)
+        | Target::Completion(_)
         | Target::Vector(..) => Of::Text,
     }
 }

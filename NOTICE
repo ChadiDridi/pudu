@@ -14,8 +14,11 @@ spans, intervals and similar documents (its MoreLikeThis) in src/query and the h
     The Apache Software Foundation (http://www.apache.org/).
 
 Pudu contains no code of Elasticsearch, Logstash or Kibana. What they do was observed from outside. For the options
-of more_like_this (src/query/similar.rs, src/api/lookup.rs) and for rescoring (src/search/rescore.rs), OpenSearch 2.11
-(https://opensearch.org, Copyright OpenSearch Contributors, Apache License 2.0) was read as well.
+of more_like_this (src/query/similar.rs, src/api/lookup.rs), for rescoring (src/search/rescore.rs) and for suggestions
+(src/search/suggest.rs, src/search/suggest, src/complete.rs), OpenSearch 2.11 (https://opensearch.org, Copyright
+OpenSearch Contributors, Apache License 2.0) was read as well.
+
+The suggestions also follow Lucene: its DirectSpellChecker, its distances between words and its completion fields.
 
 What explanations of scores say (src/query/why.rs) and how `terms_set` counts (src/score/covering.rs) follow Lucene too.
 Numbers are spread over slices (src/query/slice.rs) with the function mix64 of HPPC (https://github.com/carrotsearch/hppc,

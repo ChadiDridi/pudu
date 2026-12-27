@@ -838,6 +838,7 @@ fn filter(kind: &str, p: &Params, named: bool, parts: &Parts, chain: &Chain) -> 
                 long: true,
                 plain: None,
                 custom: true,
+                runs: None,
             };
             for (n, _) in chain.before {
                 let k = kind_of_filter(parts, n).unwrap_or_default();
@@ -964,6 +965,12 @@ fn assemble(
         }
         _ => None,
     };
+    let runs = filters.iter().find(|(n, _)| kind(n) == "shingle").map(|(n, _)| {
+        let usual = Params::default();
+        let p = parts.filters.get(n).unwrap_or(&usual);
+        let size = |k: &str| p.size(k, 2, 2).unwrap_or(2);
+        (size("min_shingle_size"), size("max_shingle_size"), p.on("output_unigrams", true).unwrap_or(true))
+    });
     let cutter = parts.tokenizers.get(&tokenizer.0);
     let kind = cutter.and_then(|p| p.text("type")).unwrap_or(tokenizer.0.clone());
     let short = matches!(
@@ -979,6 +986,7 @@ fn assemble(
         gap: 100,
         plain,
         custom,
+        runs,
     }
 }
 

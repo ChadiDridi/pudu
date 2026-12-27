@@ -139,6 +139,8 @@ pub struct Analyzer {
     plain: Option<usize>,
     /// Whether it was put together by hand, which `explain` shows.
     pub custom: bool,
+    /// How many words it makes into one, the fewest and the most, and whether it gives single ones as well.
+    pub runs: Option<(usize, usize, bool)>,
 }
 
 impl std::fmt::Debug for Analyzer {
@@ -354,7 +356,7 @@ fn apply(filters: &[Filter], text: String) -> String {
 }
 
 /// What happens to the values of a `keyword` field, which stay in one piece.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Normalizer {
     chars: Vec<(String, CharFilter)>,
     filters: Vec<(String, Filter)>,
@@ -387,6 +389,7 @@ impl Normalizer {
             long: true,
             plain: None,
             custom: true,
+            runs: None,
         }
     }
 }

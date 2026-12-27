@@ -677,6 +677,26 @@ impl Regexp {
         self.ends[state as usize]
     }
 
+    /// Whether something matches that a text starts with. If not, nothing does either in texts that are the same up
+    /// to the place given back.
+    pub fn begins(&self, s: &str) -> Result<(), usize> {
+        let mut state = self.start;
+        for (i, c) in s.char_indices() {
+            if self.ends[state as usize] {
+                return Ok(());
+            }
+            state = self.step(state, c);
+            if state == 0 {
+                return Err(i + c.len_utf8());
+            }
+        }
+        if self.ends[state as usize] {
+            Ok(())
+        } else {
+            Err(s.len() + 1)
+        }
+    }
+
     /// Where the longest match that starts at a place ends, if it has any characters.
     pub fn longest(&self, s: &str, from: usize) -> Option<usize> {
         let (mut state, mut end) = (self.start, None);

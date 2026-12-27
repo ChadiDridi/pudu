@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 use crate::conf::{CmpOp, Cond, Plugin, RVal, Stmt};
 use crate::dates::{self, Zone};
+use crate::enrich;
 use crate::event::{display, Event, Path, Template};
 use crate::geoip;
 use crate::grok::Grok;
@@ -435,6 +436,7 @@ enum Kind {
         engine: Weak<Engine>,
     },
     FailWith(Template),
+    Enrich(Box<enrich::Adder>),
     Bytes(Path, Path),
     Sort(Path, Path, bool),
     /// Fields with dots in their names become objects.
@@ -1210,6 +1212,11 @@ impl Kind {
                     }
                 }
             }
+            Kind::Enrich(a) => match a.run(e) {
+                Ok(true) => Outcome::Ok,
+                Ok(false) => Outcome::Skip,
+                Err(m) => Outcome::Fail(m),
+            },
             Kind::FailWith(t) => Outcome::Fail(t.render(e)),
             Kind::Bytes(p, to) => {
                 let Some(s) = e.text(p) else { return Outcome::Skip };
@@ -1701,8 +1708,54 @@ fn painless(v: &Value, env: &Env) -> Result<(Script, Value)> {
     Ok((script::painless::parse(&g.source, scripted::INGEST, &[]).map_err(anyhow::Error::msg)?, g.params))
 }
 
-fn processor(name: &str, body: Map<String, Value>, env: &Env) -> Result<Step> {
+/// Whether a processor uses what a policy copied, as far as older nodes know such processors.
+fn enriches(name: &str) -> bool {
+    name == "enrich" && enrich::is_known()
+}
+
+/// The processor `enrich`, which is checked like in Elasticsearch.
+fn adder(o: &mut Opts, env: &Env, ignore_missing: bool) -> Result<enrich::Adder> {
+    let need = |v: Option<Value>, k: &str| match v {
+        Some(Value::String(s)) => Ok(s),
+        Some(v) => bail!("[{k}] property isn't a string, but [{v}]"),
+        None => bail!("[{k}] required property is missing"),
+    };
+    let policy = need(o.take("policy_name"), "policy_name")?;
+    let field = Template::mustache(&need(o.take("field"), "field")?)?;
+    let target = Template::mustache(&need(o.take("target_field"), "target_field")?)?;
+    let max = match o.take("max_matches") {
+        None => 1,
+        Some(v) => {
+            let n = v.as_i64().or_else(|| v.as_str()?.parse().ok());
+            n.ok_or_else(|| {
+                anyhow!("[max_matches] property cannot be converted to an int [{}]", display(&v))
+            })?
+        }
+    };
+    if !(1..=128).contains(&max) {
+        bail!("[max_matches] should be between 1 and 128");
+    }
+    let replace = o.bool("override", true)?;
+    let a = enrich::Adder {
+        engine: env.engine.clone(),
+        policy,
+        field,
+        target,
+        ignore_missing,
+        replace,
+        max: max as usize,
+    };
+    a.check()?;
+    Ok(a)
+}
+
+fn processor(name: &str, mut body: Map<String, Value>, env: &Env) -> Result<Step> {
     let script = body.clone();
+    // These may be templates, which are looked at when it is clear what they are for.
+    let mut own = Map::new();
+    if enriches(name) {
+        own = ["field", "target_field"].iter().filter_map(|k| body.shift_remove_entry(*k)).collect();
+    }
     let mut o = Opts { map: body, path: Path::dotted };
     let only = o.take("if").map(|v| painless(&v, env)).transpose().context("if")?;
     o.ignore(&["tag", "description"]);
@@ -1876,6 +1929,10 @@ fn processor(name: &str, body: Map<String, Value>, env: &Env) -> Result<Step> {
             None => Kind::UrlDecode(need()?),
         },
         "bytes" => Kind::Bytes(need()?, to()?),
+        _ if enriches(name) => {
+            o.map.extend(own);
+            Kind::Enrich(Box::new(adder(&mut o, env, ignore_missing)?))
+        }
         "sort" => {
             let desc = match o.str("order").as_deref() {
                 None | Some("asc") => false,
@@ -1902,7 +1959,7 @@ fn processor(name: &str, body: Map<String, Value>, env: &Env) -> Result<Step> {
     o.done()?;
     let mut f = Filter::bare(kind);
     f.only = only;
-    let own = ["set", "append", "drop", "remove", "script", "pipeline", "fail", "dot_expander"];
+    let own = ["set", "append", "drop", "remove", "script", "pipeline", "fail", "dot_expander", "enrich"];
     if !ignore_missing && !own.contains(&name) {
         f.required = Some(need()?);
     }

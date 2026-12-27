@@ -11,7 +11,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use tantivy::columnar::Column;
 use tantivy::index::SegmentId;
-use tantivy::indexer::{IndexWriterOptions, LogMergePolicy, UserOperation};
+use tantivy::indexer::{IndexWriterOptions, LogMergePolicy, NoMergePolicy, UserOperation};
 use tantivy::schema::document::{ReferenceValue, ReferenceValueLeaf};
 use tantivy::schema::{
     Document, Field, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema, TextFieldIndexing, Value as _,
@@ -36,7 +36,7 @@ use crate::search::SourceFilter;
 use crate::security::rights::{self, Sight};
 use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
-use crate::{dates, entry, error::EsError, security};
+use crate::{dates, enrich, entry, error::EsError, security};
 
 pub mod restore;
 
@@ -610,11 +610,16 @@ impl Idx {
                 .memory_budget_per_thread(self.cfg.storage.writer_memory())
                 .build();
             let writer: IndexWriter<Queued> = self.index.writer_with_options(opts)?;
-            let mut mp = LogMergePolicy::default();
-            // The policy merges about ten segments of similar size at a time.
-            mp.set_max_docs_before_merge(self.cfg.storage.merge_docs() / 10);
-            mp.set_del_docs_ratio_before_merge(0.3);
-            writer.set_merge_policy(Box::new(mp));
+            if enrich::origin(&self.name).is_some() {
+                // All of them are merged at the end, in their order.
+                writer.set_merge_policy(Box::new(NoMergePolicy));
+            } else {
+                let mut mp = LogMergePolicy::default();
+                // The policy merges about ten segments of similar size at a time.
+                mp.set_max_docs_before_merge(self.cfg.storage.merge_docs() / 10);
+                mp.set_del_docs_ratio_before_merge(0.3);
+                writer.set_merge_policy(Box::new(mp));
+            }
             w.writer = Some(writer);
             w.replay |= w.dirty_since.is_some();
         }
@@ -674,7 +679,10 @@ impl Idx {
                 }
                 _ => {}
             }
-            r.map_err(|e| EsError::bad("document_parsing_exception", e.to_string()))?
+            r.map_err(|e| match e.downcast::<EsError>() {
+                Ok(e) => e,
+                Err(e) => EsError::bad("document_parsing_exception", e.to_string()),
+            })?
         };
         w.meta_dirty |= changed;
         for p in std::mem::take(&mut flat.ignored) {
@@ -1249,7 +1257,15 @@ impl Idx {
             self.commit_locked(&mut w, false)?;
             self.index.searchable_segment_metas()?
         };
-        segments.sort_by_key(|s| s.num_docs());
+        if enrich::origin(&self.name).is_some() {
+            self.reader.reload()?;
+            let s = self.reader.searcher();
+            let l: HashMap<_, _> =
+                s.segment_readers().iter().map(|r| r.segment_id()).zip(self.ranks(&s)?).collect();
+            segments.sort_by_key(|s| l.get(&s.id()).copied());
+        } else {
+            segments.sort_by_key(|s| s.num_docs());
+        }
         while !segments.is_empty() {
             let mut docs = 0;
             let fits = segments.iter().take_while(|s| {
@@ -1459,6 +1475,12 @@ pub struct IdxStats {
     pub deleted: u64,
     pub segments: usize,
     pub bytes: u64,
+}
+
+/// Whether an index is for what enrich policies copy. Templates are not about them, and they do not come into
+/// being because somebody writes to them.
+fn is_copy(name: &str) -> bool {
+    name.starts_with(enrich::PREFIX) && enrich::is_known()
 }
 
 /// Whether a new index is not divided: those of Kibana and the like are small, and are read all
@@ -1750,6 +1772,9 @@ pub struct Engine {
     exec: Executor,
     /// For the documents of answers.
     pub room: Arc<Room>,
+    /// What enrich policies copied, as far as it was looked into here.
+    pub copies: enrich::Copies,
+    pub pipelines: crate::filters::IngestCache,
     /// In a cluster, the state is written once for each entry of the log, when all of it is done.
     changed: AtomicBool,
     /// Goes up whenever users, roles or API keys change.
@@ -1921,6 +1946,8 @@ impl Engine {
         }
         let e = Engine {
             room: Room::new(cfg.storage.search_memory()),
+            copies: Default::default(),
+            pipelines: Default::default(),
             cfg,
             server: Default::default(),
             started: Instant::now(),
@@ -2100,7 +2127,8 @@ impl Engine {
         self.access.fetch_add(1, Ordering::Release);
         self.changed.store(false, Ordering::Relaxed);
         self.doomed.lock().clear();
-        crate::ingest::forget();
+        crate::ingest::forget(self);
+        self.copies.clear();
         Ok(())
     }
 
@@ -2134,6 +2162,13 @@ impl Engine {
 
     pub fn index(&self, name: &str) -> Option<Arc<Idx>> {
         self.indices.read().get(name).cloned()
+    }
+
+    /// The names of the indices behind one alias.
+    pub fn behind(&self, alias: &str) -> Vec<String> {
+        let st = self.state.read();
+        let a = st.sections.get("aliases").and_then(|s| s.get(alias)?.as_object());
+        a.map(|o| o.keys().cloned().collect()).unwrap_or_default()
     }
 
     /// Every alias with its indices and their options.
@@ -2187,7 +2222,9 @@ impl Engine {
         let map = self.indices.read();
         let shown = |i: &Idx| hidden || !i.hidden();
         let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
-        if expr == "*" && may("*") == Some(None) {
+        // What enrich policies copied is not meant by a role about all indices.
+        let sees_all = || may("*") == Some(None) && (!hidden || may(enrich::PREFIX) == Some(None));
+        if expr == "*" && sees_all() {
             // The indices behind a data stream are hidden, the stream is not.
             let behind = self.shown_streams("*", hidden);
             let list = map.values().filter(|i| shown(i) || behind.contains(&i.name)).cloned().collect();
@@ -2274,6 +2311,9 @@ impl Engine {
         let name = &*date_name(name)?;
         if let Some(i) = self.existing_target(name)? {
             return Ok(i);
+        }
+        if is_copy(name) {
+            return Err(EsError::index_not_found(name).into());
         }
         let made = if self.template_for(name).is_some_and(|t| t["data_stream"].is_object()) {
             self.create_stream(name).map(|_| ())
@@ -2444,7 +2484,7 @@ impl Engine {
             return Err(EsError::bad("resource_already_exists_exception", msg).into());
         }
         guard(&self.cfg)?;
-        let templates = self.matching_templates(like);
+        let templates = if is_copy(like) { vec![] } else { self.matching_templates(like) };
         let mut settings = json!({});
         for t in templates.iter().chain([body]) {
             if let Some(s) = t.get("settings") {

@@ -1,30 +1,25 @@
 //! Writes that may go through an ingest pipeline first.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{Map, Value};
 
 use crate::cluster::wire::{Answer, Change, Docs, Written};
 use crate::error::EsError;
-use crate::filters::{ingested, Ingest, IngestCache};
+use crate::filters::{ingested, Ingest};
 use crate::security::rights::{index as rights, Set};
 use crate::security::{forbidden, need_of, Who};
 use crate::storage::{date_name, flat_settings, setting, Done, Engine, Idx, Op, Outcome};
 use crate::wal::Stamp;
-
-fn cache() -> &'static IngestCache {
-    static C: OnceLock<IngestCache> = OnceLock::new();
-    C.get_or_init(Default::default)
-}
 
 pub fn pipeline(engine: &Engine, name: &str) -> Result<Arc<Ingest>> {
     let Some(def) = engine.state_get("ingest_pipeline", name) else {
         let m = format!("pipeline with id [{name}] does not exist");
         return Err(EsError::bad("illegal_argument_exception", m).into());
     };
-    let mut c = cache().lock();
+    let mut c = engine.pipelines.lock();
     if let Some((d, p)) = c.get(name) {
         if *d == def {
             return Ok(p.clone());
@@ -36,8 +31,8 @@ pub fn pipeline(engine: &Engine, name: &str) -> Result<Arc<Ingest>> {
 }
 
 /// Forgets compiled pipelines, whose stored scripts may have changed.
-pub fn forget() {
-    cache().lock().clear();
+pub fn forget(engine: &Engine) {
+    engine.pipelines.lock().clear();
 }
 
 /// Writes to an index by name, which is created if needed.

@@ -44,7 +44,9 @@ mod strings;
 mod text;
 pub mod why;
 
+pub use ask::flags;
 pub use similar::in_java;
+pub use text::Edits;
 
 type Q = Box<dyn Query>;
 
@@ -92,6 +94,32 @@ pub fn limits(q: &Value) -> (Option<&Value>, &Value) {
     match q.as_object().and_then(|o| o.get(ONLY)) {
         Some(o) => (Some(&o["indices"]), &o["query"]),
         None => (None, q),
+    }
+}
+
+/// Remembers in what `limited` made that there was no query, which is not the same as one for everything if a search
+/// asks for suggestions.
+pub fn without_query(q: &mut Value) {
+    q[ONLY]["none"] = json!(true);
+}
+
+/// Remembers in what `limited` made the indices of which the asker could see everything, if they used another name for
+/// them. What suggestions tell about the words of these is no secret then.
+pub fn with_open(q: &mut Value, open: Vec<String>) {
+    q[ONLY]["open"] = json!(open);
+}
+
+/// The indices that `with_open` remembered.
+pub fn opened(q: &Value) -> Vec<String> {
+    let l = q.get(ONLY).and_then(|o| o["open"].as_array());
+    l.into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect()
+}
+
+/// Whether a search has no query of its own.
+pub fn has_none(q: Option<&Value>) -> bool {
+    match q {
+        None | Some(Value::Null) => true,
+        Some(q) => q.get(ONLY).is_some_and(|o| o.get("none") == Some(&json!(true))),
     }
 }
 
@@ -241,7 +269,7 @@ fn json_term(f: Field, path: &str) -> Term {
     Term::from_field_json_path(f, path, true)
 }
 
-fn str_term(f: Field, path: &str, v: &str) -> Term {
+pub fn str_term(f: Field, path: &str, v: &str) -> Term {
     let mut t = json_term(f, path);
     t.append_type_and_str(v);
     t
@@ -394,8 +422,8 @@ type Distance = Arc<dyn Fn(&Col, u64) -> f64 + Send + Sync>;
 type Function = Box<dyn FnMut(DocId, Score) -> f64>;
 type OpenFunction = Arc<dyn Fn(&SegmentReader) -> tantivy::Result<Function> + Send + Sync>;
 /// Whether functions can be asked about a document.
-type Known = Box<dyn Fn(DocId) -> bool>;
-type OpenKnown = Arc<dyn Fn(&SegmentReader) -> tantivy::Result<Known> + Send + Sync>;
+pub type Known = Box<dyn Fn(DocId) -> bool>;
+pub type OpenKnown = Arc<dyn Fn(&SegmentReader) -> tantivy::Result<Known> + Send + Sync>;
 
 impl<'a> Ctx<'a> {
     pub fn new(
@@ -449,6 +477,11 @@ impl<'a> Ctx<'a> {
             Some(f) => ctx.parse(f).map(Some),
             None => Ok(Some(none())),
         }
+    }
+
+    /// Whether there may be documents in this index that must not be seen.
+    pub fn is_limited(&self) -> bool {
+        self.only.is_some_and(|o| !matches!(o.get(&self.mapping.index), Some(Value::Null)))
     }
 
     /// The same for whole documents, where a mistake in the filter was or will be told elsewhere.
@@ -1235,7 +1268,7 @@ impl<'a> Ctx<'a> {
     /// another level, or that may not be seen: their mistakes would tell something about it. `None` means all.
     ///
     /// Unless `strict`, whole documents that may not be seen are left out by whoever asks.
-    fn known(&self, strict: bool) -> Option<OpenKnown> {
+    pub fn known(&self, strict: bool) -> Option<OpenKnown> {
         let level = self.mapping.has_nested().then(|| (self.fields.names, self.path.clone()));
         let seen = match self.sight() {
             Ok(q) if strict || self.path.is_some() => q.map(|q| self.sets(&q)),
@@ -1928,6 +1961,7 @@ impl<'a> Ctx<'a> {
             | Target::Date(p)
             | Target::Ip(p)
             | Target::Geo(p)
+            | Target::Completion(p)
             | Target::Range(p, _) => self.mapping.rules(p),
             Target::Vector(..) | Target::Words(..) | Target::Index(_) | Target::Unmapped => Rules::plain(),
         }
@@ -2093,7 +2127,7 @@ impl<'a> Ctx<'a> {
                 return perr(format!("Field [{f}] of type [dense_vector] doesn't support term queries"))
             }
             Target::Index(_) => self.same_everywhere(f, s, false).unwrap_or_else(none),
-            Target::Unmapped => none(),
+            Target::Completion(_) | Target::Unmapped => none(),
         })
     }
 
@@ -2326,6 +2360,13 @@ impl<'a> Ctx<'a> {
                 }
             }
             Target::Range(p, s) => return self.ranges(&of, (p, *s), (lo, hi), "INTERSECTS", format, tz),
+            Target::Completion(_) => {
+                let ty = self.mapping.type_name(self.mapping.real(f));
+                let m = format!(
+                    "failed to create query: Field [{f}] of type [{ty}] does not support range queries"
+                );
+                return Err(EsError::bad("query_shard_exception", m).into());
+            }
             Target::Bool(_) | Target::Geo(_) | Target::Vector(..) => {
                 return perr(format!("[range] queries are not supported on the type of field [{f}]"))
             }
@@ -2444,10 +2485,9 @@ impl<'a> Ctx<'a> {
         // The parts of a field are there if the field is, unless nothing is known about them but their words.
         let f = self.mapping.measured(f).unwrap_or(f);
         Ok(match self.resolve(f) {
-            Target::Text(p) | Target::Words(p, _) => Box::new(Constant(Box::new(TermQuery::new(
-                Term::from_field_text(self.fields.names, &p),
-                IndexRecordOption::Basic,
-            )))),
+            Target::Text(p) | Target::Completion(p) | Target::Words(p, _) => Box::new(Constant(Box::new(
+                TermQuery::new(Term::from_field_text(self.fields.names, &p), IndexRecordOption::Basic),
+            ))),
             Target::Keyword(p) | Target::Bool(p) | Target::Ip(p) => {
                 Box::new(ExistsQuery::new(format!("k.{p}"), false))
             }

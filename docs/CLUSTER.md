@@ -205,6 +205,10 @@ deleted when all of them have the same settings. More `shards` are for new indic
 the first new one is alone until most of the others are new as well. Give it a moment to start, then go on with the
 next one. Writes wait until most nodes are new.
 
+What a new version brings may only work when all nodes have it. With 0.13 that is so for fields of the type `completion`
+and for [enrich policies](ENRICH.md): both are refused until every node of the cluster was seen with 0.13. Do not add an
+older node after that.
+
 ## Settings
 
 ```toml

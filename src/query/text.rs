@@ -1,7 +1,7 @@
 //! Searches for words in the texts of a field. What is asked for goes through the analyzer of the field, and
 //! what comes out of it becomes a query: words, phrases, and any of these where an analyzer gives several.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
@@ -925,11 +925,39 @@ impl Ctx<'_> {
             let there = place.docs(self.searcher, word)? > 0;
             return Ok(if there { vec![(word.to_string(), 1.0)] } else { vec![] });
         }
-        let cut = word.char_indices().nth(f.prefix).map_or(word.len(), |c| c.0);
+        let boost = |w: &str, n: u8| match n {
+            0 => 1.0,
+            n => 1.0 - f32::from(n) / w.chars().count().min(length) as f32,
+        };
+        let found = self.near(place, word, edits, f.swaps, f.prefix)?;
+        let mut l: Vec<(String, f32)> = found
+            .into_iter()
+            .map(|(w, n)| {
+                let b = boost(&w, n);
+                (w, b)
+            })
+            .collect();
+        l.sort_by(|a, b| b.1.total_cmp(&a.1));
+        l.truncate(f.expansions.min(MOST_CLAUSES));
+        l.iter_mut().for_each(|w| w.1 = w.1.max(0.0));
+        Ok(l)
+    }
+
+    /// The words of a field that are up to one or two mistakes away from another one, and how many. The first
+    /// `prefix` letters have to be the same. With `swaps`, two letters in the wrong order are one mistake.
+    pub fn near(
+        &self,
+        place: &Place,
+        word: &str,
+        edits: u8,
+        swaps: bool,
+        prefix: usize,
+    ) -> Result<BTreeMap<String, u8>> {
+        let cut = word.char_indices().nth(prefix).map_or(word.len(), |c| c.0);
         let base = place.term("").serialized_value_bytes().to_vec();
         let from = [&base[..], &word.as_bytes()[..cut]].concat();
-        let dfa = AUTOMATA[usize::from(edits) - 1][usize::from(f.swaps)].build_dfa(&word[cut..]);
-        let mut found = std::collections::BTreeMap::new();
+        let dfa = AUTOMATA[usize::from(edits) - 1][usize::from(swaps)].build_dfa(&word[cut..]);
+        let mut found = BTreeMap::new();
         for r in self.searcher.segment_readers() {
             let index = r.inverted_index(place.field)?;
             let near = Near { start: &from, dfa: &dfa };
@@ -938,19 +966,12 @@ impl Ctx<'_> {
                 let Some(w) = s.key().get(base.len()..).and_then(|w| std::str::from_utf8(w).ok()) else {
                     continue;
                 };
-                let Distance::Exact(n) = dfa.eval(&w[cut..]) else { continue };
-                let boost = match n {
-                    0 => 1.0,
-                    n => 1.0 - f32::from(n) / w.chars().count().min(length) as f32,
-                };
-                found.insert(w.to_string(), boost);
+                if let Distance::Exact(n) = dfa.eval(&w[cut..]) {
+                    found.insert(w.to_string(), n);
+                }
             }
         }
-        let mut l: Vec<(String, f32)> = found.into_iter().collect();
-        l.sort_by(|a, b| b.1.total_cmp(&a.1));
-        l.truncate(f.expansions.min(MOST_CLAUSES));
-        l.iter_mut().for_each(|w| w.1 = w.1.max(0.0));
-        Ok(l)
+        Ok(found)
     }
 }
 

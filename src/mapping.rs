@@ -16,8 +16,10 @@ use tantivy::schema::OwnedValue;
 
 use crate::analysis::pack::Texts;
 use crate::analysis::{Analysis, Analyzer, TextField, STARTS};
+use crate::complete::{self, Input};
 use crate::dates::Zone;
 use crate::docs::Runtime;
+use crate::entry;
 use crate::error::EsError;
 use crate::fields::{self, text, Often, Rules};
 use crate::formats::{self, DateFormat};
@@ -69,6 +71,8 @@ pub enum FieldType {
     Range(Span),
     /// An object whose values are all keywords, without a mapping for each of them.
     Flattened,
+    /// Inputs to be found by how they start.
+    Completion,
     /// Kept in `_source` only.
     Disabled,
 }
@@ -84,7 +88,7 @@ pub enum Span {
 
 impl Span {
     /// The ends of a range. `None` if it is not one.
-    fn ends(self, v: &Value, r: &Rules, exactly: bool, coerce: bool) -> Option<(OwnedValue, OwnedValue)> {
+    pub fn ends(self, v: &Value, r: &Rules, exactly: bool, coerce: bool) -> Option<(OwnedValue, OwnedValue)> {
         if let (Span::Ip, Value::String(s)) = (self, v) {
             let (net, bits) = s.split_once('/')?;
             let ip: std::net::IpAddr = net.parse().ok()?;
@@ -177,6 +181,7 @@ impl FieldType {
             FieldType::GeoPoint => "geo_point",
             FieldType::Vector(_) => "dense_vector",
             FieldType::Flattened => "flattened",
+            FieldType::Completion => "completion",
             FieldType::Range(Span::Date) => "date_range",
             FieldType::Range(Span::Long) => "long_range",
             FieldType::Range(Span::Double) => "double_range",
@@ -208,6 +213,7 @@ impl FieldType {
             "geo_point" => FieldType::GeoPoint,
             "dense_vector" => FieldType::Vector(vector::Kind::from_json(v)?),
             "flattened" => FieldType::Flattened,
+            "completion" => FieldType::Completion,
             "date_range" => FieldType::Range(Span::Date),
             "long_range" | "integer_range" => FieldType::Range(Span::Long),
             "double_range" | "float_range" => FieldType::Range(Span::Double),
@@ -314,6 +320,16 @@ const GIVEN: &str = "Cannot index data directly into a field with a [script] par
 /// Since 3 they have their own analyzers, and texts are in the index as those made them.
 pub const READS: u64 = 3;
 
+/// The type of a field that something asks for. Nodes of older versions may have to do the same.
+fn type_for(def: &Map<String, Value>, from: From) -> Result<FieldType> {
+    match FieldType::from_json(def)? {
+        FieldType::Completion if from != From::Own && entry::level() < 4 => bail!(
+            "No handler for type [completion] as long as a node of this cluster may be older than version 0.13"
+        ),
+        t => Ok(t),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Mapping {
     /// The name of the index, which is a field as well.
@@ -410,6 +426,8 @@ pub enum Target {
     Vector(String, vector::Kind),
     /// The ends are in columns of their own, `gte` and `lte`.
     Range(String, Span),
+    /// Only suggesters look into it.
+    Completion(String),
     /// A script computes the values.
     Runtime(Arc<crate::docs::Bound>),
     /// The words of a text as values, which its field allows.
@@ -433,6 +451,7 @@ impl Target {
             | Target::Ip(p)
             | Target::Geo(p)
             | Target::Vector(p, _)
+            | Target::Completion(p)
             | Target::Range(p, _) => Some(p),
             Target::Runtime(_) | Target::Index(_) | Target::Unmapped => None,
         }
@@ -510,6 +529,7 @@ impl Mapping {
             Some(FieldType::GeoPoint) => Target::Geo(p),
             Some(FieldType::Vector(k)) => Target::Vector(p, k.clone()),
             Some(FieldType::Range(s)) => Target::Range(p, *s),
+            Some(FieldType::Completion) => Target::Completion(p),
             Some(FieldType::Disabled) | None => Target::Unmapped,
         }
     }
@@ -676,6 +696,7 @@ impl Mapping {
             let able = match t {
                 Some(FieldType::Disabled) => (false, ty == "binary" && r.columns),
                 Some(FieldType::Vector(_)) => (self.defs.get(own).is_none_or(|d| d["index"] != false), false),
+                Some(FieldType::Completion) => (r.index, false),
                 Some(FieldType::Text { .. }) => (r.index, matches!(self.column(f), Target::Words(..))),
                 Some(FieldType::Range(_) | FieldType::Flattened) => (r.index, r.columns),
                 _ if ty == "unsigned_long" => (r.index, r.columns),
@@ -830,6 +851,7 @@ impl Mapping {
                     return Err(EsError::bad("illegal_argument_exception", why).into());
                 }
             }
+            next.check_contexts()?;
             if next.count() > next.max_fields.max(self.count()) {
                 bail!("Limit of total fields [{}] has been exceeded", next.max_fields);
             }
@@ -916,6 +938,27 @@ impl Mapping {
         self.rest.get("_routing").and_then(|r| fields::is_true(r.get("required")?)) == Some(true)
     }
 
+    /// Whether the fields that suggestions take their places from have places.
+    fn check_contexts(&self) -> Result<()> {
+        for (f, t) in &self.fields {
+            let Some(c) = &self.rules(f).complete else { continue };
+            if *t != FieldType::Completion {
+                continue;
+            }
+            for x in c.contexts.iter().filter(|x| x.geo.is_some()) {
+                let Some(p) = &x.path else { continue };
+                let (ty, name) = (self.type_name(self.real(p)), &x.name);
+                let m = match self.fields.contains_key(self.real(p)) {
+                    true if ty == "geo_point" => continue,
+                    true => format!("field [{p}] referenced in context [{name}] must be mapped to geo_point, found [{ty}]"),
+                    false => format!("field [{p}] referenced in context [{name}] is not defined in the mapping"),
+                };
+                return Err(EsError::bad("parse_exception", m).into());
+            }
+        }
+        Ok(())
+    }
+
     fn check_templates(&self, t: &Value) -> Result<()> {
         let Some(l) = t.as_array() else {
             bail!("Dynamic template syntax error. An array of named objects is expected.")
@@ -965,7 +1008,7 @@ impl Mapping {
             let r = match ty {
                 Some("object" | "nested" | "alias") | None => Ok(()),
                 Some(_) if t.contains_key("runtime") => Runtime::new("f", &def).map(|_| ()),
-                Some(_) => FieldType::from_json(o).and_then(|_| fields::check("f", o)),
+                Some(_) => type_for(o, From::Change).and_then(|_| fields::check("f", o)),
             };
             if let Err(e) = r {
                 bail!("dynamic template [{name}] has invalid content: {e}");
@@ -1029,7 +1072,7 @@ impl Mapping {
                 } else if both {
                     let mut own = def.clone();
                     own.shift_remove("properties");
-                    match FieldType::from_json(&own) {
+                    match type_for(&own, from) {
                         Ok(t) => self.define(path, t, &own, from)?,
                         Err(_) if lenient => {}
                         Err(e) => return Err(e),
@@ -1053,7 +1096,7 @@ impl Mapping {
                 }
                 self.forget(&path);
             }
-            match FieldType::from_json(def) {
+            match type_for(def, from) {
                 Ok(t) => {
                     if self.modern && matches!(from, From::Request | From::Template) {
                         self.forget(&path);
@@ -1234,6 +1277,9 @@ impl Mapping {
         Ok(match FieldType::from_json(def)? {
             // Older versions kept the value in every document.
             FieldType::Constant(_) if !self.modern => FieldType::Keyword { ignore_above: 8191 },
+            FieldType::Completion if !self.analyzed => {
+                bail!("No handler for type [completion] in an index that was made by a version before 0.10")
+            }
             t => t,
         })
     }
@@ -1301,7 +1347,8 @@ impl Mapping {
 
     fn define(&mut self, path: String, ty: FieldType, def: &Map<String, Value>, from: From) -> Result<()> {
         let lenient = from == From::Template;
-        let ty = if matches!(ty, FieldType::Constant(_)) { self.read_type(def)? } else { ty };
+        let own = matches!(ty, FieldType::Constant(_) | FieldType::Completion);
+        let ty = if own { self.read_type(def)? } else { ty };
         let mut def = def.clone();
         if self.modern {
             let ty = def.get("type").and_then(Value::as_str).unwrap_or("object").to_string();
@@ -1349,7 +1396,7 @@ impl Mapping {
                 self.set_rules(&join(&path, sub), d);
                 continue;
             }
-            match FieldType::from_json(d) {
+            match type_for(d, from) {
                 Ok(t) => {
                     let name = join(&path, sub);
                     self.define(name.clone(), t, d, from)?;
@@ -1467,6 +1514,24 @@ impl Mapping {
             let o = s.as_object_mut().unwrap();
             cur = o.entry("properties").or_insert_with(|| json!({})).as_object_mut().unwrap();
         }
+    }
+
+    /// The definition of each field by its whole name, sub-fields and aliases among them.
+    pub fn definitions(&self) -> Vec<(String, Value)> {
+        fn walk(l: &Value, around: &str, out: &mut Vec<(String, Value)>) {
+            for (k, def) in l.as_object().into_iter().flatten() {
+                let name = format!("{around}{k}");
+                let inside = def["properties"].as_object().filter(|p| !p.is_empty());
+                let is_object = matches!(def["type"].as_str(), None | Some("object" | "nested"));
+                ["properties", "fields"].iter().for_each(|p| walk(&def[*p], &format!("{name}."), out));
+                if !is_object && inside.is_none() {
+                    out.push((name, def.clone()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.to_json()["properties"], "", &mut out);
+        out
     }
 
     pub fn to_json(&self) -> Value {
@@ -1647,8 +1712,8 @@ impl Mapping {
                     return Runtime::new(path, &def).is_ok().then_some(Guess::Runtime(def));
                 }
                 let o = def.as_object()?;
-                let ok =
-                    FieldType::from_json(o).is_ok() && (!self.modern || self.check_field(path, o).is_ok());
+                let ok = type_for(o, From::Template).is_ok()
+                    && (!self.modern || self.check_field(path, o).is_ok());
                 return ok.then_some(Guess::Field(def));
             }
         }
@@ -1714,6 +1779,8 @@ pub struct Flat {
     pub children: Vec<Flat>,
     /// The fields with a value that is not in the index.
     pub ignored: Vec<String>,
+    /// The values of `completion` fields, until the whole document is known.
+    inputs: Vec<(String, Input)>,
     /// What goes into the document around this object of a `nested` field.
     up: Option<Box<Flat>>,
 }
@@ -1726,8 +1793,9 @@ impl Flat {
 
     /// Its own values, without the objects inside of it.
     fn values(&self) -> Flat {
-        let Flat { text, keyword, number, names, .. } = self;
+        let Flat { text, keyword, number, names, inputs, .. } = self;
         Flat {
+            inputs: inputs.clone(),
             text: text.clone(),
             keyword: keyword.clone(),
             number: number.clone(),
@@ -1747,6 +1815,7 @@ impl Flat {
             });
         }
         self.names.extend(o.names);
+        self.inputs.extend(o.inputs);
         o.ignored.iter().for_each(|p| self.ignore(p));
         if let Some(up) = o.up {
             self.above(1).take(*up);
@@ -1881,6 +1950,9 @@ impl Mapping {
             Some(FieldType::Text { .. }) if self.type_name(name) == "search_as_you_type" => {
                 Err(format!("Fielddata is not supported on field [{name}] of type [search_as_you_type]"))
             }
+            Some(FieldType::Completion) => {
+                Err(format!("Fielddata is not supported on field [{name}] of type [completion]"))
+            }
             None if self.analyzed && self.whole_of(name).is_some() => {
                 Err(format!("Fielddata is not supported on field [{name}] of type [search_as_you_type]"))
             }
@@ -1946,7 +2018,54 @@ impl Mapping {
             path.push_str(k);
             self.visit(&mut path, v, out, changed, 0)?;
         }
+        self.settle(out)
+    }
+
+    /// Makes words of the inputs of `completion` fields, whose contexts can be in other fields.
+    fn settle(&self, out: &mut Flat) -> Result<()> {
+        out.children.iter_mut().try_for_each(|c| self.settle(c))?;
+        for (path, i) in std::mem::take(&mut out.inputs) {
+            let Some(c) = &self.rules(&path).complete else { continue };
+            let mut found = Vec::new();
+            for (n, x) in c.contexts.iter().enumerate() {
+                if let Some(p) = &x.path {
+                    found.extend(self.context(out, p, x.geo)?.into_iter().map(|v| (n, v)));
+                }
+            }
+            for w in c.words(&path, &i, &found)? {
+                push(&mut out.text, &path, OwnedValue::Str(w));
+            }
+        }
         Ok(())
+    }
+
+    /// The values of a field of a document as contexts.
+    fn context(&self, out: &Flat, path: &str, geo: Option<u32>) -> Result<Vec<String>> {
+        let of = self.resolve(path);
+        let l = match &of {
+            Target::Keyword(_) | Target::Ip(_) | Target::Bool(_) => &out.keyword,
+            Target::Text(_) => &out.text,
+            Target::Long(_) | Target::Double(_) | Target::Date(_) | Target::Geo(_) => &out.number,
+            _ => return Ok(vec![]),
+        };
+        let mut all = Vec::new();
+        for (_, v) in l.iter().filter(|(p, _)| Some(p.as_str()) == of.field()) {
+            match v {
+                OwnedValue::Array(l) => all.extend(l),
+                v => all.push(v),
+            }
+        }
+        let one = |v: &OwnedValue| match (v, geo) {
+            (OwnedValue::I64(p), Some(n)) => Some(complete::cell(geo::unpack(*p), n)),
+            (_, Some(_)) => None,
+            (OwnedValue::Str(s), _) => Some(s.clone()),
+            (OwnedValue::I64(n), _) => Some(n.to_string()),
+            (OwnedValue::U64(n), _) => Some(n.to_string()),
+            (OwnedValue::F64(n), _) => Some(n.to_string()),
+            (OwnedValue::Bool(b), _) => Some(b.to_string()),
+            _ => None,
+        };
+        Ok(all.into_iter().filter_map(one).collect())
     }
 
     /// The definition of a `long` that is a `double` from now on.
@@ -2074,6 +2193,10 @@ impl Mapping {
                     }
                 }
                 k.encode(path, &v)?.into_iter().for_each(|w| push(&mut out.number, path, OwnedValue::I64(w)));
+                Ok(true)
+            }
+            Some(FieldType::Completion) => {
+                self.leaf(path, v, out, changed)?;
                 Ok(true)
             }
             Some(FieldType::Flattened) if v.is_object() || !self.strict() => {
@@ -2294,6 +2417,10 @@ impl Mapping {
         }
         if !self.also.is_empty() {
             for (to, own) in self.receivers(path, copied) {
+                if own && ty == FieldType::Completion {
+                    self.parts_of(path, &to, v, out, changed)?;
+                    continue;
+                }
                 if self.modern && !own && (v.is_object() || v.is_array()) {
                     if self.strict() {
                         bail!("Cannot copy field [{path}] to fields [{to}]. Copy-to currently only works for value-type fields, not objects.");
@@ -2311,6 +2438,24 @@ impl Mapping {
                     r => r?,
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Gives a sub-field of a `completion` field each input.
+    fn parts_of(
+        &mut self,
+        path: &str,
+        to: &str,
+        v: &Value,
+        out: &mut Flat,
+        changed: &mut Before,
+    ) -> Result<()> {
+        let Some(c) = self.rules(path).complete.clone() else { return Ok(()) };
+        let whole = self.fields.get(to) == Some(&FieldType::Completion);
+        for i in c.read(path, v).unwrap_or_default() {
+            let v = if whole { i.value() } else { json!(i.text()) };
+            self.put(to, &v, true, out, changed)?;
         }
         Ok(())
     }
@@ -2381,6 +2526,21 @@ impl Mapping {
                 "[constant_keyword] field [{path}] only accepts values that are equal to the value defined in the mappings [{c}], but got [{}]",
                 text(v)
             )),
+            FieldType::Completion => {
+                let Some(c) = &r.complete else { return Ok(Read::Nothing) };
+                let l = c.read(path, v)?;
+                if out.names.last().is_none_or(|n| n != path) {
+                    out.names.push(path.to_string());
+                }
+                for i in l {
+                    if i.is_blank() {
+                        out.ignore(path);
+                    } else {
+                        out.inputs.push((path.to_string(), i));
+                    }
+                }
+                Read::Fine
+            }
             FieldType::Flattened if self.strict() && !v.is_object() => {
                 Read::Bad("a [flattened] field has to be an object".into())
             }
@@ -2582,6 +2742,36 @@ mod tests {
             .merge_json(&json!({"properties": {"a": {"properties": {"b": {"type": "long"}}}}}))
             .is_err());
         assert!(m.merge_json(&json!({"properties": {"g": {"type": "geo_shape"}}})).is_err());
+    }
+
+    #[test]
+    fn types_that_older_nodes_do_not_know() {
+        let s = json!({"properties": {"s": {"type": "completion"}, "k": {"type": "keyword"}}});
+        let sub = json!({"properties": {"k": {"type": "keyword", "fields": {"s": {"type": "completion"}}}}});
+        let of_names =
+            json!({"dynamic_templates": [{"s": {"match": "s", "mapping": {"type": "completion"}}}]});
+        let old = |f: &dyn Fn(&mut Mapping) -> Result<()>| {
+            let mut m = Mapping::default();
+            let r = entry::run(1, 1000, 3, || f(&mut m)).unwrap();
+            r.map(|()| m)
+        };
+        for j in [&s, &sub, &of_names] {
+            assert!(old(&|m| m.merge_new(j)).is_err() && old(&|m| m.merge_json(j)).is_err());
+            Mapping::default().merge_new(j).unwrap();
+        }
+        // They leave it out where it comes from a template, and to what documents bring.
+        assert_eq!(old(&|m| m.merge_lenient(&s)).unwrap().fields.len(), 1);
+        let doc = json!({"s": "x"});
+        let learned = |m: &mut Mapping| {
+            m.merge_lenient(&of_names)?;
+            m.flatten(doc.as_object().unwrap(), &mut Flat::default()).map(drop)
+        };
+        assert!(matches!(old(&learned).unwrap().fields["s"], FieldType::Text { .. }));
+        let mut new = Mapping::default();
+        learned(&mut new).unwrap();
+        assert_eq!(new.fields["s"], FieldType::Completion);
+        // What an index has stays, whoever wrote the entry.
+        assert_eq!(old(&|m| m.merge_own(&s)).unwrap().fields.len(), 2);
     }
 
     #[test]

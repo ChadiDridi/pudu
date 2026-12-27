@@ -11,14 +11,17 @@ use serde_json::{json, Map, Value};
 
 use super::{limited, ok, raw, App, Call, Cursor, Reply};
 use crate::dates::{now_ms, Zone};
+use crate::enrich::{self, Points};
 use crate::error::EsError;
 use crate::mapping::family;
 use crate::search::{self, Snapshot};
+use crate::security::denied;
+use crate::security::rights::cluster;
 use crate::storage::{Idx, Resolved};
-use crate::table::bind::{self, Other, Seen, World};
+use crate::table::bind::{self, Other, Policy, Seen, World};
 use crate::table::funcs::{self, Cx};
 use crate::table::lex::Param;
-use crate::table::plan::{Column, Field, Plan, Scan, Step};
+use crate::table::plan::{Column, Field, Find, Plan, Scan, Step};
 use crate::table::sql::{self, Said};
 use crate::table::val::{Ty, Val};
 use crate::table::{esql, read};
@@ -66,6 +69,41 @@ impl Here<'_> {
         Ok(r)
     }
 
+    /// Some columns of an index that is small enough.
+    fn columns(
+        &self,
+        name: &str,
+        list: Vec<Arc<Idx>>,
+        sights: Option<&Value>,
+        order: &[(String, Ty)],
+    ) -> Result<read::Table, EsError> {
+        let at = |n: usize| n as u32;
+        let plan = Plan {
+            zone: "UTC".into(),
+            now: now_ms(),
+            fields: order
+                .iter()
+                .enumerate()
+                .map(|(n, (name, ty))| Field { slot: at(n), name: name.clone(), ty: *ty })
+                .collect(),
+            out: order.iter().enumerate().map(|(n, (name, ty))| Column::new(name, *ty, at(n))).collect(),
+            steps: vec![Step::Limit(JOINED + 1)],
+            ..Default::default()
+        };
+        let b = json!({});
+        let b = limited(&b, sights);
+        let find = || -> Result<read::Table> {
+            let snap = search::snapshot(&self.app.engine, list)?;
+            read::run(Some(&snap), &plan, &b["query"])
+        };
+        let t = find().map_err(|e| EsError::of(&e))?;
+        if t.rows > JOINED {
+            let m = format!("[{name}] has more than [{JOINED}] documents, which is too many for a join");
+            return Err(EsError::bad("illegal_argument_exception", m));
+        }
+        Ok(t)
+    }
+
     /// All rows of an index that is small enough.
     fn rows(&self, name: &str, on: &[String]) -> Result<Other, EsError> {
         let Resolved { list, sights } = self.look(name)?;
@@ -94,30 +132,7 @@ impl Here<'_> {
             }
         }
         order.extend(types.into_iter().filter(|t| t.1 != Ty::Unsupported));
-        let at = |n: usize| n as u32;
-        let plan = Plan {
-            zone: "UTC".into(),
-            now: now_ms(),
-            fields: order
-                .iter()
-                .enumerate()
-                .map(|(n, (name, ty))| Field { slot: at(n), name: name.clone(), ty: *ty })
-                .collect(),
-            out: order.iter().enumerate().map(|(n, (name, ty))| Column::new(name, *ty, at(n))).collect(),
-            steps: vec![Step::Limit(JOINED + 1)],
-            ..Default::default()
-        };
-        let b = json!({});
-        let b = limited(&b, sights.as_ref());
-        let find = || -> Result<read::Table> {
-            let snap = search::snapshot(&self.app.engine, list)?;
-            read::run(Some(&snap), &plan, &b["query"])
-        };
-        let t = find().map_err(|e| EsError::of(&e))?;
-        if t.rows > JOINED {
-            let m = format!("[{name}] has more than [{JOINED}] documents, which is too many for a join");
-            return Err(EsError::bad("illegal_argument_exception", m));
-        }
+        let t = self.columns(name, list, sights.as_ref(), &order)?;
         let row = |i: usize| {
             let mut l = t.columns.iter().map(|c| c[i].clone());
             let key: Vec<Val> = l.by_ref().take(on.len()).collect();
@@ -146,9 +161,66 @@ impl World for Here<'_> {
         self.rows(index, on)
     }
 
-    fn policy(&self, name: &str) -> Result<(String, Other), EsError> {
-        let m = format!("cannot find enrich policy [{name}]");
-        Err(EsError::bad("verification_exception", m))
+    fn policy(&self, name: &str) -> Result<Policy, EsError> {
+        let verify = |m: String| EsError::bad("verification_exception", m);
+        if !self.call.who.cluster(cluster::ENRICH | cluster::ENRICH_READ) {
+            denied(name);
+            let m = "ENRICH needs the cluster privilege [monitor_enrich] or [manage_enrich]";
+            return Err(EsError::new(403, "security_exception", m));
+        }
+        let e = &self.app.engine;
+        let Some(p) = enrich::Policy::get(e, name) else {
+            let all = e.state_list(enrich::POLICIES);
+            let hint = bind::hint(&bind::similar(name, all.keys().map(String::as_str)));
+            return Err(verify(format!("cannot find enrich policy [{name}]{hint}")));
+        };
+        let Some(idx) = enrich::current(e, name) else {
+            let m = format!("reason [Unknown index [{}]]", p.alias());
+            return Err(verify(format!("failed to resolve enrich policy [{name}]; {m}")));
+        };
+        let m = idx.mapping.read();
+        let mut columns: Vec<(String, Ty)> = Vec::new();
+        for f in &p.enrich_fields {
+            // What was copied to look for it is a text now.
+            let ty = if *f == p.match_field && p.kind == enrich::Kind::Match {
+                Ty::Keyword
+            } else {
+                Ty::of(m.type_name(f))
+            };
+            if ty != Ty::Unsupported && m.definition(f) != Value::Null && !columns.iter().any(|c| c.0 == *f) {
+                columns.push((f.clone(), ty));
+            }
+        }
+        let points = Points::of(&m, &p.match_field);
+        drop(m);
+        Ok(Policy { name: name.into(), field: p.match_field, points, columns })
+    }
+
+    fn copied(&self, p: &Policy, fields: &[(String, Ty)]) -> Result<(Find, Vec<Vec<Val>>), EsError> {
+        let e = &self.app.engine;
+        let copy = e.copies.get(e, &p.name).map_err(|e| EsError::of(&e))?;
+        let mut order = vec![("_seq_no".to_string(), Ty::Long)];
+        order.extend(fields.iter().cloned());
+        let mut t = self.columns(&p.name, vec![copy.idx.clone()], None, &order)?;
+        // The numbers of the documents, which are also those of the rows.
+        let ids: Vec<usize> = t.columns[0].iter().filter_map(|v| usize::try_from(v.as_int()?).ok()).collect();
+        if ids.len() < t.rows || ids.iter().any(|n| *n > JOINED) {
+            let m = format!("the copy of enrich policy [{}] is damaged, execute the policy again", p.name);
+            return Err(EsError::new(500, "illegal_state_exception", m));
+        }
+        let find = match &p.points {
+            None => Find::Same(copy.words().map_err(|e| EsError::of(&e))?),
+            Some(p) => {
+                let l = copy.ranges().map_err(|e| EsError::of(&e))?;
+                Find::Around(p.clone(), (*l).clone())
+            }
+        };
+        let mut rows = vec![vec![]; ids.iter().max().map_or(0, |n| n + 1)];
+        for (i, n) in ids.into_iter().enumerate() {
+            rows[n] = t.columns[1..].iter_mut().map(|c| std::mem::take(&mut c[i])).collect();
+        }
+        rows.iter_mut().for_each(|r: &mut Vec<Val>| r.resize(fields.len(), Val::Null));
+        Ok((find, rows))
     }
 }
 

@@ -173,7 +173,7 @@ impl Col {
                 let end = |e| Col::open(r, &of(format!("{p}.{e}"))).map(Box::new);
                 return Ok(Col::Pairs(end("gte")?, end("lte")?));
             }
-            Target::Text(_) | Target::Unmapped => return Ok(Col::Empty),
+            Target::Text(_) | Target::Completion(_) | Target::Unmapped => return Ok(Col::Empty),
         };
         let want_bool = matches!(t, Target::Bool(_));
         for h in r.fast_fields().dynamic_column_handles(&name)? {

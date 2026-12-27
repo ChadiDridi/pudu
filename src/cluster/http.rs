@@ -14,6 +14,7 @@ const SECRET: &str = "x-pudu-secret";
 const NODE: &str = "x-pudu-node";
 const RULES: &str = "x-pudu-rules";
 const GROUP: &str = "x-pudu-group";
+const LEVEL: &str = "x-pudu-level";
 pub(super) const ROLE: &str = "x-pudu-role";
 /// The answer to a node that is not in the configuration of this one.
 pub(super) const UNKNOWN: u16 = 410;
@@ -58,22 +59,33 @@ impl Cluster {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<net::Answer> {
-        let mut h = vec![(SECRET, self.cfg.secret.as_str()), (NODE, self.name()), (RULES, &self.rules)];
+        let level = self.levels.tell(self.me);
+        let mut h = vec![
+            (SECRET, self.cfg.secret.as_str()),
+            (NODE, self.name()),
+            (RULES, &self.rules),
+            (LEVEL, &level),
+        ];
         let number = group.to_string();
         if group > 0 {
             h.push((GROUP, &number));
         }
         h.extend(headers);
-        http.send("POST", &format!("{}{PATH}{what}", self.url(to)), &h, body)
+        let a = http.send("POST", &format!("{}{PATH}{what}", self.url(to)), &h, body)?;
+        if let Some(l) = a.headers.get(LEVEL).and_then(|v| v.to_str().ok()) {
+            self.levels.heard(to, l);
+        }
+        Ok(a)
     }
 
     /// Answers another node.
     pub async fn answer(self: Arc<Self>, parts: Parts, body: Body) -> HttpResponse<Body> {
+        let level = self.levels.tell(self.me);
         let (status, body) = match self.answer_to(&parts, body).await {
             Ok(b) => (200, b),
             Err((status, m)) => (status, m.into_bytes()),
         };
-        HttpResponse::builder().status(status).body(body.into()).unwrap_or_default()
+        HttpResponse::builder().status(status).header(LEVEL, level).body(body.into()).unwrap_or_default()
     }
 
     /// Handles a request that came to another node.
@@ -99,6 +111,7 @@ impl Cluster {
             let m = "storage.dynamic_strings or the version is not the same on both nodes";
             return Err((409, m.into()));
         }
+        self.levels.heard(from, get(LEVEL));
         if let Some(g) = Some(get(GROUP)).filter(|g| !g.is_empty() && self.group == 0) {
             let g = g.parse().map_err(|_| (400, "bad group".to_string()))?;
             let c = self.shards().and_then(|s| s.local(g)).ok_or((404, "it is not in this group".into()))?;

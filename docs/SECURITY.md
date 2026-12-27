@@ -26,7 +26,7 @@ Turn on HTTPS (`[tls]`) when others than this machine connect, or passwords can 
 ## Roles
 
 These are always there: `admin` (or `superuser`), `read` (or `viewer`), `write` (only add, change and
-delete documents), `monitoring_user` and `ingest_admin`. Others are made like this:
+delete documents), `monitoring_user`, `ingest_admin` and `enrich_user`. Others are made like this:
 
 ```sh
 curl -u admin -XPUT localhost:9200/_security/role/team-a -H 'Content-Type: application/json' -d '{
@@ -57,6 +57,7 @@ curl -u admin -XPUT localhost:9200/_security/user/ann -H 'Content-Type: applicat
 | `monitor`, `manage` | see the state; change settings, templates, pipelines, policies, scripts and repositories |
 | `manage_index_templates`, `manage_pipeline`, `manage_ilm`, `manage_slm` | each of these alone, and `read_pipeline`, `read_ilm`, `read_slm` to only see them |
 | `create_snapshot`, `monitor_snapshot` | make snapshots; see them |
+| `manage_enrich`, `monitor_enrich` | make and execute [enrich policies](ENRICH.md#who-may-do-it); see them and use them in ES\|QL |
 | `manage_watcher`, `monitor_watcher` | change alert rules; see them |
 | `manage_dashboards` | change dashboards. Everybody who is logged in sees them, but only the data they may see |
 | `manage_security` | users, roles and all API keys. Who has this can give themselves everything else |
@@ -65,7 +66,8 @@ curl -u admin -XPUT localhost:9200/_security/user/ann -H 'Content-Type: applicat
 
 Names of indices can contain `*`, and are also those of aliases and data streams: who may read an alias
 may read what is behind it. A request for a pattern such as `*` is about what somebody may see of it. A
-request that names something else is refused.
+request that names something else is refused. What enrich policies copied (`.enrich-*`) is only open to roles that
+name it.
 
 **What this means for you:**
 

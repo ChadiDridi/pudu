@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use super::raft::{Ballot, Entry, Members, Msg, Reply};
+use crate::entry::LEVEL;
 use crate::error::EsError;
-use crate::mapping::READS;
 use crate::storage::{Check, Done, Op, Outcome};
 use crate::wal::Stamp;
 
@@ -341,14 +341,15 @@ pub fn unpack(b: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     }
 }
 
-/// Added to the first byte of a change for every kind of index since the first one.
-const KIND: u8 = 16;
+/// Added to the first byte of a change for every level since the first one.
+const STEP: u8 = 16;
 
 impl Change {
-    pub fn encode(&self) -> Vec<u8> {
+    /// Writes it down for nodes that understand `level`, see `entry::LEVEL`.
+    pub fn encode(&self, level: u64) -> Vec<u8> {
         let mut o = Out::default();
         self.write(&mut o);
-        o.0[0] += KIND * (READS - 1) as u8;
+        o.0[0] += STEP * (level.clamp(1, LEVEL) - 1) as u8;
         pack(o.0)
     }
 
@@ -408,12 +409,12 @@ impl Change {
         }
     }
 
-    /// Also returns which kind of indices the node made that wrote this, see `mapping::READS`.
+    /// Also returns the level it was written for.
     pub fn decode(b: &[u8]) -> Result<(Change, u64)> {
         let b = unpack(b)?;
         let mut i = In(&b);
         let first = i.u8()?;
-        let c = match first % KIND {
+        let c = match first % STEP {
             1 => Change::Docs(i.list(|i| Ok(Docs { index: i.str()?, refresh: i.u8()? > 0, ops: i.ops()? }))?),
             2 => Change::Request(Request::read(&mut i)?),
             3 => Change::Parts(i.list(|i| {
@@ -441,7 +442,7 @@ impl Change {
             5 => Change::Plan(i.bytes()?.to_vec()),
             f => bail!("unknown entry {f}: is this node older than the leader?"),
         };
-        Ok((c, 1 + u64::from(first / KIND)))
+        Ok((c, 1 + u64::from(first / STEP)))
     }
 }
 
@@ -696,9 +697,9 @@ mod tests {
             },
             Docs { index: "b".into(), refresh: false, ops: vec![] },
         ]);
-        let b = c.encode();
+        let b = c.encode(LEVEL);
         assert!(b.len() < 200);
-        let (Change::Docs(l), READS) = Change::decode(&b).unwrap() else { panic!() };
+        let (Change::Docs(l), LEVEL) = Change::decode(&b).unwrap() else { panic!() };
         assert_eq!((l.len(), l[0].index.as_str(), l[0].refresh, l[1].ops.len()), (2, "a", true, 0));
         assert!(matches!(&l[0].ops[0], Op::Index { id: None, create: true, .. }));
         assert!(matches!(&l[0].ops[1], Op::Index { id: Some(i), source, create: false, check }
@@ -740,7 +741,7 @@ mod tests {
             part(Work::Merge, None),
             part(Work::Drop, None),
         ]);
-        let (Change::Parts(l), READS) = Change::decode(&c.encode()).unwrap() else { panic!() };
+        let (Change::Parts(l), LEVEL) = Change::decode(&c.encode(LEVEL)).unwrap() else { panic!() };
         assert!(l.iter().all(|p| (p.uuid.as_str(), p.part, p.version) == ("u", 3, 1 << 35)));
         assert!(
             matches!(&l[0], PartWork { about: Some(a), work: Work::Write { ops, refresh: true, last: false }, .. }
@@ -753,10 +754,10 @@ mod tests {
 
         let fields = vec![("a.b".to_string(), json!({"type": "long"}))];
         let c = Change::Learn(vec![Learn { index: "i".into(), uuid: "u".into(), fields: fields.clone() }]);
-        let (Change::Learn(l), READS) = Change::decode(&c.encode()).unwrap() else { panic!() };
+        let (Change::Learn(l), LEVEL) = Change::decode(&c.encode(LEVEL)).unwrap() else { panic!() };
         assert_eq!((l[0].index.as_str(), l[0].uuid.as_str(), &l[0].fields), ("i", "u", &fields));
         assert!(
-            matches!(Change::decode(&Change::Plan(vec![0, 7]).encode()), Ok((Change::Plan(b), READS)) if b == [0, 7])
+            matches!(Change::decode(&Change::Plan(vec![0, 7]).encode(3)), Ok((Change::Plan(b), 3)) if b == [0, 7])
         );
         // What version 0.8 wrote.
         let old = Change::decode(&pack(vec![5, 2, 0, 7]));

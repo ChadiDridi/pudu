@@ -954,7 +954,7 @@ pub fn formed(p: &str, f: impl Fn(&str) -> String) -> String {
 }
 
 /// The flags of a regular expression.
-fn flags(s: &str) -> Result<u8> {
+pub fn flags(s: &str) -> Result<u8> {
     let mut out = 0;
     for f in s.split('|').filter(|f| !f.is_empty()) {
         out |= match f.to_uppercase().as_str() {

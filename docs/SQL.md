@@ -18,7 +18,7 @@ and roles that show only some documents do so here too.
 
 | | |
 | --- | --- |
-| ES\|QL, commands | `FROM` with patterns and `METADATA`, `ROW`, `SHOW INFO`, `WHERE`, `EVAL`, `STATS … BY`, `STATS … WHERE`, `KEEP`, `DROP`, `RENAME`, `SORT`, `LIMIT`, `DISSECT`, `GROK`, `MV_EXPAND`, `LOOKUP JOIN` |
+| ES\|QL, commands | `FROM` with patterns and `METADATA`, `ROW`, `SHOW INFO`, `WHERE`, `EVAL`, `STATS … BY`, `STATS … WHERE`, `KEEP`, `DROP`, `RENAME`, `SORT`, `LIMIT`, `DISSECT`, `GROK`, `MV_EXPAND`, `LOOKUP JOIN`, [`ENRICH`](ENRICH.md#in-a-query) |
 | ES\|QL, search | `MATCH`, the `:` operator, `QSTR`, `KQL` |
 | ES\|QL, requests | `params`, `filter`, `columnar`, `drop_null_columns`, `time_zone`, `_query/async` |
 | SQL, statements | `SELECT` with `DISTINCT`, `TOP`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and a query within `FROM`; `SHOW TABLES`, `SHOW COLUMNS`, `SHOW FUNCTIONS`, `SHOW CATALOGS`, `DESCRIBE` |
@@ -50,7 +50,7 @@ which queries are refused. 1,383 agree. The other 34 are meant to be different:
 ## What is missing
 
 - Drivers for JDBC and ODBC, and so programs that only connect with them. The REST API works.
-- `ENRICH`, and commands that came after 8.17, such as `INLINE STATS`, `CHANGE_POINT`, `FORK` and `SAMPLE`.
+- `ENRICH` with places (`geo_match`), and commands that came after 8.17, such as `INLINE STATS`, `CHANGE_POINT`, `FORK` and `SAMPLE`.
 - In SQL: the type `TIME`, shapes other than points, `_sql/translate`, `runtime_mappings` in a request
   (those in the mapping work), `PIVOT`, and `IN` with a query, which Elasticsearch does not have either.
 - The answer formats `yaml`, `cbor`, `smile` and `arrow`. Whoever asks for them with the parameter `format`
@@ -71,7 +71,7 @@ such limit: `fetch_size` rows come at once, 1,000 if nothing else is said, and a
 A cursor shows the index as it was when the query began. It is kept for `page_timeout`, 45 seconds by
 default, after each page.
 
-`LOOKUP JOIN` reads the other index into memory, so that has to be a small one.
+`LOOKUP JOIN` and `ENRICH` read the other index into memory, so that has to be a small one: 1,000,000 documents at most.
 
 A query can have up to 1,000,000 bytes, 10,000 columns, 100 levels of parentheses and 300 operators in a
 row; `AND` and `OR` do not count for the latter. An expression has at most 400 levels, together with those

@@ -255,6 +255,39 @@ fn streams_and_state() {
 }
 
 #[test]
+fn enrich_policies() {
+    let t = server();
+    t.ok("PUT", "/users/_doc/1?refresh=true", json!({"mail": "ann@x.org", "age": 30}));
+    let p = json!({"match": {"indices": "users", "match_field": "mail", "enrich_fields": ["age"]}});
+    t.ok("PUT", "/_enrich/policy/users", p);
+    t.ok("PUT", "/_enrich/policy/users/_execute", Value::Null);
+    let p = json!({"enrich": {"policy_name": "users", "field": "mail", "target_field": "u"}});
+    t.ok("PUT", "/_ingest/pipeline/add", json!({"processors": [p]}));
+    snap(&t, "one", json!({"indices": "*,.enrich-*"}));
+    let age = |id: &str| {
+        t.ok("PUT", &format!("/out/_doc/{id}?pipeline=add"), json!({"mail": "ann@x.org"}));
+        t.ok("GET", &format!("/out/_doc/{id}"), Value::Null)["_source"]["u"]["age"].clone()
+    };
+    assert_eq!(age("1"), 30);
+    t.ok("PUT", "/users/_doc/1?refresh=true", json!({"mail": "ann@x.org", "age": 31}));
+    t.ok("PUT", "/_enrich/policy/users/_execute", Value::Null);
+    assert_eq!(age("2"), 31);
+    t.ok("DELETE", "/_ingest/pipeline/add", Value::Null);
+    t.ok("DELETE", "/_enrich/policy/users", Value::Null);
+    t.ok("DELETE", "/users", Value::Null);
+
+    // The policy comes back with the state, and what it copied with the indices.
+    restore(&t, "one", json!({"include_global_state": true, "indices": "*,.enrich-*"}));
+    assert_eq!(t.ok("GET", "/_enrich/policy", Value::Null)["policies"].as_array().unwrap().len(), 1);
+    assert_eq!(age("3"), 30);
+    t.ok("PUT", "/users/_doc/1?refresh=true", json!({"mail": "ann@x.org", "age": 32}));
+    t.ok("PUT", "/_enrich/policy/users/_execute", Value::Null);
+    assert_eq!(age("4"), 32);
+    let l = t.ok("GET", "/_cat/indices/.enrich-*?format=json&expand_wildcards=all", Value::Null);
+    assert_eq!(l.as_array().unwrap().len(), 1, "{l}");
+}
+
+#[test]
 fn choices() {
     let t = server();
     for i in ["a-1", "a-2", "b"] {

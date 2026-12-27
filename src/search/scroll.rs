@@ -18,7 +18,7 @@ use tantivy::{DocAddress, DocId, DocSet, Searcher, TERMINATED};
 use super::{
     check_slices, doc_base, most, run_some, showing, texts, Fruit, Hit, Main, Request, Response, Shards,
 };
-use super::{Snapshot, SortBy, SortVal, Total, MAX_WINDOW};
+use super::{Snapshot, SortBy, SortVal, Suggested, Total, MAX_WINDOW};
 use crate::docs::Failure;
 use crate::error::EsError;
 use crate::halt;
@@ -68,12 +68,14 @@ pub struct Scroll {
     best: Option<f32>,
     left: VecDeque<Hit>,
     last: Option<Edge>,
+    /// Every page has them.
+    suggest: Suggested,
     /// Whether nothing comes after the last hit.
     done: bool,
 }
 
 /// What only the first page has.
-const ONCE: [&str; 3] = ["aggs", "aggregations", "timeout"];
+const ONCE: [&str; 4] = ["aggs", "aggregations", "timeout", "suggest"];
 /// What only matters when hits are shown.
 const SHOWN: [&str; 9] = [
     "highlight",
@@ -124,7 +126,19 @@ impl Scroll {
         let last = left.last().map(Edge::of);
         let done = r.hits.len() + left.len() < find || last.is_none();
         let (total, best, left) = (r.total, r.max_score, left.into());
-        let s = Scroll { snap, req, body: body.to_string(), more: o, size, total, best, left, last, done };
+        let s = Scroll {
+            snap,
+            req,
+            body: body.to_string(),
+            more: o,
+            size,
+            total,
+            best,
+            left,
+            last,
+            suggest: r.suggest.clone(),
+            done,
+        };
         Ok((s, r))
     }
 
@@ -152,6 +166,8 @@ impl Scroll {
             max_score: self.best,
             hits,
             aggs: None,
+            suggest: self.suggest.clone(),
+            typed: false,
             taken,
         })
     }

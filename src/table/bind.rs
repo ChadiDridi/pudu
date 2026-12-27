@@ -7,12 +7,14 @@ use rustc_hash::FxHashMap;
 use super::aggs;
 use super::ast::{Cmd, Kind, Named, Node, Order, Query, Span};
 use super::funcs::{self, Cx};
-use super::plan::{AggOf, Column, Ex, Field, Key, Plan, Slot, Step};
+use super::plan::{AggOf, Column, Ex, Field, Find, Key, Plan, Slot, Step};
 use super::push::SEARCHES;
 use super::run::{self, Code};
 use super::val::{Ty, Val};
 use crate::dates;
+use crate::enrich::Points;
 use crate::error::EsError;
+use crate::mapping::Span as Ends;
 use crate::storage::glob;
 
 type Res<T> = Result<T, EsError>;
@@ -43,8 +45,18 @@ pub trait World {
     fn fields(&self, indices: &str) -> Res<BTreeMap<String, Seen>>;
     /// Reads an index, by the values of some fields.
     fn other(&self, index: &str, on: &[String]) -> Res<Other>;
-    /// The field that a policy looks for, the fields it adds, and the rows.
-    fn policy(&self, name: &str) -> Res<(String, Other)>;
+    fn policy(&self, name: &str) -> Res<Policy>;
+    /// All that a policy copied of some fields.
+    fn copied(&self, policy: &Policy, fields: &[(String, Ty)]) -> Res<(Find, Vec<Vec<Val>>)>;
+}
+
+/// What an enrich policy looks for, and what it adds.
+pub struct Policy {
+    pub name: String,
+    pub field: String,
+    /// What the ranges are made of that it looks into.
+    pub points: Option<Points>,
+    pub columns: Vec<(String, Ty)>,
 }
 
 const METADATA: [(&str, Ty); 8] = [
@@ -159,8 +171,17 @@ fn nth(i: usize, n: usize) -> &'static str {
     }
 }
 
+/// What to say about names that somebody may have meant.
+pub fn hint(l: &[&str]) -> String {
+    match l {
+        [] => String::new(),
+        [one] => format!(", did you mean [{one}]?"),
+        l => format!(", did you mean any of [{}]?", l.join(", ")),
+    }
+}
+
 /// Names that look like another one.
-fn similar<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+pub fn similar<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     fn distance(a: &str, b: &str) -> usize {
         let b: Vec<char> = b.chars().collect();
         let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -175,17 +196,21 @@ fn similar<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         }
         row[b.len()]
     }
-    let lower = name.to_lowercase();
-    let mut l: Vec<(usize, &str)> =
-        all.map(|a| (distance(&lower, &a.to_lowercase()), a)).filter(|x| x.0 <= name.len() / 3).collect();
-    l.sort();
+    // At least half of it has to be the same.
+    let near = |(d, a): &(usize, &str)| d * 2 <= name.chars().count().max(a.chars().count());
+    let mut l: Vec<(usize, &str)> = all.map(|a| (distance(name, a), a)).filter(near).collect();
+    l.sort_by_key(|x| x.0);
     l.into_iter().map(|x| x.1).take(5).collect()
 }
 
 impl Binder<'_> {
-    fn fail<T>(&self, at: Span, m: impl std::fmt::Display) -> Res<T> {
+    fn wrong(&self, at: Span, m: impl std::fmt::Display) -> EsError {
         let (l, c) = self.q.place(at);
-        Err(EsError::bad("verification_exception", format!("Found 1 problem\nline {l}:{c}: {m}")))
+        EsError::bad("verification_exception", format!("Found 1 problem\nline {l}:{c}: {m}"))
+    }
+
+    fn fail<T>(&self, at: Span, m: impl std::fmt::Display) -> Res<T> {
+        Err(self.wrong(at, m))
     }
 
     fn slot(&mut self) -> Slot {
@@ -359,39 +384,9 @@ impl Binder<'_> {
                         return self.fail(*at, format!("JOIN left field [{n}] of type [{a}] is incompatible with right field [{n}] of type [{b}]"));
                     }
                 }
-                self.join(cols.iter().map(|c| c.slot).collect(), other, false);
+                self.join(cols.iter().map(|c| c.slot).collect(), other);
             }
-            Cmd::Enrich { policy, on, with, at } => {
-                let (field, mut other) = self.world.policy(policy).or_else(|e| {
-                    if e.status == 403 {
-                        Err(e)
-                    } else {
-                        self.fail(*at, e.reason)
-                    }
-                })?;
-                let on = self.column(on.as_deref().unwrap_or(&field), *at)?;
-                let wanted: Vec<(String, String)> = match with.is_empty() {
-                    true => other.columns.iter().map(|c| (c.0.clone(), c.0.clone())).collect(),
-                    false => with.clone(),
-                };
-                let mut picks = Vec::new();
-                for (name, there) in &wanted {
-                    match other.columns.iter().position(|c| c.0 == *there) {
-                        Some(n) => picks.push((n, name.clone(), other.columns[n].1)),
-                        None => {
-                            return self.fail(
-                                *at,
-                                format!("Enrich field [{there}] not found in enrich policy [{policy}]"),
-                            )
-                        }
-                    }
-                }
-                for (_, r) in &mut other.rows {
-                    *r = picks.iter().map(|p| r[p.0].clone()).collect();
-                }
-                other.columns = picks.into_iter().map(|p| (p.1, p.2)).collect();
-                self.join(vec![on.slot], other, true);
-            }
+            Cmd::Enrich { policy, on, with, at } => self.enrich(policy, on.as_ref(), with, *at)?,
             Cmd::Known { aliases, tables } => {
                 self.aliases.clear();
                 for a in aliases {
@@ -405,14 +400,81 @@ impl Binder<'_> {
         Ok(())
     }
 
-    fn join(&mut self, on: Vec<Slot>, other: Other, one: bool) {
+    fn enrich(
+        &mut self,
+        (name, at): &(String, Span),
+        on: Option<&(String, Span)>,
+        with: &[(String, String)],
+        whole: Span,
+    ) -> Res<()> {
+        let told = |e: EsError, at: Span| if e.status == 403 { e } else { self.wrong(at, e.reason) };
+        let policy = self.world.policy(name).map_err(|e| told(e, *at))?;
+        let (on, at) = on.map_or((policy.field.as_str(), whole), |o| (o.0.as_str(), o.1));
+        let on = self.column(on, at)?;
+        let allowed =
+            [Ty::Keyword, Ty::Text, Ty::Ip, Ty::Long, Ty::Int, Ty::Double, Ty::Date].contains(&on.ty);
+        let is_fit = on.ty.is_text()
+            || match policy.points.as_ref().map(|p| p.span()) {
+                None => true,
+                Some(Ends::Date) => on.ty == Ty::Date,
+                Some(Ends::Ip) => on.ty == Ty::Ip,
+                Some(Ends::Long) => on.ty.is_whole(),
+                Some(Ends::Double) => on.ty.is_number(),
+            };
+        if !allowed {
+            let (ty, kind) = (on.ty.name(), if policy.points.is_some() { "range" } else { "match" });
+            return self.fail(
+                at,
+                format!(
+                    "Unsupported type [{ty}] for enrich matching field [{}]; only [keyword, text, ip, long, \
+                     integer, float, double, datetime] allowed for type [{kind}]",
+                    on.name
+                ),
+            );
+        }
+        if !is_fit {
+            let of = policy.points.as_ref().map_or("", |p| p.ty.trim_end_matches("_range"));
+            let ty = on.ty.name();
+            return self.fail(
+                at,
+                format!("ENRICH range and input types are incompatible: range[{of}], input[{ty}]"),
+            );
+        }
+        let mut fields = Vec::new();
+        let mut names = Vec::new();
+        for (name, there) in with {
+            let Some(c) = policy.columns.iter().find(|c| c.0 == *there) else {
+                let hint = hint(&similar(there, policy.columns.iter().map(|c| c.0.as_str())));
+                let m = format!("Enrich field [{there}] not found in enrich policy [{}]{hint}", policy.name);
+                return self.fail(whole, m);
+            };
+            names.push(name.clone());
+            fields.push(c.clone());
+        }
+        if with.is_empty() {
+            fields = policy.columns.clone();
+            names = fields.iter().map(|f| f.0.clone()).collect();
+        }
+        let (find, rows) = self.world.copied(&policy, &fields).map_err(|e| told(e, whole))?;
+        let on = on.slot;
+        let mut outs = Vec::new();
+        for (name, (_, ty)) in names.iter().zip(&fields) {
+            let s = self.slot();
+            outs.push(s);
+            self.put(name, *ty, s);
+        }
+        self.plan.steps.push(Step::Enrich { on, outs, find, rows });
+        Ok(())
+    }
+
+    fn join(&mut self, on: Vec<Slot>, other: Other) {
         let mut outs = Vec::new();
         for (name, ty) in &other.columns {
             let s = self.slot();
             outs.push(s);
             self.put(name, *ty, s);
         }
-        self.plan.steps.push(Step::Join { on, outs, table: other.rows, one });
+        self.plan.steps.push(Step::Join { on, outs, table: other.rows, one: false });
     }
 
     fn from(&mut self, indices: &str, metadata: &[String], at: Span) -> Res<()> {
@@ -445,12 +507,7 @@ impl Binder<'_> {
 
     fn unknown<T>(&self, name: &str, at: Span) -> Res<T> {
         let l = similar(name, self.cols.iter().map(|c| c.name.as_str()));
-        let hint = match &l[..] {
-            [] => String::new(),
-            [one] => format!(", did you mean [{one}]?"),
-            l => format!(", did you mean any of [{}]?", l.join(", ")),
-        };
-        self.fail(at, format!("Unknown column [{name}]{hint}"))
+        self.fail(at, format!("Unknown column [{name}]{}", hint(&l)))
     }
 
     fn column(&self, name: &str, at: Span) -> Res<Column> {
@@ -568,7 +625,7 @@ impl Binder<'_> {
             }
             self.label(&n.node, to);
             keys.push((from, to));
-            g.by.push((n.clone(), to, ty.plain()));
+            g.by.push((n.clone(), to, if self.q.sql { ty.plain() } else { ty }));
         }
         self.groups = Some(g);
         let mut out = Vec::new();

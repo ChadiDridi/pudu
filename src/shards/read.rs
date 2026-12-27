@@ -18,7 +18,7 @@ use crate::cluster::wire::{known, pack, unpack};
 use crate::cluster::{Cluster, Fresh};
 use crate::error::EsError;
 use crate::halt::{self, Halt};
-use crate::search::{self, Fruit, Hit, Near, Request, Snapshot};
+use crate::search::{self, Fruit, Got, Hit, Near, Request, Snapshot};
 use crate::storage::{part_of, Doc, Engine, Idx};
 use crate::table::plan::Plan;
 use crate::table::read::{self as table, Part as Rows};
@@ -97,6 +97,8 @@ enum What {
     Stats,
     /// The first steps of a plan, on the matches of a query.
     Table(Box<Plan>, String),
+    /// What the suggesters of a search find.
+    Suggest(String, i64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,6 +122,7 @@ enum Found {
     Rows(Vec<Option<Row>>),
     Stats(Vec<(usize, Stat)>),
     Table(Rows),
+    Suggest(Vec<Option<Got>>),
 }
 
 /// A document as it is stored.
@@ -399,6 +402,13 @@ impl Visit<'_> {
         Ok(out)
     }
 
+    /// What the suggesters of a search find in each group.
+    pub fn suggest(&mut self, body: &str, now: i64) -> Result<Vec<Vec<Option<Got>>>> {
+        let l = self.all(|| What::Suggest(body.into(), now), true)?;
+        let own = |(_, f)| if let Found::Suggest(l) = f { Some(l) } else { None };
+        Ok(l.into_iter().filter_map(own).collect())
+    }
+
     /// How many documents there are, as of the last search.
     pub fn documents(&self) -> u64 {
         self.docs
@@ -445,6 +455,13 @@ impl Visit<'_> {
         let ask = ask.collect();
         left.into_iter().zip(self.each(ask, what, true, take)?).for_each(|(n, t)| out[n] = t);
         Ok(out)
+    }
+
+    /// Shows the documents of suggestions, whatever was shown of them as hits of the search.
+    pub fn options(&mut self, (body, now): (&str, i64), hits: Vec<Hit>) -> Result<Vec<Option<String>>> {
+        let what = |hits| What::Show { body: body.into(), now, top: None, hits };
+        let take = |f| if let Found::Texts(l) = f { l.into_iter().map(Some).collect() } else { vec![] };
+        self.each(hits.into_iter().map(|h| (h.index, h)).collect(), what, true, take)
     }
 
     /// In how many documents each of these terms is.
@@ -753,6 +770,7 @@ fn find(snap: &Snapshot, what: &What) -> Result<Found> {
             }
             Found::Rows(out)
         }
+        What::Suggest(body, now) => Found::Suggest(search::suggestions(snap, &parse(body, *now)?)?),
         What::Table(plan, q) => Found::Table(table::find(snap, plan, &serde_json::from_str(q)?)?),
         What::Stats => {
             let l = snap.here().iter().map(|p| Ok((p.at, Stat::of(p.data())?)));

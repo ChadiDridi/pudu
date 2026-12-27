@@ -1,5 +1,6 @@
 //! Running a search body over a set of indices.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
@@ -44,12 +45,15 @@ mod collapse;
 mod named;
 mod rescore;
 pub mod scroll;
+mod suggest;
 
 use collapse::Collapse;
 pub use named::SCORES as NAMED_SCORES;
 use named::{Named, Names};
 use rescore::Rescore;
 use scroll::{Edge, EDGE};
+pub use suggest::Got;
+use suggest::{Suggest, Suggested};
 
 /// Same default as `index.max_result_window`.
 pub const MAX_WINDOW: usize = 10_000;
@@ -384,6 +388,17 @@ pub struct Hit {
     pub extra: Vec<Value>,
 }
 
+impl Hit {
+    /// One that `completion` found, and not the query.
+    fn suggested(index: usize, rank: u32, addr: DocAddress, score: f32) -> Hit {
+        Hit { index, rank, addr, score: Some(score), sort: vec![], group: None, extra: vec![Value::Null] }
+    }
+
+    fn is_suggested(&self) -> bool {
+        matches!(self.extra[..], [Value::Null])
+    }
+}
+
 /// One of the vectors closest to the one asked for.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Near {
@@ -398,6 +413,8 @@ pub struct Request {
     pub query: Value,
     /// What of each index may be seen, see `query::limited`.
     only: Option<Value>,
+    /// The indices whose words are no secret although `only` has a filter for them.
+    open: Vec<String>,
     pub from: usize,
     pub size: usize,
     sort: Vec<Sort>,
@@ -434,6 +451,9 @@ pub struct Request {
     /// Hits have a score even if they are sorted by something else.
     track_scores: bool,
     seq_no: bool,
+    suggest: Suggest,
+    /// Whether nothing but suggestions is asked for, so that nothing has to be searched.
+    only_suggests: bool,
     now: i64,
 }
 
@@ -520,7 +540,7 @@ impl Request {
                     | "rescore" | "indices_boost" | "slice" | named::SCORES | EDGE
                     // These change nothing here: totals are always exact.
                     | "track_total_hits" | "terminate_after"
-                    | "seq_no_primary_term" | "stored_fields" | "explain" | "profile" | "stats"
+                    | "seq_no_primary_term" | "stored_fields" | "explain" | "profile" | "stats" | "suggest"
             );
             let blank = v.as_object().is_some_and(Map::is_empty)
                 || v.as_array().is_some_and(Vec::is_empty)
@@ -651,6 +671,7 @@ impl Request {
             _ => (vec![], vec![]),
         };
         let query = query_in(o);
+        let open = query::opened(&query);
         let (only, query) = query::limits(&query);
         let explain = on("explain")?;
         Ok(Request {
@@ -660,6 +681,7 @@ impl Request {
                 || ["aggs", "aggregations"].iter().any(|k| o.get(*k).is_some_and(explains)),
             query: query.clone(),
             only: only.cloned(),
+            open,
             from,
             size,
             sort,
@@ -697,6 +719,10 @@ impl Request {
             version: on("version")?,
             track_scores: on("track_scores")?,
             seq_no: on("seq_no_primary_term")?,
+            suggest: Suggest::parse(o.get("suggest"))?,
+            only_suggests: o.contains_key("suggest")
+                && query::has_none(o.get("query"))
+                && !["knn", "aggs", "aggregations"].iter().any(|k| o.get(*k).is_some_and(|v| !v.is_null())),
             now,
         })
     }
@@ -1541,6 +1567,9 @@ pub struct Response {
     /// Rendered hits: `_source` is copied as stored, without parsing it.
     pub hits: Vec<String>,
     pub aggs: Option<Value>,
+    pub suggest: Suggested,
+    /// Whether the names of suggestions say what kind they are of.
+    pub typed: bool,
     /// What these need.
     pub taken: Taken,
 }
@@ -1589,6 +1618,36 @@ pub enum Total {
 }
 
 impl Response {
+    /// Puts the types of aggregations and suggestions in front of their names.
+    pub fn with_types(&mut self, snap: &Snapshot, body: &Value) {
+        self.typed = true;
+        let Some(out) = &mut self.aggs else { return };
+        let own = body.get("runtime_mappings");
+        let computed = |t: Type| match t {
+            Type::Long | Type::Date | Type::Bool => aggs::Named::Whole,
+            Type::Double => aggs::Named::Real,
+            Type::Text | Type::Geo => aggs::Named::Text,
+        };
+        let kind = |f: &str| {
+            if let Some(d) = own.and_then(|r| r.get(f)) {
+                return Runtime::new(f, d).ok().map(|r| computed(r.ty));
+            }
+            snap.here.iter().find_map(|p| {
+                let m = p.idx.mapping.read();
+                if let Some(r) = m.runtime.get(f) {
+                    return Some(computed(r.ty));
+                }
+                match m.resolve(f) {
+                    Target::Unmapped => None,
+                    Target::Long(_) | Target::Bool(_) | Target::Date(_) => Some(aggs::Named::Whole),
+                    Target::Double(_) => Some(aggs::Named::Real),
+                    _ => Some(aggs::Named::Text),
+                }
+            })
+        };
+        aggs::typed(out, body, &kind);
+    }
+
     /// The hits as those inside of another one.
     fn inner(&self) -> Result<Value> {
         let l = self.hits.iter().map(|h| serde_json::from_str(h)).collect::<Result<Vec<Value>, _>>()?;
@@ -1622,6 +1681,14 @@ impl Response {
         if let Some(a) = aggs {
             s.push_str(",\"aggregations\":");
             s.push_str(&a);
+        }
+        for (n, (kind, name, l)) in self.suggest.iter().enumerate() {
+            let name = if self.typed { format!("{kind}#{name}") } else { name.clone() };
+            s.push_str(if n == 0 { ",\"suggest\":{" } else { "," });
+            let _ = write!(s, "{}:{l}", json!(name));
+        }
+        if !self.suggest.is_empty() {
+            s.push('}');
         }
         s.push('}');
         (s, self.taken)
@@ -1925,7 +1992,10 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         (SortBy::Distance(f, ..), _) => {
             return perr(format!("[_geo_distance] sorting needs a geo_point, not [{f}]"))
         }
-        (SortBy::Field(f), Target::Geo(_) | Target::Vector(..) | Target::Range(..)) => {
+        (
+            SortBy::Field(f),
+            Target::Geo(_) | Target::Vector(..) | Target::Completion(_) | Target::Range(..),
+        ) => {
             let m = format!("can't sort on field [{f}] of this type, see _geo_distance for points");
             return Err(EsError::bad("illegal_argument_exception", m).into());
         }
@@ -2136,7 +2206,11 @@ fn look<'a>(snap: &'a Snapshot, req: &Request, near: &[Vec<Near>], failure: &Fai
                 post,
                 collapse: match req.collapse.as_ref().map(|c| &c.field) {
                     Some(f) => match ctx.resolve(f) {
-                        Target::Text(_) | Target::Geo(_) | Target::Vector(..) | Target::Range(..) => {
+                        Target::Text(_)
+                        | Target::Geo(_)
+                        | Target::Vector(..)
+                        | Target::Completion(_)
+                        | Target::Range(..) => {
                             let ty = ctx.mapping.type_name(ctx.mapping.real(f));
                             let m =
                                 format!("collapse is not supported for the field [{f}] of the type [{ty}]");
@@ -2336,8 +2410,99 @@ fn run_now(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
     Ok(run_some(snap, req, body, req.size)?.0)
 }
 
+/// A body without its suggestions, which are a question of their own for other nodes.
+fn without_suggest(body: &Value) -> Cow<'_, Value> {
+    match body.as_object() {
+        Some(o) if o.contains_key("suggest") => {
+            let mut o = o.clone();
+            o.shift_remove("suggest");
+            Cow::Owned(Value::Object(o))
+        }
+        _ => Cow::Borrowed(body),
+    }
+}
+
+/// Looks for suggestions everywhere.
+fn suggest(
+    snap: &Snapshot,
+    req: &Request,
+    body: &Value,
+    mut visit: Option<&mut Visit<'_>>,
+    taken: &mut Taken,
+) -> Result<Suggested> {
+    if req.suggest.is_empty() || snap.is_empty() {
+        return Ok(vec![]);
+    }
+    let here = suggest::look(snap, req)?;
+    let far = match &mut visit {
+        Some(v) => v.suggest(&body.to_string(), req.now)?,
+        None => vec![],
+    };
+    suggest::finish(req, here, far, |hits, taken| options(snap, req, body, &mut visit, hits, taken), taken)
+}
+
+/// Shows the documents of suggestions. Nothing for those of a node that is gone.
+fn options(
+    snap: &Snapshot,
+    req: &Request,
+    body: &Value,
+    visit: &mut Option<&mut Visit<'_>>,
+    hits: &[Hit],
+    taken: &mut Taken,
+) -> Result<Vec<Option<String>>> {
+    let failure = Failure::new(req.only.is_some());
+    let shown = showing(snap, req, hits, &failure)?;
+    let mut far = match visit {
+        Some(v) => {
+            let l = hits.iter().filter(|h| snap.is_far(h.index)).cloned().collect();
+            v.options((&without_suggest(body).to_string(), req.now), l)?
+        }
+        None => vec![],
+    };
+    far.iter().flatten().try_for_each(|h| taken.add(h.len()))?;
+    let mut far = far.drain(..);
+    let mut out = Vec::with_capacity(hits.len());
+    for h in hits {
+        out.push(match snap.is_far(h.index) {
+            true => far.next().flatten(),
+            false => Some(render_hit(shown.get(&h.index), req, h, taken)?),
+        });
+    }
+    failure.check()?;
+    Ok(out)
+}
+
+/// What there is of suggestions on this node, for another one.
+pub fn suggestions(snap: &Snapshot, req: &Request) -> Result<Vec<Option<Got>>> {
+    Ok(suggest::look(snap, req)?.into_iter().map(|x| x.0).collect())
+}
+
+/// Only suggestions, without a search.
+fn run_suggest(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
+    let t0 = Instant::now();
+    let mut visit = snap.far.as_ref().map(Far::visit);
+    let mut taken = snap.room.start();
+    let suggest = suggest(snap, req, body, visit.as_mut(), &mut taken)?;
+    Ok(Response {
+        show: Total::default(),
+        took: t0.elapsed().as_millis(),
+        total: 0,
+        late: halt::own().is_over(),
+        shards: Shards::new(snap, visit.as_ref())?,
+        max_score: None,
+        hits: vec![],
+        aggs: None,
+        suggest,
+        typed: false,
+        taken,
+    })
+}
+
 /// Shows only the first hits, and gives back the others.
 fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Result<(Response, Vec<Hit>)> {
+    if req.only_suggests {
+        return Ok((run_suggest(snap, req, body)?, vec![]));
+    }
     let halt = halt::own();
     let t0 = Instant::now();
     let failure = Failure::new(req.only.is_some());
@@ -2350,7 +2515,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
             Look { fruit: out, shown, info } = look(snap, req, &near, &failure)?;
         }
         Some(far) => {
-            text = body.to_string();
+            text = without_suggest(body).to_string();
             let mut v = far.visit();
             if !req.knn.is_empty() {
                 let mut all = near;
@@ -2361,7 +2526,8 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
             }
             // Only what is not divided takes time here.
             let empty = snap.here.iter().all(|p| p.searcher.num_docs() == 0);
-            let more = aggs::looks_back(&req.aggs) || aggs::looks_back(&req.globals);
+            let more =
+                aggs::looks_back(&req.aggs) || aggs::looks_back(&req.globals) || !req.suggest.is_empty();
             let size = (req.from, req.size, first < req.size);
             let go = |v: &mut Visit<'_>| v.search((&text, req.now), &near, size, more, empty);
             let l;
@@ -2407,6 +2573,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
         }
     }
     failure.check()?;
+    let suggest = suggest(snap, req, body, visit.as_mut(), &mut taken)?;
     let r = Response {
         show: Total::default(),
         took: t0.elapsed().as_millis(),
@@ -2416,6 +2583,8 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
         max_score,
         hits,
         aggs: aggs.map(Value::Object),
+        suggest,
+        typed: false,
         taken,
     };
     Ok((r, left))
@@ -2471,10 +2640,14 @@ impl Request {
 fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken) -> Result<String> {
     let on = on.ok_or_else(|| anyhow::anyhow!("a hit of an index that was not searched"))?;
     let (idx, s) = (on.idx, on.searcher);
+    if let Some(o) = if h.is_suggested() { on.nested(req, h)? } else { None } {
+        taken.add_value(&o)?;
+        return Ok(o.to_string());
+    }
     let (id, src) = stored(s, &idx.fields, h.addr)?;
     let score = h.score.map_or(Value::Null, fields::score_of);
     let mut o = String::from("{");
-    if let Some(r) = on.reasons.as_ref().filter(|_| req.explain) {
+    if let Some(r) = on.reasons.as_ref().filter(|_| req.explain && !h.is_suggested()) {
         let shard = format!("[{}][{}]", idx.name, r.shard);
         let _ = write!(o, "\"_shard\":{},\"_node\":{},", json!(shard), json!(r.node));
     }
@@ -2540,13 +2713,13 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
             let _ = write!(o, ",\"inner_hits\":{}", on.inner_hits(h, first, (h.addr.doc_id, &id, v))?);
         }
     }
-    if req.explicit_sort {
+    if req.explicit_sort && !h.is_suggested() {
         let _ = write!(o, ",\"sort\":{}", req.shown_sort(h, &on.nanos));
     }
     if let Some(l) = on.names.show.show(on.names_of(h)) {
         let _ = write!(o, ",\"matched_queries\":{l}");
     }
-    if let Some(w) = if req.explain { on.why(req, h)? } else { None } {
+    if let Some(w) = if req.explain && !h.is_suggested() { on.why(req, h)? } else { None } {
         if on.reasons.as_ref().is_some_and(|r| r.query.as_ref().is_some_and(|q| why::is_about_one(&**q))) {
             let _ = write!(o, ",\"matched\":{}", w.matched);
         }
@@ -2739,7 +2912,9 @@ impl<'a> Shown<'a> {
         for path in m.nested_paths() {
             if Level::open(r, self.idx.fields.names, Some(&path))?.contains(d) {
                 let mut o = self.object_hit(req, h, &path, (root, &id, &source_of(&src)?))?;
-                o["sort"] = req.shown_sort(h, &self.nanos);
+                if !h.is_suggested() {
+                    o["sort"] = req.shown_sort(h, &self.nanos);
+                }
                 return Ok(Some(o));
             }
         }
@@ -2887,6 +3062,7 @@ impl<'a> Shown<'a> {
                     | FieldType::Vector(_)
                     | FieldType::Flattened
                     | FieldType::Range(_)
+                    | FieldType::Completion
                     | FieldType::Disabled
             )
         );
@@ -2908,11 +3084,16 @@ impl<'a> Shown<'a> {
                     self.collect(v, &p, wanted, out);
                 }
             }
-            Value::Array(a) if !whole || a.iter().any(|v| v.is_object() || v.is_null()) => {
+            Value::Array(a)
+                if !whole
+                    || m.fields.get(path) == Some(&FieldType::Completion)
+                    || a.iter().any(|v| v.is_object() || v.is_null()) =>
+            {
                 a.iter().for_each(|v| self.collect(v, path, wanted, out));
             }
             v => {
                 let ty = m.fields.get(path);
+                let completes = v.is_object() && ty == Some(&FieldType::Completion);
                 let mut names = vec![(path.to_string(), ty)];
                 for s in m.copies(path) {
                     let ty = m.fields.get(s);
@@ -2934,6 +3115,8 @@ impl<'a> Shown<'a> {
                     let Some(w) = w.filter(|_| !v.is_null() || ty.is_some()) else { continue };
                     let shown = match ty {
                         Some(FieldType::Constant(_)) => continue,
+                        // Only the field itself has the weight and the contexts too.
+                        _ if completes && name != path => continue,
                         Some(FieldType::Disabled) if !w.unmapped && m.type_name(&name) != "binary" => {
                             continue
                         }

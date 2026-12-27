@@ -28,7 +28,7 @@ use crate::error::EsError;
 use crate::fields::Num;
 use crate::geo;
 use crate::halt;
-use crate::mapping::{Mapping, Seen, Target};
+use crate::mapping::{Mapping, Seen, Target, SEQ_NO};
 use crate::query::{self, Ctx};
 use crate::search::{Place, Snapshot};
 use crate::storage::{stored, Fields};
@@ -108,6 +108,8 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
         "_tier" => return Origin::Same(Val::str("data_content")),
         "_ignored" => return Origin::Nothing,
         "_version" => return Origin::Version,
+        // Only asked for by the server itself.
+        "_seq_no" => return Origin::Column(Target::Long(SEQ_NO.into()), Ty::Long, false),
         _ => {}
     }
     let target = ctx.resolve(&f.name);
@@ -144,10 +146,12 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
             doc(Some(short).filter(|t| matches!(t, Target::Keyword(p) if p == real)))
         }
         Target::Geo(_) => doc(Some(target)),
-        Target::Unmapped | Target::Range(..) | Target::Vector(..) => match m.fields.contains_key(real) {
-            true => doc(None),
-            false => Origin::Nothing,
-        },
+        Target::Unmapped | Target::Range(..) | Target::Completion(_) | Target::Vector(..) => {
+            match m.fields.contains_key(real) {
+                true => doc(None),
+                false => Origin::Nothing,
+            }
+        }
         t => {
             let float = matches!(m.rules(real).num, Some(Num::Float | Num::Half));
             Origin::Column(t, own, float)
@@ -776,6 +780,9 @@ fn uses(s: &Step, out: &mut FxHashSet<Slot>) {
             out.insert(*from);
         }
         Step::Join { on, .. } => out.extend(on),
+        Step::Enrich { on, .. } => {
+            out.insert(*on);
+        }
         Step::Sort { keys, .. } => out.extend(keys.iter().map(|k| k.slot)),
         Step::Limit(_) => {}
         Step::Stats { keys, aggs } => {

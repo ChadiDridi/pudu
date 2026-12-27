@@ -5,9 +5,9 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use tantivy::columnar::{Cardinality, Column, DynamicColumn};
 use tantivy::index::SegmentId;
-use tantivy::postings::SegmentPostings;
+use tantivy::postings::{SegmentPostings, TermInfo};
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocId, Score, Searcher, SegmentReader, Term};
+use tantivy::{DocId, InvertedIndexReader, Score, Searcher, SegmentReader, Term};
 
 use crate::analysis::{Similarity, TextField};
 use crate::storage::{LENGTH, MORE};
@@ -194,6 +194,74 @@ impl Place {
         }
         Ok(Totals::default())
     }
+}
+
+/// The words of a field: how many different ones there are, and how often there is any of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vocabulary {
+    pub words: u64,
+    pub times: u64,
+}
+
+/// What has been counted before, which can take a moment.
+static WORDS: LazyLock<Mutex<HashMap<(SegmentId, String), Vocabulary>>> = LazyLock::new(Mutex::default);
+
+impl Place {
+    /// How often a word is in all documents.
+    pub fn times(&self, s: &Searcher, word: &str) -> tantivy::Result<u64> {
+        if !self.has_freqs() {
+            return self.docs(s, word);
+        }
+        let mut n = 0;
+        for r in s.segment_readers() {
+            let index = r.inverted_index(self.field)?;
+            if let Some(info) = index.get_term_info(&self.term(word))? {
+                n += sum(&index, &info)?;
+            }
+        }
+        Ok(n)
+    }
+
+    /// The words in each segment.
+    pub fn vocabulary(&self, s: &Searcher) -> anyhow::Result<Vec<Vocabulary>> {
+        s.segment_readers().iter().map(|r| self.words_in(r)).collect()
+    }
+
+    fn words_in(&self, r: &SegmentReader) -> anyhow::Result<Vocabulary> {
+        let key = (r.segment_id(), format!("{}.{}", self.field.field_id(), self.path));
+        let known = || WORDS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(v) = known().get(&key) {
+            return Ok(*v);
+        }
+        let (mut v, freqs) = (Vocabulary::default(), self.has_freqs());
+        let start = self.term("").serialized_value_bytes().to_vec();
+        let index = r.inverted_index(self.field)?;
+        let mut l = index.terms().range().ge(&start).into_stream()?;
+        while l.advance() && l.key().starts_with(&start) {
+            v.words += 1;
+            v.times += if freqs { sum(&index, l.value())? } else { l.value().doc_freq.into() };
+            if v.words % 1024 == 0 {
+                crate::halt::check()?;
+            }
+        }
+        let mut all = known();
+        if all.len() >= MOST {
+            all.clear();
+        }
+        all.insert(key, v);
+        Ok(v)
+    }
+}
+
+/// How often a word is in all documents of a segment.
+fn sum(index: &InvertedIndexReader, info: &TermInfo) -> std::io::Result<u64> {
+    let mut l = index.read_block_postings_from_terminfo(info, IndexRecordOption::WithFreqs)?;
+    let mut n = 0;
+    while !l.docs().is_empty() {
+        n += l.freqs().iter().map(|f| u64::from(*f)).sum::<u64>();
+        l.advance();
+    }
+    Ok(n)
 }
 
 /// How rare a word is.

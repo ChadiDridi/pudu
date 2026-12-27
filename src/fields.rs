@@ -9,6 +9,7 @@ use serde_json::{json, Map, Number, Value};
 use tantivy::schema::OwnedValue;
 
 use crate::analysis::{Analysis, Normalizer, TextField};
+use crate::complete::{self, Complete};
 use crate::dates::Zone;
 use crate::formats::{DateFormat, USUAL, USUAL_NANOS};
 use crate::geo;
@@ -391,6 +392,8 @@ pub struct Rules {
     pub ignore_z: bool,
     pub ignore_above: usize,
     pub depth: usize,
+    /// What a `completion` field does with its values.
+    pub complete: Option<Arc<Complete>>,
 }
 
 static PLAIN: LazyLock<Rules> = LazyLock::new(|| Rules {
@@ -414,6 +417,7 @@ static PLAIN: LazyLock<Rules> = LazyLock::new(|| Rules {
     ignore_z: true,
     ignore_above: 8191,
     depth: 20,
+    complete: None,
 });
 
 impl Rules {
@@ -461,6 +465,7 @@ impl Rules {
             lowercase: text("normalizer").is_some_and(|n| n.contains("lowercase")),
             normalizer: None,
             words: None,
+            complete: None,
             split: flag("split_queries_on_whitespace") == Some(true),
             count: ty == "token_count",
             places: flag("enable_position_increments") != Some(false),
@@ -539,6 +544,10 @@ impl Rules {
             _ => false,
         };
         r.words = words.then(|| Arc::new(analysis.field(def)));
+        if has("type") == Some("completion") {
+            r.words = Some(Arc::new(Complete::field(analysis)));
+            r.complete = Some(Arc::new(Complete::new(def, analysis)));
+        }
         r
     }
 
@@ -761,8 +770,14 @@ fn known(ty: &str) -> Option<Vec<&'static [&'static str]>> {
             vec![&STORED, &["coerce"]]
         }
         "token_count" => vec![&STORED, &["null_value", "analyzer", "enable_position_increments"]],
+        "completion" => vec![&complete::PARAMETERS],
         _ => return None,
     })
+}
+
+/// Whether fields of a type can have a parameter.
+pub fn takes(ty: &str, name: &str) -> bool {
+    known(ty).is_some_and(|l| l.iter().any(|l| l.contains(&name)))
 }
 
 /// What a parameter may be, if that is one of a few texts.
@@ -821,6 +836,8 @@ pub fn check(path: &str, def: &Map<String, Value>) -> Result<()> {
             | "index_phrases"
             | "split_queries_on_whitespace"
             | "enable_position_increments"
+            | "preserve_separators"
+            | "preserve_position_increments"
             | "time_series_dimension" => {
                 if is_true(v).is_none() {
                     bail!("Failed to parse value [{}] as only [true] or [false] are allowed.", text(v));
@@ -886,6 +903,9 @@ pub fn check(path: &str, def: &Map<String, Value>) -> Result<()> {
     if ty == "scaled_float" && factor(def).is_none() {
         bail!("Field [scaling_factor] is required");
     }
+    if ty == "completion" {
+        complete::check(def)?;
+    }
     if ty == "token_count" && !def.contains_key("analyzer") {
         bail!("Analyzer must be set for field [{path}] but wasn't.");
     }
@@ -908,6 +928,7 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
         "binary" if def.get("doc_values").and_then(is_true) == Some(false) => {
             def.shift_remove("doc_values");
         }
+        "completion" => complete::tidy(def),
         _ => {}
     }
     for (k, v) in def.iter_mut() {
@@ -975,7 +996,7 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
 
 /// Parameters that can change while there are documents. Others would make what is in the index
 /// mean something else.
-const CHANGES: [&str; 18] = [
+const CHANGES: [&str; 19] = [
     "ignore_malformed",
     "coerce",
     "ignore_above",
@@ -993,6 +1014,7 @@ const CHANGES: [&str; 18] = [
     "norms",
     "ignore_z_value",
     "synthetic_source_keep",
+    "max_input_length",
     "type",
 ];
 

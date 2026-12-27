@@ -66,6 +66,53 @@ fields that begin so, in their order, for the search box of an application. `cas
 10,000), `index_filter`, `search_after` and `timeout` are known. Only values of documents that the user may see
 are listed.
 
+## Did you mean …?
+
+`suggest` in the body of a search, alone (with `"size": 0`) or next to a query, proposes other words:
+
+```json
+{"suggest": {
+  "words": {"text": "conection refused", "term": {"field": "message"}},
+  "whole": {"text": "conection refussed", "phrase": {"field": "message.trigram", "confidence": 1,
+    "direct_generator": [{"field": "message", "suggest_mode": "always"}],
+    "highlight": {"pre_tag": "<b>", "post_tag": "</b>"}}}
+}}
+```
+
+- `term` looks at each word alone and lists similar ones that documents have, by how similar and how frequent they are.
+- `phrase` looks at all words together. It works best with a sub-field whose analyzer has a `shingle` filter, so that it
+  knows which words follow each other. `collate` drops sentences that would find nothing.
+
+All options of both are there, and the answers have the same scores as those of Elasticsearch.
+`GET /logs/_search?suggest_field=message&suggest_text=conection&suggest_mode=always` does the first without a body.
+
+## While somebody is typing
+
+A field of the type `completion` holds whole inputs that are found by how they begin:
+
+```sh
+curl -XPUT localhost:9200/songs -H 'Content-Type: application/json' -d '{
+  "mappings": {"properties": {"title": {"type": "completion", "contexts": [{"name": "genre", "type": "category"}]}}}
+}'
+curl -XPUT 'localhost:9200/songs/_doc/1?refresh=true' -H 'Content-Type: application/json' -d '{
+  "title": {"input": ["Nevermind", "Nirvana"], "weight": 10, "contexts": {"genre": "rock"}}
+}'
+curl 'localhost:9200/songs/_search' -H 'Content-Type: application/json' -d '{"suggest": {"song": {
+  "prefix": "nev", "completion": {"field": "title", "size": 5, "contexts": {"genre": "rock"}, "skip_duplicates": true}
+}}}'
+```
+
+`fuzzy` allows for typing errors, `regex` instead of `prefix` takes a pattern, and contexts are categories or places
+(`geo`). Pudu keeps the inputs next to the other values of the index and not in memory of their own, so they cost nothing
+until somebody asks.
+
+[diff_suggest.py](../bench/diff_suggest.py) compares random suggestions of all three kinds, with their order and scores,
+with Elasticsearch 8.17.4. At least 99.8 % of them are the same. Others come from words with exactly the same score, and
+from how far Elasticsearch looks before it stops.
+
+**With a document filter.** `completion` only gives inputs of documents that somebody may see. `term` and `phrase` would
+tell which words others have, and are refused for those who see only some of the documents, by a role or by an alias.
+
 ## Some first, or some of them
 
 - `pinned` puts up to 100 documents, by `ids` or `docs`, before all others.
@@ -100,6 +147,14 @@ the first two reasons in this table. It leaves out most of what is known to diff
 | `explain` with a `rescore` by `min` or `max` | knows whether a hit was looked at again | assumes that it was if both scores fit |
 | Several `knn` at once, and vectors with 8 bits | finds other neighbours, because it does not compare all | the closest ones |
 | `profile` | where the time went | is accepted and shows nothing |
+
+## Changes in version 0.13
+
+- `_count` is as strict as `_search`: keys that it does not know are errors, and not ignored any more.
+- `typed_keys` puts the kind in front of the names of aggregations and suggestions (`sterms#hosts`), as clients for
+  Java and .NET expect it. It was ignored before.
+- `GET /<index>/_source/<id>` follows `_source_includes` and `_source_excludes`.
+- `GET /_mapping/field/<fields>` is there.
 
 ## Changes in version 0.12
 

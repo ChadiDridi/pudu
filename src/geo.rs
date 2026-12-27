@@ -214,6 +214,30 @@ pub fn hash_text(cell: u64, len: u32) -> String {
     (0..len).rev().map(|i| BASE32[(cell >> (i * 5) & 31) as usize] as char).collect()
 }
 
+/// The geohashes of the same length around one. There are none beyond the poles.
+pub fn hashes_around(h: &str) -> Vec<String> {
+    let Some((lo, hi)) = from_hash(h) else { return vec![] };
+    let (up, right) = (hi.0 - lo.0, hi.1 - lo.1);
+    let (lat, lon) = (lo.0 + up / 2.0, lo.1 + right / 2.0);
+    let mut out = Vec::with_capacity(8);
+    for (y, x) in
+        [(-1.0, -1.0), (-1.0, 0.0), (-1.0, 1.0), (0.0, -1.0), (0.0, 1.0), (1.0, -1.0), (1.0, 0.0), (1.0, 1.0)]
+    {
+        let (lat, lon) = (lat + y * up, lon + x * right);
+        if (-90.0..=90.0).contains(&lat) {
+            let lon = if lon > 180.0 {
+                lon - 360.0
+            } else if lon < -180.0 {
+                lon + 360.0
+            } else {
+                lon
+            };
+            out.push(hash_text(hash_cell(pack((lat, lon)), h.len() as u32), h.len() as u32));
+        }
+    }
+    out
+}
+
 /// The corners of a map tile.
 pub fn tile_box(x: u32, y: u32, zoom: u32) -> (Point, Point) {
     let n = f64::from(1u32 << zoom);
@@ -252,6 +276,20 @@ pub fn around_hexagon(cell: u64) -> Option<(Point, Point)> {
     };
     let (lat, lon) = (of(|p| p.lat()), of(|p| p.lng()));
     (lon.1 - lon.0 < 180.0).then_some(((lat.0, lon.0), (lat.1, lon.1)))
+}
+
+/// The length of the geohashes whose cells are about as wide as so many metres.
+pub fn levels(metres: f64) -> u32 {
+    if metres <= 0.0 {
+        return 12;
+    }
+    let around = 2.0 * std::f64::consts::PI * 6_378_137.0;
+    let shape = std::f64::consts::PI * 6_356_752.314_245 / around;
+    let width = (metres * metres / (1.0 + shape * shape)).sqrt();
+    let part = (around / width).ceil().min(1e18) as u64;
+    let bits = 64 - part.leading_zeros();
+    let (full, left) = (bits / 5, bits % 5);
+    2 * full + u32::from(left > 0) + u32::from(left > 3)
 }
 
 /// `1km`, `200m`, `3 mi`, or a number of metres.

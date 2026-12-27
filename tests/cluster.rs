@@ -9,35 +9,6 @@ use common::*;
 use pudu::config::Config;
 use serde_json::{json, Value};
 
-/// Waits until all nodes have done as much, then compares everything they hold.
-fn same(l: &Nodes) -> Value {
-    wait("all nodes to catch up", || {
-        let applied: Vec<Value> = l.up().map(|t| here(t)["applied"].clone()).collect();
-        // The nodes agree on the name of the cluster by themselves, soon after they first meet.
-        let named = |t: &T| t.ok("GET", "/", Value::Null)["cluster_uuid"] != "_na_";
-        applied.windows(2).all(|w| w[0] == w[1])
-            && l.up().all(|t| here(t)["applied"] == here(t)["commit"] && named(t))
-    });
-    let all: Vec<Value> = l.up().map(content).collect();
-    for w in all.windows(2) {
-        equal(&w[0], &w[1], "");
-    }
-    all[0].clone()
-}
-
-/// Everything in a node: documents with their numbers, mappings, settings, aliases, templates.
-fn content(t: &T) -> Value {
-    let get = |p: &str| t.ok("GET", p, Value::Null);
-    let mut out = json!({"about": get("/_all?expand_wildcards=all"), "templates": get("/_index_template"),
-                         "streams": get("/_data_stream?expand_wildcards=all"), "uuid": get("/")["cluster_uuid"]});
-    for i in out["about"].as_object().unwrap().keys().cloned().collect::<Vec<_>>() {
-        t.ok("POST", &format!("/{i}/_refresh?pudu_here"), Value::Null);
-        let b = json!({"size": 10000, "seq_no_primary_term": true, "version": true, "sort": ["_seq_no"]});
-        out["docs"][&i] = t.ok("POST", &format!("/{i}/_search"), b)["hits"]["hits"].clone();
-    }
-    out
-}
-
 fn docs(from: i64, n: i64) -> Vec<Value> {
     (from..from + n).map(|n| json!({"n": n, "text": format!("document {n}"), "g": n % 3})).collect()
 }

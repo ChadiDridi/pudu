@@ -51,7 +51,9 @@ fn need(m: &str, p: &[&str]) -> Need {
         ["_refresh" | "_flush"] if asks => return Indices(&[MAINTAIN]),
         ["_forcemerge"] if m == "POST" => return Indices(&[MAINTAIN]),
         ["_stats", ..] if m == "GET" => return Indices(&[MONITOR]),
-        ["_mapping" | "_mappings"] if m == "GET" => return Indices(&[VIEW]),
+        ["_mapping" | "_mappings"] | ["_mapping" | "_mappings", "field", _] if m == "GET" => {
+            return Indices(&[VIEW])
+        }
         ["_settings", ..] if m == "GET" => return Indices(&[VIEW | MONITOR]),
         ["_settings"] if m == "PUT" => return Indices(&[MANAGE]),
         ["_alias" | "_aliases"] | ["_alias" | "_aliases", _] if m == "GET" => return Indices(&[VIEW]),
@@ -85,7 +87,9 @@ fn need(m: &str, p: &[&str]) -> Need {
         ("POST", ["_query"] | ["_query", "async"]) | ("GET" | "POST", ["_sql"]) => Indices(&[READ]),
         (_, ["_query", "async", ..] | ["_sql", "async" | "close" | "translate", ..]) => Nobody,
         ("GET", [] | ["_license"] | ["_xpack", ..] | ["_cat"] | ["_tasks", ..]) => Nobody,
-        ("GET", ["_rollup", ..] | ["_remote", "info"] | ["_enrich", ..] | ["_ml", ..]) => Nobody,
+        ("GET", ["_rollup", ..] | ["_remote", "info"] | ["_ml", ..]) => Nobody,
+        ("GET", ["_enrich", ..]) => Cluster(c::ENRICH_READ),
+        (_, ["_enrich", ..]) => Cluster(c::ENRICH),
         ("POST", ["_monitoring", "bulk"]) => Nobody,
         (_, ["_search", "scroll", ..] | ["_pit"] | ["_async_search", ..]) => Nobody,
         ("POST", ["_reindex"]) => Indices(&[READ]),
@@ -678,8 +682,12 @@ pub(super) fn limited<'a>(b: &'a Value, sights: Option<&Value>) -> Cow<'a, Value
         b = json!({});
     }
     if let Some(o) = b.as_object_mut() {
-        let q = crate::search::query_in(o);
-        o.insert("query".into(), crate::query::limited(q, s));
+        let none = crate::query::has_none(o.get("query"));
+        let mut q = crate::query::limited(crate::search::query_in(o), s);
+        if none {
+            crate::query::without_query(&mut q);
+        }
+        o.insert("query".into(), q);
     }
     Cow::Owned(b)
 }

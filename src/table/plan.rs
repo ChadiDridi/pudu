@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ast::{place, Span};
 use super::val::{Ty, Val};
+use crate::enrich::{Points, Ranges};
 
 pub type Slot = u32;
 
@@ -148,8 +149,24 @@ pub enum Step {
         on: Vec<Slot>,
         outs: Vec<Slot>,
         table: Vec<(Vec<Val>, Vec<Val>)>,
+        /// Not used, but older nodes expect it.
         one: bool,
     },
+    /// What an enrich policy copied. All that is found for any of the values comes together, in the order of
+    /// the rows.
+    Enrich {
+        on: Slot,
+        outs: Vec<Slot>,
+        find: Find,
+        rows: Vec<Vec<Val>>,
+    },
+}
+
+/// How the rows of an enrich policy are found, by their numbers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Find {
+    Same(Vec<(String, u32)>),
+    Around(Points, Ranges),
 }
 
 impl Step {
@@ -203,6 +220,12 @@ impl Step {
                     need.remove(o);
                 });
                 need.extend(on.iter());
+            }
+            Step::Enrich { on, outs, .. } => {
+                outs.iter().for_each(|o| {
+                    need.remove(o);
+                });
+                need.insert(*on);
             }
         }
     }
@@ -310,7 +333,9 @@ impl Plan {
                         Step::Dissect { outs, .. } => !outs.iter().any(|o| need.contains(&o.1)),
                         Step::Grok { outs, .. } => !outs.iter().any(|o| need.contains(&o.1)),
                         Step::Expand { to, .. } => !need.contains(to),
-                        Step::Join { outs, .. } => !outs.iter().any(|o| need.contains(o)),
+                        Step::Join { outs, .. } | Step::Enrich { outs, .. } => {
+                            !outs.iter().any(|o| need.contains(o))
+                        }
                         _ => false,
                     };
                     if !passes {

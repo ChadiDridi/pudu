@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
 
+use crate::enrich::PREFIX;
 use crate::error::EsError;
 use crate::storage::glob;
 
@@ -82,13 +83,17 @@ pub mod cluster {
     pub const SECURITY_READ: Set = 1 << 15;
     pub const KEYS: Set = 1 << 16;
     pub const OWN_KEYS: Set = 1 << 17;
-    pub const ALL: Set = (1 << 18) - 1;
+    /// Make, execute and delete enrich policies.
+    pub const ENRICH: Set = 1 << 18;
+    /// See them, and what they copied.
+    pub const ENRICH_READ: Set = 1 << 19;
+    pub const ALL: Set = (1 << 20) - 1;
 
-    const READS: Set = ILM_READ | PIPES_READ | SLM_READ | SNAPS_READ;
-    pub const NAMES: [(&str, Set); 26] = [
+    const READS: Set = ILM_READ | PIPES_READ | SLM_READ | SNAPS_READ | ENRICH_READ;
+    pub const NAMES: [(&str, Set); 28] = [
         ("all", ALL),
         ("monitor", MONITOR),
-        ("manage", MONITOR | TEMPLATES | READS | ILM | PIPES | SLM | SNAP | MANAGE | SAVED),
+        ("manage", MONITOR | TEMPLATES | READS | ILM | PIPES | SLM | SNAP | MANAGE | SAVED | ENRICH),
         ("manage_index_templates", TEMPLATES),
         ("manage_ilm", ILM | ILM_READ),
         ("read_ilm", ILM_READ),
@@ -97,6 +102,8 @@ pub mod cluster {
         ("manage_ingest_pipelines", PIPES | PIPES_READ),
         ("manage_pipeline", PIPES | PIPES_READ),
         ("read_pipeline", PIPES_READ),
+        ("manage_enrich", ENRICH | ENRICH_READ),
+        ("monitor_enrich", ENRICH_READ),
         ("create_snapshot", SNAP | SNAPS_READ),
         ("monitor_snapshot", SNAPS_READ),
         ("manage_watcher", WATCH | WATCH_READ),
@@ -123,7 +130,10 @@ pub fn builtin(name: &str) -> Option<Value> {
     Some(match name {
         "admin" | "superuser" => json!({"cluster": ["all"], "indices": all(&["all"])}),
         "read" | "viewer" => json!({
-            "cluster": ["monitor", "read_ilm", "read_pipeline", "read_slm", "monitor_snapshot", "monitor_watcher"],
+            "cluster": [
+                "monitor", "read_ilm", "read_pipeline", "read_slm", "monitor_snapshot", "monitor_watcher",
+                "monitor_enrich",
+            ],
             "indices": all(&["read", "view_index_metadata", "monitor"]),
         }),
         "write" => json!({"cluster": ["monitor", "read_ilm"], "indices": all(&["write", "create_index"])}),
@@ -132,12 +142,15 @@ pub fn builtin(name: &str) -> Option<Value> {
             "indices": all(&["monitor", "view_index_metadata"]),
         }),
         "ingest_admin" => json!({"cluster": ["manage_index_templates", "manage_pipeline"], "indices": []}),
+        "enrich_user" => json!({
+            "cluster": ["manage_enrich", "manage_ingest_pipelines", "monitor"], "indices": [],
+        }),
         _ => return None,
     })
 }
 
-pub const BUILTIN: [&str; 7] =
-    ["admin", "superuser", "read", "viewer", "write", "monitoring_user", "ingest_admin"];
+pub const BUILTIN: [&str; 8] =
+    ["admin", "superuser", "read", "viewer", "write", "monitoring_user", "ingest_admin", "enrich_user"];
 
 /// What a request may see of an index: everything, or what a query matches.
 pub type Sight = Option<Value>;
@@ -155,6 +168,12 @@ pub struct Rights {
     grants: Vec<Grant>,
     /// Those of an API key end where those of its owner end.
     limit: Option<Box<Rights>>,
+}
+
+/// Whether a name in a role is about an index. What enrich policies copied is not limited to what somebody may
+/// see of the documents that it is from, so that a pattern such as `*` is not meant for it.
+fn means(name: &str, index: &str) -> bool {
+    glob(name, index) && (!index.starts_with(PREFIX) || name.starts_with(PREFIX))
 }
 
 /// A document is seen if one of these sees it.
@@ -304,7 +323,7 @@ impl Rights {
     /// What may be seen of something with this name when doing something that needs one of some
     /// privileges. `None` if that is not allowed.
     pub fn on(&self, name: &str, need: Set) -> Option<Sight> {
-        let fits = |g: &&Grant| g.set & need != 0 && g.names.iter().any(|n| glob(n, name));
+        let fits = |g: &&Grant| g.set & need != 0 && g.names.iter().any(|n| means(n, name));
         let own = any(self.grants.iter().filter(fits).map(|g| g.sight.clone()).collect())?;
         match &self.limit {
             Some(l) => Some(both(own, l.on(name, need)?)),
@@ -314,7 +333,7 @@ impl Rights {
 
     /// Whether everything is allowed for all names that match a pattern.
     pub fn covers(&self, pattern: &str, need: Set) -> bool {
-        let fits = |g: &Grant| g.set & need == need && g.names.iter().any(|n| glob(n, pattern));
+        let fits = |g: &Grant| g.set & need == need && g.names.iter().any(|n| means(n, pattern));
         self.grants.iter().any(fits) && self.limit.as_ref().is_none_or(|l| l.covers(pattern, need))
     }
 }

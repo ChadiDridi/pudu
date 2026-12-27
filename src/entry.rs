@@ -9,7 +9,7 @@ struct Entry {
     now: i64,
     ids: u64,
     drawn: u64,
-    reads: u64,
+    level: u64,
 }
 
 thread_local! {
@@ -17,16 +17,21 @@ thread_local! {
     static FAILED: RefCell<Option<Failure>> = const { RefCell::new(None) };
 }
 
-/// Runs `f` as the application of log entry `index`, written at `now` by a node that made indices
-/// of the kind `reads`. An error means that this node could not do what the others did.
-pub fn run<R>(index: u64, now: i64, reads: u64, f: impl FnOnce() -> R) -> Result<R, Failure> {
+/// What this version understands. Every entry says what all nodes did when it was written, and is carried
+/// out like that everywhere, also by nodes that know more. Up to 3 it was the kind of new indices, see
+/// `mapping::READS`; since 4 there is the field type `completion`.
+pub const LEVEL: u64 = 4;
+
+/// Runs `f` as the application of log entry `index`, written at `now` for nodes that understand
+/// `level`. An error means that this node could not do what the others did.
+pub fn run<R>(index: u64, now: i64, level: u64, f: impl FnOnce() -> R) -> Result<R, Failure> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             CURRENT.set(None);
         }
     }
-    CURRENT.set(Some(Entry { index, now, ids: 0, drawn: 0, reads }));
+    CURRENT.set(Some(Entry { index, now, ids: 0, drawn: 0, level }));
     FAILED.take();
     let _reset = Reset;
     let r = f();
@@ -38,10 +43,15 @@ pub fn index() -> u64 {
     CURRENT.get().map_or(0, |e| e.index)
 }
 
-/// What new indices are like, see `mapping::READS`. A node with a new version may carry out what one
+/// What all nodes understand that carry out the same. A node with a new version may carry out what one
 /// with an older version wrote, and what others have already done.
+pub fn level() -> u64 {
+    CURRENT.get().map_or(LEVEL, |e| e.level)
+}
+
+/// What new indices are like, see `mapping::READS`.
 pub fn reads() -> u64 {
-    CURRENT.get().map_or(crate::mapping::READS, |e| e.reads)
+    level().min(crate::mapping::READS)
 }
 
 pub fn now() -> Option<i64> {

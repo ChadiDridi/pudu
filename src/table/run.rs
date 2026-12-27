@@ -2,22 +2,26 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::aggs::{self, State};
 use super::funcs::{self, Cx, Fun, On, Prep, SINGLE};
-use super::plan::{AggOf, Ex, Key, Slot, Step};
+use super::plan::{AggOf, Ex, Find, Key, Slot, Step};
 use super::text::{self, Dissect};
-use super::val::{Ty, Val};
+use super::val::{decimal, Ty, Val};
+use crate::enrich::{Ranges, Reader};
 use crate::error::EsError;
 use crate::geo;
 use crate::grok::Grok;
 use crate::halt::{self, Halt};
+use crate::query::ip_text;
 
 /// What the rows and groups of one query may take, in bytes.
 const MOST: usize = 128 << 20;
@@ -858,11 +862,55 @@ pub enum Do<'a> {
         on: &'a [Slot],
         outs: &'a [Slot],
         rows: FxHashMap<&'a [Val], Vec<&'a [Val]>>,
-        one: bool,
+    },
+    Enrich {
+        on: Slot,
+        outs: &'a [Slot],
+        rows: &'a [Vec<Val>],
+        find: Finder<'a>,
     },
     Sort(&'a [Key], Option<usize>),
     Limit(usize),
     Stats(&'a [(Slot, Slot)], &'a [AggOf]),
+}
+
+/// Finds rows of an enrich policy, see `plan::Find`.
+pub enum Finder<'a> {
+    Same(FxHashMap<&'a str, Vec<u32>>),
+    Around(Box<Reader>, &'a Ranges),
+}
+
+impl Finder<'_> {
+    fn rows(&self, v: &Val, out: &mut BTreeSet<u32>) {
+        match self {
+            Finder::Same(all) => {
+                for v in v.all() {
+                    let s = match v {
+                        Val::Str(s) => s.clone(),
+                        // Times are numbers.
+                        Val::Int(n) => n.to_string().into(),
+                        Val::Num(f) => decimal(*f).into(),
+                        Val::Ip(ip) => ip_text(ip.number()).into(),
+                        _ => continue,
+                    };
+                    out.extend(all.get(&*s).into_iter().flatten());
+                }
+            }
+            Finder::Around(reader, ranges) => {
+                let point = |v: &Val| match v {
+                    Val::Str(s) => reader.point(&json!(**s)).ok(),
+                    Val::Int(n) if reader.is_time() => Some(Reader::time(*n)),
+                    Val::Int(n) => reader.point(&json!(n)).ok(),
+                    Val::Num(f) => reader.point(&json!(f)).ok(),
+                    Val::Ip(ip) => Some(ip.number()),
+                    _ => None,
+                };
+                // One that cannot be read spoils the others.
+                let Some(l) = v.all().iter().map(point).collect::<Option<Vec<_>>>() else { return };
+                l.into_iter().for_each(|p| ranges.around(p, out));
+            }
+        }
+    }
 }
 
 impl<'a> Do<'a> {
@@ -885,12 +933,23 @@ impl<'a> Do<'a> {
                 outs,
             },
             Step::Expand { from, to } => Do::Expand { from: *from, to: *to },
-            Step::Join { on, outs, table, one } => {
+            Step::Join { on, outs, table, .. } => {
                 let mut rows: FxHashMap<&[Val], Vec<&[Val]>> = FxHashMap::default();
                 for (k, v) in table {
                     rows.entry(k).or_default().push(v);
                 }
-                Do::Join { on, outs, rows, one: *one }
+                Do::Join { on, outs, rows }
+            }
+            Step::Enrich { on, outs, find, rows } => {
+                let find = match find {
+                    Find::Same(l) => {
+                        let mut all: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+                        l.iter().for_each(|(k, n)| all.entry(k).or_default().push(*n));
+                        Finder::Same(all)
+                    }
+                    Find::Around(p, r) => Finder::Around(Box::new(p.reader()), r),
+                };
+                Do::Enrich { on: *on, outs, rows, find }
             }
             Step::Sort { keys, limit } => Do::Sort(keys, *limit),
             Step::Limit(n) => Do::Limit(*n),
@@ -965,19 +1024,29 @@ impl<'a> Do<'a> {
                 b.put(*to, out);
                 return Ok((!same).then_some(rows));
             }
-            Do::Join { on, outs, rows: table, one } => {
+            Do::Enrich { on, outs, rows, find } => {
+                let mut found: Vec<Vec<Val>> = outs.iter().map(|_| Vec::with_capacity(b.n)).collect();
+                let mut l = BTreeSet::new();
+                for i in 0..b.n {
+                    l.clear();
+                    find.rows(b.get(*on, i), &mut l);
+                    for (n, to) in found.iter_mut().enumerate() {
+                        let all = l.iter().filter_map(|r| rows.get(*r as usize));
+                        to.push(Val::many(all.flat_map(|r| r[n].all().iter().cloned()).collect()));
+                    }
+                    if i % 1000 == 999 {
+                        budget.halt().check()?;
+                    }
+                }
+                for (s, v) in outs.iter().zip(found) {
+                    check(&v, budget)?;
+                    b.put(*s, v);
+                }
+            }
+            Do::Join { on, outs, rows: table } => {
                 let (mut rows, mut found) = (Vec::with_capacity(b.n), vec![]);
                 for i in 0..b.n {
                     let key: Vec<Val> = on.iter().map(|s| b.get(*s, i).clone()).collect();
-                    if *one {
-                        // Everything that is found for any of the values comes together.
-                        let l = key[0].all().iter().filter_map(|v| table.get(std::slice::from_ref(v)));
-                        let l: Vec<&&[Val]> = l.flatten().collect();
-                        let all = |n: usize| l.iter().flat_map(|r| r[n].all().iter().cloned()).collect();
-                        rows.push(i);
-                        found.push((0..outs.len()).map(|n| Val::many(all(n))).collect::<Vec<_>>());
-                        continue;
-                    }
                     let l = table.get(&key[..]).filter(|_| !key.iter().any(Val::is_null));
                     match l {
                         Some(l) => l.iter().for_each(|r| {

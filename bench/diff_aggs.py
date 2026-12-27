@@ -366,14 +366,30 @@ if SHARDS > 1:
 jobs = [(name, q) for name in aggs if only in name for q in QUERIES if q == "all" or not name.startswith("whole")]
 
 
+def kinds(v):
+    """The names of aggregations with their kinds, such as `sterms#r`."""
+    if isinstance(v, list):
+        return {k for x in v for k in kinds(x)}
+    return {k for k in v if "#" in k}.union(*(kinds(x) for x in v.values())) if isinstance(v, dict) else set()
+
+
 def ask(job):
     name, q = job
-    return [call(b, "POST", f"/{INDEX}/_search", {"size": 0, "query": QUERIES[q], "aggs": {"r": aggs[name]}}) for b in (es, pudu)]
+    b = {"size": 0, "query": QUERIES[q], "aggs": {"r": aggs[name]}}
+    if q == "all":
+        l = [call(u, "POST", f"/{INDEX}/_search?typed_keys=true", b) for u in (es, pudu)]
+        l = [kinds(a["aggregations"]) for s, a in l if s == 200]
+        if len(l) == 2 and l[0] != l[1]:
+            wrong_kinds.append(f"{name}: {sorted(l[0] - l[1])} and {sorted(l[1] - l[0])}")
+    return [call(u, "POST", f"/{INDEX}/_search", b) for u in (es, pudu)]
 
 
+wrong_kinds = []
 with ThreadPoolExecutor(8) as pool:
     answers = list(pool.map(ask, jobs))
-bad = 0
+bad = len(wrong_kinds)
+for m in wrong_kinds:
+    print("DIFFERENT kinds of", m)
 for (name, name_of_query), ((sa, a), (sb, b)) in zip(jobs, answers):
     # Percentiles of many values are estimates on both sides.
     few = name_of_query in ("some", "few", "one", "none", "errors")

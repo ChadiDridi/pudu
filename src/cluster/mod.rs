@@ -30,10 +30,12 @@ use crate::storage::{write_atomic, Engine};
 mod apply;
 mod driver;
 pub mod http;
+mod levels;
 pub mod log;
 pub mod raft;
 pub mod wire;
 
+use levels::Levels;
 use log::DiskLog;
 use raft::{Copy, Id, Log, Members, Msg, Raft, Reply};
 use wire::{Answer, Change, Request, Response};
@@ -185,6 +187,7 @@ pub struct Cluster {
     shards: OnceLock<Arc<Shards>>,
     /// Settings that must be the same everywhere.
     rules: String,
+    levels: Arc<Levels>,
     events: mpsc::Sender<Event>,
     shared: Mutex<Shared>,
     changed: Condvar,
@@ -268,7 +271,8 @@ impl Cluster {
         };
         // Settings that must be the same everywhere.
         let rules = format!("4;{}", engine.cfg.storage.dynamic_strings);
-        Cluster::open(setup, cfg, lines, rules, Some(app), Weak::new())
+        let levels = Levels::open(&setup.data.join("cluster").join("level"), cfg.nodes.len())?;
+        Cluster::open(setup, cfg, lines, (rules, Arc::new(levels)), Some(app), Weak::new())
     }
 
     /// The same for some of the nodes, which decide on parts of indices.
@@ -280,7 +284,7 @@ impl Cluster {
             setup,
             self.cfg.clone(),
             self.lines.clone(),
-            self.rules.clone(),
+            (self.rules.clone(), self.levels.clone()),
             None,
             Arc::downgrade(self),
         )
@@ -290,7 +294,7 @@ impl Cluster {
         setup: Setup,
         cfg: config::Cluster,
         lines: Lines,
-        rules: String,
+        (rules, levels): (String, Arc<Levels>),
         app: Option<Arc<App>>,
         hub: Weak<Cluster>,
     ) -> Result<(Arc<Cluster>, Vec<std::thread::JoinHandle<()>>)> {
@@ -341,6 +345,7 @@ impl Cluster {
         };
         let c = Arc::new(Cluster {
             rules,
+            levels,
             room_max: (config::available_memory() / 16).clamp(16 << 20, 256 << 20) as usize,
             group,
             lines,
@@ -555,10 +560,15 @@ impl Cluster {
         let _ = self.events.send(Event::Propose { data, waiter });
     }
 
+    /// What all nodes understand, see `entry::LEVEL`.
+    pub fn level(&self) -> u64 {
+        self.levels.all(self.me)
+    }
+
     /// Makes all nodes carry out a change. Returns what came of it when most nodes have it, and
     /// it is done here.
     pub fn submit(&self, change: Change) -> Result<Answer> {
-        self.submit_data(&change.encode(), Instant::now() + PATIENCE)
+        self.submit_data(&change.encode(self.level()), Instant::now() + PATIENCE)
     }
 
     /// The same for a change that is written down already, with a time to give up.
@@ -624,7 +634,7 @@ impl Cluster {
     /// does not lead.
     pub fn submit_to_group(&self, group: u32, leader: &str, change: &Change) -> Result<Option<Answer>> {
         let to = self.id(leader).context("unknown node")?;
-        match self.submit_to(group, to, &change.encode())? {
+        match self.submit_to(group, to, &change.encode(self.level()))? {
             Ok((_, a)) => Ok(Some(a)),
             Err(Refusal::NotLeader) => Ok(None),
             Err(Refusal::Busy) => Err(busy()),

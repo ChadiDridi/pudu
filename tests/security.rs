@@ -1047,6 +1047,126 @@ fn several_nodes() {
     assert_eq!(del(json!({"match_all": {}})), 6);
 }
 
+/// Fills an index with inputs and words, every second of them hidden from ann.
+fn inputs(t: &T) {
+    let root = of(t, "root");
+    let kinds = json!([{"name": "of", "type": "category"}]);
+    let p = json!({"mappings": {"properties": {"team": {"type": "keyword"}, "m": {"type": "text"},
+        "s": {"type": "completion"}, "c": {"type": "completion", "contexts": kinds},
+        "in": {"type": "nested", "properties": {"s": {"type": "completion"}}}}}});
+    root.ok("PUT", "/x", p.clone());
+    root.ok("PUT", "/open", p);
+    root.ok("PUT", "/secret/_doc/1", json!({"m": ["fox"]}));
+    let of_one = |n: i64| {
+        let (team, w) = if n % 2 == 0 { ("a", "house") } else { ("b", "hotel") };
+        json!({"n": n, "team": team, "m": format!("{w} {n}"), "s": {"input": [format!("{w} {n}"), "home"], "weight": n},
+            "c": {"input": format!("{w} {n}"), "weight": n, "contexts": {"of": [w]}},
+            "in": [{"s": {"input": format!("{w} {n}"), "weight": n}}]})
+    };
+    for i in ["x", "open"] {
+        let b: String =
+            (0..60).map(|n| format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{}\n", of_one(n))).collect();
+        assert_eq!(root.ok("POST", &format!("/{i}/_bulk?refresh=true"), json!(b))["errors"], false);
+    }
+    add(
+        t,
+        "ann",
+        json!({"indices": [
+            {"names": ["x"], "privileges": ["read"], "query": {"term": {"team": "a"}}},
+            {"names": ["open"], "privileges": ["read"]}
+        ]}),
+    );
+}
+
+/// What ann gets to know about it through any node.
+fn suggested_to(t: &T) {
+    let ann = of(t, "ann");
+    let ask = |i: &str, s: Value| ann.req("POST", &format!("/{i}/_search"), json!({"suggest": {"x": s}}));
+    let start = |i: &str, start: &str, o: Value| {
+        let r = ask(i, json!({"prefix": start, "completion": o}));
+        assert_eq!(r.0, 200, "{}", r.1);
+        r.1["suggest"]["x"][0]["options"].as_array().unwrap().clone()
+    };
+    // The best of all are hidden, and take no place from others.
+    let l = start("x", "ho", json!({"field": "s", "size": 40}));
+    assert_eq!(l.len(), 30);
+    assert!(l.iter().all(|o| o["_source"]["team"] == "a" && o["text"] != "hotel"), "{l:?}");
+    assert_eq!(start("x", "ho", json!({"field": "s", "size": 3})).len(), 3);
+    for (f, more) in
+        [("s", json!({})), ("in.s", json!({})), ("c", json!({"contexts": {"of": ["hotel", "house"]}}))]
+    {
+        let mut o = more;
+        o["field"] = json!(f);
+        assert!(start("x", "hotel", o.clone()).is_empty(), "{f}");
+        o["fuzzy"] = json!({"fuzziness": 0});
+        assert!(start("x", "hotel", o.clone()).is_empty(), "{f}");
+        assert_eq!(start("x", "house", o.clone()).len(), 5, "{f}");
+        assert_eq!(start("open", "hotel", o).len(), 5, "{f}");
+    }
+    let r = ask("x", json!({"regex": "hot.*", "completion": {"field": "s"}}));
+    assert_eq!((r.0, &r.1["suggest"]["x"][0]["options"]), (200, &json!([])));
+    // Words are counted in all documents, so there are none where some are hidden.
+    for s in
+        [json!({"text": "hotal", "term": {"field": "m"}}), json!({"text": "hotal", "phrase": {"field": "m"}})]
+    {
+        assert_eq!(ask("open", s.clone()).1["suggest"]["x"][0]["options"][0]["text"], "hotel");
+        let r = ask("x", s.clone());
+        assert_eq!(r.0, 400, "{}", r.1);
+        assert!(!r.1.to_string().contains("hotel"), "{}", r.1);
+        // Beside others that are open it is the same.
+        assert!(!ask("x,open", s).1.to_string().contains("\"freq\":60"));
+        let around = json!({"query": {"pudu_only": {"indices": {"x": null}, "query": {"match_all": {}}}},
+            "suggest": {"x": {"text": "hotal", "term": {"field": "m"}}}});
+        assert!(!ann.raw("POST", "/x/_search", around).1.contains("hotel"));
+    }
+    // What a phrase is tried with is a query, with the same rights as any other.
+    let q = json!({"source": {"bool": {"should": [
+        {"terms": {"m": {"index": "secret", "id": "1", "path": "m"}}}, {"match": {"m": "{{suggestion}}"}}]}}});
+    let r = ask(
+        "open",
+        json!({"text": "hotal", "phrase": {"field": "m", "collate": {"query": q, "prune": true}}}),
+    );
+    assert_ne!(r.0, 200, "{}", r.1);
+    ann.no("POST", "/secret/_search", json!({"suggest": {"x": {"text": "fix", "term": {"field": "m"}}}}));
+}
+
+#[test]
+fn suggestions_of_hidden_documents() {
+    let t = server(|_| {});
+    inputs(&t);
+    suggested_to(&t);
+    let root = of(&t, "root");
+    // A name with a filter shows no inputs of others.
+    let low =
+        json!({"actions": [{"add": {"index": "x", "alias": "few", "filter": {"term": {"team": "a"}}}}]});
+    root.ok("POST", "/_aliases", low);
+    let b = json!({"suggest": {"x": {"prefix": "hotel", "completion": {"field": "s"}}}});
+    assert_eq!(root.ok("POST", "/few/_search", b.clone())["suggest"]["x"][0]["options"], json!([]));
+    assert_eq!(root.ok("POST", "/x/_search", b)["suggest"]["x"][0]["options"].as_array().unwrap().len(), 5);
+    // Fields are only told about to those who may see what an index is like.
+    let ann = of(&t, "ann");
+    assert_eq!(ann.ok("GET", "/_mapping/field/m", Value::Null), json!({}));
+    ann.no("GET", "/open/_mapping/field/m", Value::Null);
+    add(&t, "bob", json!({"indices": [{"names": ["open"], "privileges": ["view_index_metadata"]}]}));
+    let bob = of(&t, "bob");
+    assert_eq!(keys(&bob.ok("GET", "/_mapping/field/m", Value::Null)), ["open"]);
+    bob.no("GET", "/x/_mapping/field/m", Value::Null);
+}
+
+#[test]
+fn suggestions_of_hidden_documents_elsewhere() {
+    let mut n = Nodes::down(3, with_root);
+    n.shape = Some(|c| {
+        c.copies = Some(1);
+        c.shards = Some(3);
+    });
+    (0..3).for_each(|i| n.start(i));
+    wait("a leader", || of(&n[0], "root").req("PUT", "/first", Value::Null).0 == 200);
+    inputs(&n[0]);
+    wait("everywhere", || n.up().all(|t| of(t, "ann").req("GET", "/x/_count", Value::Null).1["count"] == 30));
+    n.up().for_each(suggested_to);
+}
+
 /// What somebody found who looked for ways around all this.
 #[test]
 fn found_in_a_review() {
@@ -1848,4 +1968,99 @@ fn what_queries_look_up() {
     let r = bob.ok("POST", "/people/_delete_by_query?refresh=true", json!({"query": values("people", "3")}));
     assert_eq!(r["deleted"], 1);
     assert_eq!(root.find("people", json!({"size": 50})), [1, 2, 4, 5, 6, 7, 8, 9, 10]);
+}
+
+#[test]
+fn what_policies_copy() {
+    let t = server(|_| {});
+    people(&t);
+    let root = of(&t, "root");
+    let def = json!({"match": {"indices": "people", "match_field": "team", "enrich_fields": ["word"]}});
+    root.ok("PUT", "/_enrich/policy/teams", def.clone());
+    root.ok("PUT", "/_enrich/policy/teams/_execute", Value::Null);
+    root.ok("GET", "/.enrich-teams/_search", Value::Null);
+
+    // Those who do not see all documents cannot have them copied.
+    let some = json!({"names": ["people"], "privileges": ["read", "view_index_metadata"],
+                      "query": {"term": {"team": "a"}}});
+    add(&t, "few", json!({"cluster": ["manage_enrich"], "indices": [some]}));
+    add(&t, "blind", json!({"cluster": ["manage_enrich"], "indices": []}));
+    add(
+        &t,
+        "half",
+        json!({"cluster": ["manage_enrich"], "indices": [{"names": ["people"], "privileges": ["read"]}]}),
+    );
+    for who in ["few", "blind", "half"] {
+        let u = of(&t, who);
+        u.no("PUT", "/_enrich/policy/mine", def.clone());
+        u.no("PUT", "/_enrich/policy/teams/_execute", Value::Null);
+        u.no("GET", "/.enrich-teams/_search", Value::Null);
+        assert_eq!(u.ok("GET", "/_enrich/policy/mine", Value::Null), json!({"policies": []}));
+    }
+    let all = json!({"names": ["people"], "privileges": ["read", "view_index_metadata"]});
+    add(&t, "whole", json!({"cluster": ["manage_enrich"], "indices": [all]}));
+    let whole = of(&t, "whole");
+    whole.ok("PUT", "/_enrich/policy/mine", def.clone());
+    whole.ok("PUT", "/_enrich/policy/mine/_execute", Value::Null);
+    whole.ok("DELETE", "/_enrich/policy/mine", Value::Null);
+
+    // The copy is not among the indices of a pattern.
+    let every = json!([{"names": ["*"], "privileges": ["read", "view_index_metadata"]}]);
+    add(&t, "every", json!({ "indices": every }));
+    let u = of(&t, "every");
+    for p in [
+        "/*/_search?expand_wildcards=all",
+        "/_all/_search?expand_wildcards=all",
+        "/_search?expand_wildcards=all",
+    ] {
+        let r = u.ok("GET", &format!("{p}&size=100"), Value::Null);
+        assert!(!r.to_string().contains(".enrich-"), "{p}: {r}");
+        assert_eq!(ns(&r).len(), 10, "{r}");
+        assert!(root.raw("GET", &format!("{p}&size=100"), Value::Null).1.contains(".enrich-teams-"));
+    }
+    let copy = root.ok("GET", "/.enrich-teams/_alias", Value::Null);
+    let copy = keys(&copy)[0].to_string();
+    for p in [
+        ".enrich-teams/_search",
+        &format!("{copy}/_search"),
+        &format!("{copy}/_mapping"),
+        &format!("{copy}/_doc/00000001"),
+    ] {
+        u.no("GET", &format!("/{p}"), Value::Null);
+    }
+    add(&t, "exact", can(&[".enrich-*"], &["read"]));
+    of(&t, "exact").ok("GET", "/.enrich-teams/_search", Value::Null);
+
+    // Nor do others show what is in it.
+    let q = json!({"query": "ROW team = \"b\" | ENRICH teams"});
+    u.no("POST", "/_query", q.clone());
+    u.no("GET", "/_enrich/policy", Value::Null);
+    u.no("GET", "/_enrich/_stats", Value::Null);
+    let b = json!({
+        "pipeline": {"processors": [{"enrich": {"policy_name": "teams", "field": "team", "target_field": "x"}}]},
+        "docs": [{"_source": {"team": "b"}}]
+    });
+    add(&t, "pipes", json!({"cluster": ["read_pipeline"], "indices": every}));
+    let r = of(&t, "pipes").ok("POST", "/_ingest/pipeline/_simulate", b.clone());
+    assert!(!r.to_string().contains("hidden-") && r.to_string().contains("[monitor_enrich]"), "{r}");
+    root.ok("PUT", "/_ingest/pipeline/teams", b["pipeline"].clone());
+    let call = json!({"pipeline": {"processors": [{"pipeline": {"name": "teams"}}]}, "docs": b["docs"]});
+    let r = of(&t, "pipes").ok("POST", "/_ingest/pipeline/_simulate", call);
+    assert!(!r.to_string().contains("hidden-") && r.to_string().contains("[monitor_enrich]"), "{r}");
+    add(&t, "seer", json!({"cluster": ["read_pipeline", "monitor_enrich"], "indices": every}));
+    let u = of(&t, "seer");
+    assert!(u.ok("POST", "/_ingest/pipeline/_simulate", b).to_string().contains("hidden-"));
+    assert!(u.ok("POST", "/_query", q.clone()).to_string().contains("hidden-"));
+    u.ok("GET", "/_enrich/policy", Value::Null);
+    u.no("PUT", "/_enrich/policy/mine", def.clone());
+    u.no("PUT", "/_enrich/policy/teams/_execute", Value::Null);
+    u.no("DELETE", "/_enrich/policy/teams", Value::Null);
+    for who in ["viewer", "enrich_user"] {
+        root.ok("PUT", &format!("/_security/user/a_{who}"), json!({"password": PW, "roles": [who]}));
+        of(&t, &format!("a_{who}")).ok("POST", "/_query", q.clone());
+    }
+    // How nodes tell each other is nothing for users.
+    let b = json!({"index": copy, "uuid": "x", "policy": def});
+    assert_eq!(root.req("PUT", "/_pudu/enrich/teams", b.clone()).0, 404);
+    assert!(matches!(whole.req("PUT", "/_pudu/enrich/teams", b).0, 403 | 404));
 }

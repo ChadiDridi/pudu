@@ -281,11 +281,14 @@ fn put(app: &App, job: &Job, uuid: &str, ops: Vec<Op>) -> Result<()> {
 /// Puts the state of a snapshot in the place of what has the same names.
 pub fn accept_state(app: &App, state: &Value) -> Result<()> {
     for s in STATE {
+        if s == crate::enrich::POLICIES && !crate::enrich::is_known() {
+            continue;
+        }
         for (name, v) in state[s].as_object().into_iter().flatten() {
             app.engine.state_put(s, name, Some(v.clone()))?;
         }
     }
-    crate::ingest::forget();
+    crate::ingest::forget(&app.engine);
     Ok(())
 }
 

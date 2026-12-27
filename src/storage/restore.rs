@@ -220,6 +220,10 @@ impl Engine {
         }
         let mut mapping = mapping_for(&self.cfg, name, &settings)?;
         mapping.merge_own(&i["mappings"])?;
+        if entry::level() < 4 && mapping.fields.values().any(|t| *t == crate::mapping::FieldType::Completion)
+        {
+            bail!("[{name}] has fields of the type [completion], and a node of this cluster may be older than version 0.13");
+        }
         let created = i["created"].as_i64().unwrap_or_else(dates::now_ms);
         self.add(
             name,

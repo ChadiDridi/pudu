@@ -291,6 +291,7 @@ pub struct Http {
 
 pub struct Answer {
     pub status: u16,
+    pub headers: ureq::http::HeaderMap,
     pub body: Vec<u8>,
 }
 
@@ -354,6 +355,7 @@ impl Http {
         };
         let mut a = sent.with_context(|| format!("{method} {url}"))?;
         let status = a.status().as_u16();
+        let headers = std::mem::take(a.headers_mut());
         let mut body = Vec::new();
         // These have none, even if they say how it is compressed.
         if method != "HEAD" && !matches!(status, 204 | 304) {
@@ -364,7 +366,7 @@ impl Http {
                 r => drop(r.with_context(|| format!("{method} {url}"))?),
             }
         }
-        Ok(Answer { status, body })
+        Ok(Answer { status, headers, body })
     }
 
     /// Sends JSON, and fails unless the status is a good one.

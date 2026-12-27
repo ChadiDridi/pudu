@@ -33,7 +33,7 @@ use repo::{broken, Repo};
 pub const REPOSITORIES: &str = "repository";
 
 /// The sections of the state that are a part of snapshots.
-pub const STATE: [&str; 10] = [
+pub const STATE: [&str; 11] = [
     "component_template",
     "index_template",
     "template",
@@ -44,6 +44,7 @@ pub const STATE: [&str; 10] = [
     "saved_search",
     "alert",
     "slm_policy",
+    crate::enrich::POLICIES,
 ];
 
 /// How long something waits for what is running before it.

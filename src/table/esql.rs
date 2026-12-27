@@ -179,25 +179,19 @@ impl Parser<'_> {
                 Cmd::Lookup { index, on, at: self.0.since(at.start) }
             }
             "enrich" => {
-                let policy = self.index_name()?;
-                let on = if self.0.word("on")? { Some(self.name()?.0) } else { None };
+                let policy = self.policy()?;
+                let on = if self.0.word("on")? { Some(self.plain()?) } else { None };
                 let mut with = Vec::new();
                 if self.0.word("with")? {
                     loop {
-                        let (a, _) = self.name()?;
-                        let b = if self.0.op("=")? { self.name()?.0 } else { a.clone() };
+                        let (a, _) = self.plain()?;
+                        let b = if self.0.op("=")? { self.plain()?.0 } else { a.clone() };
                         with.push((a, b));
                         if !self.0.op(",")? {
                             break;
                         }
                     }
                 }
-                // Where it runs, which is always here.
-                let policy = policy.trim_start_matches('_').to_string();
-                let policy = match policy.split_once(':') {
-                    Some(("any" | "remote" | "coordinator", p)) => p.to_string(),
-                    _ => policy,
-                };
                 Cmd::Enrich { policy, on, with, at: self.0.since(at.start) }
             }
             _ => {
@@ -209,6 +203,44 @@ impl Parser<'_> {
                 )
             }
         })
+    }
+
+    /// The name of an enrich policy. Before it may be told where it runs, which is always here.
+    fn policy(&mut self) -> Res<(String, Span)> {
+        let s = self.0.rest()?;
+        let at = self.0.pos;
+        if s.is_empty() || s.starts_with('|') {
+            return self.0.fail(at, "missing ENRICH_POLICY_NAME");
+        }
+        if s.starts_with('"') {
+            return self.0.fail(at, "token recognition error at: '\"'");
+        }
+        let n = self.index_name()?;
+        let name = match n.split_once(':') {
+            None => n,
+            Some((w, p)) if ["_any", "_coordinator", "_remote"].contains(&w.to_lowercase().as_str()) => {
+                p.into()
+            }
+            Some((w, _)) => {
+                let m = "ENRICH policy qualifier needs to be one of [_ANY, _COORDINATOR, _REMOTE]";
+                return self.0.fail(at, format!("Unrecognized value [{w}], {m}"));
+            }
+        };
+        Ok((name, self.0.since(at)))
+    }
+
+    /// The name of one column of an enrich policy.
+    fn plain(&mut self) -> Res<(String, Span)> {
+        let start = self.0.at()?;
+        if matches!(self.0.peek()?, Tok::Quoted(_)) {
+            return self.name();
+        }
+        let (p, at) = self.pattern()?;
+        if p.contains('*') {
+            let m = "Using wildcards [*] in ENRICH WITH projections is not allowed";
+            return self.0.fail(start, format!("{m}, found [{p}]"));
+        }
+        Ok((p, at))
     }
 
     /// A name such as `a.b` or `` `odd name` ``.

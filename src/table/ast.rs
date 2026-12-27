@@ -115,8 +115,8 @@ pub enum Cmd {
     },
     /// Fields that a policy adds: how they are called, and there.
     Enrich {
-        policy: String,
-        on: Option<String>,
+        policy: (String, Span),
+        on: Option<(String, Span)>,
         with: Vec<(String, String)>,
         at: Span,
     },
