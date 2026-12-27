@@ -263,9 +263,17 @@ fn kafka_shared() {
     let g = unique("shared");
     let a = run(&conf(&g));
     let send = |n| produce(&addr, "shared", "gzip", n);
-    let before = 0;
     send(600);
-    wait("alone", || count(&a, "in") >= before + 600);
+    // With all that earlier runs have left there. While it has much to do, it may have to give partitions away
+    // before everything is stored, and then the other one reads that again.
+    let (mut had, mut since) = (0, std::time::Instant::now());
+    wait("alone", || {
+        let n = count(&a, "in");
+        if n != had {
+            (had, since) = (n, std::time::Instant::now());
+        }
+        n >= 600 && since.elapsed() > Duration::from_secs(2)
+    });
     let mut b = run(&conf(&g));
     // Until both have partitions.
     let (mut sent, mut tries) = (0, 0);

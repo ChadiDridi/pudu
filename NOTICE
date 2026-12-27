@@ -4,7 +4,8 @@ Copyright 2026 the authors of Pudu
 Pudu is licensed under the Apache License 2.0, see LICENSE.
 
 The analyzers, tokenizers, filters, stemmers and lists of stop words in src/analysis, and how matches are counted in
-src/score, follow Apache Lucene (https://lucene.apache.org), which is under the same license:
+src/score, follow Apache Lucene (https://lucene.apache.org), which is under the same license. So do the queries for
+spans, intervals and similar documents (its MoreLikeThis) in src/query and the highlighter in src/highlight:
 
     Apache Lucene
     Copyright 2001-2022 The Apache Software Foundation
@@ -12,7 +13,9 @@ src/score, follow Apache Lucene (https://lucene.apache.org), which is under the 
     This product includes software developed at
     The Apache Software Foundation (http://www.apache.org/).
 
-Pudu contains no code of Elasticsearch, Logstash or Kibana. What they do was observed from outside.
+Pudu contains no code of Elasticsearch, Logstash or Kibana. What they do was observed from outside. For the options
+of more_like_this (src/query/similar.rs, src/api/lookup.rs), OpenSearch 2.11 (https://opensearch.org, Copyright
+OpenSearch Contributors, Apache License 2.0) was read as well.
 
 Of what is in Lucene, these parts come from others:
 

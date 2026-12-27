@@ -8,7 +8,6 @@ use anyhow::Result;
 use axum::http::Method;
 use serde_json::{json, Value};
 
-use super::security::limited;
 use super::{failure, not_found, ok, App, Call, Reply};
 use crate::cluster::http::HERE;
 use crate::cluster::wire::{Answer, Change, Request, Response, Work};
@@ -16,7 +15,7 @@ use crate::cluster::Cluster;
 use crate::entry;
 use crate::error::EsError;
 use crate::security::Who;
-use crate::storage::{new_id, Resolved};
+use crate::storage::new_id;
 
 /// Separates the name of a node from what it keeps for a client, such as a scroll.
 pub(super) const MARK: char = '~';
@@ -248,7 +247,13 @@ impl Call<'_> {
             Some(api).filter(|a| matches!(*a, "_refresh" | "_flush" | "_forcemerge" | "_delete_by_query"));
         let Some(api) = kind else { return share(c, r) };
         c.fresh();
-        let Resolved { list: l, sights } = self.look(app, expr)?;
+        let l = self.look(app, expr)?.list;
+        // All parts have to delete the same.
+        let q = if api == "_delete_by_query" {
+            serde_json::from_slice::<Value>(&r.body)?["query"].take()
+        } else {
+            Value::Null
+        };
         let whole = l.iter().any(|i| i.groups().is_none());
         // What is wrong with the request shows there as well.
         let a = if whole || api == "_delete_by_query" || l.is_empty() { Some(share(c, r)?) } else { None };
@@ -261,7 +266,6 @@ impl Call<'_> {
             };
         }
         let mut a: Value = a.map_or(Ok(Value::Null), |a| serde_json::from_slice(&a.body))?;
-        let q = limited(&self.search_body(app)?, sights.as_ref())["query"].clone();
         let n = self.on_parts(app, &l, || Work::Delete(q.clone()))?;
         for k in ["total", "deleted"] {
             a[k] = json!(a[k].as_u64().unwrap_or(0) + n);

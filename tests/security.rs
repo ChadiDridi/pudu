@@ -933,6 +933,15 @@ fn several_nodes() {
         ann.no("PUT", "/first/_alias/mine-x", Value::Null);
         ann.no("PUT", "/_cluster/settings", json!({}));
         ann.no("PUT", "/_security/role/ann", json!({"cluster": ["all"]}));
+        // Documents that a query needs are read wherever they are, by the same rules.
+        for (id, one, like) in [("3", vec![3], SEEN.to_vec()), ("4", vec![], vec![])] {
+            let q = json!({"terms": {"word": {"index": "people", "id": id, "path": "word"}}});
+            assert_eq!(ann.find("people", json!({ "query": q })), one);
+            let q = json!({"more_like_this": {"like": {"_id": id}, "fields": ["msg"], "min_term_freq": 1, "min_doc_freq": 1, "include": true}});
+            assert_eq!(ann.find("people", json!({ "query": q })), like);
+        }
+        let far = json!({"terms": {"n": {"index": "first", "id": "1", "path": "n"}}});
+        ann.no("POST", "/people/_search", json!({ "query": far }));
         // Those between nodes are for nodes.
         let me = ann.req("GET", "/first/_search?pudu_here=", Value::Null);
         assert_eq!(me.0, 403, "{}", me.1);
@@ -970,12 +979,18 @@ fn several_nodes() {
     }
     let b = json!({"source": {"index": "people"}, "dest": {"index": "mine-2"}});
     assert_eq!(of(&n[1], "ann").ok("POST", "/_reindex?refresh=true", b)["created"], 5);
-    let r = of(&n[2], "root").ok(
-        "POST",
-        "/people/_delete_by_query?refresh=true",
-        json!({"query": {"match_all": {}}}),
+    let root = of(&n[2], "root");
+    let del = |q: Value| {
+        root.ok("POST", "/people/_delete_by_query?refresh=true", json!({ "query": q }))["deleted"].clone()
+    };
+    // Each part gets the same values, although the document that has them goes too.
+    root.ok(
+        "PUT",
+        "/people/_doc/list",
+        json!({"n": 0, "word": "list", "all": ["list", "open-1", "hidden-2", "open-3", "hidden-4"]}),
     );
-    assert_eq!(r["deleted"], 10);
+    assert_eq!(del(json!({"terms": {"word": {"index": "people", "id": "list", "path": "all"}}})), 5);
+    assert_eq!(del(json!({"match_all": {}})), 6);
 }
 
 /// What somebody found who looked for ways around all this.
@@ -1555,4 +1570,91 @@ fn scores_with_and_without_a_filter() {
     assert_eq!(own(&score, "a")[0], (3, 12.0));
     // A boost is for the query in it, whose score is not used here.
     assert_eq!(own(&sum, "a")[0], (1, 1.0));
+}
+
+/// Queries can take values and words from other documents, but only from those that the user may read.
+#[test]
+fn what_queries_look_up() {
+    let t = server(|_| {});
+    people(&t);
+    let root = of(&t, "root");
+    root.ok("PUT", "/secret/_doc/1?refresh=true", json!({"n": 1, "word": "open-3", "msg": "a word open"}));
+    root.ok("PUT", "/people2/_doc/1?refresh=true", json!({"n": 21, "team": "a", "word": "open-5"}));
+    let act = |a: Value| json!({"actions": [{"add": a}]});
+    let odd = json!({"index": "people", "alias": "people-low", "filter": {"range": {"n": {"lte": 4}}}});
+    root.ok("POST", "/_aliases", act(odd));
+    let ann = of(&t, "ann");
+    let values = |i: &str, id: &str| json!({"terms": {"word": {"index": i, "id": id, "path": "word"}}});
+    let like = |i: &str, id: &str| json!({"more_like_this": {"fields": ["msg"], "like": {"_index": i, "_id": id}, "min_term_freq": 1, "min_doc_freq": 1, "include": true, "minimum_should_match": 3}});
+    let ask = |q: &Value| json!({"query": q, "size": 50});
+    // What is hidden is as if it was not there.
+    for (q, own, all) in [
+        (values("people", "1"), vec![1], vec![1]),
+        (values("people", "2"), vec![], vec![2]),
+        (values("people", "99"), vec![], vec![]),
+        (values("people2", "1"), vec![5], vec![5]),
+        (values("people-low", "3"), vec![3], vec![3]),
+        (values("people-low", "5"), vec![], vec![]),
+        (like("people", "1"), vec![1, 3, 5, 7, 9], vec![1, 3, 5, 7, 9]),
+        (like("people", "2"), vec![], vec![2, 4, 6, 8, 10]),
+    ] {
+        assert_eq!(ann.find("people", ask(&q)), own, "{q}");
+        assert_eq!(root.find("people", ask(&q)), all, "{q}");
+        let n = ann.ok("POST", "/people/_count", json!({ "query": q }))["count"].clone();
+        assert_eq!(n, own.len(), "{q}");
+        let a = json!({"size": 0, "aggs": {"a": {"filter": q}}});
+        assert_eq!(ann.ok("POST", "/people/_search", a)["aggregations"]["a"]["doc_count"], own.len());
+        let b = json!({"query": "FROM people | KEEP n | SORT n", "filter": q});
+        assert_eq!(first(&ann.ok("POST", "/_query", b)), own);
+        let b = json!({"query": "SELECT n FROM people ORDER BY n", "filter": q});
+        assert_eq!(first(&ann.ok("POST", "/_sql", b)), own);
+    }
+    // Another index that may not be read is refused, by its name alone.
+    for i in ["secret", "nothing"] {
+        let q = values(i, "1");
+        ann.no("POST", "/people/_search", ask(&q));
+        ann.no("POST", "/people/_count", json!({ "query": q }));
+        ann.no("POST", "/people/_async_search", ask(&q));
+        ann.no("POST", "/people/_search", json!({"size": 0, "aggs": {"a": {"filter": q}}}));
+        let deep = json!({"bool": {"must_not": [{"nested": {"path": "in", "query": q}}]}});
+        ann.no("POST", "/people/_search", ask(&deep));
+        ann.no("POST", "/_query", json!({"query": "FROM people | KEEP n", "filter": q}));
+        ann.no("POST", "/_sql", json!({"query": "SELECT n FROM people", "filter": q}));
+        ann.no(
+            "POST",
+            "/_reindex",
+            json!({"source": {"index": "people", "query": q}, "dest": {"index": "mine"}}),
+        );
+        let r = ann.ok("POST", "/_msearch", json!(format!("{{\"index\":\"people\"}}\n{}\n", ask(&q))));
+        assert_eq!(r["responses"][0]["status"], 403, "{r}");
+        // Here there are just no words, as with a document that is missing.
+        let r = ann.req("POST", "/people/_search", ask(&like(i, "1")));
+        assert_eq!((r.0, ns(&r.1)), (200, vec![]));
+    }
+    // Nobody can say what the words of a document are.
+    let mut own = like("people", "2");
+    own["more_like_this"]["like"]["_words"] = json!({"": {"msg": {"a": 1, "word": 1, "hidden": 1}}});
+    let (st, v) = ann.req("POST", "/people/_search", ask(&own));
+    assert_eq!((st, &v["error"]["type"]), (400, &json!("parse_exception")), "{v}");
+    // What is stored would be asked with the rights of somebody else, so it takes no values from elsewhere.
+    for q in [values("people", "2"), like("people", "2")] {
+        let r =
+            root.req("POST", "/_aliases", act(json!({"index": "people", "alias": "people-x", "filter": q})));
+        assert_eq!(r.0, 400, "{}", r.1);
+        let role = json!({"indices": [{"names": ["people"], "privileges": ["read"], "query": q}]});
+        let r = root.req("PUT", "/_security/role/odd", role);
+        assert_eq!(r.0, 400, "{}", r.1);
+        let rule = json!({"index": "people", "every": "1h", "window": "1d", "above": 0, "query": q});
+        let r = root.req("PUT", "/_pudu/alert/odd", rule);
+        assert_eq!(r.0, 400, "{}", r.1);
+    }
+    // Those who change what they find need the same rights.
+    add(&t, "bob", can(&["people"], &["read", "write"]));
+    let bob = of(&t, "bob");
+    for p in ["/people/_delete_by_query", "/people/_update_by_query"] {
+        bob.no("POST", p, json!({"query": values("secret", "1")}));
+    }
+    let r = bob.ok("POST", "/people/_delete_by_query?refresh=true", json!({"query": values("people", "3")}));
+    assert_eq!(r["deleted"], 1);
+    assert_eq!(root.find("people", json!({"size": 50})), [1, 2, 4, 5, 6, 7, 8, 9, 10]);
 }

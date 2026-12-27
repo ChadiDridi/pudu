@@ -259,6 +259,7 @@ pub fn error_name(code: i16) -> String {
         19 => "not enough replicas",
         20 => "not enough replicas after append",
         29 => "topic authorization failed",
+        37 => "the broker makes no more partitions",
         58 => "SASL authentication failed",
         87 => "invalid record",
         _ => "error",

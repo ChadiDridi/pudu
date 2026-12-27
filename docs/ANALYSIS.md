@@ -60,6 +60,35 @@ These are errors, never silently something else:
 - `_close` and `_open`. Analyzers of an index cannot be changed. Make a new index and copy the documents with
   `_reindex`.
 
+## Asking where words are
+
+`span_term`, `span_near`, `span_or`, `span_not`, `span_first`, `span_containing`, `span_within`, `span_multi` and
+`field_masking_span`, and `intervals` with all of its rules and filters, find words by their places in a text. Which
+stretches of a text they find, and how much those count, is as in Lucene. An `analyzer` that does not exist is an
+error in `intervals`.
+
+The words of patterns count: a query can look for 4,096 words in all, and one that needs more is refused with
+`too_many_clauses`.
+
+## Asking with other documents
+
+`more_like_this` looks for documents with the words that say most about others, and `terms` can take its values from
+a document:
+
+```json
+{"more_like_this": {"fields": ["title"], "like": [{"_index": "tickets", "_id": "7"}, "slow login"], "min_term_freq": 1}}
+{"terms": {"user": {"index": "teams", "id": "support", "path": "members.name"}}}
+```
+
+These documents are read once for each request, before it is asked, and with the permissions of whoever asks. For
+`more_like_this`, a document that is not there, or that they may not see, has no words. For `terms`, it has no
+values, but an index that is not there or may not be read is an error. One request can name 1,024 documents and
+paths, take 65,536 values from each, and 32 MB in all.
+
+This works in everything that searches: `_search`, `_msearch`, `_count`, `_async_search`, `_delete_by_query`,
+`_update_by_query`, `_reindex`, and the `filter` of SQL and ES|QL. It is an error in what is stored and asked later
+without a user: the filters of aliases and roles, and the queries of alerts if there are users.
+
 ## Counting words of a text
 
 `"fielddata": true` lets a `text` be sorted, aggregated and read in scripts by its words. There is no column for
@@ -79,7 +108,7 @@ in memory.
 
 Until version 0.9, every text was cut in one way, and `analyzer` did nothing. What such an index has on disk
 was made like that, so it stays as it was: found, counted and highlighted the way it did before, new documents
-included. (Only `exists` now counts 1 for every document, as in Elasticsearch.) Indices that are made from now on, by templates and rollover too, follow all of the above. To
+included. Spans, `intervals` and `more_like_this` are errors there. (Only `exists` now counts 1 for every document, as in Elasticsearch.) Indices that are made from now on, by templates and rollover too, follow all of the above. To
 change an old one, copy it into a new one with `_reindex`.
 
 Two things to look at when that happens:
@@ -93,10 +122,10 @@ Two things to look at when that happens:
 ## Where the answers differ
 
 [diff_analyze.py](../bench/diff_analyze.py) cuts texts in 24,293 ways in Pudu and in Elasticsearch 8.17.4 and compares
-the words, places and errors. [diff_text.py](../bench/diff_text.py) asks an index with 24 kinds of text fields 8,313
-queries, other ones for every seed, and compares which documents are found, their scores to six
-digits, and what is highlighted. Of the first, 468 are refused as said above and 136 differ, of the second about 30. The
-reasons are in the scripts. Those that matter most:
+the words, places and errors. [diff_text.py](../bench/diff_text.py) asks an index with 24 kinds of text fields about
+15,000 queries, other ones for every seed, and compares which documents are found, their scores to six
+digits, and what is highlighted. Of the first, 468 are refused as said above and 136 differ. Of the second about 220
+do, half of them only in the words of an error. The reasons are in the scripts. Those that matter most:
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
@@ -108,6 +137,9 @@ reasons are in the scripts. Those that matter most:
 | Highlighting what `index_prefixes` or the parts of `search_as_you_type` found | nothing, or an error | highlighted |
 | Highlighting starts and similar words (`fo*`, `fox~`) | looks for them once more in the text | those the query found |
 | Highlighting a phrase in a `match_only_text` | each of its words, wherever it is | the phrase |
+| Highlighting two rules of `any_of` in `intervals` that find the same words together | the words of one of them, which one changes with every start | those of the first one |
+| Highlighting `more_like_this` | chooses words again from the statistics of the one document that is shown, often none | the words that were looked for |
+| `more_like_this` with a text for a field that is not there, or inside `bool` when it has no words | an error | finds nothing |
 | Pieces around a sentence that begins with a symbol, quotation mark or `-` | cut before the last full stop | cut after it |
 | `max_analyzed_offset` | the query has to match the part before it | the words before it |
 | Highlighting with `type: plain` | cuts pieces its own way | the same as `unified` |

@@ -34,6 +34,7 @@ mod analyze;
 mod cluster;
 mod compat;
 mod door;
+mod lookup;
 mod security;
 mod snapshot;
 mod table;
@@ -510,6 +511,9 @@ impl<'a> Call<'a> {
     fn search_body(&self, app: &App) -> Result<Value> {
         let mut b = self.json()?;
         app.inline_all(&mut b)?;
+        let named = self.path.first().filter(|i| !i.starts_with('_') || *i == "_all");
+        let pit = b["pit"]["id"].as_str().map(str::to_string);
+        self.look_up(app, &mut b, || self.around(app, pit.as_deref(), named.map_or("*", |i| i)))?;
         if b.is_null() {
             b = json!({});
         }
@@ -919,7 +923,16 @@ impl<'a> Call<'a> {
 
     /// The one index that a name stands for, and what may be seen of it.
     fn single(&self, app: &App, name: &str) -> Result<(Arc<Idx>, Option<Value>)> {
-        let Resolved { mut list, sights } = app.engine.look(name, false, false, &|n| self.may(n))?;
+        Self::the_one(app, name, &|n| self.may(n))
+    }
+
+    /// The same for something else than what the request is about.
+    fn the_one(
+        app: &App,
+        name: &str,
+        may: &dyn Fn(&str) -> Option<rights::Sight>,
+    ) -> Result<(Arc<Idx>, Option<Value>)> {
+        let Resolved { mut list, sights } = app.engine.look(name, false, false, may)?;
         match list.len() {
             1 => Ok((list.pop().unwrap(), sights)),
             0 => Err(EsError::index_not_found(name).into()),
@@ -1117,11 +1130,14 @@ impl<'a> Call<'a> {
         let Some(dest) = b["dest"]["index"].as_str() else {
             return Err(bad("[_reindex] needs [dest.index]".into()).into());
         };
+        let dest = dest.to_string();
+        let dest = dest.as_str();
         let from = match &b["source"]["index"] {
             Value::String(s) => s.clone(),
             Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","),
             _ => return Err(bad("[_reindex] needs [source.index]".into()).into()),
         };
+        self.look_up(app, &mut b["source"], || self.around(app, None, &from))?;
         let t = Instant::now();
         let all = json!({"match_all": {}});
         let query = b["source"].get("query").unwrap_or(&all);
@@ -1488,6 +1504,8 @@ impl<'a> Call<'a> {
                 let mut body: Value = serde_json::from_str(c.get(1).unwrap_or(&"{}"))
                     .map_err(|e| EsError::parsing(format!("bad search body: {e}")))?;
                 app.inline_all(&mut body)?;
+                let pit = body["pit"]["id"].as_str().map(str::to_string);
+                self.look_up(app, &mut body, || self.around(app, pit.as_deref(), &index))?;
                 self.run_search(app, &index, &body)
             };
             out.push(match run() {
@@ -1938,24 +1956,27 @@ impl<'a> Call<'a> {
 
     fn stats(&self, app: &App, expr: &str) -> Result<Reply> {
         let mut o = Map::new();
-        let (mut docs, mut bytes, mut parts, mut missing) = (0, 0, 0, 0);
+        let (mut parts, mut missing) = (0, 0);
+        let part = |docs: u64, deleted: u64, bytes: u64, segments: usize| {
+            json!({
+                "docs": {"count": docs, "deleted": deleted, "total_size_in_bytes": bytes},
+                "store": {"size_in_bytes": bytes, "total_data_set_size_in_bytes": bytes, "reserved_in_bytes": 0},
+                "segments": {"count": segments}
+            })
+        };
+        let mut sum = (0, 0, 0, 0);
         let l = self.indices(app, expr)?;
         for (i, s) in l.iter().zip(shards::read::stats_there(&app.engine, &l)?.0) {
-            docs += s.docs;
-            bytes += s.bytes;
+            sum = (sum.0 + s.docs, sum.1 + s.deleted, sum.2 + s.bytes, sum.3 + s.segments);
             parts += i.spread().0;
             missing += s.missing;
-            let t = json!({
-                "docs": {"count": s.docs, "deleted": s.deleted, "total_size_in_bytes": s.bytes},
-                "store": {"size_in_bytes": s.bytes, "total_data_set_size_in_bytes": s.bytes, "reserved_in_bytes": 0},
-                "segments": {"count": s.segments}
-            });
+            let t = part(s.docs, s.deleted, s.bytes, s.segments);
             o.insert(
                 i.name.clone(),
                 json!({"uuid": i.uuid, "health": health(&s), "status": "open", "primaries": t, "total": t}),
             );
         }
-        let t = json!({"docs": {"count": docs}, "store": {"size_in_bytes": bytes}});
+        let t = part(sum.0, sum.1, sum.2, sum.3);
         ok(json!({
             "_shards": {"total": parts, "successful": parts - missing, "failed": missing}, "_all": {"primaries": t, "total": t}, "indices": o
         }))

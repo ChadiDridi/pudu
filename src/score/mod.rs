@@ -4,12 +4,18 @@
 //! Without scores, most of this comes down to queries of Tantivy.
 
 mod combine;
+mod heap;
+mod intervals;
 mod phrase;
+mod spans;
 mod stats;
 mod words;
 
 pub use combine::{gathered, Bool, Boosted, Constant, DisMax, Every, Nothing};
-pub use phrase::{near, places, At, Phrase, Slot, Span, Spans};
+pub use heap::Heap;
+pub use intervals::{Alike, Beside, Intervals, Source, Test, TooMany};
+pub use phrase::{places, Phrase, Slot};
+pub use spans::{Hit, Span, Spans, Taken, Tree};
 pub use stats::{Kind, Place};
 pub use words::{AnyOf, Combined, Part};
 

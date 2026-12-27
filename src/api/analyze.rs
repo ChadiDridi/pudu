@@ -29,14 +29,7 @@ fn wrong(m: impl Into<String>) -> anyhow::Error {
 }
 
 fn no_value(k: &str, v: &Value) -> anyhow::Error {
-    let kind = match v {
-        Value::Null => "VALUE_NULL",
-        Value::Bool(_) => "VALUE_BOOLEAN",
-        Value::Number(_) => "VALUE_NUMBER",
-        Value::String(_) => "VALUE_STRING",
-        Value::Array(_) => "START_ARRAY",
-        Value::Object(_) => "START_OBJECT",
-    };
+    let kind = crate::error::token(v);
     EsError::bad(
         "x_content_parse_exception",
         format!("[analyze_request] {k} doesn't support values of type: {kind}"),

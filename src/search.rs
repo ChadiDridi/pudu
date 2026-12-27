@@ -74,6 +74,13 @@ pub struct Snapshot {
     far: Option<Far>,
 }
 
+impl Snapshot {
+    /// The names of the indices.
+    pub fn indices(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(|n| n.0.as_str())
+    }
+}
+
 pub fn snapshot(e: &Engine, indices: Vec<Arc<Idx>>) -> Result<Snapshot> {
     let mut s = Snapshot::default();
     let (mut divided, mut end) = (Vec::new(), 0);

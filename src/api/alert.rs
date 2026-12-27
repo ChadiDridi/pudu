@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use super::{acknowledged, not_found, ok, with, App, Call, Reply};
+use super::{acknowledged, lookup, not_found, ok, with, App, Call, Reply};
 use crate::alerts::{self, Last, Notice, Readings, Rule, State, Status, HISTORY};
 use crate::dates::{format_ms, now_ms, parse_duration};
 use crate::error::EsError;
@@ -300,6 +300,11 @@ impl Call<'_> {
         }
         let mut v = self.json()?;
         alerts::parse(&v, e.cfg.smtp.as_ref())?;
+        if app.users.is_on() && lookup::is_needed(&v) {
+            let m = "the query of an alert cannot look up values or documents, because it is asked without \
+                     the rights of anybody";
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
         let old = e.state_get(RULES, id).and_then(|o| o["updated"].as_i64()).unwrap_or(0);
         v["updated"] = json!(now_ms().max(old + 1));
         let existed = e.state_put(RULES, id, Some(v))?;

@@ -488,6 +488,18 @@ impl Cluster {
         s.sure && s.applied >= s.commit.min(s.last)
     }
 
+    /// The same, but waits for it if this node was just elected.
+    pub fn wait_to_lead(&self, end: Instant) -> bool {
+        let mut s = self.shared.lock();
+        while !s.sure || s.applied < s.commit.min(s.last) {
+            let other = s.leader.is_some_and(|l| l != self.me);
+            if other || s.broken.is_some() || s.stop || self.changed.wait_until(&mut s, end).timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether this node leads, even if it has yet to carry out something new.
     pub fn is_sure(&self) -> bool {
         self.shared.lock().sure

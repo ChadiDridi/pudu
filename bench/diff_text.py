@@ -21,6 +21,7 @@ import os
 import pickle
 import random
 import sys
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -139,10 +140,15 @@ def load(base, name=None):
     for i in range(0, len(lines), n):
         s, r = call(base, "POST", f"/{name}/_bulk?refresh=true", "".join(lines[i : i + n]).encode())
         assert s == 200 and not r["errors"], [x for x in r["items"] if next(iter(x.values()))["status"] > 299][:2]
-    if CHANGE:
+    # Elasticsearch counts deleted documents until it knows that no copy needs them, which takes half a minute.
+    for _ in range(12 if CHANGE else 0):
         s, r = call(base, "POST", f"/{name}/_forcemerge?max_num_segments=1", b"")
         assert s == 200, r
         call(base, "POST", f"/{name}/_refresh", b"")
+        if call(base, "GET", f"/{name}/_stats/docs")[1]["_all"]["primaries"]["docs"]["deleted"] == 0:
+            return
+        time.sleep(5)
+    assert not CHANGE, "there are still deleted documents"
 
 
 rnd = random.Random(int(os.environ.get("SEED", 1)))
@@ -336,11 +342,186 @@ for _ in range(60):
     signs = rnd.choice(["", "", "", "a ", "NOT "]) + rnd.choice(["<", ">", "<=", ">=", "< "])
     q("query_string signs", {"query_string": {"query": signs + some(1, 3).replace("/", "\\/") + rnd.choice(["", "", "", "~", "^2", " AND ny", " -fox"]), **f}})
 
+
+def pool():
+    """The words of one of the texts, as most fields have them."""
+    d = rnd.choice(docs)
+    t = d.get("t") or d["mf"]
+    l = re.findall(r"\w+", (rnd.choice(t) if isinstance(t, list) and t else t if isinstance(t, str) else "").lower())
+    i = rnd.randrange(max(1, len(l) - 12))
+    return l[i : i + 12] or COMMON[:6]
+
+
+def span(f, l, deep=0):
+    """A query for words of a field at certain places, made of those of a list."""
+    part = lambda: span(f, l, deep + 1)
+    x = rnd.random() + (0.22 if deep == 0 else -0.1 * deep)
+    w = rnd.choice(l) if rnd.random() < 0.93 else one()
+    if x < 0.32 or deep > 4:
+        return {"span_term": {f: w}}
+    if x < 0.4:
+        a, b = sorted([w, rnd.choice(l)])
+        return {"span_multi": {"match": rnd.choice([
+            {"prefix": {f: {"value": w[: rnd.randint(0, 3)], **opts(rewrite=["top_terms_2", "scoring_boolean", "top_terms_blended_freqs_3"])}}},
+            {"wildcard": {f: {"value": rnd.choice([w[:1] + "*", "*" + w[-1:], "?" * len(w), "*"]), **opts(rewrite=["top_terms_2", "top_terms_boost_5"])}}},
+            {"regexp": {f: rnd.choice([w[:1] + ".*", ".*" + w[-1:], f"({w}|fox|a)", "[a-f].+"])}},
+            {"fuzzy": {f: {"value": typo(w), **opts(fuzziness=[1, 2, 0], max_expansions=[1, 2, 5], prefix_length=[1], transpositions=[False], rewrite=["constant_score", "top_terms_2"])}}},
+            {"range": {f: {rnd.choice(["gt", "gte"]): a, rnd.choice(["lt", "lte"]): b}}}])}}
+    if x < 0.7:
+        c = [part() for _ in range(rnd.randint(1, 4))]
+        ordered = rnd.random() < 0.5
+        if ordered and rnd.random() < 0.2:
+            c.insert(rnd.randint(0, len(c)), {"span_gap": {f: rnd.choice([0, 1, 1, 2, 3, -1])}})
+        return {"span_near": {"clauses": c, "slop": rnd.choice([0, 0, 1, 2, 3, 5, 20, 2147483647, -1]), "in_order": ordered}}
+    if x < 0.8:
+        return {"span_or": {"clauses": [part() for _ in range(rnd.randint(1, 4))]}}
+    if x < 0.88:
+        o = {"dist": rnd.choice([0, 1, 2, -1, 10])} if rnd.random() < 0.3 else opts(pre=[0, 1, 2, -1, -3, 5], post=[0, 1, 2, -1, -3, 5])
+        return {"span_not": {"include": part(), "exclude": part(), **o}}
+    if x < 0.93:
+        return {"span_first": {"match": part(), "end": rnd.choice([0, 1, 2, 3, 5, 10, 100])}}
+    if x < 1.1:
+        return {rnd.choice(["span_containing", "span_within"]): {"big": part(), "little": part()}}
+    return {"field_masking_span": {"query": span(rnd.choice(SPAN), l, deep + 1), "field": f}}
+
+
+SPAN = ["t", "t", "u", "o.t", "mf", "mf.en", "e", "sy", "sg", "st", "nn", "bo", "cu", "g0", "s", "s4", "ip", "iph", "iy", "wd", "eg", "fo"]
+for _ in range(1500):
+    f = rnd.choice(SPAN)
+    x = span(f, pool())
+    if rnd.random() < 0.1:
+        next(iter(x.values()))["boost"] = rnd.choice(BOOST) if "span_term" not in x else 1
+    if "span_term" in x and "boost" in x["span_term"]:
+        x = {"span_term": {f: {"value": x["span_term"][f], "boost": 2}}}
+    q("span " + next(iter(x)), x)
+    if rnd.random() < 0.1:
+        q("span tree", {"bool": {rnd.choice(["must", "should"]): [x, leaf()], rnd.choice(["filter", "must_not"]): [span(f, pool(), 2)]}})
+a, b = {"span_term": {"t": "fox"}}, {"span_term": {"t": "quick"}}
+near = lambda *c, **o: {"span_near": {"clauses": list(c), **o}}
+bs = {"span_term": {"t": {"value": "quick", "boost": 2}}}
+for bad in (
+    {"span_term": {}}, {"span_term": "x"}, {"span_term": {"t": None}}, {"span_term": {"t": {}}}, {"span_term": {"t": {"value": "x", "nope": 1}}}, {"span_term": {"t": "x", "u": "x"}}, {"span_term": {"k": "x"}}, {"span_term": {"fr": "x"}}, {"span_term": {"m": "x"}}, {"span_term": {"n": 5}}, {"span_term": {"nope": "x"}}, {"span_term": {"o": "x"}},
+    near(), near(slop=1), {"span_near": 5}, {"span_near": {"clauses": a}}, {"span_near": {"clauses": None}}, near(a, {"match": {"t": "x"}}), near(a, {"nope": {}}), near(a, 5), near(a, {"span_term": {"u": "x"}}), near({"span_term": {"nope": "x"}}, a), near(a, {"span_term": {"nope": "x"}}), near(a, bs), near(a, b, nope=1), near(a, b, slop="x"), near(a, b, slop="1"), near(a, b, in_order="x"), near(a, b, in_order="false"), near(a, b, slop=1.7),
+    near(a, {"span_gap": {"t": 1}}, b, in_order=False), near(a, {"span_gap": {"u": 1}}, b), near({"span_gap": {"t": 1}}), near(a, {"span_gap": {"t": "x"}}), near(a, {"span_gap": 5}), near(a, {"span_gap": {"t": 1, "u": 1}}), near(a, {"span_gap": {"t": None}}, b),
+    {"span_or": {}}, {"span_or": {"clauses": []}}, {"span_or": {"clauses": a}}, {"span_or": {"clauses": [a, bs]}}, {"span_or": {"clauses": [a, {"span_term": {"u": "x"}}]}}, {"span_or": {"clauses": [a, {"match_all": {}}]}},
+    {"span_first": {"match": a}}, {"span_first": {"end": 1}}, {"span_first": {"match": a, "end": -1}}, {"span_first": {"match": bs, "end": 1}}, {"span_first": {"match": 5, "end": 1}}, {"span_first": {"match": {"match": {"t": "x"}}, "end": 1}}, {"span_first": {"match": a, "end": "2"}},
+    {"span_not": {"include": a}}, {"span_not": {"exclude": a}}, {"span_not": {"include": a, "exclude": b, "dist": 1, "pre": 1}}, {"span_not": {"include": a, "exclude": {"span_term": {"u": "x"}}}}, {"span_not": {"include": bs, "exclude": a}}, {"span_not": {"include": a, "exclude": bs}}, {"span_not": {"include": a, "exclude": b, "nope": 1}},
+    {"span_containing": {"big": a}}, {"span_containing": {"little": a}}, {"span_within": {"big": a}}, {"span_within": {"little": a}}, {"span_within": {"big": a, "little": bs}}, {"span_containing": {"big": a, "little": {"span_term": {"u": "x"}}}}, {"span_within": {"big": {"match": {"t": "x"}}, "little": a}},
+    {"span_multi": {}}, {"span_multi": {"match": 5}}, {"span_multi": {"match": {"match": {"t": "x"}}}}, {"span_multi": {"match": {"term": {"t": "x"}}}}, {"span_multi": {"match": {"prefix": {"k": "x"}}}}, {"span_multi": {"match": {"prefix": {"n": "x"}}}}, {"span_multi": {"match": {"wildcard": {"n": "x"}}}}, {"span_multi": {"match": {"regexp": {"t": "("}}}}, {"span_multi": {"match": {"prefix": {"nope": "x"}}}}, {"span_multi": {"match": {"range": {"nope": {"gt": 1}}}}}, {"span_multi": {"match": {"fuzzy": {"n": "x"}}}}, near(a, {"span_multi": {"match": {"prefix": {"t": "q"}}, "boost": 2}}), near(a, {"span_multi": {"match": {"prefix": {"t": {"value": "q", "boost": 2}}}}}),
+    {"field_masking_span": {"query": a}}, {"field_masking_span": {"field": "t"}}, {"field_masking_span": {"query": {"match": {"t": "x"}}, "field": "u"}}, {"field_masking_span": {"query": bs, "field": "u"}}, {"field_masking_span": {"query": a, "field": "nope"}}, {"field_masking_span": {"query": a, "field": "n"}}, {"span_field_masking": {"query": a, "field": "u"}},
+):
+    q("span wrong " + json.dumps(bad), bad)
+
+
+def rule(f, l, deep=0):
+    """A rule of `intervals`, made of the words of a list."""
+    part = lambda: rule(f, l, deep + 1)
+    x = rnd.random() - (0.15 * deep if deep > 1 else 0)
+    w = rnd.choice(l) if rnd.random() < 0.93 else one()
+    use = lambda: {**({"use_field": rnd.choice(SPAN)} if rnd.random() < 0.05 else {}), **({"analyzer": rnd.choice(["standard", "whitespace", "keyword", "english"])} if rnd.random() < 0.05 else {})}
+    gaps = lambda: opts(max_gaps=[0, 0, 1, 2, 3, 5, 10, -1, -2], ordered=[True, True, False])
+    o = {}
+    if rnd.random() < 0.25 and deep < 4:
+        k = rnd.choice(["containing", "contained_by", "not_containing", "not_contained_by", "overlapping", "not_overlapping", "before", "after", "script"])
+        o["filter"] = {k: part() if k != "script" else {"source": rnd.choice(["interval.start > 3", "interval.end < 10 && interval.gaps == 0", "interval.gaps % 2 == 0", "interval.end - interval.start < params.n"]).replace("params.n", "3")}}
+    if x < 0.35 or deep > 4:
+        n = rnd.choice([1, 1, 2, 2, 3, 4])
+        i = rnd.randrange(max(1, len(l) - n))
+        t = " ".join(l[i : i + n]) if rnd.random() < 0.5 else " ".join(rnd.choice(l) for _ in range(n)) if rnd.random() < 0.8 else some(0, 3)
+        return {"match": {"query": t, **gaps(), **use(), **o}}
+    if x < 0.5:
+        a, b = sorted([w, rnd.choice(l)])
+        return rnd.choice([
+            {"prefix": {"prefix": w[: rnd.randint(0, 3)], **use()}},
+            {"wildcard": {"pattern": rnd.choice([w[:1] + "*", "*" + w[-1:], "?" * len(w), "*", w]), **use()}},
+            {"regexp": {"pattern": rnd.choice([w[:1] + ".*", ".*" + w[-1:], f"({w}|fox|a)", "[a-f].+", w]), **use()}},
+            {"fuzzy": {"term": typo(w), **opts(fuzziness=[1, 2, 0, "AUTO"], prefix_length=[1], transpositions=[False]), **use()}},
+            {"range": {rnd.choice(["gt", "gte"]): a, rnd.choice(["lt", "lte"]): b, **use()}}])
+    if x < 0.85:
+        return {"all_of": {"intervals": [part() for _ in range(rnd.randint(1, 3))], **gaps(), **o}}
+    return {"any_of": {"intervals": [part() for _ in range(rnd.randint(1, 4))], **o}}
+
+
+for _ in range(2500):
+    f = rnd.choice(SPAN)
+    x = {"intervals": {f: rule(f, pool())}}
+    q("intervals " + next(iter(x["intervals"][f])), x)
+    if rnd.random() < 0.1:
+        x["intervals"][f]["boost"] = rnd.choice(BOOST)
+    if rnd.random() < 0.1:
+        q("intervals tree", {"bool": {rnd.choice(["must", "should"]): [x, leaf()], rnd.choice(["filter", "must_not"]): [{"intervals": {f: rule(f, pool(), 1)}}]}})
+m = lambda x="fox", **o: {"match": {"query": x, **o}}
+for bad in (
+    5, None, [], {}, {"t": 5}, {"t": None}, {"t": []}, {"t": {}}, {"t": {"boost": 2}}, {"t": m(), "u": m()}, {"t": {**m(), "prefix": {"prefix": "a"}}}, {"t": {"nope": {}}}, {"t": {**m(), "nope": 1}}, {"t": {**m(), "boost": -1}}, {"t": {**m(), "boost": "x"}}, {"t": {**m(), "boost": "2"}}, {"t": {**m(), "_name": 5}},
+    *({f: m()} for f in ("k", "n", "nope", "o", "b", "fr", "m")), {"nope": m("fox", filter={"nope": {}})}, {"nope": m("fox", nope=1)}, {"t": m("fox", use_field="k")}, {"t": m("fox", use_field="nope")},
+    *({"t": {k: v}} for k in ("match", "prefix", "wildcard", "regexp", "fuzzy", "range", "all_of", "any_of") for v in (5, None, "x", {}, {"nope": 1})),
+    *({"t": m(x)} for x in (5, None, ["fox"], {}, True)), *({"t": m("fox quick", max_gaps=x)} for x in ("x", "", "1", 1.7, "1.7", None, True, 99999999999)), *({"t": m("fox quick", ordered=x)} for x in ("x", "true", "false", 1, None)), {"t": m(analyzer=5)}, {"t": m(use_field=None)},
+    {"t": {"all_of": {"intervals": 5}}}, {"t": {"all_of": {"intervals": []}}}, {"t": {"all_of": {"intervals": m()}}}, {"t": {"all_of": {"intervals": [{}]}}}, {"t": {"all_of": {"intervals": [{"match": {}}]}}}, {"t": {"all_of": {"intervals": [m(5)]}}}, {"t": {"all_of": {"intervals": [{"nope": {}}]}}}, {"t": {"any_of": {"intervals": [m()], "max_gaps": 1}}}, {"t": {"any_of": {"intervals": None}}}, {"t": {"all_of": {"intervals": [m(), m("quick")], "ordered": "x"}}},
+    *({"t": m(filter=x)} for x in (5, None, "x", [], {}, {"nope": 5}, {"nope": m()}, {"before": 5}, {"before": {}}, {"before": {"nope": {}}}, {"before": {"match": {}}}, {"before": m(), "after": m()}, {"script": "true"}, {"script": {}}, {"script": {"source": "interval.start >"}}, {"script": {"source": "interval.start / 0 > 1"}}, {"script": {"source": "interval.getStart() > 1"}})),
+    *({"t": {"range": x}} for x in ({"gt": "a"}, {"lt": "a"}, {"gt": "a", "gte": "a", "lt": "b"}, {"gt": "a", "lt": "b", "lte": "c"}, {"gte": 5, "lt": "c"}, {"gt": "x", "lt": "a"})), *({"t": {"fuzzy": {"term": "fox", **x}}} for x in ({"fuzziness": 3}, {"fuzziness": "x"}, {"prefix_length": -1}, {"prefix_length": "x"}, {"transpositions": "x"}, {"max_expansions": 1})), {"t": {"regexp": {"pattern": "("}}}, {"t": {"regexp": {"pattern": "a" * 1001}}}, {"t": {"wildcard": {"pattern": 5}}},
+):
+    q("intervals wrong " + json.dumps(bad), {"intervals": bad})
+
+LIKE = [f for f in T if f not in ("ip1", "nf")] + ["u", "o.t", "mf", "mf.en", "mf.raw", "k", "kn", "kw", "o.k", "m", "nf", "ip1"]
+
+
+def item():
+    """A document that others are to be like: one that is there or one that is made for the question."""
+    if rnd.random() < 0.7:
+        d = {"_id": str(rnd.randrange(len(docs) + 3)), **opts(_index=[INDEX])}
+        if rnd.random() < 0.05:
+            d.update(rnd.choice([{"version": 1}, {"version": 9}, {"_index": "not-there"}, {"_id": rnd.randrange(400)}]))
+    else:
+        d = {"doc": {f: rnd.choice([text, lambda: rnd.choice(docs).get("t", "fox"), lambda: [text(), text()]])() for f in rnd.sample(T + ["k", "u", "mf"], rnd.randint(1, 4))}}
+        if rnd.random() < 0.3:
+            d["doc"]["o"] = rnd.choice([{"t": text()}, [{"t": text(), "k": "fox"}, {"t": text()}]])
+        d.update(opts(per_field_analyzer=[{"t": "keyword"}, {"t": "english", "u": "whitespace"}, {"nn": "stop"}, {"*": "whitespace"}]))
+    if rnd.random() < 0.2:
+        d["fields"] = rnd.sample(LIKE, rnd.randint(1, 3))
+    return d
+
+
+def liked(texts=True):
+    l = [rnd.choice([text, lambda: some(2, 9)])() if texts and rnd.random() < 0.4 else item() for _ in range(rnd.choice([1, 1, 1, 2, 2, 3, 5]))]
+    return l[0] if len(l) == 1 and rnd.random() < 0.5 else l
+
+
+for _ in range(1500):
+    x = {"like": liked()}
+    if rnd.random() < 0.85:
+        x["fields"] = rnd.sample(LIKE, rnd.choice([1, 1, 1, 2, 3, 6]))
+        if rnd.random() < 0.05:
+            x["fields"] = rnd.choice([["o.*"], ["s*"], ["*"], ["mf*", "t"], ["t", "t"], ["n", "t"]])
+    if rnd.random() < 0.25:
+        x["unlike"] = liked()
+    x.update(opts(min_term_freq=[1, 1, 1, 2, 3], min_doc_freq=[1, 1, 2, 10, 60], max_doc_freq=[1, 20, 100, 0]))
+    x.setdefault("min_term_freq", rnd.choice([1, 1, 2]))
+    if rnd.random() < 0.5:
+        x.update(opts(max_query_terms=[1, 2, 3, 5, 10, 100], min_word_length=[1, 3, 5], max_word_length=[3, 5, 10], stop_words=[["the", "a", "of"], ["fox"], "quick"], analyzer=["whitespace", "standard", "english", "stop", "graph", "nope"], minimum_should_match=MSM + ["5%"], boost_terms=[1, 2, 0.5, 0], include=[True, True, False], boost=BOOST, fail_on_unsupported_field=[False]))
+    x = {"more_like_this": x}
+    q("more_like_this", x)
+    if rnd.random() < 0.1:
+        q("more_like_this tree", {"bool": {rnd.choice(["must", "should"]): [x, leaf()], rnd.choice(["filter", "must_not"]): [{"more_like_this": {"fields": ["t"], "like": item(), "min_term_freq": 1}}]}})
+
+for _ in range(300):
+    # Values that are written down in another document.
+    f = rnd.choice(T + W + ["mf.raw", "o.k", "n", "db", "d", "b", "i", "u"])
+    path = f if f in ("n", "db", "d", "b", "i") else rnd.choice(["k", "kw", "o.k", "o.k", "u", "t", "o", "nope", "o.nope", "k.x"])
+    x = {"terms": {f: {"index": INDEX, "id": str(rnd.randrange(len(docs) + 3)), "path": path}, **opts(boost=BOOST)}}
+    q("terms lookup", x)
+    if rnd.random() < 0.2:
+        q("terms lookup tree", {"bool": {rnd.choice(["filter", "must_not", "should"]): [x], "must": [leaf()]}})
+
 # Queries that were answered wrongly at some time.
 for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "texts.ndjson")):
     q("again " + line.strip()[:60], json.loads(line))
 
 queries = [x for x in queries if only in x[0]]
+if HIGHLIGHT:
+    # Elasticsearch chooses the words of more_like_this again for each field that is shown, which takes it minutes
+    # if there are many. So these are only a few with few fields.
+    few = [x for x in queries if x[0] == "more_like_this" and len(x[1][x[0]].get("fields", "...")) < 3 and "*" not in json.dumps(x[1])][:150]
+    queries = [x for x in queries if "more_like_this" not in x[0]] + few
 file = os.environ.get("CACHE")
 cache = pickle.load(open(file, "rb")) if file and os.path.exists(file) else {}
 if not cache and not os.environ.get("LOADED"):
@@ -352,9 +533,13 @@ if not os.environ.get("KEEP"):
 SIZE = 10 if HIGHLIGHT else 500
 
 
+INSTEAD = {}
+
+
 def shown(x):
     """What is to be highlighted for a query, always the same for the same one."""
-    r = random.Random(json.dumps(x) + str(HIGHLIGHT))
+    x = json.dumps(x)
+    r = random.Random(INSTEAD.get(x, x) + str(HIGHLIGHT))
     o = {"fields": {"*": {}, "s": {}, "s4": {}}, "number_of_fragments": 0}
     if HIGHLIGHT == "any":
         o["require_field_match"] = False
@@ -416,6 +601,33 @@ def turned(q):
 
 
 expected = Counter()
+NO_WORDS = r'"clauses": \[{"span_gap": {"[\w.]+": -'
+
+
+def mixed(q):
+    """The same query with the choices of `any_of` in other orders."""
+    n = json.dumps(q).count('"any_of"')
+    def turn(v, which, at):
+        if isinstance(v, dict):
+            out = {}
+            for k, x in v.items():
+                if k == "any_of":
+                    at[0] += 1
+                    if which >> at[0] - 1 & 1 and isinstance(x.get("intervals"), list):
+                        x = {**x, "intervals": x["intervals"][::-1]}
+                out[k] = turn(x, which, at)
+            return out
+        return [turn(x, which, at) for x in v] if isinstance(v, list) else v
+    for which in range(1, min(16, 1 << n)):
+        other = turn(q, which, [0])
+        INSTEAD[json.dumps(other)] = json.dumps(q)
+        yield other
+
+
+def chance(q, a):
+    """Whether it is the same as in Elasticsearch if the choices of `any_of` are in another order. If two of them find
+    the same stretch, one of them says which words it has. Which one that is changes there with each start."""
+    return HIGHLIGHT and '"any_of"' in json.dumps(q) and any(not differ(x, a, ask(pudu, [x])[0], q) for x in mixed(q))
 
 
 def known(q, a, b):
@@ -427,8 +639,18 @@ def known(q, a, b):
         return "Elasticsearch fails with 500"
     if a[0] == b[0] == 400 and '"fields"' in s and all(x[2].startswith("failed to create query") for x in (a, b)):
         return "another one of the fields is complained about"
+    if a[0] == 200 and "The length of regex [1001]" in str(b[2]) and '"intervals"' in s:
+        return "a pattern that is too long, which is not looked at in intervals there"
+    if a[0] == b[0] == 400 and "query cannot infer the field to analyze" in a[2] and "query cannot infer the field to analyze" in b[2]:
+        return "another hint for a text without fields"
+    if a[0] == 400 and a[2] == "failed to create query: Query must not be null" and b[0] == 200 and '"more_like_this"' in s:
+        return "more_like_this without any words inside another query, which fails there"
     if a[0] == b[0] == 400 and "is never closed" in b[2] and a[2].startswith("failed to create query"):
         return "two things are wrong, and the other one is complained about"
+    if re.search(NO_WORDS, s):
+        return "less than no words at the start, which is found there where nothing is"
+    if a[0] == 200 and re.search(r'"prefix": {"s4?(\._[23]gram)?": {"value": ""', s):
+        return "an empty start in search_as_you_type, which no word has there"
     if a[0] == 200 and b[0] == 400 and '\\"' in s and '"syn"' in s and "without position data" in b[2]:
         return "a phrase with synonyms is only refused there if a document comes that far"
     if a[0] == 400 and b[0] == 200 and "cross_fields" in s and re.search("without position data|Can only use phrase queries", a[2]):
@@ -439,6 +661,13 @@ def known(q, a, b):
         return "the length of a start is counted in the units of Java there"
     if a[0] != 200 or b[0] != 200:
         return None
+    if '"intervals"' in s and '"prefix"' in s and '"ip"' in s and not HIGHLIGHT:
+        # Only where one value of several ends with such a word.
+        x, y = dict(a[2]), dict(b[2])
+        ends = re.compile(r"\b(a|and|of|the)\W*$", re.I)
+        apart = lambda i: isinstance(v := docs[int(i)].get("ip"), list) and any(ends.search(v) for v in v[:-1] if isinstance(v, str))
+        if all(apart(i) for i in x.keys() | y.keys() if abs(x.get(i, 0) - y.get(i, 0)) > 2e-6):
+            return "starts of words are at other places than the words there, after a value that ends with a stop word"
     x, y = ({i for i, _ in r[2]} for r in (a, b))
     if '"s4' in s and x <= y and ("phrase" in s or '\\"' in s) and re.search(r"\b(the|of|and|a)\W*\"", s, re.I):
         return "a phrase in search_as_you_type that ends with a stop word is not found there"
@@ -488,13 +717,25 @@ def other_marks(q, f, m, n, loose):
     """Why something else is highlighted in a field, if that is on purpose. `loose` if words of all fields are."""
     if "\\u0000" in json.dumps([m, n]):
         return "a phrase that goes from one value of a list to the next"
+    if '"field_masking_span"' in json.dumps(q):
+        return "words of one field that are said to be of another, which are looked for in that one there"
+    if '"more_like_this"' in json.dumps(q):
+        return "words of more_like_this, which are chosen again there from the one document that is shown"
+    if '"span_not"' in json.dumps(q) or '"not_' in json.dumps(q):
+        return "words that something must not be around, which are not seen there"
+    if '"use_field"' in json.dumps(q):
+        return "words of another field, which are looked for in the index there, but do not belong to this text"
+    if re.search(r'"clauses": \[{"span_gap"', json.dumps(q)):
+        return "any words at the start, so that others which are found later are before them there"
+    if loose and '"span_multi"' in json.dumps(q):
+        return "a pattern in spans, whose words are taken from each field there, and from the one asked for here"
     parts, asked = ("ip", "ip1", "iph", "iy", "s", "s4"), json.dumps(q)
     asks = lambda names: re.search(rf'"({names})[."^]|\\b({names}):|"\\*"', asked)
     if within(m, n) and (f in parts or loose and asks("|".join(parts))):
         return "not highlighted by Elasticsearch: what fields for starts and phrases found"
     if within(n, m) and loose and asks("m") and re.search(r'phrase|\\"', asked):
         return "phrases in match_only_text, of which each word is marked everywhere there"
-    if within(m, n) and loose and re.search(r'cross_fields|/|"regexp"', asked):
+    if within(m, n) and loose and re.search(r'cross_fields|/|"regexp"|"intervals"', asked):
         return "blended words and patterns beside a phrase, which are not seen there"
     if within(m, n) and shown(q).get("max_analyzed_offset"):
         return "a query that matches the whole text, but not the start that alone is read there"
@@ -505,6 +746,10 @@ def other_marks(q, f, m, n, loose):
     return None
 
 
+# Fields that have several words in the same place.
+SEVERAL = ("eg",)
+
+
 def other_cut(q, f, values, loose):
     """Why other pieces of a field are shown although the same words are highlighted, if that is on purpose."""
     asked = json.dumps(q)
@@ -512,6 +757,8 @@ def other_cut(q, f, values, loose):
         return "a sentence that starts with a symbol, where Java has the break before the last full stop"
     if re.search("fuzz|~", asked):
         return "similar words, which are looked for in the text once more there and then count differently"
+    if '"span_multi"' in asked and (loose or f in SEVERAL):
+        return "a pattern in spans, where something else comes first among words in the same place"
     if f == "wd" and re.search(r"prefix|range|\*|[\[{].* TO ", asked):
         return "words that start in the same place, where chance decides which one comes first there"
     if loose and re.search(r'phrase_prefix|\*\\"', asked):
@@ -521,13 +768,17 @@ def other_cut(q, f, values, loose):
     return None
 
 
-def differ(q, a, b):
+def said(why):
+    """What is wrong without where in the request that is, and without the whole query. Pudu does not say those."""
+    why = re.sub(r"^\[\d+:\d+\] |at \d+:\d+ |\n at \[Source.*", "", why, flags=re.S)
+    return why.split("[{\n")[0] if "negative [boost]" in why else why
+
+
+def differ(q, a, b, original=None):
     if a[0] != b[0]:
         return f"status {a[0]} and {b[0]}: {str((b if b[0] != 200 else a)[1:])[:300]}"
     if a[0] != 200:
-        # Pudu does not say where in the request something is wrong.
-        said = re.sub(r"^\[\d+:\d+\] |at \d+:\d+ ", "", a[2])
-        return None if a[1] == b[1] and b[2].startswith(said) else f"error {a[1:]} and {b[1:]}"
+        return None if a[1] == b[1] and b[2].startswith(said(a[2])) else f"error {a[1:]} and {b[1:]}"
     x, y = dict(a[2]), dict(b[2])
     if HIGHLIGHT:
         for i in sorted(x.keys() & y.keys(), key=int):
@@ -536,7 +787,7 @@ def differ(q, a, b):
                 if m == n:
                     continue
                 loose = shown(q).get("require_field_match") is False
-                if HIGHLIGHT == "cut" and (l := whole(es, q, i, f)) != (o := whole(pudu, q, i, f)):
+                if HIGHLIGHT == "cut" and (l := whole(es, original or q, i, f)) != (o := whole(pudu, q, i, f)):
                     why = other_marks(q, f, l, o, loose)
                     if not why:
                         return f"other marks in document {i}, field {f}:\n    E {l}\n    P {o}"
@@ -586,6 +837,8 @@ with ThreadPoolExecutor(6) as pool:
             if d:
                 other.add(json.dumps(body))
             why = known(body, a, b) if d and not (HIGHLIGHT and a[0] == b[0] == 200) else None
+            if d and a[0] == b[0] == 200 and chance(body, a):
+                why = "a stretch that two rules find, where chance decides whose words are shown there"
             if why:
                 expected[why] += 1
                 if os.environ.get("KNOWN"):
@@ -599,7 +852,10 @@ if golden:
     pick, had, l = random.Random(5), Counter(), []
     for name, body in pick.sample(queries, len(queries)):
         a = cache[json.dumps(body)]
-        if json.dumps(body) in other or had[name] >= (1 if name.split()[0] in ("again", "wrong") else 2) or known(body, a, a) or HIGHLIGHT and len(l) >= 400:
+        most = {"again": 1, "wrong": 1, "span": 6, "intervals": 10, "more_like_this": 40, "terms": 3}.get(name.split()[0], 2)
+        if " wrong " in name:
+            most = 1
+        if json.dumps(body) in other or had[name] >= most or known(body, a, a) or HIGHLIGHT and len(l) >= 400:
             continue
         if HIGHLIGHT:
             # A few fields of one document. All of them would be a lot of text.
@@ -609,8 +865,7 @@ if golden:
             a = (200, a[1], [(i, {f: h[f] for f in sorted(pick.sample(sorted(h), min(3, len(h))))})])
         had[name] += 1
         more = {"highlight": shown(body)} if HIGHLIGHT else {}
-        said = [a[0], a[1], re.sub(r"^\[\d+:\d+\] |at \d+:\d+ ", "", a[2])] if a[0] != 200 else [200, a[1], a[2][:5]]
-        l.append([{"query": body, **more}, *said])
+        l.append([{"query": body, **more}, *([a[0], a[1], said(a[2])] if a[0] != 200 else [200, a[1], a[2][:5]])])
     l = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in l]
     d = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in short_docs]
     top = json.dumps({"settings": SETTINGS, "mappings": MAPPINGS}, ensure_ascii=False)

@@ -1418,6 +1418,10 @@ impl Run<'_> {
             ("backtrace", []) => V::list(vec![]),
             ("getKey", []) => get(&"key".into()).unwrap_or(V::Null),
             ("getValue", []) => get(&"value".into()).unwrap_or(V::Null),
+            // What a filter of `intervals` is about.
+            ("getStart" | "getEnd" | "getGaps", []) if m.borrow().contains_key("gaps") => {
+                get(&name[3..].to_lowercase().as_str().into()).unwrap_or(V::Null)
+            }
             // The result of `pattern.matcher(text)`.
             ("find" | "matches" | "group" | "groupCount" | "start", _)
                 if !ruby && m.borrow().contains_key("match") =>

@@ -1,6 +1,6 @@
 //! Elasticsearch query DSL to Tantivy queries.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::ops::Bound;
 use std::rc::Rc;
@@ -20,7 +20,7 @@ use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader, Term};
 use crate::columns::Col;
 use crate::dates::{self, Zone};
 use crate::docs::{self, Calc, Decay, DocHost, Env, Failure, Program, Runtime, Type};
-use crate::error::EsError;
+use crate::error::{token, EsError};
 use crate::fields::{self, Moment, Rules};
 use crate::formats::DateFormat;
 use crate::geo;
@@ -33,7 +33,10 @@ use crate::storage::{analyzer, glob, Fields};
 use crate::vector;
 
 mod ask;
+mod intervals;
 pub mod marks;
+pub mod similar;
+mod spans;
 mod strings;
 mod text;
 
@@ -61,6 +64,8 @@ pub struct Ctx<'a> {
     stored: bool,
     /// What a field cannot have is not found, where it is an error otherwise.
     lenient: bool,
+    /// How many words patterns may still stand for where the places of each have to be read.
+    left: Rc<Cell<usize>>,
 }
 
 /// The only key of a query that says which documents of which index may be seen.
@@ -92,6 +97,27 @@ pub struct Inner {
 
 fn perr<T>(msg: impl Into<String>) -> Result<T> {
     Err(EsError::parsing(msg).into())
+}
+
+/// Why a `terms` query cannot take its values from a document. Those that can have become plain ones
+/// before.
+fn no_lookup(o: &Map<String, Value>) -> anyhow::Error {
+    let wrong = |m: String| EsError::bad("x_content_parse_exception", m).into();
+    let keys = ["index", "id", "path"];
+    for (k, v) in o {
+        if !keys.contains(&k.as_str()) && k != "routing" {
+            return wrong(format!("[terms_lookup] unknown field [{k}]"));
+        }
+        if !v.is_string() {
+            return wrong(format!("[terms_lookup] {k} doesn't support values of type: {}", token(v)));
+        }
+    }
+    let missing: Vec<&str> = keys.into_iter().filter(|k| !o.contains_key(*k)).collect();
+    let m = match missing[..] {
+        [] => "[terms] values can be looked up by the queries of a search, but not here".to_string(),
+        _ => format!("Required [{}]", missing.join(", ")),
+    };
+    EsError::bad("illegal_argument_exception", m).into()
 }
 
 fn text(v: &Value) -> String {
@@ -137,8 +163,10 @@ type FieldBody<'a> = (&'a str, &'a Value, Option<&'a Map<String, Value>>);
 
 /// `{field: value}` or `{field: {key: value, ...}}`.
 fn field_body<'a>(name: &str, v: &'a Value, key: &str) -> Result<FieldBody<'a>> {
-    let o =
-        v.as_object().map(|o| o.iter().filter(|(k, _)| *k != "boost" && *k != "_name").collect::<Vec<_>>());
+    // Alone, each of the two is the name of a field.
+    let o = v.as_object().map(|o| {
+        o.iter().filter(|(k, _)| o.len() == 1 || *k != "boost" && *k != "_name").collect::<Vec<_>>()
+    });
     match o.as_deref() {
         Some([(f, Value::Object(m))]) => match m.get(key) {
             Some(x) => Ok((f, x, Some(m))),
@@ -148,6 +176,23 @@ fn field_body<'a>(name: &str, v: &'a Value, key: &str) -> Result<FieldBody<'a>> 
         _ => perr(format!("[{name}] query malformed, expected exactly one field")),
     }
 }
+
+/// Queries with a field as their key.
+const NAMES_FIELD: [&str; 13] = [
+    "match",
+    "match_phrase",
+    "match_phrase_prefix",
+    "match_bool_prefix",
+    "term",
+    "terms",
+    "prefix",
+    "wildcard",
+    "regexp",
+    "fuzzy",
+    "range",
+    "intervals",
+    "span_term",
+];
 
 /// Fails on options that would change the result if they were ignored.
 fn only(name: &str, m: Option<&Map<String, Value>>, known: &[&str]) -> Result<()> {
@@ -339,6 +384,7 @@ impl<'a> Ctx<'a> {
             only: None,
             stored: false,
             lenient: false,
+            left: Rc::new(Cell::new(text::MOST_CLAUSES)),
         }
     }
 
@@ -491,11 +537,25 @@ impl<'a> Ctx<'a> {
         }
         let (name, b) = o.iter().next().unwrap();
         let q = self.one(name, b, depth)?;
-        let boost = b.get("boost").or_else(|| b.as_object()?.values().next()?.get("boost"));
-        Ok(match boost.and_then(Value::as_f64) {
-            Some(x) if x != 1.0 && x >= 0.0 => Box::new(Boosted(q, x as f32)),
-            _ => q,
-        })
+        // Alone it is the name of a field, where a query names one.
+        let field = NAMES_FIELD.contains(&name.as_str()) && b.as_object().is_some_and(|b| b.len() == 1);
+        let own = b.get("boost").filter(|_| !field);
+        let boost = own.or_else(|| b.as_object()?.values().next()?.get("boost"));
+        let boost = match boost {
+            None | Some(Value::Null) => return Ok(q),
+            Some(v) => v.as_str().map_or_else(|| v.as_f64(), |s| s.trim().parse().ok()),
+        };
+        match boost {
+            Some(1.0) => Ok(q),
+            Some(x) if x >= 0.0 => Ok(Box::new(Boosted(q, x as f32))),
+            Some(_) => {
+                let m = format!(
+                    "negative [boost] are not allowed in [{name}], use a value between 0 and 1 to deboost"
+                );
+                Err(EsError::bad("illegal_argument_exception", m).into())
+            }
+            None => Err(ask::not_a_number(&b.get("boost").map(text).unwrap_or_default())),
+        }
     }
 
     fn list(&self, v: Option<&Value>, depth: usize) -> Result<Vec<Q>> {
@@ -549,18 +609,34 @@ impl<'a> Ctx<'a> {
                 self.term(f, v)
             }
             "terms" => {
-                let o: Vec<_> = b
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(k, _)| *k != "boost" && *k != "_name")
-                    .collect();
-                if let Some((f, _)) = o.iter().find(|(_, v)| !v.is_array() && !v.is_object()) {
+                if !b.is_object() {
+                    return perr("[terms] query malformed, no start_object after query name");
+                }
+                let all = b.as_object().into_iter().flatten();
+                let o: Vec<_> = all.filter(|(k, v)| {
+                    (*k != "boost" && *k != "_name") || v.is_array() || v.is_object()
+                }).collect();
+                if let Some((f, _)) = o.iter().find(|(_, v)| !matches!(v, Value::Array(_) | Value::Object(_) | Value::Null)) {
                     return perr(format!("[terms] query does not support [{f}]"));
                 }
-                let [(f, Value::Array(vals))] = o[..] else {
-                    return perr("[terms] query requires one field with an array of values");
+                let (f, vals) = match o[..] {
+                    [(f, Value::Array(l))] => (f, l),
+                    [(_, Value::Object(o))] => return Err(no_lookup(o)),
+                    [(f, _)] => return perr(format!("[terms] unknown token [VALUE_NULL] after [{f}]")),
+                    [] => {
+                        return perr(
+                            "[terms] query requires a field name, followed by array of terms or a document \
+                             lookup specification",
+                        )
+                    }
+                    _ => return perr("[terms] query does not support multiple fields"),
                 };
+                if vals.iter().any(Value::is_null) {
+                    return perr("No value specified for terms query");
+                }
+                if vals.iter().any(Value::is_array) {
+                    return perr(format!("[terms] unknown token [START_ARRAY] after [{f}]"));
+                }
                 self.terms(f, vals)
             }
             "ids" => {
@@ -929,6 +1005,10 @@ impl<'a> Ctx<'a> {
                     None => perr("[wrapper] needs a query in base64"),
                 }
             }
+            "span_gap" => perr("[span_gap] can only be one of the [clauses] of [span_near]"),
+            other if matches!(other, "intervals" | "more_like_this") || spans::SPANS.contains(&other) => perr(format!(
+                "[{other}] needs an index that was made by version 0.10.0 or later. Copy this one with _reindex."
+            )),
             other => perr(format!("unknown query [{other}]")),
         }
     }

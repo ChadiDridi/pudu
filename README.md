@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.10). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.11). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -87,7 +87,7 @@ totals, documents, order and every bucket with Elasticsearch 8.17:
 | | Requests | The same | Different |
 | --- | ---: | ---: | --- |
 | Searches, geo, nested, vectors, scripts ([diff.py](bench/diff.py), [diff_types.py](bench/diff_types.py)) | 956 | all | |
-| Words of texts: analyzers, scores and highlighting ([diff_analyze.py](bench/diff_analyze.py), [diff_text.py](bench/diff_text.py)) | 32,606 | 31,972 | 634, of which 468 are refused, [explained](docs/ANALYSIS.md#where-the-answers-differ) |
+| Words of texts: analyzers, scores and highlighting ([diff_analyze.py](bench/diff_analyze.py), [diff_text.py](bench/diff_text.py)) | 39,248 | 38,427 | 821, of which 468 are refused, [explained](docs/ANALYSIS.md#where-the-answers-differ) |
 | Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,744 | 207, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
 | ES\|QL and SQL ([diff_table.py](bench/diff_table.py)) | 1,417 | 1,383 | 34, [explained](docs/SQL.md#what-works) |
 | Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,487 | 2,241, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
@@ -102,7 +102,7 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | Search | `_search`, `_msearch`, `_count`, scroll, point in time, `_async_search`, `search_after`, sorting, `fields`, `_source` filters, highlighting, scores as in Elasticsearch, `collapse`, `post_filter`, `knn`, runtime fields |
 | [Mappings](docs/MAPPINGS.md) | texts, `keyword`, `wildcard`, `constant_keyword`, numbers, dates in any format, booleans, `ip`, ranges, `flattened`, `nested`, `geo_point`, `dense_vector`, `alias`, scripts as fields; `null_value`, `copy_to`, `ignore_malformed` and nearly all other parameters |
 | [Text analysis](docs/ANALYSIS.md) | `analyzer`, `search_analyzer` and `normalizer`, 44 analyzers (36 of them for languages) and your own ones of tokenizers, filters, stemmers, stop words and synonyms; `search_as_you_type`, `index_prefixes`, `similarity`, `_analyze` |
-| Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_grid`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
+| Queries | `match` (with fuzziness), `match_phrase`, `match_phrase_prefix`, `multi_match`, `query_string`, `simple_query_string`, `term`, `terms`, `range` with date math, `exists`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `intervals`, all [`span_` queries](docs/ANALYSIS.md#asking-where-words-are), [`more_like_this`](docs/ANALYSIS.md#asking-with-other-documents), `ids`, `bool`, `constant_score`, `dis_max`, `boosting`, `nested`, `geo_distance`, `geo_bounding_box`, `geo_grid`, `geo_polygon`, `geo_shape` (on points), `knn`, `script`, `script_score`, `function_score`, `distance_feature` |
 | ES\|QL and SQL | [`_query` and `_sql`](docs/SQL.md) as of 8.17, with `LOOKUP JOIN`, parameters, cursors, and tables as text or CSV |
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `significant_text`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `geohex_grid`, `ip_prefix`, `variable_width_histogram`, `categorize_text`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `sampler`, `diversified_sampler`, `random_sampler`; [details](docs/AGGREGATIONS.md) |
 | Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `boxplot`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `geo_line`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
@@ -127,12 +127,14 @@ something else. The exception are settings of indices.
 
 - For [ES|QL and SQL](docs/SQL.md#what-is-missing): `ENRICH`, what came after 8.17, and drivers for JDBC
   and ODBC.
-- Searching in other clusters, enrich policies, and `terms` queries with values from another document.
+- Searching in other clusters, and enrich policies.
+- In searches: `suggest`, `rescore`, `slice`, `indices_boost`, `pinned`, `terms_set` and `rank_feature`. `_name`,
+  `explain` and `profile` are accepted, but show nothing. Next to them: `_explain`, `_validate/query`, `_terms_enum`
+  and `_termvectors`.
 - Machine learning, APM, Fleet and Elastic's security solution.
 - Inputs: `gelf`, `jdbc` with other databases, and all that is not in the list above.
 - Permissions for single fields, SAML and Kerberos.
-- Field types: shapes (`geo_shape`; the query works on points), `join`, `completion` and
-  other suggesters, `percolator`.
+- Field types: shapes (`geo_shape`; the query works on points), `join`, `completion`, `percolator`.
 - Text analysis: dictionaries and lists of synonyms in files, plugins such as `icu`, `kuromoji` and `phonetic`, and
   [a few filters](docs/ANALYSIS.md#what-there-is-not).
 - `date_nanos` keeps milliseconds, and `version` fields are sorted like texts. `routing` is accepted and not

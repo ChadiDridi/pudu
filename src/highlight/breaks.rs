@@ -235,10 +235,11 @@ pub fn sentences(text: &str) -> Vec<usize> {
                 true
             }
             Dot | End => {
-                let (mut sure, mut last) = (k == End, k);
-                while let Some((_, k)) = l.next_if(|p| matches!(p.1, Dot | End | Closing | Quote | Nothing)) {
+                let (mut sure, mut last, mut closed) = (k == End, k, None);
+                while let Some((i, k)) = l.next_if(|p| matches!(p.1, Dot | End | Closing | Quote | Nothing)) {
                     sure |= k == End;
                     last = k;
+                    closed = if matches!(k, Closing | Quote) { closed.or(Some(i)) } else { None };
                 }
                 let mut spaces = 0;
                 while let Some((_, k)) = l.next_if(|p| matches!(p.1, Space | Nothing)) {
@@ -248,16 +249,23 @@ pub fn sentences(text: &str) -> Vec<usize> {
                 sure || {
                     let here = l.peek().map_or(text.len(), |p| p.0);
                     let mut rest = text[here..].chars().map(part);
-                    let mut opened = false;
+                    let mut signs = 0;
                     let next = rest.find(|p| {
                         let more = matches!(p, Opening | Quote | Nothing);
-                        opened |= more;
+                        signs += usize::from(more);
                         !more
                     });
+                    let opened = signs > 0;
                     match next {
                         Some(Upper | Danda) if spaces > 0 => true,
                         Some(Upper | Lower | Danda) => opened || spaces > 1 || last == Quote && spaces == 0,
-                        _ => false,
+                        // After more than one space a single sign is enough for Java, which then does not
+                        // take brackets to be part of what they close.
+                        _ if spaces > 1 && signs == 1 && closed.is_some() => {
+                            out.extend(closed);
+                            false
+                        }
+                        _ => spaces > 1 && signs == 1,
                     }
                 }
             }
@@ -271,4 +279,29 @@ pub fn sentences(text: &str) -> Vec<usize> {
         out.push(text.len());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_sentences_end() {
+        for l in [
+            &["One. ", "Two! ", "Three? ", "four"][..],
+            &["It costs 3.14 in all. ", "Yes"],
+            &["the end of. the line, Mr. ", "Smith"],
+            &["\"Quoted.\" ", "After"],
+            &["(In it.) ", "Next"],
+            &["over a line\nand another.\n", "End"],
+            &["東京。", "京都"],
+            &["wi.  ", "(Two) more"],
+            &["wi.  ", "👍 more"],
+            &[],
+        ] {
+            let text = l.concat();
+            let own: Vec<&str> = sentences(&text).windows(2).map(|w| &text[w[0]..w[1]]).collect();
+            assert_eq!(own, l, "{:?}", sentences(&text));
+        }
+    }
 }

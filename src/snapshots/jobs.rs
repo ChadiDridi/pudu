@@ -11,6 +11,7 @@ use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
 
 use super::repo::Cache;
+use super::PATIENCE;
 use crate::api::App;
 use crate::dates::now_ms;
 use crate::error::EsError;
@@ -239,6 +240,10 @@ impl App {
         self.jobs.enter(&job, patience)?;
         let j = job.clone();
         let run = move || {
+            // A new leader may not know yet of everything that was written.
+            if let Some(c) = app.engine.cluster() {
+                c.wait_to_lead(Instant::now() + PATIENCE);
+            }
             let r = catch_unwind(AssertUnwindSafe(|| f(&app, &j)));
             let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("a bug made this fail, see the server log")));
             let r = r.map_err(|e| {

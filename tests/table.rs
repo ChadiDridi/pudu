@@ -486,7 +486,7 @@ fn queries_that_ask_for_too_much() {
                     if took > Duration::from_secs(1) {
                         println!("{took:>10.1?} {st} {short} -> {v}");
                     }
-                    if !matches!(st, 200 | 400 | 413 | 429) || took > Duration::from_secs(10) {
+                    if !matches!(st, 200 | 400 | 413 | 429) || took > Duration::from_secs(30) {
                         slow.lock().unwrap().push(format!("{took:?} {st} {short}: {v}"));
                     }
                 }

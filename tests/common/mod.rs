@@ -147,7 +147,7 @@ pub fn free_port() -> u16 {
     }
 }
 
-pub fn wait(what: &str, f: impl Fn() -> bool) {
+pub fn wait(what: &str, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
     while !f() {
         assert!(t.elapsed() < Duration::from_secs(20), "timed out: {what}");

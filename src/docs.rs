@@ -139,10 +139,19 @@ impl Program {
             "dissect",
             "cosineSimilaritySparse",
         ];
+        Program::with("search", v, &GLOBALS, &FNS)
+    }
+
+    /// A script that is about something else than a document. `kind` is what it knows by name.
+    pub fn about(kind: &'static str, v: &Value) -> Result<Program> {
+        Program::with(kind, v, &[kind], &[])
+    }
+
+    fn with(kind: &'static str, v: &Value, globals: &[&str], fns: &[&str]) -> Result<Program> {
         let bad = |m: String| EsError::bad("script_exception", format!("compile error: {m}"));
         let g = given(v, |_| None).map_err(bad)?;
-        let script = script::compile("search", &g.source, |s| script::painless::parse(s, &GLOBALS, &FNS))
-            .map_err(bad)?;
+        let script =
+            script::compile(kind, &g.source, |s| script::painless::parse(s, globals, fns)).map_err(bad)?;
         Ok(Program { script, source: g.source.contains("_source"), params: g.params })
     }
 }

@@ -334,3 +334,96 @@ fn templates_with_analyzers() {
     let r = t.ok("POST", "/x1/_search", json!({"query": {"term": {"o.m": "Wi-Fi"}}}));
     assert_eq!(ids(&r), ["1"]);
 }
+
+/// Words of a document count wherever it is, and there have to be enough of them.
+#[test]
+fn like_others() {
+    let mut t = T::new();
+    let m = json!({"properties": {"m": {"type": "text"}, "w": {"type": "text", "analyzer": "english"}, "k": {"type": "keyword"}, "l": {"type": "nested", "properties": {"m": {"type": "text"}}}}});
+    let parts = json!({"settings": {"number_of_shards": 3}, "mappings": m});
+    t.ok("PUT", "/x", parts);
+    let docs: Vec<Value> = (0..12)
+        .map(|n| {
+            let m = if n % 2 == 0 { format!("red fox jumps {n}") } else { format!("lazy dogs sleep {n}") };
+            json!({"m": m, "w": m, "k": if n < 6 { "low" } else { "high" }, "l": [{"m": m}]})
+        })
+        .collect();
+    for (n, d) in docs.iter().enumerate() {
+        t.ok("PUT", &format!("/x/_doc/{n}"), d.clone());
+    }
+    t.ok("POST", "/x/_refresh", Value::Null);
+    let few = |like: Value| json!({"like": like, "fields": ["m"], "min_term_freq": 1, "min_doc_freq": 1});
+    let find = |t: &T, b: Value| {
+        let r = t.ok(
+            "POST",
+            "/x/_search",
+            json!({"size": 20, "query": {"more_like_this": b}, "highlight": {"fields": {"m": {}}}}),
+        );
+        assert!(
+            r["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h["highlight"]["m"][0].as_str().unwrap().contains("<em>")),
+            "{r}"
+        );
+        ids(&r).join(" ")
+    };
+    let check = |t: &T| {
+        assert_eq!(find(t, few(json!({"_id": "2"}))), "0 10 4 6 8");
+        assert_eq!(find(t, few(json!({"_id": "2", "_index": "x"}))), "0 10 4 6 8");
+        let mut b = few(json!([{"_id": "2"}, {"_id": "3"}]));
+        b["minimum_should_match"] = json!(3);
+        assert_eq!(find(t, b.clone()), "0 1 10 11 4 5 6 7 8 9");
+        b["include"] = json!(true);
+        assert_eq!(find(t, b), "0 1 10 11 2 3 4 5 6 7 8 9");
+        assert_eq!(find(t, few(json!("the red dogs"))), "0 1 10 11 2 3 4 5 6 7 8 9");
+        assert_eq!(find(t, few(json!({"doc": {"m": "a lazy fox"}}))), "0 1 10 11 2 3 4 5 6 7 8 9");
+        let mut b = few(json!("red dogs"));
+        b["unlike"] = json!([{"_id": "0"}, "red"]);
+        assert_eq!(find(t, b), "1 11 3 5 7 9");
+        // What is not there is like nothing.
+        for l in [
+            json!({"_id": "99"}),
+            json!({"_id": "1", "_index": "y"}),
+            json!("unseen"),
+            json!({"_id": "2", "version": 7}),
+        ] {
+            assert_eq!(find(t, few(l.clone())), "", "{l}");
+        }
+        // Values for `terms` come from one part of the index, and are for all.
+        let far = |id: &str, path: &str| json!({"terms": {"k": {"index": "x", "id": id, "path": path}}});
+        let q = |q: Value| ids(&t.ok("POST", "/x/_search", json!({"size": 20, "query": q}))).join(" ");
+        assert_eq!(q(far("11", "k")), "10 11 6 7 8 9");
+        assert_eq!(
+            q(json!({"bool": {"must": [far("0", "k")], "must_not": [{"ids": {"values": ["0", "1"]}}]}})),
+            "2 3 4 5"
+        );
+        assert_eq!((q(far("11", "l.k")), q(far("12", "k"))), (String::new(), String::new()));
+        let inside = json!({"nested": {"path": "l", "query": {"more_like_this": {"like": {"_id": "2"}, "fields": ["l.m"], "min_term_freq": 1, "min_doc_freq": 1}}}});
+        assert_eq!(q(inside), "0 10 4 6 8");
+    };
+    check(&t);
+    for (b, why) in [
+        (json!({"fields": ["m"]}), "more_like_this requires 'like' to be specified"),
+        (json!({"like": "a", "fields": []}), "more_like_this requires 'fields' to be non-empty"),
+        (
+            json!({"like": {"_id": "1", "doc": {}}}),
+            "failed to parse More Like This item. either [id] or [doc] can be specified, but not both!",
+        ),
+        (json!({"like": "a", "max_query_terms": 0}), "requires 'maxQueryTerms' to be greater than 0"),
+        (json!({"like": "a", "nope": 1}), "[mlt] query does not support [nope]"),
+    ] {
+        let (st, r) = t.req("POST", "/x/_search", json!({"query": {"more_like_this": b}}));
+        assert_eq!((st, &r["error"]["reason"]), (400, &json!(why)));
+    }
+    let many = json!({"list": (0..65_537).map(|n| n.to_string()).collect::<Vec<_>>()});
+    t.ok("PUT", "/x/_doc/many?refresh=true", many);
+    let far = json!({"query": {"terms": {"k": {"index": "x", "id": "many", "path": "list"}}}});
+    let (st, r) = t.req("POST", "/x/_search", far);
+    assert!(st == 400 && r.to_string().contains("[65537]"), "{r}");
+    t.ok("DELETE", "/x/_doc/many?refresh=true", Value::Null);
+    t.stop();
+    let d = t.dir.clone();
+    check(&T::with(common::config(&d), d));
+}

@@ -366,6 +366,7 @@ impl Call<'_> {
             b["query"] = q.clone();
         }
         app.inline_all(&mut b)?;
+        self.look_up(app, &mut b, || Ok(Resolved { list: list.clone(), sights: sights.clone() }))?;
         let b: Cow<'_, Value> = limited(&b, sights.as_ref());
         Ok((Some(search::snapshot(&app.engine, list)?), b["query"].clone()))
     }

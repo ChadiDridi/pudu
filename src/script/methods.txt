@@ -139,8 +139,10 @@ getDayOfWeek
 getDayOfWeekEnum
 getDayOfYear
 getDisplayName
+getEnd
 getEpochSecond
 getFirst
+getGaps
 getHour
 getHourOfDay
 getHours
@@ -164,6 +166,7 @@ getOrDefault
 getSecond
 getSecondOfMinute
 getSeconds
+getStart
 getTime
 getValue
 getValues

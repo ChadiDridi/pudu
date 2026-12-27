@@ -1,6 +1,7 @@
 //! Where in a text a query found something, to show it to the one who asked.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
 use tantivy::query::{BooleanQuery, Occur, Query};
@@ -10,7 +11,8 @@ use super::{term_word, MultiTerm, Told};
 use crate::analysis::{PAIRS, STARTS};
 use crate::scan::{Nested, Rescore};
 use crate::score::{
-    gathered, near, places, AnyOf, At, Bool, Boosted, Combined, Constant, DisMax, Phrase, Span, Spans,
+    gathered, places, Alike, AnyOf, Bool, Boosted, Combined, Constant, DisMax, Hit, Intervals, Phrase, Place,
+    Source, Span, Spans, Taken,
 };
 
 /// A word of a text.
@@ -113,9 +115,6 @@ impl Like<'_> {
     }
 }
 
-/// Part of a list of spans with the slop that is left, and where it has to start and end.
-type Way = (*const Span, u32, u32, u32);
-
 /// What is asked of a field: something about its own words, or about what else is made of them.
 #[derive(Clone, Copy, PartialEq)]
 enum Of {
@@ -214,6 +213,8 @@ impl Shown<'_> {
             self.phrase(p, out);
         } else if let Some(s) = q.downcast_ref::<Spans>() {
             self.spans(s, out);
+        } else if let Some(i) = q.downcast_ref::<Intervals>() {
+            self.intervals(i, out);
         } else if let Some(m) = q.downcast_ref::<MultiTerm>() {
             if self.any || m.base == self.base {
                 let what = format!("{m:?}").into();
@@ -334,18 +335,20 @@ impl Shown<'_> {
     /// Marks each word of phrases that are not of the same length everywhere, and phrases that end with a start
     /// as one.
     fn spans(&self, s: &Spans, out: &mut Vec<Mark>) {
-        let Some(found) = self.at(&s.span) else { return };
+        let place = &mut |(p, w): &(Arc<Place>, String)| self.taken(p, w).map(Some).ok_or(());
+        let Ok(Some(mut tree)) = s.span.open(place) else { return };
+        let found = tree.hits(&mut |l: &mut Vec<Hit<Taken>>| l.clone());
+        let what: Arc<str> = format!("{s:?}").into();
         if let Span::Near(l, _) = &s.span {
             let last = l.last().and_then(|s| match s {
-                Span::Word(p, w) if self.of(&p.path) == Some(Of::Starts) => Some(w),
+                Span::Word((p, w)) if self.of(&p.path) == Some(Of::Starts) => Some(w),
                 _ => None,
             });
             if let Some(last) = last.filter(|_| l.iter().all(|s| !matches!(s, Span::Near(..)))) {
-                let what: Arc<str> = format!("{s:?}").into();
-                let more = last.matches(' ').count() as u32;
-                for (from, to, _) in found {
-                    let word = self.words.partition_point(|w| w.at < from);
-                    let l = self.words[word..].iter().take_while(|w| w.at < to + more);
+                let more = last.matches(' ').count() as i64;
+                for h in found {
+                    let word = self.words.partition_point(|w| i64::from(w.at) < h.from);
+                    let l = self.words[word..].iter().take_while(|w| i64::from(w.at) < h.to + more);
                     if self.apart {
                         out.extend((word..).zip(l).map(|(i, _)| self.one(i, &what)));
                         continue;
@@ -358,131 +361,123 @@ impl Shown<'_> {
                 return;
             }
         }
-        let (mut words, mut dead) = (Vec::new(), HashSet::new());
-        for (from, to, _) in found {
-            self.taken(&s.span, from, to, &mut words, &mut dead);
+        if self.apart {
+            out.extend(found.into_iter().flat_map(|h| h.took.words).map(|i| self.one(i, &what)));
+            return;
         }
-        words.sort_unstable();
-        words.dedup();
-        let what = format!("{s:?}").into();
-        out.extend(words.iter().map(|i| self.one(*i, &what)));
+        let mut names = Vec::new();
+        s.span.words(&mut names);
+        names.retain(|(p, w)| self.of(&p.path).is_some() && !self.words.like(Like::Is(w)).is_empty());
+        let name = names.iter().map(|w| w.1.as_str()).collect::<Vec<_>>().join(" ");
+        let joined = |h: Hit<Taken>| Taken { joined: true, ..h.took };
+        self.stretches(found.into_iter().map(joined).collect(), &name.into(), out);
     }
 
-    /// The words that a span took from one place to another. False if it is not there. `dead` has the ways
-    /// that led nowhere.
-    fn taken(&self, s: &Span, from: u32, to: u32, out: &mut Vec<usize>, dead: &mut HashSet<Way>) -> bool {
-        match s {
-            Span::Word(..) => {
-                let mut like = Vec::new();
-                self.likes(s, &mut like);
-                let first = self.words.partition_point(|w| w.at < from);
-                let mut here =
-                    self.words[first..].iter().take_while(|w| w.at == from).map(|w| like[0].fits(&w.text));
-                match here.position(|fits| fits).filter(|_| to == from + 1) {
-                    Some(i) => out.push(first + i),
-                    None => return false,
+    /// Marks the words of what the rules of `intervals` found, or each word that they ask for.
+    fn intervals(&self, q: &Intervals, out: &mut Vec<Mark>) {
+        if self.of(&q.path).is_none() {
+            return;
+        }
+        let word = |w: u32| &q.words[w as usize];
+        if self.apart {
+            q.source.each(&mut |s| match s {
+                // Each field has words of its own that are like this.
+                Source::Like(Alike { how, start, accept: Some(accept) }, _) => {
+                    self.mark(Like::Starts(start), |w| accept(w), how, out);
                 }
-                true
-            }
-            Span::Or(l) => {
-                // Each of them is to say what it takes.
-                l.iter().filter(|s| self.taken(s, from, to, out, dead)).count() > 0
-            }
-            Span::Gap(n) => to == from + n,
-            Span::Near(l, slop) => self.row(l, *slop, (from, to), out, dead),
+                Source::Like(_, l) => {
+                    l.iter().map(|w| word(*w)).for_each(|(p, w)| self.word(&p.path, w, &(&**w).into(), out));
+                }
+                Source::Word(w) => {
+                    let (p, w) = word(*w);
+                    self.word(&p.path, w, &(&**w).into(), out);
+                }
+                _ => {}
+            });
+            return;
         }
+        let mut names: Vec<&str> = Vec::new();
+        q.source.each(&mut |s| match s {
+            Source::Word(w) => names.push(&word(*w).1),
+            // A pattern that is only a word is one.
+            Source::Like(like, l) if !like.how.contains([' ', '*']) => {
+                names.extend(l.iter().map(|w| &*word(*w).1));
+            }
+            _ => {}
+        });
+        let name = if names.is_empty() { format!("{q:?}") } else { names.join(" ") };
+        let found = q.source.find(&mut |w| {
+            let (place, word) = &q.words[w as usize];
+            self.taken(place, word).unwrap_or_default()
+        });
+        self.stretches(found.into_iter().map(|h| h.took).collect(), &name.into(), out);
     }
 
-    /// The same for spans that follow each other.
-    fn row(
-        &self,
-        l: &[Span],
-        slop: u32,
-        (from, to): (u32, u32),
-        out: &mut Vec<usize>,
-        dead: &mut HashSet<Way>,
-    ) -> bool {
-        let Some((first, others)) = l.split_first() else { return from == to };
-        if others.is_empty() {
-            return self.taken(first, from, to, out, dead);
-        }
-        let way = (l.as_ptr(), slop, from, to);
-        if dead.contains(&way) {
-            return false;
-        }
-        let ends: Vec<u32> = match first {
-            Span::Gap(n) => vec![from + n],
-            s => self.at(s).into_iter().flatten().filter(|s| s.0 == from && s.1 <= to).map(|s| s.1).collect(),
+    /// Marks each word of what was found, as often as it is part of something. As in Lucene, whose
+    /// `OfMatchesIteratorWithSubs` this follows, the next find waits among the words of those before it. If
+    /// it comes first there, it is marked as a whole by the name of all that was looked for. So are those that
+    /// are not made of others.
+    fn stretches(&self, mut found: Vec<Taken>, name: &Arc<str>, out: &mut Vec<Mark>) {
+        let words = &self.words;
+        found.retain(|t| !t.words.is_empty());
+        found.iter_mut().for_each(|t| t.words.sort_by_key(|i| words[*i].at));
+        let mut found = found.into_iter().peekable();
+        let mut parts = BinaryHeap::new();
+        // The next one waits, and if it is made of others these are there now, and the one after it waits.
+        let open = |found: &mut std::iter::Peekable<std::vec::IntoIter<Taken>>, parts: &mut BinaryHeap<_>| {
+            if let Some(t) = found.next_if(|t: &Taken| t.joined) {
+                let part = |i: usize| Reverse((words[i].start, words[i].end, &*words[i].text, i));
+                parts.extend(t.words.into_iter().map(part));
+            }
         };
-        // The first way through is enough.
-        for end in ends {
-            for skipped in 0..=slop.min(to.saturating_sub(end)) {
-                let before = out.len();
-                if self.taken(first, from, end, out, dead)
-                    && self.row(others, slop - skipped, (end + skipped, to), out, dead)
-                {
-                    return true;
+        let whole = |t: &Taken| (words[t.words[0]].start, words[t.words[t.words.len() - 1]].end);
+        // Whether the one that waits comes before all parts.
+        let waits = |found: &mut std::iter::Peekable<std::vec::IntoIter<Taken>>, parts: &BinaryHeap<_>| {
+            let first = parts.peek().map(|Reverse((from, to, text, _))| ((*from, *to), *text));
+            found.peek().is_some_and(|t| first.is_none_or(|f| (whole(t), &**name) < f))
+        };
+        open(&mut found, &mut parts);
+        while !parts.is_empty() || found.peek().is_some() {
+            if waits(&mut found, &parts) {
+                if let Some(t) = found.next() {
+                    let (start, end) = whole(&t);
+                    out.push(Mark { start, end, what: name.clone(), word: t.words[0] });
                 }
-                out.truncate(before);
+                open(&mut found, &mut parts);
+                continue;
+            }
+            if let Some(Reverse((start, end, text, word))) = parts.pop() {
+                out.push(Mark { start, end, what: text.into(), word });
+            }
+            if waits(&mut found, &parts) {
+                open(&mut found, &mut parts);
             }
         }
-        dead.insert(way);
-        false
     }
 
-    fn likes<'s>(&self, s: &'s Span, out: &mut Vec<Like<'s>>) {
-        match s {
-            Span::Word(p, w) => out.push(match self.of(&p.path) {
-                Some(Of::Starts) => Like::Starts(w),
-                _ => Like::Is(w),
-            }),
-            Span::Or(l) | Span::Near(l, _) => l.iter().for_each(|s| self.likes(s, out)),
-            Span::Gap(_) => {}
+    /// Where a word of a span is. None if it is about another field.
+    fn taken(&self, p: &Place, word: &str) -> Option<Vec<Hit<Taken>>> {
+        let of = self.of(&p.path)?;
+        let hit = |i: usize| {
+            let from = i64::from(self.words[i].at);
+            Hit { from, to: from + 1, width: 0, took: Taken { words: vec![i], joined: false } }
+        };
+        let mut likes = run(word, of);
+        let first = if of == Of::Words { Like::Is(word) } else { likes.next()? };
+        let mut found = self.words.like(first);
+        if of != Of::Words {
+            found.retain(|i| {
+                (self.words[*i].at..).zip(run(word, of)).all(|(at, like)| {
+                    let from = self.words.partition_point(|w| w.at < at);
+                    self.words[from..].iter().take_while(|w| w.at == at).any(|w| like.fits(&w.text))
+                })
+            });
         }
-    }
-
-    /// Where a span is. None if it is about another field.
-    fn at(&self, s: &Span) -> Option<Vec<At>> {
-        let mut out = Vec::new();
-        match s {
-            Span::Word(p, w) => {
-                let of = self.of(&p.path)?;
-                if of == Of::Words || !w.contains(' ') {
-                    let mut like = Vec::new();
-                    self.likes(s, &mut like);
-                    let here = self.words.like(like[0]).into_iter().map(|i| self.words[i].at);
-                    out.extend(here.map(|at| (at, at + 1, 0)));
-                } else {
-                    let first = run(w, of).next().map(|l| self.words.like(l)).unwrap_or_default();
-                    let here = first.into_iter().map(|i| &self.words[i]).filter(|first| {
-                        (first.at..).zip(run(w, of)).all(|(at, like)| {
-                            let from = self.words.partition_point(|w| w.at < at);
-                            self.words[from..].iter().take_while(|w| w.at == at).any(|w| like.fits(&w.text))
-                        })
-                    });
-                    out.extend(here.map(|w| (w.at, w.at + 1, 0)));
-                    out.dedup();
-                }
-            }
-            Span::Or(l) => {
-                for s in l {
-                    out.extend(self.at(s)?);
-                }
-                out.sort_unstable();
-            }
-            Span::Near(l, slop) => {
-                let mut lists = Vec::with_capacity(l.len());
-                for s in l {
-                    lists.push(match s {
-                        Span::Gap(n) => Err(*n),
-                        s => Ok(self.at(s)?),
-                    });
-                }
-                near(&lists, *slop, &mut out);
-            }
-            Span::Gap(_) => {}
+        let mut hits: Vec<_> = found.into_iter().map(hit).collect();
+        if of != Of::Words {
+            hits.dedup_by_key(|h| h.from);
         }
-        Some(out)
+        Some(hits)
     }
 }
 

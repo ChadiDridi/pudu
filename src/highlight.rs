@@ -13,7 +13,7 @@ use tantivy::schema::Field;
 use tantivy::Term;
 
 use crate::analysis::{units, END};
-use crate::error::EsError;
+use crate::error::{token, EsError};
 use crate::mapping::{FieldType, Mapping};
 use crate::query::marks::{Mark, Shown, Word, Words};
 use crate::storage::{glob, Fields};
@@ -70,18 +70,6 @@ pub struct Highlight {
     /// The options for fields of which none is asked for.
     pub all: Options,
     pub fields: Vec<(String, Options)>,
-}
-
-/// What the parser of Elasticsearch calls a value.
-fn token(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "VALUE_NULL",
-        Value::Bool(_) => "VALUE_BOOLEAN",
-        Value::Number(_) => "VALUE_NUMBER",
-        Value::String(_) => "VALUE_STRING",
-        Value::Array(_) => "START_ARRAY",
-        Value::Object(_) => "START_OBJECT",
-    }
 }
 
 fn wrong(m: String) -> anyhow::Error {

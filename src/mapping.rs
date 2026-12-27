@@ -37,7 +37,7 @@ pub const SEQ_NO: &str = "_seq_no";
 pub const VERSION: &str = "_version";
 /// The fields of a document with a value that was left out, because it does not fit or is too long.
 pub const IGNORED: &str = "_ignored";
-const METADATA: [&str; 7] = ["_id", "_index", "_source", "_routing", IGNORED, SEQ_NO, VERSION];
+pub const METADATA: [&str; 7] = ["_id", "_index", "_source", "_routing", IGNORED, SEQ_NO, VERSION];
 
 /// Among the field names of a document that is one object of a `nested` field.
 pub const CHILD: &str = "\u{1}child";

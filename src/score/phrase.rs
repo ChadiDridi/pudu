@@ -10,6 +10,8 @@ use tantivy::query::{
 use tantivy::schema::IndexRecordOption::WithFreqsAndPositions;
 use tantivy::{DocId, DocSet, Score, Searcher, SeekDangerResult, SegmentReader, TERMINATED};
 
+use super::intervals::{Intervals, Reading};
+use super::spans::{Hit, Spans, Spot};
 use super::stats::{Counts, Judge, Place};
 use super::words::explained;
 
@@ -53,7 +55,7 @@ impl Query for Phrase {
         let counts = match scoring {
             EnableScoring::Enabled { searcher, .. } => {
                 match counts(&self.place, searcher, self.slots.iter().flat_map(|s| &s.words))? {
-                    Some(c) => Some(c),
+                    Some(c) => Worth::Counts(c),
                     None => return Ok(Box::new(EmptyWeight)),
                 }
             }
@@ -61,9 +63,9 @@ impl Query for Phrase {
                 let one = |s: &Slot| (s.at as usize, s.words[0].0.term(&s.words[0].1));
                 return PhraseQuery::new_with_offset(self.slots.iter().map(one).collect()).weight(scoring);
             }
-            _ => None,
+            _ => Worth::Nothing,
         };
-        Ok(Box::new(PhraseWeight { shape: Shape::Slots(self.clone()), counts }))
+        Ok(Box::new(PhraseWeight { shape: Shape::Slots(self.clone()), worth: counts }))
     }
 }
 
@@ -71,7 +73,7 @@ impl Query for Phrase {
 fn counts<'a>(
     place: &Arc<Place>,
     s: &Searcher,
-    words: impl Iterator<Item = &'a (Arc<Place>, String)>,
+    words: impl IntoIterator<Item = &'a (Arc<Place>, String)>,
 ) -> tantivy::Result<Option<Counts>> {
     let mut docs = Vec::new();
     for (p, w) in words {
@@ -87,84 +89,64 @@ fn counts<'a>(
     }
 }
 
-/// Words, or phrases, or any of some.
-#[derive(Clone)]
-pub enum Span {
-    Word(Arc<Place>, String),
-    Or(Vec<Span>),
-    /// One after the other, with at most that many places between them.
-    Near(Vec<Span>, u32),
-    /// So many places with any words.
-    Gap(u32),
-}
-
-/// Phrases that are not of the same length everywhere.
-#[derive(Clone)]
-pub struct Spans {
-    pub place: Arc<Place>,
-    pub span: Span,
-}
-
-impl Span {
-    fn show(&self, place: &Place) -> String {
-        let list = |l: &[Span]| l.iter().map(|s| s.show(place)).collect::<Vec<_>>().join(", ");
-        match self {
-            Span::Word(p, w) if p.path == place.path => format!("{}:{w}", p.path),
-            Span::Word(p, w) => format!("mask({}:{w}) as {}", p.path, place.path),
-            Span::Or(l) => format!("spanOr([{}])", list(l)),
-            Span::Near(l, slop) => format!("spanNear([{}], {slop}, true)", list(l)),
-            Span::Gap(n) => format!("SpanGap({}:{n})", place.path),
-        }
-    }
-
-    fn words(&self, out: &mut Vec<(Arc<Place>, String)>) {
-        match self {
-            Span::Word(p, w) => {
-                if !out.iter().any(|(q, v)| q.path == p.path && v == w) {
-                    out.push((p.clone(), w.clone()));
-                }
-            }
-            Span::Or(l) | Span::Near(l, _) => l.iter().for_each(|s| s.words(out)),
-            Span::Gap(_) => {}
-        }
-    }
-}
-
-impl fmt::Debug for Spans {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.span.show(&self.place))
-    }
-}
-
 impl Query for Spans {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let mut words = Vec::new();
         self.span.words(&mut words);
+        words.sort_by(|a, b| (&a.0.path, &a.1).cmp(&(&b.0.path, &b.1)));
+        words.dedup_by(|a, b| a.0.path == b.0.path && a.1 == b.1);
         let counts = match scoring {
-            EnableScoring::Enabled { searcher, .. } => match counts(&self.place, searcher, words.iter())? {
-                Some(c) => Some(c),
+            EnableScoring::Enabled { searcher, .. } => match counts(&self.place, searcher, words)? {
+                Some(c) => Worth::Counts(c),
                 None => return Ok(Box::new(EmptyWeight)),
             },
-            _ => None,
+            _ => Worth::Nothing,
         };
-        Ok(Box::new(PhraseWeight { shape: Shape::Spans(self.clone()), counts }))
+        Ok(Box::new(PhraseWeight { shape: Shape::Spans(self.clone()), worth: counts }))
+    }
+}
+
+impl Query for Intervals {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let worth = if scoring.is_scoring_enabled() { Worth::Share } else { Worth::Nothing };
+        Ok(Box::new(PhraseWeight { shape: Shape::Intervals(self.clone()), worth }))
     }
 }
 
 enum Shape {
     Slots(Phrase),
     Spans(Spans),
+    Intervals(Intervals),
+}
+
+/// What a match counts.
+enum Worth {
+    /// It only matters whether there is one.
+    Nothing,
+    Counts(Counts),
+    /// A share of the boost, more of it if there are more, whatever words they have.
+    Share,
+}
+
+/// The same for a segment.
+enum Says {
+    Nothing,
+    Judge(Judge),
+    Share(Score),
 }
 
 struct PhraseWeight {
     shape: Shape,
-    /// Without these it only matters whether there is a match.
-    counts: Option<Counts>,
+    worth: Worth,
 }
 
 impl Weight for PhraseWeight {
     fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let judge = self.counts.as_ref().map(|c| c.judge(r, boost)).transpose()?;
+        let says = match &self.worth {
+            Worth::Nothing => Says::Nothing,
+            Worth::Counts(c) => Says::Judge(c.judge(r, boost)?),
+            Worth::Share => Says::Share(boost),
+        };
         let found = match &self.shape {
             Shape::Slots(p) => {
                 let mut slots = Vec::with_capacity(p.slots.len());
@@ -183,12 +165,13 @@ impl Weight for PhraseWeight {
                 let sloppy = (p.slop > 0).then(|| Sloppy::new(p));
                 Found::Slots { slots, order, sloppy }
             }
-            Shape::Spans(s) => match Spot::open(&s.span, r)? {
+            Shape::Spans(s) => match Spot::of(&s.span, r)? {
                 Some(s) => Found::Spans(s),
                 None => return Ok(Box::new(EmptyScorer)),
             },
+            Shape::Intervals(i) => Found::Intervals(Reading::of(i, r)?),
         };
-        let mut s = PhraseScorer { found, judge, doc: 0, freq: 0.0, spare: vec![] };
+        let mut s = PhraseScorer { found, says, doc: 0, freq: 0.0 };
         s.settle(0);
         Ok(Box::new(s))
     }
@@ -197,6 +180,7 @@ impl Weight for PhraseWeight {
         match &self.shape {
             Shape::Slots(p) => explained(self, p, r, d),
             Shape::Spans(s) => explained(self, s, r, d),
+            Shape::Intervals(i) => explained(self, i, r, d),
         }
     }
 }
@@ -240,15 +224,15 @@ enum Found {
         sloppy: Option<Sloppy>,
     },
     Spans(Spot),
+    Intervals(Reading),
 }
 
 struct PhraseScorer {
     found: Found,
-    judge: Option<Judge>,
+    says: Says,
     doc: DocId,
     /// How often the phrase is in this document. Zero if that was not looked at, or it is not there.
     freq: f32,
-    spare: Vec<At>,
 }
 
 impl PhraseScorer {
@@ -260,6 +244,7 @@ impl PhraseScorer {
                     together(target, order.len(), |i, t| slots[order[i]].seek(t))
                 }
                 Found::Spans(s) => s.seek(target),
+                Found::Intervals(i) => i.seek(target),
             };
             self.doc = target;
             self.freq = 0.0;
@@ -272,7 +257,7 @@ impl PhraseScorer {
 
     /// Whether the words are where they have to be, in a document that has all of them.
     fn matches(&mut self) -> bool {
-        let once = self.judge.is_none();
+        let once = matches!(self.says, Says::Nothing);
         self.freq = match &mut self.found {
             Found::Slots { slots, sloppy, .. } => {
                 slots.iter_mut().for_each(|s| s.read(self.doc));
@@ -281,18 +266,19 @@ impl PhraseScorer {
                     None => exact(slots, once),
                 }
             }
+            // Lucene rounds after each of them, and not before.
             Found::Spans(s) => {
-                self.spare.clear();
-                s.spans(self.doc, &mut self.spare);
-                self.spare.iter().map(|s| 1.0 / (1.0 + s.2 as f32)).sum()
+                let add = |sum: f32, h: &Hit| (f64::from(sum) + 1.0 / (1.0 + h.width as f64)) as f32;
+                s.at(self.doc).iter().fold(0.0, add)
             }
+            Found::Intervals(i) => i.freq(self.doc),
         };
         self.freq > 0.0
     }
 }
 
 /// The first document from `target` on where all of them are.
-fn together(mut target: DocId, n: usize, mut seek: impl FnMut(usize, DocId) -> DocId) -> DocId {
+pub fn together(mut target: DocId, n: usize, mut seek: impl FnMut(usize, DocId) -> DocId) -> DocId {
     'next: loop {
         for i in 0..n {
             let d = seek(i, target);
@@ -334,6 +320,7 @@ impl DocSet for PhraseScorer {
                 at.find(|d| *d != target).unwrap_or(target)
             }
             Found::Spans(s) => s.seek(target),
+            Found::Intervals(i) => i.seek(target),
         };
         self.doc = first;
         match first == target && target != TERMINATED {
@@ -353,6 +340,7 @@ impl DocSet for PhraseScorer {
                 slots[order[0]].words.iter().map(|w| w.size_hint()).fold(0, u32::saturating_add) / 4
             }
             Found::Spans(s) => s.size() / 4,
+            Found::Intervals(i) => i.size() / 4,
         }
     }
 
@@ -364,7 +352,11 @@ impl DocSet for PhraseScorer {
 
 impl Scorer for PhraseScorer {
     fn score(&mut self) -> Score {
-        self.judge.as_ref().map_or(1.0, |j| j.score(self.doc, self.freq))
+        match &self.says {
+            Says::Nothing => 1.0,
+            Says::Judge(j) => j.score(self.doc, self.freq),
+            Says::Share(boost) => boost * (1.0 - 1.0 / (1.0 + self.freq)),
+        }
     }
 }
 
@@ -683,148 +675,5 @@ impl Sloppy {
             }
         }
         groups
-    }
-}
-
-/// From which place on a [`Span`] is, the first place after it, and how many places are between its parts.
-pub type At = (u32, u32, u32);
-
-/// A [`Span`] in a segment.
-#[allow(clippy::large_enum_variant)]
-enum Spot {
-    Word(SegmentPostings),
-    Or(Vec<Spot>),
-    Near(Vec<Spot>, u32, DocId),
-    Gap(u32),
-}
-
-impl Spot {
-    fn open(s: &Span, r: &SegmentReader) -> tantivy::Result<Option<Spot>> {
-        Ok(match s {
-            Span::Word(p, w) => p.postings(r, w, WithFreqsAndPositions)?.map(Spot::Word),
-            Span::Or(l) => {
-                let mut out = Vec::new();
-                for s in l {
-                    out.extend(Spot::open(s, r)?);
-                }
-                (!out.is_empty()).then_some(Spot::Or(out))
-            }
-            Span::Near(l, slop) => {
-                let mut out = Vec::new();
-                for s in l {
-                    let Some(s) = Spot::open(s, r)? else { return Ok(None) };
-                    out.push(s);
-                }
-                let mut s = Spot::Near(out, *slop, 0);
-                s.seek(0);
-                Some(s)
-            }
-            Span::Gap(n) => Some(Spot::Gap(*n)),
-        })
-    }
-
-    fn doc(&self) -> DocId {
-        match self {
-            Spot::Word(p) => p.doc(),
-            Spot::Or(l) => l.iter().map(Spot::doc).min().unwrap_or(TERMINATED),
-            Spot::Near(_, _, d) => *d,
-            Spot::Gap(_) => 0,
-        }
-    }
-
-    fn seek(&mut self, target: DocId) -> DocId {
-        match self {
-            Spot::Word(p) => {
-                if p.doc() < target {
-                    p.seek(target)
-                } else {
-                    p.doc()
-                }
-            }
-            Spot::Or(l) => l.iter_mut().map(|s| s.seek(target)).min().unwrap_or(TERMINATED),
-            Spot::Near(l, _, d) => {
-                *d = together(target.max(*d), l.len(), |i, t| l[i].seek(t));
-                *d
-            }
-            Spot::Gap(_) => target,
-        }
-    }
-
-    fn size(&self) -> u32 {
-        match self {
-            Spot::Word(p) => p.size_hint(),
-            Spot::Or(l) => l.iter().map(Spot::size).fold(0, u32::saturating_add),
-            Spot::Near(l, ..) => l.iter().map(Spot::size).min().unwrap_or(0),
-            Spot::Gap(_) => u32::MAX,
-        }
-    }
-
-    /// Where it is in a document.
-    fn spans(&mut self, d: DocId, out: &mut Vec<At>) {
-        if self.doc() != d && !matches!(self, Spot::Gap(_)) {
-            return;
-        }
-        match self {
-            Spot::Word(p) => {
-                let mut places = Vec::new();
-                p.positions(&mut places);
-                out.extend(places.into_iter().map(|p| (p, p + 1, 0)));
-            }
-            Spot::Or(l) => {
-                let from = out.len();
-                l.iter_mut().for_each(|s| s.spans(d, out));
-                out[from..].sort_unstable();
-            }
-            Spot::Near(l, slop, _) => {
-                let lists: Vec<Result<Vec<At>, u32>> = l
-                    .iter_mut()
-                    .map(|s| match s {
-                        Spot::Gap(n) => Err(*n),
-                        s => {
-                            let mut list = Vec::new();
-                            s.spans(d, &mut list);
-                            Ok(list)
-                        }
-                    })
-                    .collect();
-                near(&lists, *slop, out);
-            }
-            Spot::Gap(_) => {}
-        }
-    }
-}
-
-/// What `NearSpansOrdered` of Lucene finds: each goes on only as far as it has to.
-pub fn near(lists: &[Result<Vec<At>, u32>], slop: u32, out: &mut Vec<At>) {
-    let Some((first, others)) = lists.split_first() else { return };
-    // A place at the start that can have any word is wherever there is one before the others.
-    let any: Vec<At>;
-    let first = match first {
-        Ok(l) => l,
-        Err(gap) => {
-            let last = others.iter().flatten().flatten().map(|s| s.0).max().unwrap_or(0);
-            any = (0..last).map(|p| (p, p + gap, 0)).collect();
-            &any
-        }
-    };
-    let mut at = vec![0; others.len()];
-    'next: for (start, mut end, _) in first {
-        let mut width = 0;
-        for (l, i) in others.iter().zip(&mut at) {
-            match l {
-                Err(gap) => end += gap,
-                Ok(l) => {
-                    while l.get(*i).is_some_and(|s| s.0 < end) {
-                        *i += 1;
-                    }
-                    let Some(s) = l.get(*i) else { break 'next };
-                    width += s.0 - end;
-                    end = s.1;
-                }
-            }
-        }
-        if width <= slop {
-            out.push((*start, end, width));
-        }
     }
 }

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use serde_json::Value;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EsError {
     pub status: u16,
@@ -36,6 +38,18 @@ impl EsError {
 
     pub fn index_not_found(name: &str) -> Self {
         Self::new(404, "index_not_found_exception", format!("no such index [{name}]"))
+    }
+}
+
+/// What the parser of Elasticsearch calls a value.
+pub fn token(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "VALUE_NULL",
+        Value::Bool(_) => "VALUE_BOOLEAN",
+        Value::Number(_) => "VALUE_NUMBER",
+        Value::String(_) => "VALUE_STRING",
+        Value::Array(_) => "START_ARRAY",
+        Value::Object(_) => "START_OBJECT",
     }
 }
 

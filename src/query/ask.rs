@@ -1,10 +1,12 @@
 //! What queries for words can say, in indices whose texts are cut by analyzers.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 
+use super::spans::SPANS;
 use super::text::{
     at_least, boosted, made_of, too_many, Asked, Blank, Cut, Edits, Form, Fuzzy, How, Maker, MOST_CLAUSES,
 };
@@ -36,7 +38,11 @@ pub fn refused<T>(m: impl std::fmt::Display) -> Result<T> {
     Err(EsError::bad("query_shard_exception", format!("failed to create query: {m}")).into())
 }
 
-fn not_a_number(s: &str) -> anyhow::Error {
+pub fn not_whole<T>(s: &str) -> Result<T> {
+    Err(not_a_number(s))
+}
+
+pub fn not_a_number(s: &str) -> anyhow::Error {
     EsError::bad("number_format_exception", format!("For input string: \"{s}\"")).into()
 }
 
@@ -269,6 +275,77 @@ pub fn weighed(s: &str) -> Result<Weighed> {
     }
 }
 
+/// Words that are asked for by what they are like, with `prefix`, `wildcard`, `regexp` or `fuzzy`.
+pub struct Sought<'v> {
+    pub field: &'v str,
+    pub value: String,
+    pub fold: bool,
+    pub rewrite: Option<Rewrite>,
+    /// Which signs a regular expression has.
+    pub flags: u8,
+    pub fuzzy: Option<Fuzzy>,
+}
+
+impl<'v> Sought<'v> {
+    pub fn parse(name: &str, b: &'v Value) -> Result<Sought<'v>> {
+        let Some(o) = b.as_object() else {
+            return wrong(format!("[{name}] query malformed, no start_object after query name"));
+        };
+        let mut l = o.iter();
+        let Some((field, v)) = l.next() else { return illegal("field name is null or empty") };
+        if let Some((g, _)) = l.next() {
+            let m = format!("[{name}] query doesn't support multiple fields, found [{field}] and [{g}]");
+            return wrong(m);
+        }
+        let m = v.as_object();
+        let o = Options::new(name, m);
+        o.only(match name {
+            "prefix" => &["value", "case_insensitive", "rewrite"],
+            "wildcard" => &["value", "wildcard", "case_insensitive", "rewrite"],
+            "regexp" => {
+                &["value", "flags", "flags_value", "case_insensitive", "rewrite", "max_determinized_states"]
+            }
+            _ => &["value", "fuzziness", "prefix_length", "max_expansions", "transpositions", "rewrite"],
+        })?;
+        let value = match m {
+            Some(_) => o.get("value").or_else(|| o.get("wildcard").filter(|_| name == "wildcard")),
+            None => Some(v).filter(|v| !v.is_null() && !v.is_array()),
+        };
+        let Some(value) = value.map(text) else { return illegal("value cannot be null") };
+        let fold = o.on("case_insensitive", false)?;
+        let rewrite = Rewrite::parse(o.get("rewrite"))?;
+        let (mut flag, mut fuzzy) = (regexp::ALL, None);
+        if name == "regexp" {
+            flag = match (o.get("flags"), o.number("flags_value")?) {
+                (Some(f), _) => flags(&text(f))?,
+                (_, Some(n)) => n as u8,
+                _ => regexp::ALL,
+            };
+        } else if name == "fuzzy" {
+            let edits = o.edits()?.unwrap_or(Edits::Auto(3, 6));
+            let (prefix, expansions) =
+                (o.number("prefix_length")?.unwrap_or(0), o.number("max_expansions")?.unwrap_or(50));
+            if prefix < 0 {
+                return refused("prefixLength cannot be negative.");
+            }
+            if expansions <= 0 {
+                return refused("maxExpansions must be positive.");
+            }
+            let swaps = o.on("transpositions", true)?;
+            fuzzy = Some(Fuzzy { edits, prefix: prefix as usize, expansions: expansions as usize, swaps });
+        }
+        Ok(Sought { field, value, fold, rewrite, flags: flag, fuzzy })
+    }
+}
+
+/// Which words of a field are meant.
+pub struct Pattern {
+    /// What they start with.
+    pub start: String,
+    pub shown: String,
+    pub accept: Accept,
+}
+
 impl<'a> Ctx<'a> {
     /// The queries that are not the same in older indices. None if it is another one.
     pub fn worded(&self, name: &str, b: &Value, depth: usize) -> Result<Option<Q>> {
@@ -307,6 +384,9 @@ impl<'a> Ctx<'a> {
             }
             "bool" => self.bool_of(b, depth)?,
             "prefix" | "wildcard" | "regexp" | "fuzzy" => self.of_words(name, b)?,
+            "intervals" => self.intervals(b)?,
+            "more_like_this" => self.more_like_this(b)?,
+            _ if SPANS.contains(&name) => self.spanned(name, b, depth)?,
             _ => return Ok(None),
         }))
     }
@@ -711,65 +791,21 @@ impl<'a> Ctx<'a> {
     }
 
     /// Queries for words that are like something.
-    fn of_words(&self, name: &str, b: &Value) -> Result<Q> {
-        let Some(o) = b.as_object() else {
-            return wrong(format!("[{name}] query malformed, no start_object after query name"));
-        };
-        let mut l = o.iter();
-        let Some((f, v)) = l.next() else { return illegal("field name is null or empty") };
-        if let Some((g, _)) = l.next() {
-            return wrong(format!("[{name}] query doesn't support multiple fields, found [{f}] and [{g}]"));
-        }
-        let m = v.as_object();
-        let o = Options::new(name, m);
-        o.only(match name {
-            "prefix" => &["value", "case_insensitive", "rewrite"],
-            "wildcard" => &["value", "wildcard", "case_insensitive", "rewrite"],
-            "regexp" => {
-                &["value", "flags", "flags_value", "case_insensitive", "rewrite", "max_determinized_states"]
-            }
-            _ => &["value", "fuzziness", "prefix_length", "max_expansions", "transpositions", "rewrite"],
-        })?;
-        let value = match m {
-            Some(_) => o.get("value").or_else(|| o.get("wildcard").filter(|_| name == "wildcard")),
-            None => Some(v).filter(|v| !v.is_null() && !v.is_array()),
-        };
-        let Some(v) = value.map(text) else { return illegal("value cannot be null") };
-        let a = self.asked(f);
-        let fold = o.on("case_insensitive", false)?;
+    pub fn of_words(&self, name: &str, b: &Value) -> Result<Q> {
+        let s = Sought::parse(name, b)?;
+        let a = self.asked(s.field);
         if name != "fuzzy" {
             self.patterned(&a, name)?;
         }
-        let rewrite = Rewrite::parse(o.get("rewrite"))?;
-        self.searchable(f, &a.of)?;
-        match name {
-            "prefix" => self.start_as(&a, &v, fold, rewrite),
-            "wildcard" => self.wildcard_of(&a, &v, fold, rewrite),
-            "regexp" => {
-                let flags = match (o.get("flags"), o.number("flags_value")?) {
-                    (Some(f), _) => flags(&text(f))?,
-                    (_, Some(n)) => n as u8,
-                    _ => regexp::ALL,
-                };
-                self.regexp_of(&a, &v, flags, fold, rewrite)
-            }
-            _ => {
-                let edits = o.edits()?.unwrap_or(Edits::Auto(3, 6));
-                let (prefix, expansions) =
-                    (o.number("prefix_length")?.unwrap_or(0), o.number("max_expansions")?.unwrap_or(50));
-                if prefix < 0 {
-                    return refused("prefixLength cannot be negative.");
-                }
-                if expansions <= 0 {
-                    return refused("maxExpansions must be positive.");
-                }
-                let swaps = o.on("transpositions", true)?;
-                let f = Fuzzy { edits, prefix: prefix as usize, expansions: expansions as usize, swaps };
-                match rewrite {
-                    Some(Rewrite::Constant) => Ok(Box::new(Constant(self.like(&a, &v, &f)?))),
-                    _ => self.like(&a, &v, &f),
-                }
-            }
+        self.searchable(s.field, &a.of)?;
+        match (name, &s.fuzzy) {
+            ("prefix", _) => self.start_as(&a, &s.value, s.fold, s.rewrite),
+            ("wildcard", _) => self.wildcard_of(&a, &s.value, s.fold, s.rewrite),
+            (_, Some(f)) => match s.rewrite {
+                Some(Rewrite::Constant) => Ok(Box::new(Constant(self.like(&a, &s.value, f)?))),
+                _ => self.like(&a, &s.value, f),
+            },
+            _ => self.regexp_of(&a, &s.value, s.flags, s.fold, s.rewrite),
         }
     }
 
@@ -793,6 +829,10 @@ impl<'a> Ctx<'a> {
         if let Some(q) = self.same_everywhere(&a.name, p, fold) {
             return Ok(q);
         }
+        self.counted(a, self.wildcard_form(a, p, fold)?, rewrite)
+    }
+
+    pub fn wildcard_form(&self, a: &Asked, p: &str, fold: bool) -> Result<Pattern> {
         // What is done to the values is done to what is between the signs as well.
         let p = match &a.of {
             Target::Keyword(k) if self.mapping.is_normalized(k) => {
@@ -802,10 +842,11 @@ impl<'a> Ctx<'a> {
         };
         if fold {
             let (re, _) = super::wildcard(&p.to_ascii_lowercase(), false)?;
-            return self.counted(a, "", p, Arc::new(move |w| re.is_match(&w.to_ascii_lowercase())), rewrite);
+            let accept = Arc::new(move |w: &str| re.is_match(&w.to_ascii_lowercase()));
+            return Ok(Pattern { start: String::new(), shown: p, accept });
         }
         let (re, start) = super::wildcard(&p, false)?;
-        self.counted(a, &start, p, Arc::new(move |w| re.is_match(w)), rewrite)
+        Ok(Pattern { start, shown: p, accept: Arc::new(move |w| re.is_match(w)) })
     }
 
     pub fn regexp_of(
@@ -816,6 +857,10 @@ impl<'a> Ctx<'a> {
         fold: bool,
         rewrite: Option<Rewrite>,
     ) -> Result<Q> {
+        self.counted(a, self.regexp_form(a, p, flags, fold)?, rewrite)
+    }
+
+    pub fn regexp_form(&self, a: &Asked, p: &str, flags: u8, fold: bool) -> Result<Pattern> {
         const MOST: usize = 1000;
         if p.chars().count() > MOST {
             let m = format!(
@@ -828,33 +873,34 @@ impl<'a> Ctx<'a> {
         let p = self.mapping_form(a, p);
         let re = Regexp::new(&p, flags, fold).or_else(refused)?;
         let start = if fold { String::new() } else { re.prefix.clone() };
-        self.counted(a, &start, format!("/{p}/"), Arc::new(move |w| re.is_match(w)), rewrite)
+        Ok(Pattern { start, shown: format!("/{p}/"), accept: Arc::new(move |w| re.is_match(w)) })
     }
 
-    /// Documents with a word that a pattern accepts, and what that counts.
-    pub fn counted(
-        &self,
-        a: &Asked,
-        start: &str,
-        shown: String,
-        accept: Accept,
-        r: Option<Rewrite>,
-    ) -> Result<Q> {
-        let most = match (r, &a.place) {
-            (None | Some(Rewrite::Constant), _) | (_, None) => return self.pattern(a, start, shown, accept),
-            (Some(Rewrite::Scored), _) => usize::MAX,
-            (Some(Rewrite::Top(n) | Rewrite::Flat(n) | Rewrite::Blended(n)), _) => n,
-        };
-        let place = a.place.clone().expect("it was looked at above");
-        let mut words = std::collections::BTreeSet::new();
-        self.each_word(&place, start, usize::MAX, |w| {
-            if accept(w) {
+    /// The first so many words that a pattern accepts.
+    pub fn words_like(&self, place: &Place, p: &Pattern, most: usize) -> Result<BTreeSet<String>> {
+        let mut words = BTreeSet::new();
+        self.each_word(place, &p.start, usize::MAX, |w| {
+            if (p.accept)(w) {
                 words.insert(w.to_string());
-                if words.len() > most.min(MOST_CLAUSES) {
+                if words.len() > most {
                     words.pop_last();
                 }
             }
         })?;
+        Ok(words)
+    }
+
+    /// Documents with a word that a pattern accepts, and what that counts.
+    pub fn counted(&self, a: &Asked, p: Pattern, r: Option<Rewrite>) -> Result<Q> {
+        let most = match (r, &a.place) {
+            (None | Some(Rewrite::Constant), _) | (_, None) => {
+                return self.pattern(a, &p.start, p.shown, p.accept);
+            }
+            (Some(Rewrite::Scored), _) => usize::MAX,
+            (Some(Rewrite::Top(n) | Rewrite::Flat(n) | Rewrite::Blended(n)), _) => n,
+        };
+        let place = a.place.clone().expect("it was looked at above");
+        let words = self.words_like(&place, &p, most.min(MOST_CLAUSES))?;
         if most == usize::MAX && words.len() >= MOST_CLAUSES {
             return Err(too_many(MOST_CLAUSES));
         }

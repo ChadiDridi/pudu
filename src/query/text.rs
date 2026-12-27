@@ -9,7 +9,7 @@ use levenshtein_automata::{Distance, LevenshteinAutomatonBuilder, DFA, SINK_STAT
 use serde_json::{json, Value};
 use tantivy_fst::Automaton;
 
-use super::ask::{refused, Rewrite};
+use super::ask::{refused, Pattern, Rewrite};
 use super::{text, Accept, Ctx, MultiTerm, Q};
 use crate::analysis::filters::runs;
 use crate::analysis::{Analyzer, Token, END, PAIRS, STARTS};
@@ -236,7 +236,7 @@ impl Cut {
 }
 
 /// How different words come out of an analyzer: which one follows which.
-struct Graph<'t> {
+pub struct Graph<'t> {
     words: &'t [Token],
     /// The words that start at each place, and where they end.
     next: Vec<Vec<(usize, usize)>>,
@@ -244,7 +244,7 @@ struct Graph<'t> {
 }
 
 impl<'t> Graph<'t> {
-    fn new(words: &'t [Token]) -> Graph<'t> {
+    pub fn new(words: &'t [Token]) -> Graph<'t> {
         let (mut pos, mut gap) = (-1i64, 0i64);
         let mut edges = Vec::with_capacity(words.len());
         let mut end = 0;
@@ -284,7 +284,7 @@ impl<'t> Graph<'t> {
     }
 
     /// The places that every way goes through, with the first and the last one.
-    fn joints(&self) -> Vec<usize> {
+    pub fn joints(&self) -> Vec<usize> {
         let mut out = vec![0];
         let mut far = 0;
         for (at, l) in self.next.iter().enumerate() {
@@ -298,12 +298,12 @@ impl<'t> Graph<'t> {
     }
 
     /// Whether there are ways that do not come together again at the next place.
-    fn splits(&self, at: usize) -> bool {
+    pub fn splits(&self, at: usize) -> bool {
         self.next[at].windows(2).any(|w| w[0].1 != w[1].1)
     }
 
     /// All ways from one place to another.
-    fn ways(&self, from: usize, to: usize) -> Result<Vec<Vec<Token>>> {
+    pub fn ways(&self, from: usize, to: usize) -> Result<Vec<Vec<Token>>> {
         let (mut out, mut stack) = (Vec::new(), vec![(from, vec![])]);
         while let Some((at, way)) = stack.pop() {
             if at == to {
@@ -558,20 +558,20 @@ impl Ctx<'_> {
             let last = n + 2 == joints.len() && how.form == Form::PhraseStart;
             let word = |w: &str| -> Result<Span> {
                 if !last {
-                    return Ok(Span::Word(place.clone(), w.into()));
+                    return Ok(Span::Word((place.clone(), w.into())));
                 }
                 if let Some(p) = starts.as_ref().filter(|_| (min..=max).contains(&w.chars().count())) {
-                    return Ok(Span::Word(p.clone(), w.into()));
+                    return Ok(Span::Word((p.clone(), w.into())));
                 }
                 let l = self.completed(&place, w, how.expansions)?;
-                Ok(Span::Or(l.into_iter().map(|w| Span::Word(place.clone(), w)).collect()))
+                Ok(Span::Or(l.into_iter().map(|w| Span::Word((place.clone(), w))).collect()))
             };
             if g.splits(w[0]) {
                 let mut ways = Vec::new();
                 for way in g.ways(w[0], w[1])? {
                     let (end, start) = way.split_last().expect("a way has at least one word");
                     let mut l: Vec<_> =
-                        start.iter().map(|w| Span::Word(place.clone(), w.text.clone())).collect();
+                        start.iter().map(|w| Span::Word((place.clone(), w.text.clone()))).collect();
                     l.push(word(&end.text)?);
                     ways.push(if l.len() == 1 { l.remove(0) } else { Span::Near(l, 0) });
                 }
@@ -679,13 +679,14 @@ impl Ctx<'_> {
             let (mut l, mut at) = (Vec::new(), 0);
             for (place, (i, words)) in before.iter().map(|s| (&place, s)).chain([(&starts, last)]) {
                 if *i > at {
-                    l.push(Span::Gap(i - at));
+                    l.push(Span::Gap((i - at).into()));
                 }
                 at = i + 1;
-                let mut words: Vec<_> = words.iter().map(|w| Span::Word(place.clone(), w.clone())).collect();
+                let mut words: Vec<_> =
+                    words.iter().map(|w| Span::Word((place.clone(), w.clone()))).collect();
                 l.push(if words.len() == 1 { words.remove(0) } else { Span::Or(words) });
             }
-            return Ok(self.flat(a, Box::new(Spans { place, span: Span::Near(l, how.slop) })));
+            return Ok(self.flat(a, Box::new(Spans { place, span: Span::Near(l, how.slop.into()) })));
         }
         let mut ends: Vec<String> = Vec::new();
         for w in &last.1 {
@@ -784,7 +785,8 @@ impl Ctx<'_> {
                     w.chars().count() == min && (!fold || w.to_ascii_lowercase().starts_with(&folded))
                 });
                 let from = if fold { "" } else { &start };
-                let l = self.counted(&longer, from, format!("{start}*"), accept, rewrite)?;
+                let p = Pattern { start: from.to_string(), shown: format!("{start}*"), accept };
+                let l = self.counted(&longer, p, rewrite)?;
                 let whole = whole.as_ref().and_then(|p| p.0.place.as_ref()).unwrap_or(own);
                 return Ok(any_of(vec![l, Box::new(AnyOf::one(whole, &start))]));
             }
@@ -793,7 +795,16 @@ impl Ctx<'_> {
             true => Arc::new(move |w| w.to_ascii_lowercase().starts_with(&folded)),
             false => Arc::new(|_| true),
         };
-        self.counted(a, if fold { "" } else { &start }, format!("{start}*"), accept, rewrite)
+        let shown = format!("{start}*");
+        self.counted(a, Pattern { start: if fold { String::new() } else { start }, shown, accept }, rewrite)
+    }
+
+    /// The part of a field that has the starts of its words, if one of so many letters is in there.
+    pub fn starts_of(&self, a: &Asked, start: &str) -> Option<Arc<Place>> {
+        let parent = self.whole_of(a);
+        let starts = self.part(parent.as_ref().map_or(a, |p| &p.0), STARTS)?;
+        let (min, max) = a.place.as_ref().and_then(|p| p.text()?.starts).unwrap_or(TYPED);
+        (min..=max).contains(&start.chars().count()).then_some(starts)
     }
 
     /// Documents with a word that starts with this. All count the same.
@@ -806,10 +817,7 @@ impl Ctx<'_> {
             return Ok(q);
         }
         let (all, folded) = (start.is_empty(), start.to_ascii_lowercase());
-        let parent = self.whole_of(a);
-        let starts = self.part(parent.as_ref().map_or(a, |p| &p.0), STARTS);
-        let (min, max) = a.place.as_ref().and_then(|p| p.text()?.starts).unwrap_or(TYPED);
-        if let Some(p) = starts.filter(|_| (min..=max).contains(&start.chars().count())) {
+        if let Some(p) = self.starts_of(a, start) {
             if !fold {
                 return Ok(Box::new(Constant(Box::new(AnyOf::one(&p, start)))));
             }
