@@ -853,7 +853,18 @@ impl Mapping {
     pub fn merge_saved(&mut self, m: &Value) -> Result<()> {
         let Err(e) = self.merge_own(m) else { return Ok(()) };
         eprintln!("error: index {}: a part of the mapping cannot be used: {e:#}", self.index);
-        self.merge_lenient(m)
+        let Err(e) = self.merge_lenient(m) else { return Ok(()) };
+        // Without its index nobody could start at all, so each field has to stand for itself.
+        let mut rest = m.clone();
+        let Some(l) = rest.as_object_mut().and_then(|o| o.shift_remove("properties")) else { return Err(e) };
+        self.merge_lenient(&rest)?;
+        for (name, def) in l.as_object().into_iter().flatten() {
+            let one = json!({"properties": {name: def}});
+            if let Err(e) = self.merge_own(&one).or_else(|_| self.merge_lenient(&one)) {
+                eprintln!("error: index {}: the field [{name}] cannot be used: {e:#}", self.index);
+            }
+        }
+        Ok(())
     }
 
     /// Like `merge_json`, but fields of unsupported types are left to dynamic mapping. Used for
@@ -872,7 +883,7 @@ impl Mapping {
             next.dynamic = Dynamic::from_json(d);
         }
         if let Some(p) = m.get("properties").and_then(Value::as_object) {
-            next.merge_props("", p, from)?;
+            next.merge_props(None, p, from)?;
         } else if m.get("properties").is_some_and(|p| !p.is_null() && *p != json!([]))
             && matches!(from, From::Request | From::Change)
             && crate::entry::level() >= 9
@@ -1117,11 +1128,16 @@ impl Mapping {
         Ok(())
     }
 
-    fn merge_props(&mut self, prefix: &str, props: &Map<String, Value>, from: From) -> Result<()> {
+    /// `within` is the path of the object that has them, or nothing if that is the whole document.
+    fn merge_props(&mut self, within: Option<&str>, props: &Map<String, Value>, from: From) -> Result<()> {
         let lenient = from == From::Template;
         let strict = self.modern && matches!(from, From::Request | From::Change);
         for (name, def) in props {
-            let path = join(prefix, name);
+            let path = match within {
+                // An object can have a name without a letter, and is not the whole document then.
+                Some(o) if from == From::Own => format!("{o}.{name}"),
+                o => join(o.unwrap_or_default(), name),
+            };
             let Some(def) = def.as_object() else { bail!("Expected map for property [{path}]") };
             let ty = def.get("type").and_then(Value::as_str);
             let nested = ty == Some("nested");
@@ -1135,7 +1151,9 @@ impl Mapping {
                 self.check_property(&path, def)?;
             }
             // Documents may use a path in both ways, and so it is written down like that.
-            let both = def.contains_key("properties") && !matches!(ty, None | Some("object" | "nested"));
+            let off = ty == Some("object") && def.get("enabled") == Some(&json!(false));
+            let both = def.contains_key("properties")
+                && (!matches!(ty, None | Some("object" | "nested")) || off && from == From::Own);
             let object = nested
                 || def.contains_key("properties")
                 || matches!(ty, None | Some("object")) && def.get("enabled") != Some(&json!(false));
@@ -1166,7 +1184,7 @@ impl Mapping {
                     self.objects.insert(path.clone(), o);
                 }
                 if let Some(sub) = def.get("properties").and_then(Value::as_object) {
-                    self.merge_props(&path, sub, from)?;
+                    self.merge_props(Some(&path), sub, from)?;
                 }
                 if both && ty == Some("alias") {
                     if let Some(to) = def.get("path").and_then(Value::as_str) {
@@ -2964,6 +2982,93 @@ mod tests {
 
     fn at(m: &Mapping, name: &str) -> String {
         format!("{:?}", m.resolve(name))
+    }
+
+    #[test]
+    fn names_without_a_letter() {
+        // Each of these is a path of its own, and stays one if the mapping is written down and read again.
+        let docs = [
+            json!({"": {"field": true, "": {"field": 1}}, "field": {"x": "a"}}),
+            json!({"field": 5, ".": 1, "a.": 2, "a..b": 3, "o": {"": {"p": "x"}, "p": 1}}),
+            json!({"l": [{"": {"q": 1.5}}, {"q": "2020-01-01"}], "": 7}),
+        ];
+        for modern in [true, false] {
+            let mut m = Mapping { modern, analyzed: modern, ..Mapping::default() };
+            for d in &docs {
+                m.flatten(d.as_object().unwrap(), &mut Flat::default()).unwrap();
+            }
+            let mut again = Mapping { modern, analyzed: modern, ..Mapping::default() };
+            again.merge_own(&m.to_json()).unwrap();
+            assert_eq!(again.fields, m.fields);
+            assert_eq!(again.to_json(), m.to_json());
+            assert!(again.fields.contains_key(".field") && again.fields.contains_key("field"));
+        }
+    }
+
+    #[test]
+    fn whatever_comes_can_be_read_again() {
+        let mut seed = 7u64;
+        let mut next = move |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        fn value(next: &mut dyn FnMut(usize) -> usize, depth: usize) -> Value {
+            const NAMES: [&str; 12] =
+                ["", ".", "a", "b", "a.b", "a.", ".a", "a..b", " ", "n", "keyword", "properties"];
+            match next(if depth > 3 { 7 } else { 12 }) {
+                0 => json!(next(100)),
+                1 => json!(1.5),
+                2 => json!("text"),
+                3 => json!("2020-01-01"),
+                4 => json!(true),
+                5 => json!(null),
+                6 => json!([]),
+                7 => (0..next(3)).map(|_| value(next, depth + 1)).collect(),
+                _ => {
+                    let n = 1 + next(3);
+                    let one = |_| (NAMES[next(NAMES.len())].to_string(), value(next, depth + 1));
+                    Value::Object((0..n).map(one).collect())
+                }
+            }
+        }
+        let starts = [
+            json!({}),
+            json!({"properties": {"n": {"type": "nested"}, "a": {"type": "object"}}}),
+            json!({"subobjects": false}),
+            json!({"properties": {"a": {"subobjects": false, "properties": {}}, "b": {"type": "flattened"}}}),
+            json!({"dynamic": "runtime"}),
+            json!({"properties": {"a": {"enabled": false, "type": "object"}, "c": {"type": "alias", "path": "b"}}}),
+        ];
+        for n in 0..3000 {
+            let mut m = Mapping { modern: n % 7 != 0, analyzed: n % 7 != 0, ..Mapping::default() };
+            m.merge_own(&starts[n % starts.len()]).unwrap();
+            let mut again = m.clone();
+            for _ in 0..4 {
+                if let Value::Object(d) = value(&mut next, 0) {
+                    let _ = m.flatten(&d, &mut Flat::default());
+                }
+            }
+            let shown = m.to_json();
+            again = Mapping { modern: again.modern, analyzed: again.analyzed, ..Mapping::default() };
+            again.merge_own(&shown).unwrap_or_else(|e| panic!("{n}: {e} in {shown}"));
+            assert_eq!(again.fields, m.fields, "{n}: {shown}");
+            assert_eq!(again.to_json(), shown, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_saved_mapping_never_stops_an_index() {
+        // No version writes this down, but whatever is there, the other fields are of use.
+        let bad = json!({"dynamic": "strict", "properties": {
+            "a": {"type": "long"}, "b": {"type": "nope"}, "c": 5,
+            "d": {"type": "nested", "properties": {"e": {"type": "keyword"}}}, "d.e": {"type": "long"},
+            "f": {"type": "date"}
+        }});
+        let mut m = Mapping { modern: true, analyzed: true, ..Mapping::default() };
+        m.merge_saved(&bad).unwrap();
+        assert_eq!(m.fields.get("a"), Some(&FieldType::Long));
+        assert_eq!(m.fields.get("f"), Some(&FieldType::Date));
+        assert!(m.is_nested("d") && m.dynamic == Dynamic::Strict);
     }
 
     #[test]

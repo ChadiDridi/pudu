@@ -91,6 +91,10 @@ The first of these is for fields that are `long` only because of the first docum
 `double` too. In indices from that time it still does, unless it has a parameter such as `"ignore_malformed": true` or is
 sent with `PUT <index>/_mapping` again.
 
+Names count as they are, even an empty one: `{"": {"level": 1}}` has nothing to do with the field `level`. Up to version
+0.17.0, both together with `{"level": {"x": 1}}` kept the server from starting again (`cannot open index`). Such an index
+opens again with 0.17.1, and nothing in it is lost.
+
 If mistakes should rather be noticed at once, make the index with the setting
 `"index.mapping.ignore_malformed": false`, in a template for example. Such documents are then refused with the
 errors of Elasticsearch. `ignore_malformed` in the mapping of a field goes before both.
