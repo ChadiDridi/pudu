@@ -583,6 +583,7 @@ impl Rules {
                     && (self.lowercase, self.split, self.count, self.positive)
                         == (r.lowercase, r.split, r.count, r.positive)
                     && (self.ignore_z, self.ignore_above, self.depth) == (r.ignore_z, r.ignore_above, r.depth)
+                    && self.clockwise == r.clockwise
             }
     }
 
@@ -980,6 +981,9 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
         "geo_shape" => {
             if let Some(left) = def.get("orientation").and_then(|o| shape::clockwise(o).ok()) {
                 def.insert("orientation".into(), json!(if left { "LEFT" } else { "RIGHT" }));
+            }
+            if def.get("doc_values").and_then(is_true) == Some(true) {
+                def.shift_remove("doc_values");
             }
         }
         "join" => relations::tidy(def),

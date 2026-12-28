@@ -102,7 +102,7 @@ impl Ctx<'_> {
             },
         };
         let shape = shape::ASKED.read(s).and_then(|s| Asked::new(&s));
-        let shape = shape.or_else(|m| Err(EsError::bad("illegal_argument_exception", m)))?;
+        let shape = shape.map_err(|m| EsError::bad("illegal_argument_exception", m))?;
         // Who says nothing about how much it counts gets 0, which is what Elasticsearch does.
         let score = if b.get("boost").is_some() { 1.0 } else { 0.0 };
         let t = self.resolve(f);

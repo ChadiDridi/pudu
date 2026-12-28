@@ -211,9 +211,9 @@ fn half(a: &[Ring], x: f64, right: bool) -> Vec<Vec<Ring>> {
     }
     ends.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut next = vec![0; ends.len()];
-    for two in ends.chunks_exact(2) {
-        next[two[0].1] = two[1].1;
-        next[two[1].1] = two[0].1;
+    for [a, b] in ends.as_chunks::<2>().0 {
+        next[a.1] = b.1;
+        next[b.1] = a.1;
     }
     let mut used = vec![false; paths.len()];
     let mut out: Vec<Vec<Ring>> = Vec::new();

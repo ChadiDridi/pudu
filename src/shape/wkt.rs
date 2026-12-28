@@ -149,7 +149,7 @@ impl Words<'_> {
             Kind::Circle => {
                 let (x, y, r) = (self.number()?, self.number()?, self.number()?);
                 self.next(")")?;
-                if !(r >= 0.0) {
+                if r.is_nan() || r < 0.0 {
                     return Err(format!("Circle radius [{}] cannot be negative", java_text(r)));
                 }
                 Shape::Circle([x, y, f64::NAN], r)

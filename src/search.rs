@@ -2196,12 +2196,19 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         (
             SortBy::Field(f),
             Target::Geo(_)
+            | Target::Shape(_)
             | Target::Vector(..)
             | Target::Completion(_)
             | Target::Weights(..)
             | Target::Range(..),
         ) => {
-            let m = format!("can't sort on field [{f}] of this type, see _geo_distance for points");
+            let m = match &target {
+                Target::Geo(_) | Target::Shape(_) => format!(
+                    "can't sort on {} field without using specific sorting feature, like geo_distance",
+                    ctx.mapping.type_name(ctx.mapping.real(f))
+                ),
+                _ => format!("can't sort on field [{f}] of this type, see _geo_distance for points"),
+            };
             return Err(EsError::bad("illegal_argument_exception", m).into());
         }
         (SortBy::Field(f), t) => {
@@ -2422,6 +2429,7 @@ fn look_at<'a>(
                     (
                         Target::Text(_)
                         | Target::Geo(_)
+                        | Target::Shape(_)
                         | Target::Vector(..)
                         | Target::Completion(_)
                         | Target::Weights(..)
@@ -3596,6 +3604,11 @@ fn columns_of(ctx: &Ctx<'_>, wanted: &[Wanted]) -> Result<Vec<(String, Target, O
                 Target::Unmapped if m.type_name(real) == "binary" && !m.rules(real).columns => {}
                 // The column of a range has nothing that could be shown.
                 Target::Runtime(_) | Target::Unmapped | Target::Range(..) => continue,
+                Target::Shape(_) if w.name.contains('*') => continue,
+                Target::Shape(_) => {
+                    let m = "scripts and term aggs are not supported by geo_shape or shape doc values";
+                    return Err(EsError::bad("unsupported_operation_exception", m).into());
+                }
                 _ => {}
             }
             m.sorts(&name).map_err(|e| EsError::bad("illegal_argument_exception", e))?;
@@ -3653,6 +3666,13 @@ fn check_formats(ctx: &Ctx<'_>, wanted: &[Wanted]) -> Result<()> {
                     return bad(m.clone())
                 }
                 (FieldType::Date | FieldType::Range(Span::Date), ..) => {}
+                (FieldType::GeoPoint | FieldType::GeoShape, ..) if w.from == Whence::Source => {
+                    if !many && !matches!(&*f.pattern, "wkt" | "geojson") {
+                        let m =
+                            format!("error fetching [{name}]: Unrecognized geometry format [{}].", f.pattern);
+                        return bad(m);
+                    }
+                }
                 (FieldType::Long | FieldType::Double, ..) if w.from == Whence::Column => {}
                 _ if many => {}
                 _ => return bad(format!("Field [{name}] does not support formats here")),

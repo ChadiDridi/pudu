@@ -24,6 +24,7 @@ use crate::error::{token, EsError};
 use crate::formats::{self, Format};
 use crate::geo;
 use crate::search::{Request, MAX_WINDOW};
+use crate::shape::Grid;
 
 use pipes::Pipe;
 use sums::Compared;
@@ -245,13 +246,6 @@ struct Part {
     missing_bucket: bool,
     /// Those come first. By default they do when sorting upwards.
     missing_first: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Grid {
-    Hash,
-    Tile,
-    Hex,
 }
 
 /// What a document with several values counts as.

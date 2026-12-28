@@ -749,6 +749,10 @@ impl<'a> State<'a, '_> {
                     json!({"location": {"lat": lat / n as f64, "lon": lon / n as f64}, "count": n})
                 }
             },
+            (Partial::Middle(n, m), _) => match n {
+                0 => json!({"count": 0}),
+                n => json!({"location": {"lat": m.lat, "lon": m.lon}, "count": n}),
+            },
             (Partial::Hits(mut hits, max), Kind::TopHits(req) | Kind::TopMetrics { request: req, .. }) => {
                 req.sort_hits(&mut hits);
                 if let Kind::TopMetrics { fields, .. } = &a.kind {

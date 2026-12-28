@@ -247,6 +247,12 @@ pub fn tile_box(x: u32, y: u32, zoom: u32) -> (Point, Point) {
     ((lat(y + 1), lon(x)), (lat(y), lon(x + 1)))
 }
 
+/// Where a point is on the flat map that tiles are cut from, in metres from its middle.
+pub fn mercator((lat, lon): Point) -> Point {
+    let y = (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln();
+    (lon.to_radians() * 6_378_137.0, y * 6_378_137.0)
+}
+
 /// The map tile of a point: `x` and `y` at a zoom level.
 pub fn tile((lat, lon): Point, zoom: u32) -> (u32, u32) {
     let n = f64::from(1u32 << zoom);

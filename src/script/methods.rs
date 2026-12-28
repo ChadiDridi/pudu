@@ -8,6 +8,17 @@ use super::{full, groups, index_of, key, statics, Block, Map, Op, Res, Run, Shar
 /// A test compares this with the code.
 pub const KNOWN: &str = include_str!("methods.txt");
 
+/// What can be asked about the value of a field with shapes, and where it is.
+const OF_SHAPES: [(&str, &str); 7] = [
+    ("getBoundingBox", "boundingBox"),
+    ("getCentroid", "centroid"),
+    ("getDimensionalType", "dimensionalType"),
+    ("getMercatorWidth", "mercatorWidth"),
+    ("getMercatorHeight", "mercatorHeight"),
+    ("topLeft", "topLeft"),
+    ("bottomRight", "bottomRight"),
+];
+
 pub fn is_known(name: &str) -> bool {
     KNOWN.lines().any(|l| l == name.trim_end_matches('!'))
 }
@@ -195,6 +206,10 @@ impl Run<'_> {
                         let v = l.first().cloned().ok_or_else(missing)?;
                         let k = if name.ends_with("at") { "lat" } else { "lon" };
                         Some(self.prop(v, k)?)
+                    }
+                    n if OF_SHAPES.iter().any(|(m, _)| *m == n) => {
+                        let v = l.first().cloned().ok_or_else(missing)?;
+                        self.method(v, n, vec![], None).map(Some)?
                     }
                     "arcDistance" | "planeDistance" => {
                         let v = l.first().cloned().ok_or_else(missing)?;
@@ -1325,6 +1340,9 @@ impl Run<'_> {
             super::work(m.borrow().len() / 16);
         }
         let get = |k: &V| m.borrow().get(&key(k)).cloned();
+        if let Some((_, k)) = OF_SHAPES.iter().find(|(n, _)| *n == name && args.is_empty()) {
+            return Ok(m.borrow().get(*k).cloned());
+        }
         let entry = |(k, v): (&String, &V)| {
             V::map(
                 [("key".to_string(), V::from(k.as_str())), ("value".to_string(), v.clone())]

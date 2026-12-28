@@ -2208,9 +2208,6 @@ impl Mapping {
             Some(FieldType::Percolator) => {
                 Err(format!("Fielddata is not supported on field [{name}] of type [percolator]"))
             }
-            Some(FieldType::GeoShape) => {
-                Err("can't sort on geo_shape field without using specific sorting feature, like geo_distance".into())
-            }
             Some(FieldType::Weights(w)) => Err(format!(
                 "[{}] fields do not support sorting, scripting or aggregating",
                 w.es_name()
@@ -3258,7 +3255,7 @@ mod tests {
         assert!(m
             .merge_json(&json!({"properties": {"a": {"properties": {"b": {"type": "long"}}}}}))
             .is_err());
-        assert!(m.merge_json(&json!({"properties": {"g": {"type": "geo_shape"}}})).is_err());
+        assert!(m.merge_json(&json!({"properties": {"g": {"type": "shape"}}})).is_err());
     }
 
     #[test]

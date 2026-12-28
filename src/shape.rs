@@ -12,11 +12,13 @@ use serde_json::{json, Value};
 use crate::asked::java_text;
 use crate::geo;
 
+mod cells;
 mod cut;
 mod plane;
 mod relate;
 mod wkt;
 
+pub use cells::{cell, Grid, Middle, MOST};
 pub use plane::{from as from_number, Drawn, Frame};
 pub use relate::{Asked, Relation};
 
@@ -146,6 +148,9 @@ impl Reader {
             let Some(Value::Array(l)) = v.get("geometries") else {
                 return Err("geometries not included".into());
             };
+            if l.is_empty() {
+                return Err("the list of shapes cannot be null or empty".into());
+            }
             return Ok(Shape::Many(l.iter().map(|s| self.object(s, depth + 1)).collect::<Read<_>>()?));
         }
         let c = match v.get("coordinates") {

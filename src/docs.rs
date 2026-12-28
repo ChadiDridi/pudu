@@ -21,6 +21,7 @@ use crate::dates::{self, Zone};
 use crate::error::EsError;
 use crate::fields::Rules;
 use crate::mapping::{Mapping, Target};
+use crate::query::shapes::Drawings;
 use crate::script::{self, event::given, Host, Script, V};
 use crate::storage::Fields;
 use crate::{geo, vector};
@@ -287,6 +288,7 @@ pub struct DocHost {
     store: RefCell<Option<StoreReader>>,
     cols: RefCell<HashMap<String, Rc<(Target, Col)>>>,
     vectors: RefCell<HashMap<String, (vector::Kind, vector::Reader)>>,
+    shapes: RefCell<HashMap<String, Rc<Drawings>>>,
     /// The list a vector function got last, as a query. The list is held, so it stays what it is.
     query: RefCell<Option<(V, Rc<vector::Query>)>>,
     doc: Cell<DocId>,
@@ -364,6 +366,7 @@ impl DocHost {
             store: RefCell::default(),
             cols: RefCell::default(),
             vectors: RefCell::default(),
+            shapes: RefCell::default(),
             query: RefCell::default(),
             doc: Cell::new(0),
             score: Cell::new(0.0),
@@ -458,6 +461,7 @@ impl DocHost {
                         return Err(format!("Fielddata is disabled on [{name}]. Use a keyword field instead"))
                     }
                     Target::Vector(..) => return self.vector_field(name),
+                    Target::Shape(p) => return self.shape_field(name, p),
                     Target::Weights(..) | Target::Completion(_) | Target::Queries(_) => {
                         self.env.mapping.sorts(name)?
                     }
@@ -470,6 +474,35 @@ impl DocHost {
             }
         };
         Ok(V::Field(name.into(), Rc::new(values(&c.1, &c.0, self.doc.get()))))
+    }
+
+    /// All shapes of a document are one value.
+    fn shape_field(&self, name: &str, path: &str) -> Result<V, String> {
+        let mut all = self.shapes.borrow_mut();
+        let c = match all.get(path) {
+            Some(c) => c.clone(),
+            None => {
+                let c = Drawings::open(&self.reader, path).map_err(|e| e.to_string())?;
+                all.entry(path.into()).or_insert(Rc::new(c)).clone()
+            }
+        };
+        let place = |(lat, lon): geo::Point| {
+            V::map([("lat".to_string(), V::Float(lat)), ("lon".to_string(), V::Float(lon))].into())
+        };
+        let value = c.read(self.doc.get()).middle().map(|m| {
+            let ((bottom, left), (top, right)) = c.frame(self.doc.get()).corners();
+            let (a, b) = (geo::mercator((bottom, left)), geo::mercator((top, right)));
+            let edges = [("topLeft", place((top, left))), ("bottomRight", place((bottom, right)))];
+            let all = [
+                ("boundingBox", V::map(edges.map(|(k, v)| (k.to_string(), v)).into())),
+                ("centroid", place(geo::unpack(geo::pack((m.lat, m.lon))))),
+                ("dimensionalType", V::Int(m.dimensions.into())),
+                ("mercatorWidth", V::Float(b.0 - a.0)),
+                ("mercatorHeight", V::Float(b.1 - a.1)),
+            ];
+            V::map(all.map(|(k, v)| (k.to_string(), v)).into())
+        });
+        Ok(V::Field(name.into(), Rc::new(value.into_iter().collect())))
     }
 
     fn vector_field(&self, name: &str) -> Result<V, String> {

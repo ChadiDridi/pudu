@@ -6,6 +6,7 @@ use crate::dates::{self, Zone};
 use crate::error::EsError;
 use crate::formats::Format;
 use crate::mapping::{FieldType, Mapping, Seen, Span};
+use crate::shape::Shape;
 use crate::storage::glob;
 use crate::weights::Weights;
 
@@ -29,6 +30,14 @@ pub enum Whence {
 
 /// The name under which `fields_at` puts what is not in the index.
 pub const IGNORED_VALUES: &str = "\u{1}ignored";
+
+/// A shape as GeoJSON, or as WKT if that is asked for.
+fn drawn(w: &Wanted, s: &Shape) -> Value {
+    match w.format.as_ref().is_some_and(|f| f.pattern == "wkt") {
+        true => json!(s.wkt()),
+        false => s.json(),
+    }
+}
 
 /// Joins the values that are in an object of the `nested` field `path`. The others, which were copied out of it,
 /// stay as they are.
@@ -213,13 +222,8 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
                         Seen::Point((lat, lon)) if w.from == Whence::Stored => {
                             json!(format!("{lat:?}, {lon:?}"))
                         }
-                        Seen::Point((lat, lon)) => {
-                            json!({"type": "Point", "coordinates": [lon, lat]})
-                        }
-                        Seen::Shape(s) => match w.format.as_ref().is_some_and(|f| f.pattern == "wkt") {
-                            true => json!(s.wkt()),
-                            false => s.json(),
-                        },
+                        Seen::Point((lat, lon)) => drawn(w, &Shape::Point([lon, lat, f64::NAN])),
+                        Seen::Shape(s) => drawn(w, &s),
                         Seen::Ignored => {
                             if m.modern && w.from == Whence::Source {
                                 out.push((format!("{IGNORED_VALUES}{name}"), v.clone()));

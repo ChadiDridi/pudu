@@ -1262,7 +1262,12 @@ impl<'a> Ctx<'a> {
                         };
                         (Arc::new(move |_, v| geo::distance(o, geo::unpack(v as i64))), p)
                     }
-                    _ => return bad(),
+                    Target::Unmapped => return bad(),
+                    _ => {
+                        let ty = self.mapping.type_name(self.mapping.real(&f));
+                        let m = format!("Illegal data type of [{ty}]![distance_feature] query can only be run on a date, date_nanos or geo_point field type!");
+                        return Err(EsError::bad("illegal_argument_exception", m).into());
+                    }
                 };
                 Ok(self.scan("distance_feature", move |r| {
                     let (c, dist) = (Col::open(r, &col)?, dist.clone());
@@ -1458,11 +1463,21 @@ impl<'a> Ctx<'a> {
             Target::Geo(_) => {}
             Target::Runtime(b) if b.ty == Type::Geo => {}
             Target::Shape(_) => {
-                let Some(s) = shapes::area(&shape) else {
-                    let m = format!("field [{f}] is not a geo_point field");
-                    return Err(EsError::bad("query_shard_exception", m).into());
+                let cell = match &shape {
+                    geo::Shape::Hash(len, c) => shape::cell(shape::Grid::Hash, *len, *c),
+                    geo::Shape::Tile(z, (x, y)) => {
+                        shape::cell(shape::Grid::Tile, *z, u64::from(*x) << 32 | u64::from(*y))
+                    }
+                    _ => None,
                 };
-                let s = shape::Asked::new(&s).map_err(EsError::parsing)?;
+                let s = match (cell, shapes::area(&shape)) {
+                    (Some(d), _) => shape::Asked::drawn(&d),
+                    (_, Some(s)) => shape::Asked::new(&s).map_err(EsError::parsing)?,
+                    _ => {
+                        let m = format!("field [{f}] is not a geo_point field");
+                        return Err(EsError::bad("query_shard_exception", m).into());
+                    }
+                };
                 return self.related(f, t, s, shape::Relation::Intersects, 1.0);
             }
             Target::Unmapped if unmapped => return Ok(none()),

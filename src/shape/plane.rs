@@ -98,6 +98,11 @@ impl Frame {
     pub fn is_empty(&self) -> bool {
         self.0[0] > self.1[0]
     }
+
+    /// The lower left and the upper right corner in degrees.
+    pub fn corners(&self) -> (geo::Point, geo::Point) {
+        (degrees(self.0), degrees(self.1))
+    }
 }
 
 /// Many lines, in an order in which those near a height are found without looking at all of them.

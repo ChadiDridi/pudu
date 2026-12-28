@@ -28,10 +28,12 @@ use crate::geo;
 use crate::halt;
 use crate::lazy::{Sift, Sifted};
 use crate::mapping::Target;
+use crate::query::shapes::Drawings;
 use crate::query::{ip_num, Ctx};
 use crate::scan::Level;
 use crate::script::V;
 use crate::search::{self, At, Hit, Ranked, SortColumn, SortPlan};
+use crate::shape::{Middle, MOST};
 use crate::sketch::{hash_bytes, mix, Distinct, Quantiles};
 use crate::version::Version;
 
@@ -253,6 +255,13 @@ fn check(ctx: &Ctx<'_>, a: &Agg, name: Option<&str>, t: &Target) -> Result<()> {
         {
             unfit()
         }
+        Target::Shape(_) => match kind {
+            Kind::Cells { .. } | Kind::Bounds { .. } | Kind::Centroid { .. } => Ok(()),
+            Kind::Cardinality { .. } | Kind::Metric { op: super::Metric::Count, .. } => {
+                bad("scripts and term aggs are not supported by geo_shape or shape doc values".into())
+            }
+            _ => unfit(),
+        },
         Target::Vector(..) if !matches!(kind, Kind::Missing { .. }) => unfit(),
         Target::Range(..)
             if matches!(
@@ -533,6 +542,8 @@ pub enum Partial {
     Sample(Sample),
     Clusters(Vec<(Cluster, Vec<Partial>)>),
     Categories(Vec<Category>),
+    /// How many documents had shapes with as many dimensions as this, and the middle of those.
+    Middle(u64, Middle),
     /// What documents have in the field that says who their parents or children are, as numbers of the values in each
     /// segment. Only until `settle`, so no other node gets to see it.
     #[serde(skip)]
@@ -564,11 +575,34 @@ pub struct Corners {
     pub east: (f64, f64),
 }
 
+impl Corners {
+    fn add(&mut self, (lat, lon): geo::Point) {
+        self.top = self.top.max(lat);
+        self.bottom = self.bottom.min(lat);
+        let side = if lon.is_sign_negative() { &mut self.west } else { &mut self.east };
+        *side = (side.0.min(lon), side.1.max(lon));
+    }
+}
+
 impl Default for Corners {
     fn default() -> Self {
         let none = (f64::INFINITY, f64::NEG_INFINITY);
         Corners { top: f64::NEG_INFINITY, bottom: f64::INFINITY, west: none, east: none }
     }
+}
+
+/// Adds the middle of some shapes to that of others. Lines do not count next to areas.
+fn mingle(n: &mut u64, a: &mut Middle, m: u64, b: Middle) {
+    if m == 0 || *n > 0 && a.dimensions > b.dimensions {
+        return;
+    }
+    if *n == 0 || a.dimensions < b.dimensions {
+        (*n, *a) = (m, b);
+        return;
+    }
+    let all = a.weight + b.weight;
+    let mix = |x: f64, y: f64| (x * a.weight + y * b.weight) / all;
+    (*n, *a) = (*n + m, Middle { weight: all, lat: mix(a.lat, b.lat), lon: mix(a.lon, b.lon), ..*a });
 }
 
 impl Partial {
@@ -641,6 +675,10 @@ impl Partial {
                 a.east = (a.east.0.min(b.east.0), a.east.1.max(b.east.1));
             }
             (Partial::Center(n, a, b), Partial::Center(m, c, d)) => (*n, *a, *b) = (*n + m, *a + c, *b + d),
+            (Partial::Middle(n, a), Partial::Middle(m, b)) => mingle(n, a, m, b),
+            // One of them has nothing, or its index has points there. Shapes count more than those.
+            (Partial::Middle(..), Partial::Center(..)) => {}
+            (a @ Partial::Center(..), b @ Partial::Middle(..)) => *a = b,
             (Partial::Hits(a, x), Partial::Hits(b, y)) => {
                 a.extend(b);
                 *x = (*x).into_iter().chain(y).reduce(f32::max);
@@ -823,6 +861,10 @@ enum Work {
     Weighted(Col, Col, Vec<(f64, f64)>),
     Corners(Col, Vec<Corners>),
     Center(Col, Vec<(u64, f64, f64)>),
+    Middle(Drawings, Vec<(u64, Middle)>),
+    Sides(Drawings, Vec<Corners>),
+    /// The cells that shapes are in. The last one says that there were too many.
+    Grid(Drawings, Grid, u32, Option<geo::Shape>, bool),
     Top {
         sort: Vec<SortColumn>,
         size: usize,
@@ -1087,6 +1129,7 @@ impl Node {
         }
         let part = |n: usize| open(r, &p.parts[n], p.missing_parts[n].as_ref());
         let lines = |fields: &[String]| Lines::new(p.env.clone().unwrap(), r, fields);
+        let drawings = || Drawings::open(r, p.target.field().unwrap_or_default());
         let work = match &p.agg.kind {
             Kind::Terms { field, words: Some(w), .. }
                 if !matches!(p.target, Target::Unmapped)
@@ -1196,6 +1239,9 @@ impl Node {
                 ranges: ranges.iter().map(|r| (r.1, r.2)).collect(),
                 missing: missing.map(address),
             },
+            Kind::Cells { grid, precision, bounds, .. } if matches!(p.target, Target::Shape(_)) => {
+                Work::Grid(drawings()?, *grid, *precision, bounds.clone(), false)
+            }
             Kind::Cells { grid, precision, bounds, .. } => {
                 let (bounds, inside) = (bounds.clone(), FxHashMap::default());
                 Work::Cells { col, grid: *grid, precision: *precision, bounds, inside }
@@ -1249,7 +1295,11 @@ impl Node {
                 Work::Quantiles(col, vec![])
             }
             Kind::Weighted { .. } => Work::Weighted(part(0)?, part(1)?, vec![]),
+            Kind::Bounds { .. } if matches!(p.target, Target::Shape(_)) => Work::Sides(drawings()?, vec![]),
             Kind::Bounds { .. } => Work::Corners(col, vec![]),
+            Kind::Centroid { .. } if matches!(p.target, Target::Shape(_)) => {
+                Work::Middle(drawings()?, vec![])
+            }
             Kind::Centroid { .. } => Work::Center(col, vec![]),
             Kind::TopHits(req) => Work::Top {
                 sort: search::open_sort(&p.sort, at, r)?,
@@ -1494,6 +1544,19 @@ impl Node {
                     hit(i, key);
                 }
             }),
+            Work::Grid(shapes, grid, precision, bounds, full) => {
+                let halt = halt::own();
+                for (i, d) in docs.iter().enumerate() {
+                    if *full || halt.is_over() {
+                        break;
+                    }
+                    let near = |c| bounds.as_ref().is_none_or(|b: &geo::Shape| b.overlaps(c));
+                    match shapes.read(*d).cells(*grid, *precision, &near) {
+                        Some(l) => l.into_iter().for_each(|c| hit(i, c)),
+                        None => *full = true,
+                    }
+                }
+            }
             Work::Filters(sets, other) => {
                 for (n, s) in sets.iter().enumerate() {
                     (0..docs.len()).filter(|&i| s.contains(docs[i])).for_each(|i| hit(i, n as u64));
@@ -1793,16 +1856,25 @@ impl Node {
                 });
             }
             Work::Corners(col, st) => col.each_number(docs, |i, v| {
-                let ((lat, lon), c) = (geo::unpack(v as i64), grow(st, parents[i]));
-                c.top = c.top.max(lat);
-                c.bottom = c.bottom.min(lat);
-                let side = if lon < 0.0 { &mut c.west } else { &mut c.east };
-                *side = (side.0.min(lon), side.1.max(lon));
+                grow(st, parents[i]).add(geo::unpack(v as i64));
             }),
+            Work::Sides(shapes, st) => {
+                for (d, p) in docs.iter().zip(parents) {
+                    shapes.read(*d).sides(&mut |at| grow(st, *p).add(at));
+                }
+            }
             Work::Center(col, st) => col.each_number(docs, |i, v| {
                 let ((lat, lon), c) = (geo::unpack(v as i64), grow(st, parents[i]));
                 *c = (c.0 + 1, c.1 + lat, c.2 + lon);
             }),
+            Work::Middle(shapes, st) => {
+                for (d, p) in docs.iter().zip(parents) {
+                    if let Some(m) = shapes.read(*d).middle() {
+                        let own = grow(st, *p);
+                        mingle(&mut own.0, &mut own.1, 1, m);
+                    }
+                }
+            }
             Work::Top { sort, size, best, .. } => {
                 let s = scores.borrow();
                 let score =
@@ -1913,7 +1985,14 @@ impl Node {
             Work::Distinct { out, .. } => return Ok(wrap(out, parents, Partial::Distinct)),
             Work::Quantiles(_, v) => return Ok(wrap(v, parents, Partial::Quantiles)),
             Work::Weighted(_, _, v) => return Ok(wrap(v, parents, |(a, b)| Partial::Weighted(a, b))),
-            Work::Corners(_, v) => return Ok(wrap(v, parents, Partial::Corners)),
+            Work::Corners(_, v) | Work::Sides(_, v) => return Ok(wrap(v, parents, Partial::Corners)),
+            Work::Middle(_, v) => return Ok(wrap(v, parents, |(n, m)| Partial::Middle(n, m))),
+            Work::Grid(_, _, precision, _, true) => {
+                return Err(tantivy::TantivyError::InvalidArgument(format!(
+                    "aggregation [{}] found a shape that is in more than {MOST} cells of precision {precision}, use a smaller [precision]",
+                    p.agg.name
+                )))
+            }
             Work::Center(_, v) => return Ok(wrap(v, parents, |(n, a, b)| Partial::Center(n, a, b))),
             Work::Top { sort, best, metrics, scored, .. } => {
                 let hit = |(k, d, s): Ranked| {
