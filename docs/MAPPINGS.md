@@ -29,6 +29,7 @@ curl -XPUT localhost:9200/orders -H 'Content-Type: application/json' -d '{
 | Ranges | `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range` |
 | Objects | `object`, `nested` |
 | Other documents | [`join`](JOINS.md) |
+| Queries | [`percolator`](PERCOLATE.md) |
 
 A type that is not in the list is an error in a mapping. In a template it is passed over, because those that
 come with Beats use every type there is, and the field gets its type from the documents.
@@ -94,6 +95,11 @@ sent with `PUT <index>/_mapping` again.
 Names count as they are, even an empty one: `{"": {"level": 1}}` has nothing to do with the field `level`. Up to version
 0.17.0, both together with `{"level": {"x": 1}}` kept the server from starting again (`cannot open index`). Such an index
 opens again with 0.17.1, and nothing in it is lost.
+
+A name with dots leads to the same field as objects in each other, so `{"a.b": 1}` is `{"a": {"b": 1}}`, also below `nested`
+and `flattened` and in objects that are turned off (`"enabled": false`). Before 0.18, it was not so in these three. Dots at
+the end do not count. Names that consist of nothing but dots or blanks, or have two dots in a row, are only refused in
+indices that refuse other mistakes too, see below.
 
 If mistakes should rather be noticed at once, make the index with the setting
 `"index.mapping.ignore_malformed": false`, in a template for example. Such documents are then refused with the

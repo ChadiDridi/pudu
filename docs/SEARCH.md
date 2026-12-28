@@ -218,10 +218,25 @@ the first two reasons in this table. It leaves out most of what is known to diff
 | `terminate_after` | stops early | is accepted, and everything is looked at |
 | `track_total_hits` with a number | counts up to there | always counts all |
 
-[diff_requests.py](../bench/diff_requests.py) sends 781 requests about templates, `_msearch`, weights and versions to both.
-40 answers differ, for reasons that are here or [there](MAPPINGS.md#where-the-answers-differ), or because Pudu does not
-refuse unknown parameters in the URL. 111 more are errors in both, with other words. The ones about routing, joins and
-scripts are [counted there](JOINS.md#where-the-answers-differ).
+[diff_requests.py](../bench/diff_requests.py) sends 931 requests about templates, `_msearch`, weights, versions, names of
+fields and fields such as `_id` to both. 73 answers differ, for reasons that are here or
+[there](MAPPINGS.md#where-the-answers-differ), or because Pudu does not refuse unknown parameters in the URL. 124 more are
+errors in both, with other words. The ones about [routing, joins and scripts](JOINS.md#where-the-answers-differ) and about
+[stored queries](PERCOLATE.md#where-the-answers-differ) are counted there.
+
+## Changes in version 0.18
+
+- **`match`, `multi_match` and `query_string` on `_id` found nothing**, and neither did filters on `_id` in Kibana, which are
+  made of them. Now they find the documents. `prefix`, `wildcard`, `range` and `fuzzy` on `_id` are an error, as in
+  Elasticsearch.
+- **Sorting by `_version` had a wrong number for documents that were never changed**, and so had aggregations and scripts.
+  It is 1.
+- Sorting by `_id` and aggregations over it are an error, as in Elasticsearch, and so are queries on `_source` and
+  `_version`, except `exists`. Before, the answer was empty. For an order that never changes, use a point in time and
+  `_shard_doc`, or keep the id in a field of its own.
+- [Names with dots](MAPPINGS.md#values-that-do-not-fit) are found below `nested` and `flattened`. Documents that were written
+  before are not changed by that: copy the index with `_reindex` if it has such names.
+- [Queries can be stored](PERCOLATE.md), and `percolate` asks which of them match a document.
 
 ## Changes in version 0.17
 

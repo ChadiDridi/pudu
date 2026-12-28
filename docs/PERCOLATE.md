@@ -61,7 +61,8 @@ machine of 12 cores, in milliseconds (the median of several runs):
 
 ## Where the answers differ
 
-DIFFS
+[diff_requests.py](../bench/diff_requests.py) sends 199 requests about stored queries to Elasticsearch 8.17.4 and Pudu.
+34 answers differ, for these reasons or in numbers such as `_shards.total`. 20 more are errors in both, with other words.
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
