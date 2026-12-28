@@ -2163,7 +2163,7 @@ impl Mapping {
         let name = self.real(name);
         match name {
             "_id" => return Err("Fielddata access on the _id field is disallowed, you can re-enable it by updating the dynamic cluster setting: indices.id_field_data.enabled".into()),
-            "_source" | "_field_names" | ROUTING => {
+            "_source" | "_field_names" => {
                 return Err(format!("Fielddata is not supported on field [{name}] of type [{name}]"))
             }
             _ => {}

@@ -97,6 +97,14 @@ fn it_is_kept_and_shown() {
     assert_eq!(q(json!({"prefix": {"_routing": "u"}})), [5, 7]);
     assert_eq!(q(json!({"exists": {"field": "_routing"}})), [1, 3, 4, 5, 7]);
     assert_eq!(q(json!({"query_string": {"query": "_routing:b"}})), [3]);
+    // Elasticsearch refuses that.
+    let b = json!({"sort": [{"_routing": "desc"}], "aggs": {"r": {"terms": {"field": "_routing"}}}});
+    let r = t.ok("POST", "/i/_search", b);
+    assert_eq!(
+        r["hits"]["hits"][0]["sort"],
+        r["hits"]["hits"][0]["_routing"].as_str().map(|s| json!([s])).unwrap()
+    );
+    assert!(!r["aggregations"]["r"]["buckets"].as_array().unwrap().is_empty());
     let r = t.ok(
         "POST",
         "/i/_search",

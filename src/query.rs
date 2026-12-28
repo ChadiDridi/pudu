@@ -2185,6 +2185,13 @@ impl<'a> Ctx<'a> {
         t
     }
 
+    fn between(&self, lo: Bound<Term>, hi: Bound<Term>, fixed: bool) -> Q {
+        match self.keeping.is_some() && fixed {
+            true => Box::new(percolate::Between(lo, hi)),
+            false => Box::new(RangeQuery::new(lo, hi)),
+        }
+    }
+
     fn boolean(&self, path: &str, b: bool) -> Q {
         let mut t = json_term(self.fields.keyword, path);
         t.append_type_and_fast_value(b);
@@ -2232,7 +2239,7 @@ impl<'a> Ctx<'a> {
                 match n {
                     Some(t) => {
                         let (lo, hi) = (Bound::Included(t.clone()), Bound::Included(t));
-                        let q = Box::new(RangeQuery::new(lo.clone(), hi.clone()));
+                        let q = self.between(lo.clone(), hi.clone(), true);
                         self.said(q, || why::range(f, &lo, &hi))
                     }
                     None => none(),
@@ -2366,6 +2373,9 @@ impl<'a> Ctx<'a> {
         }
         let of = self.field(f);
         self.searchable(f, &of)?;
+        // Not something that is another day tomorrow.
+        let moves = |b: &End| b.as_ref().is_some_and(|(v, _)| v.as_str().is_some_and(|s| s.contains("now")));
+        let fixed = !moves(&lo) && !moves(&hi);
         let fs = &self.fields;
         let time = |b: End, upper: bool| -> Result<Option<(i64, bool)>> {
             // What is left out of a bound that does not belong to the range counts the other way.
@@ -2574,7 +2584,7 @@ impl<'a> Ctx<'a> {
                 return perr(format!("[range] queries are not supported on the type of field [{f}]"))
             }
         };
-        let q = Box::new(RangeQuery::new(lo.clone(), hi.clone()));
+        let q = self.between(lo.clone(), hi.clone(), fixed);
         Ok(self.said(q, || why::range(f, &lo, &hi)))
     }
 

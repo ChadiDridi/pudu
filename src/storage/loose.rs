@@ -18,6 +18,8 @@ pub struct Loose {
     pub fields: Fields,
     pub searcher: Searcher,
     pub sources: Vec<Value>,
+    /// All numbers in them, and in which fields those are.
+    pub numbers: Vec<(String, f64)>,
     /// The number of each of them. Those between are objects of `nested` fields.
     own: Vec<DocId>,
 }
@@ -33,9 +35,11 @@ impl Loose {
         let mut w: SingleSegmentIndexWriter =
             builder.single_segment_index_writer(RamDirectory::create(), ROOM)?;
         let (mut own, mut all) = (Vec::with_capacity(docs.len()), 0);
+        let mut found = Vec::new();
         for d in &docs {
             let mut flat = Flat::default();
             mapping.flatten(d.as_object().unwrap_or(&Map::new()), &mut flat)?;
+            numbers(&mapping, &flat, &mut found);
             let mut l = raws(&fields, &mapping, "", flat, 1024)?;
             // Scripts can ask for it.
             l.iter_mut()
@@ -47,7 +51,7 @@ impl Loose {
             l.into_iter().try_for_each(|r| w.add_document(r.finish()))?;
         }
         let reader = w.finalize()?.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
-        Ok(Loose { mapping, fields, searcher: reader.searcher(), sources: docs, own })
+        Ok(Loose { mapping, fields, searcher: reader.searcher(), sources: docs, numbers: found, own })
     }
 
     /// Which of the documents has a number. `None` if it is an object inside of one.
@@ -55,9 +59,36 @@ impl Loose {
         self.own.binary_search(&d).ok()
     }
 
+    /// Whether there is only one, with nothing inside.
+    pub fn is_plain(&self) -> bool {
+        self.own == [0]
+    }
+
     pub fn number(&self, place: usize) -> Option<DocId> {
         self.own.get(place).copied()
     }
+}
+
+fn numbers(m: &Mapping, f: &Flat, out: &mut Vec<(String, f64)>) {
+    for (path, v) in &f.number {
+        if !matches!(m.resolve(path), Target::Long(_) | Target::Double(_) | Target::Date(_)) {
+            continue;
+        }
+        let l = match v {
+            OwnedValue::Array(l) => &l[..],
+            v => std::slice::from_ref(v),
+        };
+        out.extend(l.iter().filter_map(|v| {
+            let n = match v {
+                OwnedValue::I64(n) => *n as f64,
+                OwnedValue::U64(n) => *n as f64,
+                OwnedValue::F64(n) => *n,
+                _ => return None,
+            };
+            Some((path.clone(), n))
+        }));
+    }
+    f.children.iter().for_each(|c| numbers(m, c, out));
 }
 
 /// A searcher that finds nothing, to see whether a query could be asked.

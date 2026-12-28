@@ -1,5 +1,6 @@
 //! What there is to know about all words of a field, and what a word in a document counts because of it.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -122,8 +123,7 @@ impl Place {
 
     fn counted(&self, r: &SegmentReader) -> tantivy::Result<Totals> {
         if self.alone {
-            // Nobody will ask again.
-            return self.count(r);
+            return self.counted_here(r);
         }
         let key = (r.segment_id(), format!("{}.{}", self.field.field_id(), self.path));
         let known = || COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -137,6 +137,24 @@ impl Place {
         }
         all.insert(key, t);
         Ok(t)
+    }
+
+    /// The same for documents that are in no index. Many queries are asked about them, and then they are gone.
+    fn counted_here(&self, r: &SegmentReader) -> tantivy::Result<Totals> {
+        type Known = (Option<SegmentId>, Vec<(Field, String, Totals)>);
+        thread_local!(static LAST: RefCell<Known> = const { RefCell::new((None, Vec::new())) });
+        LAST.with_borrow_mut(|(of, known)| {
+            if *of != Some(r.segment_id()) {
+                known.clear();
+                *of = Some(r.segment_id());
+            }
+            if let Some((.., t)) = known.iter().find(|(f, p, _)| *f == self.field && *p == self.path) {
+                return Ok(*t);
+            }
+            let t = self.count(r)?;
+            known.push((self.field, self.path.clone(), t));
+            Ok(t)
+        })
     }
 
     fn count(&self, r: &SegmentReader) -> tantivy::Result<Totals> {
@@ -259,6 +277,9 @@ impl Place {
             if v.words % 1024 == 0 {
                 crate::halt::check()?;
             }
+        }
+        if self.alone {
+            return Ok(v);
         }
         let mut all = known();
         if all.len() >= MOST {

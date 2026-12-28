@@ -29,6 +29,7 @@ fn fields() -> Value {
         "u": {"type": "text", "analyzer": "whitespace"}, "k": {"type": "keyword"}, "n": {"type": "long"},
         "s": {"type": "text", "search_analyzer": "own"}, "x": {"type": "double"}, "d": {"type": "date"}, "b": {"type": "boolean"}, "ip": {"type": "ip"},
         "f": {"type": "flattened"}, "p": {"type": "geo_point"}, "r": {"type": "integer_range"},
+        "ob": {"properties": {"n": {"type": "integer"}, "k": {"type": "keyword"}}},
         "o": {"type": "nested", "properties": {"a": {"type": "keyword"}, "t": {"type": "text"}, "n": {"type": "long"}}},
     }})
 }
@@ -66,6 +67,16 @@ impl Any {
         (0..1 + self.n(most)).map(|_| self.word()).collect::<Vec<_>>().join(" ")
     }
 
+    /// Mostly small ones, and some that decimals cannot tell from their neighbours.
+    fn number(&mut self) -> i64 {
+        match self.n(8) {
+            0 => -(self.n(5) as i64),
+            1 => i64::MAX - self.n(3) as i64,
+            2 => (1 << 60) + self.n(3) as i64,
+            _ => self.n(5) as i64,
+        }
+    }
+
     fn day(&mut self) -> String {
         format!("2026-0{}-1{}", 1 + self.n(3), self.n(5))
     }
@@ -73,7 +84,7 @@ impl Any {
     /// A document that has only some of the fields.
     fn doc(&mut self) -> Value {
         let mut d = json!({});
-        for f in ["t", "u", "s", "k", "n", "x", "d", "b", "ip", "f", "p", "r", "o"] {
+        for f in ["t", "u", "s", "k", "n", "x", "d", "b", "ip", "f", "p", "r", "ob", "o"] {
             if self.n(3) == 0 {
                 continue;
             }
@@ -82,7 +93,8 @@ impl Any {
                 "t" | "u" | "s" => json!(self.text(6)),
                 "k" if self.n(4) == 0 => json!([self.word(), self.word()]),
                 "k" => json!(self.word()),
-                "n" => json!(self.n(5)),
+                "n" => json!(self.number()),
+                "ob" => json!({"n": [self.n(40), self.n(3000)], "k": self.word()}),
                 "x" => json!(self.n(5) as f64 / 2.0),
                 "d" => json!(self.day()),
                 "b" => json!(self.n(2) == 0),
@@ -105,7 +117,7 @@ impl Any {
 
     fn query(&mut self, depth: usize) -> Value {
         let f = self.texts();
-        match self.n(if depth < 3 { 42 } else { 34 }) {
+        match self.n(if depth < 3 { 46 } else { 38 }) {
             0 => json!({"term": {f: self.word()}}),
             1 => json!({"terms": {f: [self.word(), self.word()]}}),
             2 => json!({"match": {f: self.text(3)}}),
@@ -157,6 +169,15 @@ impl Any {
             }
             33 => json!({"term": {f: {"value": self.word(), "case_insensitive": true}}}),
             34 => {
+                json!({"range": {self.of(&["ob.n", "x"]): {self.of(&["gt", "gte", "lt", "lte"]): self.n(1500)}}})
+            }
+            35 => json!({"range": {"ob.n": {"gt": 5 + self.n(20), "lt": 30 + self.n(1500)}}}),
+            36 => json!({"terms": {"n": [self.number(), self.number(), self.number()]}}),
+            37 => {
+                let from = self.of(&["2000", "now-100y", "2026-02", "2026-01-13||+1M"]);
+                json!({"range": {"d": {"gte": from, "lte": self.of(&["2026-02-12", "2026-03||/M", "now+40y"])}}})
+            }
+            38 => {
                 let inner = match self.n(4) {
                     0 => json!({"term": {"o.a": self.word()}}),
                     1 => json!({"match": {"o.t": self.text(2)}}),
@@ -167,12 +188,12 @@ impl Any {
                 };
                 json!({"nested": {"path": "o", "query": inner}})
             }
-            35 => json!({"dis_max": {"queries": [self.query(depth + 1), self.query(depth + 1)]}}),
-            36 => json!({"constant_score": {"filter": self.query(depth + 1), "boost": 2}}),
-            37 => {
+            39 => json!({"dis_max": {"queries": [self.query(depth + 1), self.query(depth + 1)]}}),
+            40 => json!({"constant_score": {"filter": self.query(depth + 1), "boost": 2}}),
+            41 => {
                 json!({"boosting": {"positive": self.query(depth + 1), "negative": self.query(depth + 1), "negative_boost": 0.5}})
             }
-            38 => json!({"function_score": {"query": self.query(depth + 1), "weight": 3}}),
+            42 => json!({"function_score": {"query": self.query(depth + 1), "weight": 3}}),
             _ => {
                 let mut b = json!({});
                 for part in ["must", "filter", "should", "must_not"] {
@@ -194,8 +215,16 @@ impl Any {
 type Found = BTreeMap<usize, BTreeSet<usize>>;
 
 fn percolated(t: &T, index: &str, docs: &[Value]) -> Found {
-    let q =
-        json!({"query": {"percolate": {"field": "q", "documents": docs}}, "size": 10000, "_source": false});
+    let q = json!({"percolate": {"field": "q", "documents": docs}});
+    let l = asked(t, index, &q);
+    // Without scores, some of them can be found by their words alone.
+    let filter = json!({"constant_score": {"filter": q}});
+    assert_eq!(asked(t, index, &filter), l, "{q}");
+    l
+}
+
+fn asked(t: &T, index: &str, q: &Value) -> Found {
+    let q = json!({"query": q, "size": 10000, "_source": false});
     let r = t.ok("POST", &format!("/{index}/_search"), q);
     let l = r["hits"]["hits"].as_array().unwrap();
     assert_eq!(r["hits"]["total"]["value"], l.len());

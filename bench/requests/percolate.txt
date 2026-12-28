@@ -1,0 +1,217 @@
+!DELETE pq
+PUT pq {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"q":{"type":"percolator"},"t":{"type":"text"},"k":{"type":"keyword"},"n":{"type":"long"},"d":{"type":"date"},"p":{"type":"geo_point"},"l":{"type":"nested","properties":{"a":{"type":"keyword"},"b":{"type":"long"}}},"g":{"type":"keyword"}}}}
+GET pq/_mapping
+PUT pq/_doc/1?refresh=true {"q":{"match":{"t":"quick fox"}},"g":"a","n":1}
+PUT pq/_doc/2?refresh=true {"q":{"term":{"k":"red"}},"g":"a","n":2}
+PUT pq/_doc/3?refresh=true {"q":{"bool":{"must":[{"match":{"t":"fox"}},{"range":{"n":{"gte":10}}}]}},"g":"b","n":3}
+PUT pq/_doc/4?refresh=true {"q":{"match_all":{}},"g":"b","n":4}
+PUT pq/_doc/5?refresh=true {"q":{"match_phrase":{"t":"brown fox"}},"g":"c","n":5}
+PUT pq/_doc/6?refresh=true {"q":{"nested":{"path":"l","query":{"bool":{"must":[{"term":{"l.a":"x"}},{"term":{"l.b":2}}]}}}},"n":6}
+PUT pq/_doc/7?refresh=true {"g":"none","n":7}
+PUT pq/_doc/8?refresh=true {"q":{"bool":{"must_not":[{"term":{"k":"red"}}]}},"n":8}
+PUT pq/_doc/9?refresh=true {"q":{"range":{"d":{"gte":"now-1d"}}},"n":9}
+PUT pq/_doc/10?refresh=true {"q":{"query_string":{"query":"t:quick AND k:blue"}},"n":10}
+PUT pq/_doc/11?refresh=true {"q":{"script":{"script":"doc['n'].size() > 0 && doc['n'].value > 5"}},"n":11}
+PUT pq/_doc/12?refresh=true {"q":{"geo_distance":{"distance":"100km","p":[2,48]}},"n":12}
+PUT pq/_doc/13?refresh=true {"q":{"exists":{"field":"zz"}},"n":13}
+PUT pq/_doc/e1 {"q":{"term":{"nope":"x"}}}
+PUT pq/_doc/e2 {"q":{"nope":{"k":"x"}}}
+PUT pq/_doc/e3 {"q":"x"}
+PUT pq/_doc/e4 {"q":[{"match_all":{}},{"match_all":{}}]}
+PUT pq/_doc/e5 {"q":null}
+PUT pq/_doc/e6 {"q":{}}
+PUT pq/_doc/e7 {"q":{"has_child":{"type":"a","query":{"match_all":{}}}}}
+PUT pq/_doc/e8 {"q":{"has_parent":{"parent_type":"a","query":{"match_all":{}}}}}
+PUT pq/_doc/e9 {"q":{"range":{"n":{"gte":"word"}}}}
+PUT pq/_doc/e10 {"q":{"percolate":{"field":"q","document":{"t":"x"}}}}
+PUT pq/_doc/e11 {"q":{"match_all":{}},"q2":5}
+PUT pq/_doc/e12 {"q":{"match_all":{},"match":{"t":"x"}}}
+PUT pq/_doc/e13 {"q":{"match":{"t":{"query":"x","nope":1}}}}
+PUT pq/_doc/e14 {"q":{"terms":{"k":{"index":"pq","id":"1","path":"g"}}}}
+PUT pq/_doc/e15 {"q":[{"match_all":{}}]}
+PUT pq/_doc/e16 {"q":5}
+PUT pq/_doc/e17 {"q":[]}
+POST pq/_refresh
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"the quick brown fox","k":"red","n":20}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"the quick brown fox","k":"red","n":20}}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"l":[{"a":"x","b":1},{"a":"y","b":2}]}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"l":[{"a":"x","b":2},{"a":"y","b":2}]}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"d":"2099-01-01","p":[2.1,48.1]}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[{"t":"fox"},{"t":"quick","k":"blue"},{"k":"red","n":7}]}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[]}}}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[{"t":"fox"}],"name":"mine"}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"bool":{"should":[{"percolate":{"field":"q","document":{"t":"fox"},"name":"one"}},{"percolate":{"field":"q","document":{"k":"red"},"name":"two"}}]}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"bool":{"should":[{"percolate":{"field":"q","document":{"t":"fox"}}},{"percolate":{"field":"q","document":{"k":"red"}}}]}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"bool":{"filter":[{"percolate":{"field":"q","document":{"t":"fox"}}},{"term":{"g":"a"}}]}}}
+POST pq/_search {"query":{"constant_score":{"filter":{"percolate":{"field":"q","document":{"t":"fox"}}}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"the quick brown fox","n":20}}},"highlight":{"fields":{"t":{}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[{"t":"the quick brown fox","n":20},{"t":"a fox"}]}},"highlight":{"fields":{"t":{}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"a fox"},"name":"z"}},"highlight":{"fields":{"t":{}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"nope","document":{"t":"x"}}}}
+POST pq/_search {"query":{"percolate":{"field":"k","document":{"t":"x"}}}}
+POST pq/_search {"query":{"percolate":{"document":{"t":"x"}}}}
+POST pq/_search {"query":{"percolate":{"field":"q"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"x"},"documents":[{"t":"x"}]}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"x"},"index":"pq","id":"1"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":"x"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"x"},"nope":1}}}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pq","id":"nope"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"nope","id":"1"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pq"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"n":"word"}}}}
+!PUT pd/_doc/1?refresh=true {"t":"quick fox","n":12}
+!PUT pd/_doc/2?refresh=true&routing=r {"t":"fox","n":12}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pd","id":"1"}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pd","id":"2","routing":"r"}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pd","id":"1","version":1}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pd","id":"1","version":7}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pd","id":"1","preference":"_local"}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"new":"field","t":"fox"}}},"sort":["n"],"_source":false}
+GET pq/_mapping
+POST pq/_search {"query":{"exists":{"field":"q"}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"term":{"q":"x"}}}
+POST pq/_search {"query":{"match":{"q":"x"}}}
+POST pq/_search {"sort":["q"]}
+POST pq/_search {"size":0,"aggs":{"a":{"terms":{"field":"q"}}}}
+POST pq/_search {"size":2,"sort":["n"],"_source":false,"fields":["q"]}
+POST pq/_search {"size":2,"sort":["n"],"_source":false,"docvalue_fields":["q"]}
+POST pq/_search {"size":1,"sort":["n"],"_source":false,"fields":["*"]}
+GET pq/_field_caps?fields=*
+GET pq/_doc/1
+POST pq/_search {"query":{"match_all":{}},"sort":["n"],"size":1}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"},"boost":2,"_name":"nm"}},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"explain":true,"_source":false,"size":1}
+POST pq/_explain/1 {"query":{"percolate":{"field":"q","document":{"t":"fox"}}}}
+POST pq/_validate/query?explain=true {"query":{"percolate":{"field":"q","document":{"t":"fox"}}}}
+POST pq/_count {"query":{"percolate":{"field":"q","document":{"t":"fox"}}}}
+POST pq/_search {"size":0,"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"aggs":{"g":{"terms":{"field":"g"}}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"l":[{"a":"x","b":1},{"a":"y","b":2}]}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"l":[{"a":"x","b":2},{"a":"y","b":2}]}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"d":"2099-01-01","p":[2.1,48.1]}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[{"t":"fox"},{"t":"quick","k":"blue"},{"k":"red","n":7}]}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[{"t":"fox"},{"t":"quick quick quick","k":"blue"},{"k":"red","n":7,"t":"a very long text about a fox"}]}},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[{"t":"fox"}],"name":"mine"}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"bool":{"should":[{"percolate":{"field":"q","document":{"t":"fox"},"name":"one"}},{"percolate":{"field":"q","document":{"k":"red"},"name":"two"}}]}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"bool":{"should":[{"percolate":{"field":"q","document":{"t":"fox"}}},{"percolate":{"field":"q","document":{"k":"red"}}}]}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"constant_score":{"filter":{"percolate":{"field":"q","document":{"t":"fox"}}}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[{"t":"the quick brown fox","n":20},{"t":"a fox"}]}},"highlight":{"fields":{"t":{}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"a fox"},"name":"z"}},"highlight":{"fields":{"t":{}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"bool":{"should":[{"percolate":{"field":"q","documents":[{"t":"a fox"},{"t":"quick"}],"name":"z"}},{"percolate":{"field":"q","document":{"t":"brown fox"},"name":"y"}}]}},"highlight":{"fields":{"t":{},"k":{}},"pre_tags":["["],"post_tags":["]"]},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"bool":{"should":[{"percolate":{"field":"q","documents":[{"t":"a fox"},{"t":"quick"}]}},{"percolate":{"field":"q","document":{"t":"brown fox"}}}]}},"highlight":{"fields":{"t":{}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"},"boost":2,"_name":"nm"}},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"explain":true,"_source":false,"size":1}
+POST pq/_count {"query":{"percolate":{"field":"q","document":{"t":"fox"}}}}
+POST pq/_search {"size":0,"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"aggs":{"g":{"terms":{"field":"g"}}}}
+POST pq/_search {"size":0,"aggs":{"g":{"filter":{"percolate":{"field":"q","document":{"t":"fox"}}}}}}
+POST pq/_search {"query":{"bool":{"must_not":[{"percolate":{"field":"q","document":{"t":"fox"}}}]}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"match_all":{}},"post_filter":{"percolate":{"field":"q","document":{"t":"fox"}}},"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"fields":["g"],"sort":["n"],"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"stored_fields":["_none_"],"sort":["n"]}
+POST pq/_search {"query":{"function_score":{"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"weight":3}},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"collapse":{"field":"g"},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"fox"}}},"rescore":{"window_size":3,"query":{"rescore_query":{"percolate":{"field":"q","document":{"t":"quick fox"}}}}},"_source":false}
+!DELETE pr
+PUT pr {"mappings":{"properties":{"o":{"properties":{"q":{"type":"percolator"}}},"ne":{"type":"nested","properties":{"q":{"type":"percolator"},"a":{"type":"keyword"}}},"k":{"type":"keyword","fields":{"p":{"type":"percolator"}}},"q2":{"type":"percolator","copy_to":"k"},"t":{"type":"text","fields":{"raw":{"type":"keyword"}}},"al":{"type":"alias","path":"q2"}}}}
+PUT pr {"mappings":{"properties":{"o":{"properties":{"q":{"type":"percolator"}}},"ne":{"type":"nested","properties":{"q":{"type":"percolator"},"a":{"type":"keyword"}}},"q2":{"type":"percolator"},"t":{"type":"text","fields":{"raw":{"type":"keyword"}}},"al":{"type":"alias","path":"q2"}}}}
+PUT pr/_doc/1?refresh=true {"o":{"q":{"term":{"t":"x"}}}}
+PUT pr/_doc/2?refresh=true {"ne":[{"q":{"term":{"t":"x"}},"a":"1"},{"q":{"term":{"t":"y"}},"a":"2"}]}
+PUT pr/_doc/3?refresh=true {"q2":{"term":{"t.raw":"X y"}}}
+PUT pr/_doc/4?refresh=true {"o.q":{"match_all":{}},"q2":{"match_all":{}}}
+POST pr/_search {"query":{"percolate":{"field":"o.q","document":{"t":"X y"}}},"_source":false}
+POST pr/_search {"query":{"percolate":{"field":"q2","document":{"t":"X y"}}},"_source":false}
+POST pr/_search {"query":{"percolate":{"field":"al","document":{"t":"X y"}}},"_source":false}
+POST pr/_search {"query":{"percolate":{"field":"ne.q","document":{"t":"X y"}}},"_source":false}
+POST pr/_search {"query":{"nested":{"path":"ne","query":{"percolate":{"field":"ne.q","document":{"t":"X y"}}},"inner_hits":{}}},"_source":false}
+PUT pr/_mapping {"properties":{"q3":{"type":"percolator","index":false}}}
+PUT pr/_mapping {"properties":{"q3":{"type":"percolator","doc_values":false}}}
+PUT pr/_mapping {"properties":{"q3":{"type":"percolator","meta":{"a":"b"}}}}
+PUT pr/_mapping {"properties":{"q3":{"type":"keyword"}}}
+GET pr/_mapping
+POST pr/_search {"query":{"percolate":{"field":"q2","document":{"t":"x"},"document_type":"_doc"}}}
+POST pr/_search {"query":{"percolate":{"field":"q2","document":{"t":"x"},"documents":null}}}
+POST pr/_search {"query":{"percolate":{"field":"q2","document":null}}}
+POST pr/_search {"query":{"percolate":{"field":"q2","documents":{"t":"x"}}}}
+POST pr/_search {"query":{"percolate":{"field":"q2","documents":["x"]}}}
+POST pr/_search {"query":{"percolate":{"field":"q2","document":{"_id":"x"}}}}
+POST pr,pq/_search {"query":{"percolate":{"field":"q2","document":{"t":"x"}}},"_source":false}
+POST pr,pq/_search {"query":{"percolate":{"field":"q","document":{"t":"x"}}},"_source":false,"sort":["n"]}
+POST pr/_search {"query":{"percolate":{"field":"q2","document":{"q2":{"match_all":{}}}}},"_source":false}
+POST pr/_search {"query":"x"}
+PUT pr/_doc/s1 {"q2":{"bool":{"filter":[{"has_child":{"type":"a","query":{"match_all":{}}}}]}}}
+PUT pr/_doc/s2 {"q2":{"knn":{"field":"v","query_vector":[1,2],"num_candidates":3}}}
+PUT pr/_doc/s3 {"q2":{"more_like_this":{"fields":["t"],"like":"x y","min_term_freq":1,"min_doc_freq":1}}}
+PUT pr/_doc/s4 {"q2":{"function_score":{"query":{"match":{"t":"x"}},"functions":[{"random_score":{}}]}}}
+PUT pr/_doc/s5 {"q2":{"script_score":{"query":{"match":{"t":"x"}},"script":{"source":"_score * 3"}}}}
+PUT pr/_doc/s6 {"q2":{"wrapper":{"query":"eyJtYXRjaF9hbGwiOnt9fQ=="}}}
+PUT pr/_doc/s7 {"q2":{"match":{"t":{"query":"x","_name":"a","boost":3}}}}
+PUT pr/_doc/s8?refresh=true {"q2":{"nested":{"path":"ne","query":{"term":{"ne.a":"1"}},"inner_hits":{}}}}
+POST pr/_search {"query":{"percolate":{"field":"q2","document":{"t":"x","ne":[{"a":"1"}]}}},"_source":false,"explain":false}
+POST pr/_search {"query":{"percolate":{"field":"q2","document":{"t":"x"}}},"highlight":{"fields":{"*":{}}},"_source":false}
+POST pq/_search {"query":{"range":{"q":{"gte":"x"}}}}
+POST pq/_search {"query":{"prefix":{"q":"x"}}}
+POST pq/_search {"query":{"wildcard":{"q":"x*"}}}
+POST pq/_search {"query":{"regexp":{"q":"x.*"}}}
+POST pq/_search {"query":{"fuzzy":{"q":"xy"}}}
+POST pq/_search {"query":{"terms":{"q":["x"]}}}
+POST pq/_search {"query":{"match_phrase":{"q":"x y"}}}
+POST pq/_search {"query":{"match_phrase_prefix":{"q":"x y"}}}
+POST pq/_search {"query":{"match_bool_prefix":{"q":"x y"}}}
+POST pq/_search {"query":{"multi_match":{"query":"x","fields":["q","t"]}}}
+POST pq/_search {"query":{"multi_match":{"query":"x","fields":["q"]}}}
+POST pq/_search {"query":{"query_string":{"query":"q:x"}}}
+POST pq/_search {"query":{"query_string":{"query":"x"}},"_source":false}
+POST pq/_search {"query":{"simple_query_string":{"query":"x","fields":["q"]}}}
+POST pq/_search {"query":{"span_term":{"q":"x"}}}
+POST pq/_search {"query":{"intervals":{"q":{"match":{"query":"x"}}}}}
+POST pq/_search {"query":{"term":{"q":{"value":"x","case_insensitive":true}}}}
+POST pq/_search {"query":{"distance_feature":{"field":"q","origin":"now","pivot":"1d"}}}
+POST pq/_search {"query":{"script":{"script":"doc['q'].size() > 0"}}}
+POST pq/_search {"size":0,"aggs":{"a":{"value_count":{"field":"q"}}}}
+POST pq/_search {"size":0,"aggs":{"a":{"missing":{"field":"q"}}}}
+POST pq/_search {"size":0,"aggs":{"a":{"filter":{"exists":{"field":"q"}}}}}
+POST pq/_search {"size":0,"aggs":{"a":{"cardinality":{"field":"q"}}}}
+POST pq/_search {"collapse":{"field":"q"}}
+POST pq/_search {"size":1,"stored_fields":["q"]}
+POST pq/_search {"query":{"percolate":{"field":"q","id":"1"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":null}}}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":null}}}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":["x"]}}}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[[{"t":"fox"}]]}}}
+POST pq/_search {"query":{"percolate":{"field":5,"document":{}}}}
+POST pq/_search {"query":{"percolate":{"field":["q"],"document":{}}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{},"name":5}},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{},"name":null}},"_source":false}
+POST pq/_search {"query":{"percolate":{"field":"q","documents":[{"t":"x"}],"index":"pq","id":"1"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"x"},"index":"pq"}},"_source":false,"size":1}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"x"},"id":"1"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"t":"x"},"routing":"a","preference":"b","version":3}},"_source":false,"size":1}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pd","id":"1","version":"x"}}}
+POST pq/_search {"query":{"percolate":{"field":"q","index":"pd","id":1}},"size":0}
+POST pq/_search {"query":{"percolate":"x"}}
+POST pq/_search {"query":{"percolate":{}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"_id":"x"}}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"":"x"}}}}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"q":{"match_all":{}}}}},"size":0}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"q":{"nope":{}}}}},"size":0}
+POST pq/_search {"query":{"percolate":{"field":"q","document":{"q":5}}},"size":0}
+!DELETE ps1
+PUT ps1 {"mappings":{"properties":{"q":{"type":"percolator"},"t":{"type":"text"},"k":{"type":"keyword"},"c":{"type":"text","similarity":"my"},"n":{"type":"long"}}},"settings":{"number_of_shards":1,"index":{"similarity":{"my":{"type":"BM25","k1":2,"b":0.1}}}}}
+!PUT ps1/_doc/1 {"q":{"match":{"t":"fox"}},"n":1}
+!PUT ps1/_doc/2 {"q":{"term":{"k":"red"}},"n":2}
+!PUT ps1/_doc/3 {"q":{"match":{"c":"fox"}},"n":3}
+!PUT ps1/_doc/4 {"q":{"match_phrase":{"t":"brown fox"}},"n":4}
+!PUT ps1/_doc/5 {"q":{"match":{"t":{"query":"fox","boost":3}}},"n":5}
+!PUT ps1/_doc/6 {"q":{"constant_score":{"filter":{"match":{"t":"fox"}},"boost":3}},"n":6}
+!PUT ps1/_doc/7 {"q":{"function_score":{"query":{"match":{"t":"fox"}},"script_score":{"script":"_score * 2"}}},"n":7}
+!PUT ps1/_doc/8 {"q":{"multi_match":{"query":"fox brown","type":"cross_fields","fields":["t","c"]}},"n":8}
+!PUT ps1/_doc/9 {"q":{"combined_fields":{"query":"fox brown","fields":["t"]}},"n":9}
+!PUT ps1/_doc/10 {"q":{"span_near":{"clauses":[{"span_term":{"t":"brown"}},{"span_term":{"t":"fox"}}],"slop":1}},"n":10}
+!PUT ps1/_doc/11 {"q":{"intervals":{"t":{"match":{"query":"brown fox"}}}},"n":11}
+!PUT ps1/_doc/12 {"q":{"bool":{"should":[{"match":{"t":"fox"}},{"term":{"k":"red"}},{"range":{"n":{"gte":1}}}]}},"n":12}
+!PUT ps1/_doc/13?refresh=true {"q":{"prefix":{"t":"fo"}},"n":13}
+POST ps1/_search {"track_scores":true,"size":20,"sort":["n"],"_source":false,"query":{"percolate":{"field":"q","document":{"t":"the quick brown fox and another fox","k":"red","c":"a fox is a fox","n":5}}}}
+POST ps1/_search {"track_scores":true,"size":20,"sort":["n"],"_source":false,"query":{"percolate":{"field":"q","documents":[{"t":"the quick brown fox and another fox"},{"k":"red","c":"a fox is a fox","n":5},{"t":"fox","k":["red","blue"]}]}}}

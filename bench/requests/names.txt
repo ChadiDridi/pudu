@@ -1,0 +1,177 @@
+!DELETE dn
+PUT dn {"mappings":{"properties":{"a":{"type":"object","enabled":false},"f":{"type":"flattened"},"n":{"type":"nested"},"k":{"type":"keyword"},"g":{"type":"geo_point"},"d":{"type":"object","dynamic":false},"s":{"type":"object","dynamic":"strict"},"b":{"type":"object","subobjects":false}}},"settings":{"index.mapping.ignore_malformed":false}}
+!PUT dn/_doc/1?refresh=true {"a.b":5}
+!PUT dn/_doc/2?refresh=true {"a.b":{"c":1}}
+PUT dn/_doc/3?refresh=true {"f.x":"y"}
+PUT dn/_doc/4?refresh=true {"n.x":5}
+PUT dn/_doc/5?refresh=true {"k.x":5}
+PUT dn/_doc/6?refresh=true {"g.lat":5,"g.lon":6}
+!PUT dn/_doc/7?refresh=true {"d.x":5}
+PUT dn/_doc/8?refresh=true {"s.x":5}
+!PUT dn/_doc/9?refresh=true {"b.x.y":5}
+!PUT dn/_doc/10?refresh=true {"b":{"x.z":5}}
+PUT dn/_doc/11?refresh=true {"a.b":5,"a":{"c":2}}
+!PUT dn/_doc/12?refresh=true {"m.":5}
+!PUT dn/_doc/13?refresh=true {"o":{"p.":5}}
+PUT dn/_doc/14 {"o":{"":5}}
+PUT dn/_doc/15 {"o":{" ":5}}
+PUT dn/_doc/16 {"d":{"":5}}
+PUT dn/_doc/17 {"d":{"u":{"":5}}}
+PUT dn/_doc/18 {"b":{"":5}}
+PUT dn/_doc/19 {"b":{"a..b":5}}
+PUT dn/_doc/20 {"b":{" ":5}}
+PUT dn/_doc/21 {"b":{".":5}}
+PUT dn/_doc/22 {"a":{"":5}}
+PUT dn/_doc/23 {"f":{"":5}}
+PUT dn/_doc/24 {"":5}
+PUT dn/_doc/25 {"x..y":5}
+PUT dn/_doc/26 {".x":5}
+PUT dn/_doc/27 {"x. .y":5}
+PUT dn/_doc/28 {"x .y":5}
+PUT dn/_doc/29 {" x.y":5}
+PUT dn/_doc/30 {"...":5}
+PUT dn/_doc/31 {"n":{"":1}}
+PUT dn/_doc/32 {"\t":1}
+PUT dn/_doc/33 {"x.\t.y":1}
+GET dn/_mapping
+POST dn/_search {"query":{"exists":{"field":"a.b"}},"_source":false}
+POST dn/_search {"query":{"term":{"f.x":"y"}},"_source":false}
+POST dn/_search {"query":{"nested":{"path":"n","query":{"term":{"n.x":5}}}},"_source":false}
+POST dn/_search {"query":{"term":{"m":5}},"_source":false}
+POST dn/_search {"query":{"term":{"o.p":5}},"_source":false}
+POST dn/_search {"query":{"exists":{"field":"g"}},"_source":false}
+!PUT dn/_doc/n1?refresh=true {"n.x":7,"n":[{"y":"b"},{"y":"c"}]}
+!PUT dn/_doc/n2?refresh=true {"n":[{"y":"d"},{"y":"e"}],"n.y":"f","u.v.":"some words here"}
+POST dn/_search {"query":{"nested":{"path":"n","query":{"exists":{"field":"n.y"}},"inner_hits":{"fields":["n.y"],"highlight":{"fields":{"n.y":{}}}}}},"_source":false}
+POST dn/_search {"query":{"nested":{"path":"n","query":{"match":{"n.y":"f"}},"inner_hits":{"highlight":{"fields":{"n.y":{}}}}}},"_source":false}
+POST dn/_search {"query":{"match":{"u.v":"words"}},"fields":["*"],"highlight":{"fields":{"*":{}}}}
+POST dn/_search {"query":{"match_all":{}},"fields":["*"],"size":50,"sort":"_id"}
+!PUT _index_template/ent {"index_patterns":["en*"],"template":{"settings":{"index.mapping.ignore_malformed":false}}}
+!DELETE en
+PUT en/_doc/1 {"":{"field":true}}
+PUT en/_doc/2 {"":"x"}
+PUT en/_doc/3 {"a":{"":5}}
+PUT en/_doc/4 {"a":{"":{"b":5}}}
+PUT en/_doc/5 {".":5}
+PUT en/_doc/6 {".a":5}
+PUT en/_doc/7 {"a.":5}
+PUT en/_doc/8 {"a..b":5}
+PUT en/_doc/9 {" ":5}
+PUT en/_doc/10 {"a. .b":5}
+PUT en/_doc/11 {"o":{".":5}}
+PUT en/_doc/12 {"o":{".a":5}}
+PUT en/_doc/13 {"":null}
+PUT en/_doc/14 {"":{}}
+PUT en/_doc/15 {"":[]}
+PUT en/_doc/16 {"a.b.":{"c":1}}
+PUT en/_doc/17 {"..":1}
+PUT en/_doc/18 {"x":[{"":1}]}
+PUT en/_doc/19 {" a":5}
+PUT en/_doc/20 {"q ":{"r":5}}
+GET en/_mapping
+!DELETE en2
+PUT en2 {"mappings":{"properties":{"":{"type":"long"}}}}
+!DELETE en2
+PUT en2 {"mappings":{"properties":{"a":{"properties":{"":{"type":"long"}}}}}}
+!DELETE en2
+PUT en2 {"mappings":{"properties":{"a.":{"type":"long"}}}}
+!DELETE en2
+PUT en2 {"mappings":{"properties":{".a":{"type":"long"}}}}
+!DELETE en2
+PUT en2 {"mappings":{"properties":{"a..b":{"type":"long"}}}}
+!DELETE en2
+PUT en2 {"mappings":{"properties":{" ":{"type":"long"}}}}
+!DELETE en2
+PUT en2 {"mappings":{"dynamic":false,"properties":{"a":{"type":"long"},"e":{"type":"object","enabled":false},"fl":{"type":"flattened"}}}}
+PUT en2/_doc/1 {"":{"field":true}}
+PUT en2/_doc/2 {"":"x"}
+PUT en2/_doc/3 {"b":{"":5}}
+PUT en2/_doc/4 {".a":5}
+PUT en2/_doc/5 {"e":{"":5}}
+PUT en2/_doc/6 {"fl":{"":5}}
+PUT en2/_doc/7 {"b..c":5}
+!DELETE en3
+PUT en3 {"mappings":{"dynamic":"runtime"}}
+PUT en3/_doc/1 {"":{"field":true}}
+PUT en3/_doc/2 {"":"x"}
+!DELETE en4
+PUT en4 {"mappings":{"subobjects":false}}
+PUT en4/_doc/1 {"":{"field":true}}
+PUT en4/_doc/2 {"a.":"x"}
+PUT en4/_doc/3 {"a..b":"x"}
+PUT en4/_doc/4 {"":"x"}
+PUT en4 {"mappings":{"runtime":{"":{"type":"long"}}}}
+!DELETE _index_template/ent
+!DELETE dn
+!PUT dn {"mappings":{"properties":{"k":{"type":"keyword"}}}}
+!PUT dn/_doc/1?refresh=true {"k":"a"}
+POST dn/_search {"sort":"_id"}
+POST dn/_search {"sort":[{"_id":"desc"}]}
+POST dn/_search {"sort":[{"_index":"desc"}]}
+POST dn/_search {"sort":[{"_source":"desc"}]}
+POST dn/_search {"sort":[{"_routing":"desc"}]}
+POST dn/_search {"sort":[{"_field_names":"desc"}]}
+POST dn/_search {"sort":[{"_ignored":"desc"}]}
+POST dn/_search {"sort":[{"_version":"desc"}]}
+POST dn/_search {"sort":[{"_seq_no":"desc"}]}
+POST dn/_search {"sort":[{"_tier":"desc"}]}
+POST dn/_search {"size":0,"aggs":{"a":{"terms":{"field":"_id"}}}}
+POST dn/_search {"size":0,"aggs":{"a":{"cardinality":{"field":"_id"}}}}
+POST dn/_search {"size":0,"aggs":{"a":{"terms":{"field":"_index"}}}}
+POST dn/_search {"size":0,"aggs":{"a":{"value_count":{"field":"_id"}}}}
+POST dn/_search {"size":0,"aggs":{"a":{"terms":{"field":"_ignored"}}}}
+POST dn/_search {"docvalue_fields":["_id"]}
+POST dn/_search {"collapse":{"field":"_id"}}
+POST dn/_search {"sort":[{"nope":"desc"}]}
+!PUT dn/_doc/1?refresh=true {"k":"b"}
+!PUT dn/_doc/2?refresh=true {"k":"b"}
+POST dn/_search {"query":{"term":{"_version":1}}}
+POST dn/_search {"query":{"match":{"_version":1}}}
+POST dn/_search {"query":{"range":{"_version":{"gte":1}}}}
+POST dn/_search {"query":{"exists":{"field":"_version"}}}
+POST dn/_search {"query":{"terms":{"_version":[1,2]}}}
+POST dn/_search {"query":{"range":{"_seq_no":{"gte":1}}}}
+POST dn/_search {"query":{"term":{"_source":1}}}
+POST dn/_search {"query":{"term":{"_field_names":"k"}}}
+POST dn/_search {"query":{"exists":{"field":"_field_names"}}}
+POST dn/_search {"query":{"exists":{"field":"_id"}}}
+POST dn/_search {"query":{"exists":{"field":"_seq_no"}}}
+POST dn/_search {"query":{"exists":{"field":"_index"}}}
+POST dn/_search {"query":{"exists":{"field":"_routing"}}}
+POST dn/_search {"query":{"range":{"_id":{"gte":"1"}}}}
+POST dn/_search {"query":{"prefix":{"_id":"1"}}}
+POST dn/_search {"query":{"wildcard":{"_id":"1*"}}}
+POST dn/_search {"query":{"regexp":{"_id":"1.*"}}}
+POST dn/_search {"query":{"fuzzy":{"_id":"1"}}}
+POST dn/_search {"query":{"match":{"_id":"1"}}}
+POST dn/_search {"query":{"term":{"_id":"1"}}}
+POST dn/_search {"query":{"terms":{"_id":["1","2"]}},"sort":"_seq_no"}
+POST dn/_search {"query":{"match_phrase":{"_id":"1"}}}
+POST dn/_search {"query":{"query_string":{"query":"_id:1"}}}
+POST dn/_search {"query":{"query_string":{"query":"_id:1*"}}}
+POST dn/_search {"query":{"term":{"_tier":"data_content"}}}
+POST dn/_search {"sort":[{"_version":"asc"}]}
+POST dn/_search {"size":0,"aggs":{"a":{"max":{"field":"_version"}},"b":{"terms":{"field":"_version"}},"c":{"value_count":{"field":"_version"}},"d":{"missing":{"field":"_version"}}}}
+POST dn/_search {"docvalue_fields":["_version","_seq_no"],"sort":"_seq_no"}
+POST dn/_search {"fields":["_version","_seq_no","_id","_index","_routing"],"sort":"_seq_no"}
+POST dn/_search {"fields":["_source"]}
+POST dn/_search {"query":{"script":{"script":"doc['_version'].value == 1"}}}
+POST dn/_search {"query":{"script":{"script":"doc['_id'].value == '1'"}}}
+POST dn/_search {"size":0,"aggs":{"a":{"missing":{"field":"_id"}}}}
+POST dn/_search {"size":0,"aggs":{"a":{"composite":{"sources":[{"a":{"terms":{"field":"_id"}}}]}}}}
+POST dn/_search {"size":0,"aggs":{"a":{"terms":{"field":"_source"}}}}
+POST dn/_search {"size":0,"aggs":{"a":{"top_hits":{"sort":[{"_id":"asc"}]}}}}
+POST dn/_search {"query":{"match_phrase_prefix":{"_id":"1"}}}
+POST dn/_search {"query":{"match_bool_prefix":{"_id":"1"}}}
+POST dn/_search {"query":{"multi_match":{"query":"1","fields":["_id","k"]}}}
+POST dn/_search {"query":{"multi_match":{"query":"1","fields":["_id"],"type":"phrase"}}}
+POST dn/_search {"query":{"simple_query_string":{"query":"1 2","fields":["_id"]}}}
+POST dn/_search {"query":{"match":{"_id":"1 2"}}}
+POST dn/_search {"query":{"match":{"_id":{"query":"1","fuzziness":1}}}}
+POST dn/_search {"query":{"term":{"_id":{"value":"1","case_insensitive":true}}}}
+POST dn/_search {"query":{"query_string":{"query":"_id:\"1\""}}}
+POST dn/_search {"query":{"query_string":{"query":"_id:(1 OR 2)"}}}
+POST dn/_search {"query":{"query_string":{"query":"_id:[1 TO 2]"}}}
+POST dn/_search {"query":{"query_string":{"query":"_id:*"}}}
+POST dn/_search {"query":{"match":{"_id":1}},"explain":true}
+POST dn/_validate/query?explain=true {"query":{"match":{"_id":1}}}

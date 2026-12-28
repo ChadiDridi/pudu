@@ -1,22 +1,28 @@
 //! Queries that are kept in documents, and `percolate`, which finds those that match a document.
 //!
-//! Next to the field with such a query are two hidden columns: the query itself, and words of which a document has at
-//! least one if the query matches it. Only the queries with a word of the document are asked, each on its own, in a
-//! small index with nothing but the documents in question.
+//! Next to the field with such a query are hidden columns: the query itself, and groups of words, of each of which a
+//! document has at least one if the query matches it. One group is in the index, where the words of a document find it.
+//! Those of which the document has the other groups too are asked, each on its own, in a small index with nothing but
+//! the documents in question. If nobody wants to know a score, some need not be asked at all.
+//!
+//! Numbers have words too. Each stands for all numbers that begin with the same bits.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Write as _;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use anyhow::Result;
+use rustc_hash::FxHashSet;
 use serde_json::Value;
-use tantivy::columnar::StrColumn;
+use tantivy::columnar::{Column, MonotonicallyMappableToU64, StrColumn};
 use tantivy::fastfield::AliveBitSet;
 use tantivy::query::{
     BooleanQuery, EmptyScorer, EnableScoring, Explanation, Occur, Query, Scorer, TermQuery,
 };
-use tantivy::query::{TermSetQuery, Weight};
+use tantivy::query::{RangeQuery, TermSetQuery, Weight};
 use tantivy::schema::{Field, IndexRecordOption, OwnedValue};
 use tantivy::{DocId, DocSet, Score, SegmentReader, Term, TERMINATED};
 
@@ -28,20 +34,32 @@ use crate::halt::{self, Halt};
 use crate::lazy::{Late, Slow, MUCH};
 use crate::mapping::{push, Flat, Mapping, Target};
 use crate::scan::{Nested, Rescore};
-use crate::score::{AnyOf, Bool, Boosted, Combined, Constant, DisMax, Phrase};
+use crate::score::{AnyOf, Bool, Boosted, Combined, Constant, DisMax, Every, Phrase};
+use crate::sketch::hash_bytes;
 use crate::storage::loose::{blank, Loose};
 
 /// What the columns are called, after the name of the field.
 const QUERY: &str = "#query";
 const NEEDS: &str = "#needs";
+const ALSO: &str = "#also";
 /// In place of words, for queries that may match a document whatever is in it.
 const ANY: &str = "*";
 /// No value of a column may be longer than 65,530 bytes, and its name is a part of that.
 const PIECE: usize = 60_000;
 /// Queries that need more words than that are always asked.
 const MOST_NEEDS: usize = 4096;
+/// The same for the other groups, which are only there to save time.
+const MOST_ALSO: usize = 256;
+/// Of these are numbers made: three bits for the group, and the rest of the word.
+const GROUP: u32 = 60;
+const GROUPS: usize = 7;
+/// In place of all that, for queries that match if the document has the words.
+const EXACT: i64 = 1;
 /// Longer words are kept as a number that is made of them.
 const LONGEST: usize = 256;
+
+/// How many are read at once.
+const MOST_READ: usize = 256;
 
 /// Queries that cannot be asked about documents that are in no index.
 const HOMELESS: [&str; 6] =
@@ -60,6 +78,10 @@ impl Ctx<'_> {
     /// Like `resolve`, for a field that a query names.
     pub fn field(&self, name: &str) -> Target {
         let t = self.resolve(name);
+        if matches!(t, Target::Index(_)) {
+            // The index can have another name later.
+            self.depends();
+        }
         if let (Some(k), Target::Unmapped) = (&self.keeping, &t) {
             // Those have a type, but nothing in the index.
             if self.mapping.type_name(self.mapping.real(name)) == "object" {
@@ -109,14 +131,29 @@ pub fn keep(m: &Mapping, path: &str, v: &Value, out: &mut Flat) -> Result<()> {
     let (searcher, fields) = blank(m.analyzed)?;
     let mut ctx = Ctx::new(fields, m, &searcher, &[], 0, Failure::default());
     let keeping = ctx.keeping.insert(Default::default()).clone();
-    let q = ctx.parse(v).map_err(|e| wrong(&bare(&e)))?;
+    // What would keep the objects of `nested` fields out says nothing about documents that have none.
+    let q = ctx.parse_at(v, 0).map_err(|e| wrong(&bare(&e)))?;
     if let Some(f) = keeping.missing.take() {
         return Err(wrong(&format!("No field mapping can be found for the field with name [{f}]")).into());
     }
-    let words = if keeping.open.get() { None } else { needed(&*q) };
-    match words.filter(|l| l.len() <= MOST_NEEDS) {
-        Some(l) => l.into_iter().for_each(|w| push(&mut out.keyword, &needs, OwnedValue::Str(w))),
+    let mut need = if keeping.open.get() { Need::default() } else { needed(&*q) };
+    let all = need.groups.len();
+    need.groups.retain(|g| g.words.len() <= MOST_NEEDS);
+    let found = need.groups.len().min(1);
+    match best(&mut need.groups) {
+        Some(g) => g.words.into_iter().for_each(|w| push(&mut out.keyword, &needs, OwnedValue::Str(w))),
         None => push(&mut out.keyword, &needs, OwnedValue::Str(ANY.into())),
+    }
+    let also = format!("{path}{ALSO}");
+    need.groups.retain(|g| g.words.len() <= MOST_ALSO);
+    need.groups.truncate(GROUPS);
+    for (n, g) in (1..).zip(&need.groups) {
+        for w in &g.words {
+            push(&mut out.number, &also, OwnedValue::I64(n << GROUP | short(w)));
+        }
+    }
+    if need.exact && found + need.groups.len() == all {
+        push(&mut out.number, &also, OwnedValue::I64(EXACT));
     }
     let all = v.to_string();
     let mut rest = &all[..];
@@ -139,75 +176,201 @@ fn mark(field: Field, word: &[u8]) -> String {
     let mut out = field.field_id().to_string();
     match std::str::from_utf8(word) {
         Ok(s) if s.len() <= LONGEST => out.push_str(s),
-        // FNV-1a. If two words give the same, a query is asked that would not have to be.
+        // If two words give the same, a query is asked that would not have to be.
         _ => {
-            let add = |h: u64, b: &u8| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
-            let _ = write!(out, "#{:016x}", word.iter().fold(0xcbf2_9ce4_8422_2325, add));
+            let _ = write!(out, "#{:016x}", hash_bytes(word));
         }
     }
     out
 }
 
-/// Words of which a document has at least one if it matches a query. `None` if nothing is known about it. What finds
-/// nothing in an empty index may do so because patterns stand for no word there, so nothing is known about that either.
-fn needed(q: &dyn Query) -> Option<Vec<String>> {
-    let any = |l: &[Q]| -> Option<Vec<String>> {
-        let l = l.iter().map(|q| needed(&**q)).collect::<Option<Vec<_>>>()?;
-        Some(l.concat()).filter(|l| !l.is_empty() && l.len() <= MOST_NEEDS)
-    };
-    let mut l = if let Some(b) = q.downcast_ref::<Bool>() {
-        let musts = b.must.iter().chain(&b.filter);
-        let mut l: Vec<_> = musts.clone().filter_map(|q| needed(&**q)).collect();
-        if b.least > 0 || musts.count() == 0 {
-            l.extend(any(&b.should));
+/// A word as a number.
+fn short(w: &str) -> i64 {
+    (hash_bytes(w.as_bytes()) >> (64 - GROUP)) as i64
+}
+
+/// The bits of a number, in the order of the numbers. Large whole ones that are close together have the same.
+fn bits(n: f64) -> u64 {
+    // There are two of zero.
+    let b = (n + 0.0).to_bits();
+    if b >> 63 == 1 {
+        !b
+    } else {
+        b | 1 << 63
+    }
+}
+
+/// The word for all numbers that are the same but for some of the last bits.
+fn number(path: &str, bits: u64, without: u32) -> String {
+    format!("n{path}\0{without:x} {:x}", bits >> without)
+}
+
+/// How many bits are left out.
+fn steps() -> impl Iterator<Item = u32> {
+    (0..64).step_by(4)
+}
+
+/// How many words a range of numbers may need at most, which is why some bits are left out.
+const WIDTH: u64 = 8;
+
+/// A range of numbers in a query that will be kept.
+#[derive(Clone, Debug)]
+pub struct Between(pub Bound<Term>, pub Bound<Term>);
+
+impl Query for Between {
+    fn weight(&self, s: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        RangeQuery::new(self.0.clone(), self.1.clone()).weight(s)
+    }
+}
+
+impl Between {
+    fn group(&self) -> Option<Group> {
+        let end = |b: &Bound<Term>| match b {
+            Bound::Included(t) | Bound::Excluded(t) => {
+                // The path, a letter for the type and the value.
+                let (rest, v) = t.serialized_value_bytes().split_last_chunk::<8>()?;
+                let ((kind, path), v) = (rest.split_last()?, u64::from_be_bytes(*v));
+                let n = match kind {
+                    b'i' | b'd' => i64::from_u64(v) as f64,
+                    b'u' => v as f64,
+                    b'f' => f64::from_u64(v),
+                    _ => return None,
+                };
+                let path = std::str::from_utf8(path.strip_suffix(&[0])?).ok()?;
+                // That is how names are put together there.
+                Some((path.replace('\u{1}', "."), n))
+            }
+            Bound::Unbounded => None,
+        };
+        let (lo, hi) = (end(&self.0), end(&self.1));
+        let path = lo.as_ref().or(hi.as_ref())?.0.clone();
+        let from = bits(lo.map_or(f64::NEG_INFINITY, |b| b.1));
+        let to = bits(hi.map_or(f64::INFINITY, |b| b.1));
+        let without = steps().find(|s| (to >> s).saturating_sub(from >> s) < WIDTH)?;
+        let words = (from >> without..=to >> without).map(|b| number(&path, b << without, without)).collect();
+        // With less than the first eleven bits, not even the size is known.
+        Some(Group { words, vague: without > 52 }).filter(|g: &Group| !g.words.is_empty())
+    }
+}
+
+/// Words of which a document has at least one if it matches a query.
+#[derive(Clone, Default)]
+struct Group {
+    words: Vec<String>,
+    /// Whether most documents have one.
+    vague: bool,
+}
+
+/// What is known about a query: a document that it matches has a word of each group. If there is no group, nothing is
+/// known.
+#[derive(Default)]
+struct Need {
+    groups: Vec<Group>,
+    /// Whether it matches each document that has them. Only true for documents without other ones inside.
+    exact: bool,
+}
+
+impl Need {
+    fn one(words: Vec<String>) -> Need {
+        // A word that is not kept as it is could be another one.
+        let exact = words.iter().all(|w| !w.contains('#'));
+        let groups = if words.is_empty() { vec![] } else { vec![Group { words, vague: false }] };
+        Need { exact: exact && !groups.is_empty(), groups }
+    }
+
+    /// For a query that needs all of these.
+    fn all(l: Vec<Need>) -> Need {
+        let exact = l.iter().all(|n| n.exact);
+        Need { groups: l.into_iter().flat_map(|n| n.groups).collect(), exact }
+    }
+
+    /// For one that needs any of them.
+    fn any(l: Vec<Need>) -> Need {
+        let exact = !l.is_empty() && l.iter().all(|n| n.exact && n.groups.len() == 1);
+        let mut out = Group::default();
+        for mut n in l {
+            let Some(g) = best(&mut n.groups) else { return Need::default() };
+            out.words.extend(g.words);
+            out.vague |= g.vague;
         }
-        best(l)?
+        let groups = if out.words.is_empty() { vec![] } else { vec![out] };
+        Need { groups, exact }
+    }
+
+    fn not_exact(self) -> Need {
+        Need { exact: false, ..self }
+    }
+}
+
+/// What finds nothing in an empty index may do so because patterns stand for no word there, so nothing is known about
+/// that.
+fn needed(q: &dyn Query) -> Need {
+    let each = |l: &[Q]| -> Vec<Need> { l.iter().map(|q| needed(&**q)).collect() };
+    let mut need = if let Some(b) = q.downcast_ref::<Bool>() {
+        let mut l = each(&b.must);
+        l.extend(each(&b.filter));
+        let first = l.is_empty();
+        if !b.should.is_empty() && (b.least > 0 || first) {
+            let any = Need::any(each(&b.should));
+            l.push(if b.least > 1 { any.not_exact() } else { any });
+        }
+        let all = Need::all(l);
+        if b.not.is_empty() && !(first && b.should.is_empty()) {
+            all
+        } else {
+            all.not_exact()
+        }
     } else if let Some(b) = q.downcast_ref::<BooleanQuery>() {
-        let of = |o: Occur| b.clauses().iter().filter(move |c| c.0 == o).map(|c| &c.1);
-        let mut l: Vec<_> = of(Occur::Must).filter_map(|q| needed(&**q)).collect();
-        if of(Occur::Must).count() == 0 {
-            l.extend(any(&of(Occur::Should).map(|q| q.box_clone()).collect::<Vec<_>>()));
+        let of = |o: Occur| b.clauses().iter().filter(move |c| c.0 == o).map(|c| needed(&*c.1));
+        let mut l: Vec<_> = of(Occur::Must).collect();
+        if l.is_empty() {
+            l.push(Need::any(of(Occur::Should).collect()));
         }
-        best(l)?
+        Need::all(l).not_exact()
     } else if let Some(d) = q.downcast_ref::<DisMax>() {
-        any(&d.list)?
+        Need::any(each(&d.list))
     } else if let Some(p) = q.downcast_ref::<Phrase>() {
         let one =
-            |s: &crate::score::Slot| s.words.iter().map(|(p, w)| marked(&p.term(w))).collect::<Vec<_>>();
-        best(p.slots.iter().map(one).filter(|l| !l.is_empty()).collect())?
+            |s: &crate::score::Slot| Need::one(s.words.iter().map(|(p, w)| marked(&p.term(w))).collect());
+        Need::all(p.slots.iter().map(one).collect()).not_exact()
     } else if let Some(b) = q.downcast_ref::<Boosted>() {
-        needed(&*b.0)?
+        needed(&*b.0)
     } else if let Some(c) = q.downcast_ref::<Constant>() {
-        needed(&*c.0)?
+        needed(&*c.0)
     } else if let Some(r) = q.downcast_ref::<Rescore>() {
-        needed(&*r.inner)?
+        needed(&*r.inner).not_exact()
     } else if let Some(n) = q.downcast_ref::<Nested>() {
-        needed(&*n.query)?
+        needed(&*n.query).not_exact()
     } else if let Some(a) = q.downcast_ref::<AnyOf>() {
-        a.words.iter().map(|(w, _)| marked(&a.place.term(w))).collect()
+        Need::one(a.words.iter().map(|(w, _)| marked(&a.place.term(w))).collect())
     } else if let Some(c) = q.downcast_ref::<Combined>() {
-        c.parts.iter().flat_map(|p| c.words.iter().map(|w| marked(&p.place.term(w)))).collect()
+        let words = c.parts.iter().flat_map(|p| c.words.iter().map(|w| marked(&p.place.term(w))));
+        Need::one(words.collect()).not_exact()
     } else if q.is::<TermQuery>() || q.is::<TermSetQuery>() {
         let mut l = Vec::new();
         q.query_terms(&mut |t, _| l.push(marked(t)));
-        l
+        Need::one(l)
+    } else if let Some(b) = q.downcast_ref::<Between>() {
+        Need { groups: b.group().into_iter().collect(), exact: false }
     } else {
-        return None;
+        Need { groups: vec![], exact: q.is::<Every>() }
     };
-    l.sort_unstable();
-    l.dedup();
-    Some(l).filter(|l| !l.is_empty())
+    for g in &mut need.groups {
+        g.words.sort_unstable();
+        g.words.dedup();
+    }
+    need
 }
 
 fn marked(t: &Term) -> String {
     mark(t.field(), t.serialized_value_bytes())
 }
 
-/// Of several that a document needs, the one that the fewest documents will have: that with the fewest words, and with
-/// the longest ones.
-fn best(l: Vec<Vec<String>>) -> Option<Vec<String>> {
-    let much = |l: &Vec<String>| (l.len(), std::cmp::Reverse(l.iter().map(String::len).min()));
-    l.into_iter().min_by_key(much)
+/// Takes the group out that the fewest documents will have: that with the fewest words, and with the longest ones.
+fn best(l: &mut Vec<Group>) -> Option<Group> {
+    let much = |g: &Group| (g.vague, g.words.len(), std::cmp::Reverse(g.words.iter().map(String::len).min()));
+    let n = (0..l.len()).min_by_key(|n| much(&l[*n]))?;
+    Some(l.remove(n))
 }
 
 /// Some documents, and what it takes to ask the queries in a field about them.
@@ -220,6 +383,8 @@ pub struct Asking {
     pub loose: Loose,
     /// The words of the documents in the column of those that queries need.
     needs: Vec<Term>,
+    /// The same as numbers, for the other groups.
+    also: FxHashSet<i64>,
     pub now: i64,
     failure: Failure,
 }
@@ -291,36 +456,41 @@ impl Ctx<'_> {
         };
         let loose = Loose::new(self.mapping, docs)
             .map_err(|e| wrong(format!("failed to create query: {}", bare(&e))))?;
-        let needs = needs_of(&loose, self.fields.keyword, &format!("{path}{NEEDS}"))?;
+        let words = words_of(&loose)?;
+        let column = format!("{path}{NEEDS}");
+        let of = |word: &str| {
+            let mut t = Term::from_field_json_path(self.fields.keyword, &column, true);
+            t.append_type_and_str(word);
+            t
+        };
+        let mut needs: Vec<_> = words.iter().map(|w| of(w)).chain([of(ANY)]).collect();
+        // In the order of the list that they are looked for in.
+        needs.sort_unstable();
+        let also = words.iter().map(|w| short(w)).collect();
         let name = o.get("name").map(text);
         let (now, failure) = (self.now, self.failure.clone());
-        let asking = Arc::new(Asking { name, field: path, list, loose, needs, now, failure });
+        let asking = Arc::new(Asking { name, field: path, list, loose, needs, also, now, failure });
         self.percolates.borrow_mut().push(asking.clone());
         Ok(Box::new(Percolate(asking)))
     }
 }
 
-/// All words of some documents, where the queries that need them say so.
-fn needs_of(loose: &Loose, field: Field, column: &str) -> Result<Vec<Term>> {
-    let of = |word: &str| {
-        let mut t = Term::from_field_json_path(field, column, true);
-        t.append_type_and_str(word);
-        t
-    };
-    let mut out = vec![of(ANY)];
+/// All words of some documents.
+fn words_of(loose: &Loose) -> Result<FxHashSet<String>> {
+    let mut out = FxHashSet::default();
     let f = &loose.fields;
     for r in loose.searcher.segment_readers() {
         for field in [f.id, f.names, f.text, f.keyword] {
             let index = r.inverted_index(field)?;
             let mut terms = index.terms().stream()?;
             while terms.advance() {
-                out.push(of(&mark(field, terms.key())));
+                out.insert(mark(field, terms.key()));
             }
         }
     }
-    // In the order of the list that they are looked for in.
-    out.sort_unstable();
-    out.dedup();
+    for (path, n) in &loose.numbers {
+        out.extend(steps().map(|s| number(path, bits(*n), s)));
+    }
     Ok(out)
 }
 
@@ -332,7 +502,9 @@ impl Asking {
 
     /// What reads the queries of a segment.
     pub fn open(&self, r: &SegmentReader) -> tantivy::Result<Queries> {
-        Ok(Queries(r.fast_fields().str(&format!("k.{}{QUERY}", self.field))?))
+        let c = r.fast_fields();
+        let texts = c.str(&format!("k.{}{QUERY}", self.field))?;
+        Ok(Queries { texts, also: c.column_opt(&format!("n.{}{ALSO}", self.field))? })
     }
 
     /// The context in which queries are asked about the documents.
@@ -381,27 +553,49 @@ impl Asking {
     }
 
     /// What the best of the documents counts that a query finds.
-    fn best(&self, q: &Value, scores: bool) -> Result<Option<Score>> {
-        let q = self.ctx().parse(q)?;
+    fn best(&self, q: &str, scores: bool) -> Result<Option<Score>> {
+        let q = self.ctx().parse(&serde_json::from_str(q)?)?;
         Ok(self.found(&*q, scores)?.into_iter().map(|x| x.1).reduce(Score::max))
     }
 }
 
 /// The queries in a field of the documents of a segment.
-pub struct Queries(Option<StrColumn>);
+pub struct Queries {
+    texts: Option<StrColumn>,
+    also: Option<Column<i64>>,
+}
 
 impl Queries {
     pub fn get(&self, d: DocId) -> Result<Option<Value>> {
-        let Some(c) = &self.0 else { return Ok(None) };
-        let mut l = Vec::new();
-        for place in c.ords().values_for_doc(d) {
-            let mut s = String::new();
-            c.ord_to_str(place, &mut s)?;
-            l.push(s);
+        let Some(text) = self.texts(&[d])?.pop().filter(|s| !s.is_empty()) else { return Ok(None) };
+        Ok(Some(serde_json::from_str(&text)?))
+    }
+
+    /// The queries of some documents as they were written, or nothing where there is none. Those next to each other in
+    /// the column are read together.
+    fn texts(&self, docs: &[DocId]) -> Result<Vec<String>> {
+        let mut out = vec![String::new(); docs.len()];
+        let Some(c) = &self.texts else { return Ok(out) };
+        let mut places: Vec<(u64, usize)> = Vec::with_capacity(docs.len());
+        for (n, d) in docs.iter().enumerate() {
+            places.extend(c.ords().values_for_doc(*d).map(|place| (place, n)));
         }
-        l.sort_unstable();
-        let all: String = l.iter().filter_map(|s| s.get(5..)).collect();
-        Ok(if l.is_empty() { None } else { Some(serde_json::from_str(&all)?) })
+        places.sort_unstable();
+        let mut each: Vec<u64> = places.iter().map(|p| p.0).collect();
+        each.dedup();
+        let (mut at, mut next, mut wrong) = (0, each.iter(), false);
+        // The pieces of one come in their own order, since they begin with a number.
+        c.dictionary().sorted_ords_to_term_cb(&each, |bytes| {
+            let place = next.next();
+            let piece = std::str::from_utf8(bytes).ok().and_then(|s| s.get(5..));
+            wrong |= piece.is_none();
+            while places.get(at).is_some_and(|p| Some(&p.0) == place) {
+                out[places[at].1].push_str(piece.unwrap_or_default());
+                at += 1;
+            }
+        })?;
+        anyhow::ensure!(!wrong && at == places.len(), "a stored query cannot be read");
+        Ok(out)
     }
 }
 
@@ -451,6 +645,8 @@ impl Weight for PercolateWeight {
             of: self.of.clone(),
             some,
             at: 0,
+            ready: VecDeque::new(),
+            batch: 1,
             alive: r.alive_bitset().cloned(),
             scores: self.scores,
             score: 0.0,
@@ -470,6 +666,10 @@ struct Asker {
     /// Those with a query that may match, and which of them is the next.
     some: Vec<DocId>,
     at: usize,
+    /// The next ones that have to be asked, and what.
+    ready: VecDeque<(DocId, String)>,
+    /// How many are read at once, which are more and more as long as all of them are asked.
+    batch: usize,
     /// Queries of deleted documents are not asked.
     alive: Option<AliveBitSet>,
     scores: bool,
@@ -486,6 +686,38 @@ impl Asker {
         let few = rest.iter().take(8).position(|d| *d >= from);
         self.at += few.unwrap_or_else(|| rest.partition_point(|d| *d < from));
         self.some.get(self.at).copied().unwrap_or(TERMINATED)
+    }
+
+    /// Whether the query of a document may match, going by all words that it needs, and if that is enough to know.
+    fn may(&self, d: DocId) -> Option<bool> {
+        let (mut asked, mut there, mut exact) = (0u8, 0u8, false);
+        for v in self.queries.also.iter().flat_map(|c| c.values_for_doc(d)) {
+            match v >> GROUP {
+                0 => exact = true,
+                n => {
+                    asked |= 1 << n;
+                    if self.of.also.contains(&(v & ((1 << GROUP) - 1))) {
+                        there |= 1 << n;
+                    }
+                }
+            }
+        }
+        // The words of several documents are not those of one of them.
+        (asked == there).then_some(exact && !self.scores && self.of.loose.is_plain())
+    }
+
+    /// The text of the query of a document that may match.
+    fn text(&mut self, d: DocId) -> Result<String> {
+        while let Some((n, s)) = self.ready.pop_front() {
+            if n == d {
+                return Ok(s);
+            }
+        }
+        let rest = self.some[self.at..].iter().copied();
+        let docs: Vec<_> = rest.filter(|n| *n == d || self.may(*n) == Some(false)).take(self.batch).collect();
+        self.batch = (2 * self.batch).min(MOST_READ);
+        self.ready = docs.iter().copied().zip(self.queries.texts(&docs)?).collect();
+        Ok(self.ready.pop_front().map(|x| x.1).unwrap_or_default())
     }
 }
 
@@ -513,9 +745,17 @@ impl Slow for Asker {
         if self.alive.as_ref().is_some_and(|a| a.is_deleted(d)) {
             return Err(self.next(d + 1));
         }
-        let found = self.queries.get(d).and_then(|q| match q {
-            Some(q) => self.of.best(&q, self.scores),
-            None => Ok(None),
+        match self.may(d) {
+            None => return Err(self.next(d + 1)),
+            Some(true) => {
+                self.score = 0.0;
+                return Ok(());
+            }
+            Some(false) => {}
+        }
+        let found = self.text(d).and_then(|q| match &*q {
+            "" => Ok(None),
+            q => self.of.best(q, self.scores),
         });
         match found {
             Ok(Some(s)) => {
