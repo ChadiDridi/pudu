@@ -212,6 +212,7 @@ impl Col {
             | Target::Completion(_)
             | Target::Weights(..)
             | Target::Queries(_)
+            | Target::Shape(_)
             | Target::Unmapped => return Ok(Col::Empty),
         };
         if matches!(t, Target::Long(p) if p == VERSION) {

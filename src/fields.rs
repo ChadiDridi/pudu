@@ -13,7 +13,7 @@ use crate::complete::{self, Complete};
 use crate::dates::Zone;
 use crate::formats::{DateFormat, Names, USUAL, USUAL_NANOS};
 use crate::relations::{self, Relations};
-use crate::{geo, weights};
+use crate::{geo, shape, weights};
 
 /// What a field of numbers can hold.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -397,6 +397,8 @@ pub struct Rules {
     pub depth: usize,
     /// What a `completion` field does with its values.
     pub complete: Option<Arc<Complete>>,
+    /// The outlines of shapes go clockwise.
+    pub clockwise: bool,
 }
 
 static PLAIN: LazyLock<Rules> = LazyLock::new(|| Rules {
@@ -422,9 +424,15 @@ static PLAIN: LazyLock<Rules> = LazyLock::new(|| Rules {
     ignore_above: 8191,
     depth: 20,
     complete: None,
+    clockwise: false,
 });
 
 impl Rules {
+    /// How shapes are read.
+    pub fn shapes(&self) -> shape::Reader {
+        shape::Reader { coerce: self.coerce == Some(true), ignore_z: self.ignore_z, left: self.clockwise }
+    }
+
     pub fn long() -> &'static Rules {
         static LONG: LazyLock<Rules> = LazyLock::new(|| Rules { num: Some(Num::Long), ..PLAIN.clone() });
         &LONG
@@ -473,6 +481,7 @@ impl Rules {
             normalizer: None,
             words: None,
             complete: None,
+            clockwise: def.get("orientation").is_some_and(|o| shape::clockwise(o) == Ok(true)),
             split: flag("split_queries_on_whitespace") == Some(true),
             count: ty == "token_count",
             places: flag("enable_position_increments") != Some(false),
@@ -765,6 +774,9 @@ fn known(ty: &str) -> Option<Vec<&'static [&'static str]>> {
         "geo_point" => {
             vec![&STORED, &SCRIPT, &SERIES, &["null_value", "ignore_malformed", "ignore_z_value"]]
         }
+        "geo_shape" => {
+            vec![&STORED, &["ignore_malformed", "ignore_z_value", "coerce", "orientation"]]
+        }
         "flattened" => vec![
             &["index", "doc_values", "null_value", "ignore_above", "index_options", "similarity"],
             &[
@@ -820,6 +832,15 @@ fn choices(ty: &str, name: &str) -> Option<&'static [&'static str]> {
 pub fn check(path: &str, def: &Map<String, Value>) -> Result<()> {
     let ty = def.get("type").and_then(Value::as_str).unwrap_or_default();
     let Some(own) = known(ty) else { return Ok(()) };
+    if ty == "geo_shape" {
+        const OLD: [&str; 6] =
+            ["distance_error_pct", "points_only", "precision", "strategy", "tree", "tree_levels"];
+        let l: Vec<&str> = OLD.into_iter().filter(|k| def.contains_key(*k)).collect();
+        if !l.is_empty() {
+            let l = l.join(", ");
+            bail!("using deprecated parameters [{l}] in mapper [{path}] of type [geo_shape] is no longer allowed");
+        }
+    }
     for (k, v) in def.iter().filter(|(k, _)| *k != "type") {
         let k = k.as_str();
         if ty == "percolator" {
@@ -918,6 +939,9 @@ pub fn check(path: &str, def: &Map<String, Value>) -> Result<()> {
                 }
             }
             "meta" => meta(path, v)?,
+            "orientation" => {
+                shape::clockwise(v).map_err(|m| anyhow::anyhow!(m))?;
+            }
             _ => {}
         }
     }
@@ -953,6 +977,11 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
             def.shift_remove("doc_values");
         }
         "completion" => complete::tidy(def),
+        "geo_shape" => {
+            if let Some(left) = def.get("orientation").and_then(|o| shape::clockwise(o).ok()) {
+                def.insert("orientation".into(), json!(if left { "LEFT" } else { "RIGHT" }));
+            }
+        }
         "join" => relations::tidy(def),
         "rank_feature" | "rank_features"
             if def.get("positive_score_impact").and_then(is_true) == Some(true) =>

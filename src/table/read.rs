@@ -496,6 +496,7 @@ fn known(how: &(Mapping, String), v: &Value, ty: Ty) -> Vec<Val> {
     match how.0.seen(&how.1, v) {
         Seen::Date(ms) => vec![Val::Int(ms)],
         Seen::Point(p) => vec![Val::Point(p.0, p.1)],
+        Seen::Shape(s) => vec![Val::str(s.wkt())],
         Seen::Value(v) => values(&v, ty),
         Seen::Nothing | Seen::Ignored => vec![],
     }

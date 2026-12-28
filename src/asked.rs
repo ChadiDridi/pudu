@@ -172,6 +172,7 @@ fn kind(ctx: &Ctx<'_>, t: &Target, other: Type) -> Of {
         Target::Runtime(b) => typed(b.ty),
         Target::Unmapped => typed(other),
         Target::Keyword(_)
+        | Target::Shape(_)
         | Target::Words(..)
         | Target::Index(_)
         | Target::Text(_)

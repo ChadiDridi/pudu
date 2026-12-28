@@ -18,7 +18,6 @@ use super::text::{self, Dissect};
 use super::val::{decimal, Ty, Val};
 use crate::enrich::{Ranges, Reader};
 use crate::error::EsError;
-use crate::geo;
 use crate::grok::Grok;
 use crate::halt::{self, Halt};
 use crate::query::ip_text;
@@ -490,12 +489,10 @@ fn prepare(f: &str, args: &[Ex], tys: &[Ty], cx: &Cx) -> Result<Prep, Cow<'stati
                 },
             })
         }
-        "st_intersects" | "st_disjoint" | "st_within" | "st_contains" => match word(0).or_else(|| word(1)) {
-            Some(s) => {
-                let s = geo::Shape::parse(&serde_json::Value::from(s)).map_err(|e| format!("{e:#}"))?;
-                Prep::Shape(s)
-            }
-            None => Prep::None,
+        "st_intersects" | "st_disjoint" | "st_within" | "st_contains" => match (lit(0), lit(1)) {
+            (_, Some(s)) if !s.is_null() => Prep::Second(Box::new(funcs::asked(s)?)),
+            (Some(s), _) if !s.is_null() => Prep::First(Box::new(funcs::asked(s)?)),
+            _ => Prep::None,
         },
         _ => Prep::None,
     })

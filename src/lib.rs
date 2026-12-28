@@ -50,6 +50,7 @@ pub mod script;
 pub mod search;
 pub mod security;
 pub mod server;
+pub mod shape;
 pub mod shards;
 pub mod sketch;
 pub mod snapshots;

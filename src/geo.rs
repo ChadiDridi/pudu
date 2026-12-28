@@ -4,9 +4,10 @@
 //! Lucene does, so that results are the same down to the last centimetre.
 
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::error::EsError;
+use crate::shape;
 
 /// Latitude and longitude in degrees.
 pub type Point = (f64, f64);
@@ -278,6 +279,12 @@ pub fn around_hexagon(cell: u64) -> Option<(Point, Point)> {
     (lon.1 - lon.0 < 180.0).then_some(((lat.0, lon.0), (lat.1, lon.1)))
 }
 
+/// The corners of a hexagon.
+pub fn hexagon_edge(cell: u64) -> Option<Vec<Point>> {
+    let l = h3o::CellIndex::try_from(cell).ok()?.boundary();
+    Some(l.iter().map(|p| (p.lat(), p.lng())).collect())
+}
+
 /// The length of the geohashes whose cells are about as wide as so many metres.
 pub fn levels(metres: f64) -> u32 {
     if metres <= 0.0 {
@@ -328,9 +335,8 @@ pub enum Shape {
     Hash(u32, u64),
     Tile(u32, (u32, u32)),
     Hexagon(u32, u64),
-    /// Each polygon is its outline and its holes.
-    Polygons(Vec<Vec<Vec<Point>>>),
-    Any(Vec<Shape>),
+    /// The corners, without holes.
+    Polygon(Vec<Point>),
 }
 
 fn bad<T>(m: impl Into<String>) -> Result<T> {
@@ -347,13 +353,10 @@ impl Shape {
                 let lon = if lo.1 <= hi.1 { p.1 >= lo.1 && p.1 <= hi.1 } else { p.1 >= lo.1 || p.1 <= hi.1 };
                 lat && lon
             }
-            Shape::Polygons(l) => l.iter().any(|rings| {
-                rings.first().is_some_and(|r| inside(r, p)) && !rings[1..].iter().any(|h| inside(h, p))
-            }),
+            Shape::Polygon(l) => inside(l, p),
             Shape::Hash(len, cell) => hash_cell(pack(p), *len) == *cell,
             Shape::Tile(zoom, at) => tile(p, *zoom) == *at,
             Shape::Hexagon(size, cell) => hexagon(p, *size) == *cell,
-            Shape::Any(l) => l.iter().any(|s| s.contains(p)),
         }
     }
 
@@ -367,7 +370,13 @@ impl Shape {
     /// The body of a `geo_bounding_box` query for one field.
     pub fn bounds(b: &Value) -> Result<Shape> {
         if let Some(w) = b.get("wkt").and_then(Value::as_str) {
-            return Shape::wkt(w);
+            return match shape::ASKED.read(&w.into()).map_err(EsError::parsing)? {
+                shape::Shape::Box([l, r, t, b]) => Ok(Shape::Box(unpack(pack((b, l))), unpack(pack((t, r))))),
+                s => bad(format!(
+                    "failed to parse WKT bounding box. [{}] found. expected [ENVELOPE]",
+                    s.kind()
+                )),
+            };
         }
         let corner = |k: &'static str| b.get(k).map(|v| point(v).ok_or(k)).transpose();
         let side = |k: &str| b.get(k).and_then(num);
@@ -432,68 +441,9 @@ impl Shape {
     pub fn polygon(v: &Value) -> Result<Shape> {
         let l: Option<Vec<Point>> = v.as_array().and_then(|a| a.iter().map(point).collect());
         match l {
-            Some(l) if l.len() >= 3 => Ok(Shape::Polygons(vec![vec![l]])),
+            Some(l) if l.len() >= 3 => Ok(Shape::Polygon(l)),
             _ => bad("a polygon needs at least three points"),
         }
-    }
-
-    /// A shape in GeoJSON or WKT.
-    pub fn parse(v: &Value) -> Result<Shape> {
-        if let Some(s) = v.as_str() {
-            return Shape::wkt(s);
-        }
-        let ty = v["type"].as_str().unwrap_or("").to_ascii_lowercase();
-        let c = &v["coordinates"];
-        let rings = |v: &Value| -> Option<Vec<Vec<Point>>> {
-            v.as_array()?.iter().map(|r| r.as_array()?.iter().map(point).collect()).collect()
-        };
-        let shape = match ty.as_str() {
-            "envelope" => c.as_array().and_then(|a| {
-                let (tl, br) = (point(a.first()?)?, point(a.get(1)?)?);
-                Some(Shape::Box(unpack(pack((br.0, tl.1))), unpack(pack((tl.0, br.1)))))
-            }),
-            "polygon" => rings(c).map(|r| Shape::Polygons(vec![r])),
-            "multipolygon" => {
-                c.as_array().and_then(|a| a.iter().map(rings).collect::<Option<_>>()).map(Shape::Polygons)
-            }
-            "circle" => point(c).zip(length(&v["radius"])).map(|(p, r)| Shape::Circle(p, r)),
-            "geometrycollection" => {
-                let l = v["geometries"].as_array().cloned().unwrap_or_default();
-                return Ok(Shape::Any(l.iter().map(Shape::parse).collect::<Result<_>>()?));
-            }
-            t => return bad(format!("shape type [{t}] is not supported")),
-        };
-        shape.map_or_else(|| bad(format!("malformed coordinates of a [{ty}]")), Ok)
-    }
-
-    fn wkt(s: &str) -> Result<Shape> {
-        let at = s.find('(').unwrap_or(s.len());
-        let (name, body) = (s[..at].trim().to_ascii_uppercase(), &s[at..]);
-        if name == "BBOX" || name == "ENVELOPE" {
-            let n: Vec<f64> =
-                body.trim_matches(['(', ')', ' ']).split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            // minLon, maxLon, maxLat, minLat
-            if let [l, r, t, b] = n[..] {
-                return Ok(Shape::Box(unpack(pack((b, l))), unpack(pack((t, r)))));
-            }
-        } else if name == "POLYGON" || name == "MULTIPOLYGON" {
-            // `((1 2, 3 4))` becomes the coordinates of GeoJSON.
-            let mut j = String::new();
-            for (i, part) in body.split(',').enumerate() {
-                let open = part.chars().filter(|c| *c == '(').count();
-                let close = part.chars().filter(|c| *c == ')').count();
-                let n: Vec<&str> =
-                    part.trim_matches(|c: char| "() \n\t".contains(c)).split_whitespace().collect();
-                if i > 0 {
-                    j.push(',');
-                }
-                j.push_str(&format!("{}[{}]{}", "[".repeat(open), n.join(","), "]".repeat(close)));
-            }
-            if let Ok(c) = serde_json::from_str::<Value>(&j) {
-                return Shape::parse(&json!({"type": name, "coordinates": c}));
-            }
-        }
-        bad(format!("unknown or malformed shape [{}]", s.chars().take(60).collect::<String>()))
     }
 }
 
@@ -522,6 +472,7 @@ fn inside(ring: &[Point], (lat, lon): Point) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn forms_of_points() {
@@ -555,12 +506,9 @@ mod tests {
 
     #[test]
     fn shapes() {
-        let ring = json!([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]);
-        let hole = json!([[4, 4], [6, 4], [6, 6], [4, 6], [4, 4]]);
-        let p = Shape::parse(&json!({"type": "Polygon", "coordinates": [ring, hole]})).unwrap();
-        assert!(p.contains((1.0, 2.0)) && !p.contains((5.0, 5.0)) && !p.contains((11.0, 5.0)));
-        let w = json!("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))");
-        assert_eq!(Shape::parse(&w).unwrap(), p);
+        let w = Shape::bounds(&json!({"wkt": "BBOX (-10, 10, 20, -20)"})).unwrap();
+        assert!(w.contains((19.0, 9.0)) && !w.contains((9.0, 19.0)));
+        assert!(Shape::bounds(&json!({"wkt": "POINT (1 1)"})).is_err());
         let b = Shape::bounds(&json!({"top_left": "10,170", "bottom_right": "-10,-170"})).unwrap();
         assert!(b.contains((0.0, 175.0)) && b.contains((0.0, -175.0)) && !b.contains((0.0, 0.0)));
         assert!(Shape::bounds(&json!({"top_left": "-10,0", "bottom_right": "10,1"})).is_err());

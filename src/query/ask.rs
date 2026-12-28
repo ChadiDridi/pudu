@@ -746,6 +746,7 @@ impl<'a> Ctx<'a> {
             !matches!(
                 t,
                 Target::Geo(_)
+                    | Target::Shape(_)
                     | Target::Vector(..)
                     | Target::Weights(_, Weights::One)
                     | Target::Queries(_)

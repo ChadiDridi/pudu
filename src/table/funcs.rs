@@ -10,6 +10,7 @@ use super::val::{decimal, Ip, Ty, Val};
 use crate::dates::{self, Zone};
 use crate::geo;
 use crate::query::{in_net, ip_num};
+use crate::shape::{self, Relation};
 
 /// An error is a warning, and the value is null.
 pub type Res = Result<Val, Cow<'static, str>>;
@@ -33,7 +34,9 @@ pub enum Prep {
     /// A format for `chrono`.
     Format(String),
     Step(Step),
-    Shape(geo::Shape),
+    /// The first or the second of two shapes, if it is the same for all rows.
+    First(Box<shape::Asked>),
+    Second(Box<shape::Asked>),
     /// Spans of time in their order, with both ends.
     Spans(Vec<(i64, i64)>),
     /// A long list, and whether there is a null in it.
@@ -654,31 +657,42 @@ fn between_shapes(t: &[Ty]) -> Result<Ty, Bad> {
     for i in 0..2 {
         want(t, i, |t| matches!(t, Ty::Point | Ty::Shape), "geo_point or geo_shape")?;
     }
-    want(t, usize::from(t[0] != Ty::Shape), |t| t == Ty::Shape || t == Ty::Point, "geo_shape")?;
-    if t[0] == Ty::Shape && t[1] == Ty::Shape {
-        return Err((0, "a geo_point if the other one is a shape"));
-    }
     Ok(Ty::Bool)
 }
 
-/// Whether a point is in a shape, the one or the other way round.
-fn is_in(o: &On, a: &[Val]) -> Res {
-    match (&a[0], &a[1]) {
-        (Val::Point(a, b), Val::Point(c, d)) => Ok(Val::Bool(a == c && b == d)),
-        (Val::Point(lat, lon), s) | (s, Val::Point(lat, lon)) => {
-            let own;
-            let shape = match o.prep {
-                Prep::Shape(s) => s,
-                _ => {
-                    own = geo::Shape::parse(&serde_json::Value::from(text(s)))
-                        .map_err(|e| Cow::from(format!("{e:#}")))?;
-                    &own
-                }
-            };
-            Ok(Val::Bool(shape.contains((*lat, *lon))))
-        }
-        _ => Ok(Val::Null),
+/// How shapes relate, with the second one prepared for that.
+pub fn relate(how: Relation, first: &Val, second: &shape::Asked) -> Result<bool, String> {
+    let mut l = shape::Drawn::default();
+    match first {
+        Val::Point(lat, lon) => l.point(&[*lon, *lat, f64::NAN]),
+        v => shape::ASKED.read(&text(v).into())?.draw(&mut l, false)?,
     }
+    Ok(second.answer(how, &l))
+}
+
+/// A value as the shape that others are compared with.
+pub fn asked(v: &Val) -> Result<shape::Asked, String> {
+    match v {
+        Val::Point(lat, lon) => shape::Asked::new(&shape::Shape::Point([*lon, *lat, f64::NAN])),
+        v => shape::Asked::new(&shape::ASKED.read(&text(v).into())?),
+    }
+}
+
+fn relates(o: &On, a: &[Val], how: Relation) -> Res {
+    let yes = match o.prep {
+        Prep::Second(s) => relate(how, &a[0], s),
+        // Seen from the other one.
+        Prep::First(s) => {
+            let how = match how {
+                Relation::Within => Relation::Contains,
+                Relation::Contains => Relation::Within,
+                how => how,
+            };
+            relate(how, &a[1], s)
+        }
+        _ => asked(&a[1]).and_then(|s| relate(how, &a[0], &s)),
+    };
+    yes.map(Val::Bool).map_err(Cow::from)
 }
 
 /// `*` and `?` for any text and any character.
@@ -1370,17 +1384,10 @@ pub static ALL: &[Fun] = &[
     f!("st_y", 1, 1, |t| want(t, 0, |t| t == Ty::Point, "geo_point").map(|()| Ty::Double), |_, a| Ok(
         if let Val::Point(lat, _) = &a[0] { Val::Num(*lat) } else { Val::Null }
     )),
-    f!("st_intersects", 2, 2, between_shapes, is_in),
-    f!("st_disjoint", 2, 2, between_shapes, |o, a| is_in(o, a).map(|v| Val::Bool(v != Val::Bool(true)))),
-    f!("st_within", 2, 2, between_shapes, |o, a| match &a[0] {
-        Val::Point(..) => is_in(o, a),
-        _ => Ok(Val::Bool(false)),
-    }),
-    f!("st_contains", 2, 2, between_shapes, |o, a| match &a[1] {
-        Val::Point(..) => is_in(o, a),
-        _ => Ok(Val::Bool(false)),
-    }),
-    // Lists.
+    f!("st_intersects", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Intersects)),
+    f!("st_disjoint", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Disjoint)),
+    f!("st_within", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Within)),
+    f!("st_contains", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Contains)),
     w!("mv_count", 1, 1, |t| first_type(t).map(|_| Ty::Int), |_, a| Ok(match a[0].all().len() {
         0 => Val::Null,
         n => Val::Int(n as i64),

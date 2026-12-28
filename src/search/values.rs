@@ -97,6 +97,7 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
         m.fields.get(path),
         Some(
             FieldType::GeoPoint
+                | FieldType::GeoShape
                 | FieldType::Vector(_)
                 | FieldType::Flattened
                 | FieldType::Range(_)
@@ -190,6 +191,10 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
                         v.as_array().into_iter().flatten().for_each(|v| collect(m, v, path, &[w], out));
                         continue;
                     }
+                    Some(FieldType::GeoShape) if v.is_array() => {
+                        v.as_array().into_iter().flatten().for_each(|v| collect(m, v, path, &[w], out));
+                        continue;
+                    }
                     _ => match m.seen(&name, v) {
                         Seen::Nothing if m.modern && w.from == Whence::Source && v == "" => {
                             out.push((format!("{IGNORED_VALUES}{name}"), v.clone()));
@@ -211,6 +216,10 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
                         Seen::Point((lat, lon)) => {
                             json!({"type": "Point", "coordinates": [lon, lat]})
                         }
+                        Seen::Shape(s) => match w.format.as_ref().is_some_and(|f| f.pattern == "wkt") {
+                            true => json!(s.wkt()),
+                            false => s.json(),
+                        },
                         Seen::Ignored => {
                             if m.modern && w.from == Whence::Source {
                                 out.push((format!("{IGNORED_VALUES}{name}"), v.clone()));

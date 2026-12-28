@@ -24,7 +24,6 @@ use crate::entry;
 use crate::error::{token, EsError};
 use crate::fields::{self, Moment, Rules};
 use crate::formats::DateFormat;
-use crate::geo;
 use crate::lazy::{self, Sift};
 use crate::mapping::{Mapping, Span, Target, CHILD, OWN, VERSION};
 use crate::qstring::{self, Ast, Leaf};
@@ -35,6 +34,7 @@ use crate::storage::{analyzer, glob, Fields};
 use crate::vector;
 use crate::version::Version;
 use crate::weights::Weights;
+use crate::{geo, shape};
 use why::Why;
 
 mod ask;
@@ -42,6 +42,7 @@ mod intervals;
 pub mod kin;
 pub mod marks;
 pub mod percolate;
+pub mod shapes;
 pub mod similar;
 pub mod slice;
 mod spans;
@@ -1305,26 +1306,7 @@ impl<'a> Ctx<'a> {
                 let (f, v) = self.geo_field(name, b, &["validation_method", "ignore_unmapped"])?;
                 self.within(f, geo::Shape::polygon(&v["points"])?, is_true(b.get("ignore_unmapped")))
             }
-            "geo_shape" => {
-                let (f, v) = self.geo_field(name, b, &["ignore_unmapped"])?;
-                only(name, v.as_object(), &["shape", "relation"])?;
-                if v.get("indexed_shape").is_some() {
-                    return perr("[geo_shape] does not support [indexed_shape]");
-                }
-                let q = self.within(f, geo::Shape::parse(&v["shape"])?, is_true(b.get("ignore_unmapped")))?;
-                match v
-                    .get("relation")
-                    .and_then(Value::as_str)
-                    .unwrap_or("intersects")
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    // The same for a point.
-                    "intersects" | "within" => Ok(q),
-                    "disjoint" => Ok(boolean(vec![(Occur::Must, self.exists(f)?), (Occur::MustNot, q)])),
-                    r => perr(format!("[geo_shape] relation [{r}] is not supported for points")),
-                }
-            }
+            "geo_shape" => self.geo_shape(b),
             "knn" => {
                 only(name, b.as_object(), &KNN)?;
                 let k = b.get("k").or_else(|| b.get("num_candidates")).and_then(Value::as_u64).unwrap_or(10);
@@ -1475,6 +1457,14 @@ impl<'a> Ctx<'a> {
         match &t {
             Target::Geo(_) => {}
             Target::Runtime(b) if b.ty == Type::Geo => {}
+            Target::Shape(_) => {
+                let Some(s) = shapes::area(&shape) else {
+                    let m = format!("field [{f}] is not a geo_point field");
+                    return Err(EsError::bad("query_shard_exception", m).into());
+                };
+                let s = shape::Asked::new(&s).map_err(EsError::parsing)?;
+                return self.related(f, t, s, shape::Relation::Intersects, 1.0);
+            }
             Target::Unmapped if unmapped => return Ok(none()),
             Target::Unmapped => {
                 return Err(
@@ -2078,7 +2068,8 @@ impl<'a> Ctx<'a> {
         if f == "*" {
             return self.default_fields();
         }
-        let usable = |k: &&String| !matches!(self.resolve(k), Target::Geo(_) | Target::Vector(..));
+        let usable =
+            |k: &&String| !matches!(self.resolve(k), Target::Geo(_) | Target::Shape(_) | Target::Vector(..));
         self.mapping.fields.keys().filter(|k| glob(f, k)).filter(usable).cloned().collect()
     }
 
@@ -2125,6 +2116,7 @@ impl<'a> Ctx<'a> {
             | Target::Date(p)
             | Target::Ip(p)
             | Target::Geo(p)
+            | Target::Shape(p)
             | Target::Completion(p)
             | Target::Weights(p, _)
             | Target::Range(p, _) => self.mapping.rules(p),
@@ -2295,7 +2287,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
             },
-            Target::Geo(_) => {
+            Target::Geo(_) | Target::Shape(_) => {
                 return Err(EsError::bad(
                     "query_shard_exception",
                     format!("Geometry fields do not support exact searching, use dedicated geometry queries instead: [{f}]"),
@@ -2573,7 +2565,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             Target::Range(p, s) => return self.ranges(&of, (p, *s), (lo, hi), "INTERSECTS", format, tz),
-            Target::Completion(_) | Target::Weights(..) => {
+            Target::Completion(_) | Target::Weights(..) | Target::Shape(_) => {
                 let ty = self.mapping.type_name(self.mapping.real(f));
                 let m = format!(
                     "failed to create query: Field [{f}] of type [{ty}] does not support range queries"
@@ -2714,9 +2706,12 @@ impl<'a> Ctx<'a> {
             Target::Keyword(p) | Target::Version(p) | Target::Bool(p) | Target::Ip(p) => {
                 Box::new(ExistsQuery::new(format!("k.{p}"), false))
             }
-            Target::Long(p) | Target::Double(p) | Target::Date(p) | Target::Geo(p) | Target::Vector(p, _) => {
-                Box::new(ExistsQuery::new(format!("n.{p}"), false))
-            }
+            Target::Long(p)
+            | Target::Double(p)
+            | Target::Date(p)
+            | Target::Geo(p)
+            | Target::Shape(p)
+            | Target::Vector(p, _) => Box::new(ExistsQuery::new(format!("n.{p}"), false)),
             Target::Range(p, s) => {
                 let at = if s == Span::Ip { "k" } else { "n" };
                 Box::new(ExistsQuery::new(format!("{at}.{p}.gte"), false))

@@ -26,6 +26,7 @@ use crate::formats::{self, DateFormat};
 use crate::query::{ip_num, ip_text, percolate};
 use crate::relations::{Link, Relations};
 use crate::search::SourceFilter;
+use crate::shape::{self, Drawn, Shape};
 use crate::storage::glob;
 use crate::weights::{self, Features, Weights};
 use crate::{dates, geo, vector};
@@ -72,6 +73,8 @@ pub enum FieldType {
     Date,
     Ip,
     GeoPoint,
+    /// Points, lines and areas.
+    GeoShape,
     Vector(vector::Kind),
     /// From one value to another. Both ends are kept, and both belong to it.
     Range(Span),
@@ -193,6 +196,7 @@ impl FieldType {
             FieldType::Date => "date",
             FieldType::Ip => "ip",
             FieldType::GeoPoint => "geo_point",
+            FieldType::GeoShape => "geo_shape",
             FieldType::Vector(_) => "dense_vector",
             FieldType::Flattened => "flattened",
             FieldType::Completion => "completion",
@@ -235,6 +239,7 @@ impl FieldType {
             "date" | "date_nanos" => FieldType::Date,
             "ip" => FieldType::Ip,
             "geo_point" => FieldType::GeoPoint,
+            "geo_shape" => FieldType::GeoShape,
             "dense_vector" => FieldType::Vector(vector::Kind::from_json(v)?),
             "flattened" => FieldType::Flattened,
             "completion" => FieldType::Completion,
@@ -383,6 +388,9 @@ fn type_for(def: &Map<String, Value>, from: From) -> Result<FieldType> {
         FieldType::Percolator if from != From::Own && entry::level() < 10 => bail!(
             "No handler for type [percolator] as long as a node of this cluster may be older than version 0.18"
         ),
+        FieldType::GeoShape if from != From::Own && entry::level() < 11 => bail!(
+            "No handler for type [geo_shape] as long as a node of this cluster may be older than version 0.19"
+        ),
         t => Ok(t),
     }
 }
@@ -490,6 +498,8 @@ pub enum Target {
     Date(String),
     Ip(String),
     Geo(String),
+    /// Shapes: their points, with more in the columns that `shape::parts` and `shape::frame` name.
+    Shape(String),
     Vector(String, vector::Kind),
     /// The ends are in columns of their own, `gte` and `lte`.
     Range(String, Span),
@@ -521,6 +531,7 @@ impl Target {
             | Target::Date(p)
             | Target::Ip(p)
             | Target::Geo(p)
+            | Target::Shape(p)
             | Target::Vector(p, _)
             | Target::Completion(p)
             | Target::Weights(p, _)
@@ -603,6 +614,7 @@ impl Mapping {
             Some(FieldType::Date) => Target::Date(p),
             Some(FieldType::Ip) => Target::Ip(p),
             Some(FieldType::GeoPoint) => Target::Geo(p),
+            Some(FieldType::GeoShape) => Target::Shape(p),
             Some(FieldType::Vector(k)) => Target::Vector(p, k.clone()),
             Some(FieldType::Range(s)) => Target::Range(p, *s),
             Some(FieldType::Completion) => Target::Completion(p),
@@ -1425,6 +1437,9 @@ impl Mapping {
             FieldType::Percolator if !self.analyzed => {
                 bail!("No handler for type [percolator] in an index that was made by a version before 0.10")
             }
+            FieldType::GeoShape if !self.analyzed => {
+                bail!("No handler for type [geo_shape] in an index that was made by a version before 0.10")
+            }
             t => t,
         })
     }
@@ -1503,6 +1518,7 @@ impl Mapping {
                 | FieldType::Weights(_)
                 | FieldType::Join
                 | FieldType::Percolator
+                | FieldType::GeoShape
         );
         let ty = if own { self.read_type(def)? } else { ty };
         let mut def = def.clone();
@@ -2072,6 +2088,7 @@ fn add(to: &mut OwnedValue, v: OwnedValue) {
 pub enum Seen {
     Date(i64),
     Point(geo::Point),
+    Shape(Box<Shape>),
     Value(Value),
     /// It says nothing about this field.
     Nothing,
@@ -2133,6 +2150,7 @@ impl Mapping {
             FieldType::GeoPoint | FieldType::Flattened if self.modern && null => Seen::Nothing,
             FieldType::GeoPoint => geo::read(v, r.ignore_z, self.strict(), self.forgives(name))
                 .map_or(Seen::Ignored, Seen::Point),
+            FieldType::GeoShape => r.shapes().read(v).map_or(Seen::Ignored, |s| Seen::Shape(Box::new(s))),
             FieldType::Long if r.count => or(Some(json!(self.count_words(r, &text(v))))),
             FieldType::Long | FieldType::Double => match r.shown_number(v, self.coerce) {
                 Ok(Some(OwnedValue::I64(i))) => or(Some(json!(i))),
@@ -2189,6 +2207,9 @@ impl Mapping {
             }
             Some(FieldType::Percolator) => {
                 Err(format!("Fielddata is not supported on field [{name}] of type [percolator]"))
+            }
+            Some(FieldType::GeoShape) => {
+                Err("can't sort on geo_shape field without using specific sorting feature, like geo_distance".into())
             }
             Some(FieldType::Weights(w)) => Err(format!(
                 "[{}] fields do not support sorting, scripting or aggregating",
@@ -2515,6 +2536,17 @@ impl Mapping {
                 }
                 Ok(true)
             }
+            Some(FieldType::GeoShape) => {
+                match v {
+                    Value::Array(l) => {
+                        for v in l.iter().filter(|v| !v.is_null()) {
+                            self.leaf(path, v, out, changed)?;
+                        }
+                    }
+                    v => self.leaf(path, v, out, changed)?,
+                }
+                Ok(true)
+            }
             Some(FieldType::Vector(k)) => {
                 let mut k = k.clone();
                 let v = vector::parse(v).map_err(|e| anyhow::anyhow!("field [{path}]: {e}"))?;
@@ -2752,7 +2784,8 @@ impl Mapping {
             Read::Nothing => self.empty(path, out, changed)?,
             Read::Bad(why) => {
                 // What is an object cannot be left out in Elasticsearch, except for points.
-                let whole = v.is_object() && self.strict() && ty != FieldType::GeoPoint;
+                let place = matches!(ty, FieldType::GeoPoint | FieldType::GeoShape);
+                let whole = v.is_object() && self.strict() && !place;
                 if !self.forgives(path) || whole {
                     return self.refuse(path, v, &why);
                 }
@@ -2943,6 +2976,22 @@ impl Mapping {
                 Ok(_) => Read::Fine,
                 Err(e) => Read::Bad(e),
             },
+            FieldType::GeoShape => {
+                let mut drawn = Drawn::default();
+                match r.shapes().read(v).and_then(|s| s.draw(&mut drawn, true)) {
+                    Err(e) => return Ok(Read::Bad(e)),
+                    Ok(()) if !kept || drawn.is_empty() => return Ok(Read::Fine),
+                    Ok(()) => {}
+                }
+                let l = drawn.store();
+                let mut all = |to: &str, l: &[i64]| {
+                    l.iter().for_each(|v| push(&mut out.number, to, OwnedValue::I64(*v)));
+                };
+                all(path, &l.dots);
+                all(&shape::parts(path), &l.parts);
+                all(&shape::frame(path), &l.frame);
+                Read::Fine
+            }
             FieldType::Vector(_) => bail!("field [{path}] of type [dense_vector] needs a list of numbers"),
             FieldType::Range(s) => {
                 // In what `null` stands for and elsewhere, more is read than Elasticsearch takes.

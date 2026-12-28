@@ -1,6 +1,6 @@
 //! Queries that need documents: `terms` can take its values from one, `more_like_this` looks for others like
-//! it, and `percolate` asks stored queries about it. What they need is put into the request before anything else sees it, so that it is read once, and
-//! with the rights of whoever asks.
+//! it, `percolate` asks stored queries about it, and `geo_shape` compares with a shape in it. What they need is put
+//! into the request before anything else sees it, so that it is read once, and with the rights of whoever asks.
 
 use super::*;
 use crate::query::similar::{Item, WORDS};
@@ -80,6 +80,8 @@ enum Hole<'a> {
     Words(Box<Item>, &'a mut Map<String, Value>),
     /// A document that `percolate` asks about.
     Whole(Whole, &'a mut Map<String, Value>),
+    /// A shape for `geo_shape`.
+    Shape(Place, &'a mut Map<String, Value>),
 }
 
 /// Finds them all. What is wrong in any way stays as it is, and the query says what that is.
@@ -106,8 +108,39 @@ fn find<'a>(v: &'a mut Value, out: &mut Vec<Hole<'a>>) {
                     }
                 }
             }
+            "geo_shape" if v.is_object() => {
+                for v in v.as_object_mut().into_iter().flat_map(Map::values_mut) {
+                    if let Some(p) = v.get("indexed_shape").filter(|_| !has(v, &["shape"])).and_then(shape) {
+                        out.extend(v.as_object_mut().map(|o| Hole::Shape(p, o)));
+                    }
+                }
+            }
             _ => find(v, out),
         }
+    }
+}
+
+/// Where a shape is. Elasticsearch has a usual index and field for them.
+fn shape(v: &Value) -> Option<Place> {
+    let mut v = v.as_object()?.clone();
+    v.entry("index").or_insert("shapes".into());
+    v.entry("path").or_insert("shape".into());
+    Place::read(&v.into())
+}
+
+/// The first value at a path that is there, whatever it is.
+fn first<'v>(v: &'v Value, path: &str) -> Option<&'v Value> {
+    if path.is_empty() {
+        return Some(v).filter(|v| !v.is_null());
+    }
+    match v {
+        Value::Array(a) => a.iter().find_map(|v| first(v, path)),
+        Value::Object(o) => o.iter().find_map(|(k, v)| {
+            let rest = path.strip_prefix(k.as_str())?;
+            let rest = if rest.is_empty() { rest } else { rest.strip_prefix('.')? };
+            first(v, rest)
+        }),
+        _ => None,
     }
 }
 
@@ -226,7 +259,9 @@ impl Call<'_> {
         let mut named: BTreeMap<String, Option<Seen>> = BTreeMap::new();
         for h in &holes {
             let (name, id, routing, must) = match h {
-                Hole::Values(p, _) => (p.index.as_str(), Some(p.id.as_str()), &p.routing, true),
+                Hole::Values(p, _) | Hole::Shape(p, _) => {
+                    (p.index.as_str(), Some(p.id.as_str()), &p.routing, true)
+                }
                 Hole::Words(i, _) => match &i.index {
                     Some(n) => (n.as_str(), i.id.as_deref(), &i.routing, false),
                     None => continue,
@@ -254,7 +289,7 @@ impl Call<'_> {
         let (mut docs, mut places, mut count): (Docs, _, _) = (BTreeMap::new(), BTreeSet::new(), 0);
         for (n, h) in holes.iter().enumerate() {
             match h {
-                Hole::Values(p, _) => {
+                Hole::Values(p, _) | Hole::Shape(p, _) => {
                     docs.entry((&p.index, &p.id, p.routing.as_deref())).or_default().push(n);
                     count += usize::from(places.insert(p));
                 }
@@ -334,6 +369,15 @@ impl Call<'_> {
                             room.take(size(&doc))?;
                             found[*n] = doc.clone();
                         }
+                        Hole::Shape(p, _) => {
+                            let Some(s) = first(&doc, p.path.trim_end_matches('.')) else {
+                                let m =
+                                    format!("Shape with name [{}] found but missing {} field", p.id, p.path);
+                                return Err(EsError::new(500, "illegal_state_exception", m).into());
+                            };
+                            room.take(size(s))?;
+                            found[*n] = s.clone();
+                        }
                         Hole::Values(p, _) => {
                             let mut out = Vec::new();
                             dig(&doc, p.path.trim_end_matches('.'), &mut out);
@@ -365,6 +409,13 @@ impl Call<'_> {
             match h {
                 // A document that is not there has no values.
                 Hole::Values(_, v) => *v = if found.is_null() { json!([]) } else { found },
+                Hole::Shape(p, _) if found.is_null() => {
+                    return Err(bad(format!("Shape with ID [{}] not found", p.id)).into());
+                }
+                Hole::Shape(_, o) => {
+                    o.shift_remove("indexed_shape");
+                    o.insert("shape".into(), found);
+                }
                 Hole::Whole(w, _) if found.is_null() => {
                     let m = format!("indexed document [{}/{}] couldn't be found", w.index, w.id);
                     return Err(EsError::new(404, "resource_not_found_exception", m).into());
