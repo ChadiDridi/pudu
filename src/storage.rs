@@ -41,6 +41,7 @@ use crate::{dates, enrich, entry, error::EsError, security};
 pub use routes::Routes;
 
 pub mod abroad;
+pub mod loose;
 pub mod restore;
 mod routes;
 
@@ -213,6 +214,39 @@ impl Raw {
         drop(cuts);
         self.doc
     }
+}
+
+/// What there is to index of a document: one for each object of its `nested` fields, and itself as the last.
+fn raws(f: &Fields, m: &Mapping, id: &str, mut flat: Flat, size: usize) -> Result<Vec<Raw>> {
+    for p in std::mem::take(&mut flat.ignored) {
+        mapping::push(&mut flat.keyword, IGNORED, OwnedValue::Str(p));
+    }
+    if flat.children.len() > MAX_NESTED {
+        let m = format!("The number of nested documents has exceeded the allowed limit of [{MAX_NESTED}].");
+        return Err(EsError::bad("document_parsing_exception", m).into());
+    }
+    let make = |mut flat: Flat, size| -> Result<Raw> {
+        let mut texts =
+            if m.analyzed { m.texts(std::mem::take(&mut flat.text), size / 2) } else { Texts::default() };
+        flat.weights.drain(..).for_each(|(path, l)| texts.place(&path, l));
+        texts.check().map_err(|m| EsError::bad("illegal_argument_exception", m))?;
+        let mut d = TantivyDocument::with_capacity(size);
+        // The objects have the id too, so that they are deleted together.
+        d.add_text(f.id, id);
+        for n in flat.names {
+            d.add_text(f.names, n);
+        }
+        for (field, vals) in [(f.text, flat.text), (f.keyword, flat.keyword), (f.number, flat.number)] {
+            if !vals.is_empty() {
+                d.add_field_value(field, &OwnedValue::Object(vals));
+            }
+        }
+        Ok(Raw { fields: *f, doc: d, texts })
+    };
+    let children = std::mem::take(&mut flat.children);
+    let mut out = children.into_iter().map(|c| make(c, 256)).collect::<Result<Vec<_>>>()?;
+    out.push(make(flat, size)?);
+    Ok(out)
 }
 
 type Members<'a> = Box<dyn Iterator<Item = (&'a str, Cutting<'a>)> + 'a>;
@@ -736,9 +770,6 @@ impl Idx {
         if changed {
             self.turned();
         }
-        for p in std::mem::take(&mut flat.ignored) {
-            mapping::push(&mut flat.keyword, IGNORED, OwnedValue::Str(p));
-        }
         if let Some(r) = routing {
             mapping::push(&mut flat.keyword, ROUTING, OwnedValue::Str(r.into()));
         }
@@ -746,36 +777,10 @@ impl Idx {
         if stamp.version != 1 {
             flat.number.push((VERSION.into(), OwnedValue::I64(stamp.version as i64)));
         }
-        if flat.children.len() > MAX_NESTED {
-            let m =
-                format!("The number of nested documents has exceeded the allowed limit of [{MAX_NESTED}].");
-            return Err(EsError::bad("document_parsing_exception", m).into());
-        }
         let f = &self.fields;
         let m = self.mapping.read();
-        let make = |mut flat: Flat, size| -> Result<Raw> {
-            let mut texts =
-                if m.analyzed { m.texts(std::mem::take(&mut flat.text), size / 2) } else { Texts::default() };
-            flat.weights.drain(..).for_each(|(path, l)| texts.place(&path, l));
-            texts.check().map_err(|m| EsError::bad("illegal_argument_exception", m))?;
-            let mut d = TantivyDocument::with_capacity(size);
-            // The objects have the id too, so that they are deleted together.
-            d.add_text(f.id, id);
-            for n in flat.names {
-                d.add_text(f.names, n);
-            }
-            for (field, vals) in [(f.text, flat.text), (f.keyword, flat.keyword), (f.number, flat.number)] {
-                if !vals.is_empty() {
-                    d.add_field_value(field, &OwnedValue::Object(vals));
-                }
-            }
-            Ok(Raw { fields: *f, doc: d, texts })
-        };
-        let children = std::mem::take(&mut flat.children);
-        let mut out: Vec<_> =
-            children.into_iter().map(|c| Ok(make(c, 256)?.into())).collect::<Result<_>>()?;
-        let mut raw = make(flat, source.len() * 3 + 256)?;
-        let d = &mut raw.doc;
+        let mut out = raws(f, &m, id, flat, source.len() * 3 + 256)?;
+        let d = &mut out.last_mut().context("a document is at least one")?.doc;
         match &m.source {
             None => d.add_bytes(f.source, source.as_bytes()),
             Some(s) => {
@@ -794,8 +799,7 @@ impl Idx {
             }
         }
         drop(m);
-        out.push(raw.into());
-        Ok(out)
+        Ok(out.into_iter().map(Built::from).collect())
     }
 
     fn put(

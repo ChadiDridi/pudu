@@ -251,6 +251,7 @@ impl Ctx<'_> {
         let Some(o) = b.as_object() else {
             return wrong(format!("[{name}] query malformed, no start_object after query name"));
         };
+        self.depends();
         let known = [
             "max_query_terms",
             "min_term_freq",

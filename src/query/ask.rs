@@ -15,7 +15,7 @@ use crate::analysis::regexp::{self, Regexp};
 use crate::analysis::{Analyzer, Similarity, Token};
 use crate::docs::Type;
 use crate::error::EsError;
-use crate::mapping::Target;
+use crate::mapping::{Target, VERSION};
 use crate::score::{AnyOf, Bool, Combined, Constant, DisMax, Every, Nothing, Part, Place};
 use crate::storage::glob;
 use crate::weights::Weights;
@@ -712,6 +712,7 @@ impl<'a> Ctx<'a> {
                 add(f, *much);
                 continue;
             }
+            self.depends();
             for name in self.names() {
                 if f == "*" || glob(f, &name) {
                     add(&name, *much);
@@ -744,7 +745,11 @@ impl<'a> Ctx<'a> {
             let t = self.resolve(f);
             !matches!(
                 t,
-                Target::Geo(_) | Target::Vector(..) | Target::Weights(_, Weights::One) | Target::Unmapped
+                Target::Geo(_)
+                    | Target::Vector(..)
+                    | Target::Weights(_, Weights::One)
+                    | Target::Queries(_)
+                    | Target::Unmapped
             ) && self.searchable(f, &t).is_ok()
         });
         l
@@ -756,7 +761,7 @@ impl<'a> Ctx<'a> {
         // If several have the same name, the last one in this order has it.
         let mut q = Bool {
             must: self.list(b.get("must"), depth)?,
-            not: self.list(b.get("must_not"), depth)?,
+            not: self.left_out(b.get("must_not"), depth)?,
             should: self.list(b.get("should"), depth)?,
             filter: self.list(b.get("filter"), depth)?,
             ..Bool::default()
@@ -832,7 +837,7 @@ impl<'a> Ctx<'a> {
             Target::Runtime(b) => b.ty == Type::Text,
             _ => false,
         };
-        if !texts {
+        if !texts || ["_id", "_source", VERSION].contains(&&*a.name) {
             return self.no_patterns(&a.name, name);
         }
         self.searchable(&a.name, &a.of)

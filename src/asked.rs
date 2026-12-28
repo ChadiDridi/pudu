@@ -178,6 +178,7 @@ fn kind(ctx: &Ctx<'_>, t: &Target, other: Type) -> Of {
         | Target::Range(..)
         | Target::Completion(_)
         | Target::Weights(..)
+        | Target::Queries(_)
         | Target::Vector(..) => Of::Text,
     }
 }

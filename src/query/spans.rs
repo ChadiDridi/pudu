@@ -365,6 +365,7 @@ impl Ctx<'_> {
         self.spend(1)?;
         match &a.place {
             Some(p) if a.placed() && !a.flat => Ok(self.just(f, p, vec![v])),
+            _ if matches!(a.of, Target::Queries(_)) => super::percolate::not_directly(),
             _ => refused(format!(
                 "Span term query requires position data, but field {f} was indexed without position data"
             )),

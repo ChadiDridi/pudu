@@ -76,7 +76,7 @@ impl Guises {
 }
 
 /// An index without documents, which all of these share.
-fn nothing(analyzed: bool) -> Result<(Index, IndexReader, Fields)> {
+pub(super) fn nothing(analyzed: bool) -> Result<(Index, IndexReader, Fields)> {
     static BOTH: [OnceLock<(Index, IndexReader)>; 2] = [const { OnceLock::new() }; 2];
     let (schema, fields) = schema();
     let one = &BOTH[usize::from(analyzed)];

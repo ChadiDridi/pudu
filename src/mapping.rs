@@ -23,7 +23,7 @@ use crate::entry;
 use crate::error::EsError;
 use crate::fields::{self, text, Often, Rules};
 use crate::formats::{self, DateFormat};
-use crate::query::{ip_num, ip_text};
+use crate::query::{ip_num, ip_text, percolate};
 use crate::relations::{Link, Relations};
 use crate::search::SourceFilter;
 use crate::storage::glob;
@@ -44,7 +44,7 @@ pub const IGNORED: &str = "_ignored";
 /// Where a document belongs. All with the same one are in the same part of an index.
 pub const ROUTING: &str = "_routing";
 /// The names that belong to all documents, and cannot be those of fields.
-const OWN: [&str; 8] = ["_id", "_index", "_source", "_version", "_field_names", SEQ_NO, IGNORED, ROUTING];
+pub const OWN: [&str; 8] = ["_id", "_index", "_source", "_version", "_field_names", SEQ_NO, IGNORED, ROUTING];
 pub const METADATA: [&str; 7] = ["_id", "_index", "_source", ROUTING, IGNORED, SEQ_NO, VERSION];
 
 /// Among the field names of a document that is one object of a `nested` field.
@@ -85,6 +85,8 @@ pub enum FieldType {
     Weights(Weights),
     /// Which kind of document it is, and who its parent is.
     Join,
+    /// Queries, which `percolate` asks about other documents.
+    Percolator,
     /// Kept in `_source` only.
     Disabled,
 }
@@ -197,6 +199,7 @@ impl FieldType {
             FieldType::Version => "version",
             FieldType::Weights(w) => w.es_name(),
             FieldType::Join => "join",
+            FieldType::Percolator => "percolator",
             FieldType::Range(Span::Date) => "date_range",
             FieldType::Range(Span::Long) => "long_range",
             FieldType::Range(Span::Double) => "double_range",
@@ -225,6 +228,7 @@ impl FieldType {
             "rank_features" => FieldType::Weights(Weights::Many),
             "sparse_vector" => FieldType::Weights(Weights::Sparse),
             "join" => FieldType::Join,
+            "percolator" => FieldType::Percolator,
             "long" | "integer" | "short" | "byte" | "unsigned_long" | "token_count" => FieldType::Long,
             "double" | "float" | "half_float" | "scaled_float" => FieldType::Double,
             "boolean" => FieldType::Boolean,
@@ -376,6 +380,9 @@ fn type_for(def: &Map<String, Value>, from: From) -> Result<FieldType> {
         FieldType::Join if from != From::Own && entry::level() < 9 => bail!(
             "No handler for type [join] as long as a node of this cluster may be older than version 0.17"
         ),
+        FieldType::Percolator if from != From::Own && entry::level() < 10 => bail!(
+            "No handler for type [percolator] as long as a node of this cluster may be older than version 0.18"
+        ),
         t => Ok(t),
     }
 }
@@ -489,6 +496,8 @@ pub enum Target {
     /// Only suggesters look into it.
     Completion(String),
     Weights(String, Weights),
+    /// Queries, which only `percolate` looks at.
+    Queries(String),
     /// A script computes the values.
     Runtime(Arc<crate::docs::Bound>),
     /// The words of a text as values, which its field allows.
@@ -515,6 +524,7 @@ impl Target {
             | Target::Vector(p, _)
             | Target::Completion(p)
             | Target::Weights(p, _)
+            | Target::Queries(p)
             | Target::Range(p, _) => Some(p),
             Target::Runtime(_) | Target::Index(_) | Target::Unmapped => None,
         }
@@ -597,6 +607,7 @@ impl Mapping {
             Some(FieldType::Range(s)) => Target::Range(p, *s),
             Some(FieldType::Completion) => Target::Completion(p),
             Some(FieldType::Weights(w)) => Target::Weights(p, *w),
+            Some(FieldType::Percolator) => Target::Queries(p),
             Some(FieldType::Version) => Target::Version(p),
             Some(FieldType::Disabled) | None => Target::Unmapped,
         }
@@ -767,6 +778,7 @@ impl Mapping {
                 Some(FieldType::Disabled) => (false, ty == "binary" && r.columns),
                 Some(FieldType::Vector(_)) => (self.defs.get(own).is_none_or(|d| d["index"] != false), false),
                 Some(FieldType::Completion | FieldType::Weights(_)) => (r.index, false),
+                Some(FieldType::Percolator) => (true, false),
                 Some(FieldType::Text { .. }) => (r.index, matches!(self.column(f), Target::Words(..))),
                 Some(FieldType::Range(_) | FieldType::Flattened) => (r.index, r.columns),
                 _ if ty == "unsigned_long" => (r.index, r.columns),
@@ -1410,6 +1422,9 @@ impl Mapping {
             FieldType::Join if !self.routed => {
                 bail!("No handler for type [join] in an index that was made by a version before 0.17")
             }
+            FieldType::Percolator if !self.analyzed => {
+                bail!("No handler for type [percolator] in an index that was made by a version before 0.10")
+            }
             t => t,
         })
     }
@@ -1487,6 +1502,7 @@ impl Mapping {
                 | FieldType::Version
                 | FieldType::Weights(_)
                 | FieldType::Join
+                | FieldType::Percolator
         );
         let ty = if own { self.read_type(def)? } else { ty };
         let mut def = def.clone();
@@ -2145,6 +2161,13 @@ impl Mapping {
     /// Whether a field can be sorted and aggregated on, or why not.
     pub fn sorts(&self, name: &str) -> Result<(), String> {
         let name = self.real(name);
+        match name {
+            "_id" => return Err("Fielddata access on the _id field is disallowed, you can re-enable it by updating the dynamic cluster setting: indices.id_field_data.enabled".into()),
+            "_source" | "_field_names" | ROUTING => {
+                return Err(format!("Fielddata is not supported on field [{name}] of type [{name}]"))
+            }
+            _ => {}
+        }
         match self.fields.get(name) {
             Some(FieldType::Text { .. }) if matches!(self.column(name), Target::Words(..)) => Ok(()),
             Some(FieldType::Text { .. }) if self.type_name(name) == "text" => {
@@ -2163,6 +2186,9 @@ impl Mapping {
             }
             Some(FieldType::Completion) => {
                 Err(format!("Fielddata is not supported on field [{name}] of type [completion]"))
+            }
+            Some(FieldType::Percolator) => {
+                Err(format!("Fielddata is not supported on field [{name}] of type [percolator]"))
             }
             Some(FieldType::Weights(w)) => Err(format!(
                 "[{}] fields do not support sorting, scripting or aggregating",
@@ -2236,8 +2262,7 @@ impl Mapping {
                 bail!("Field [{k}] is a metadata field and cannot be added inside a document. Use the index API request parameters.");
             }
             path.clear();
-            path.push_str(k);
-            self.visit(&mut path, v, out, changed, 0)?;
+            self.member(&mut path, k, v, out, changed, 0)?;
         }
         if let Some(j) = self.join.clone() {
             if !link.is_empty() {
@@ -2386,10 +2411,81 @@ impl Mapping {
         let len = path.len();
         for (k, v) in m {
             path.push('.');
-            path.push_str(k);
-            let r = self.visit(path, v, out, changed, depth + 1);
+            let r = self.member(path, k, v, out, changed, depth + 1);
             path.truncate(len);
             r?;
+        }
+        Ok(())
+    }
+
+    /// Follows a name in the object that `path` leads to, which has a dot at its end unless it is the document.
+    fn member(
+        &mut self,
+        path: &mut String,
+        k: &str,
+        v: &Value,
+        out: &mut Flat,
+        changed: &mut Before,
+        depth: usize,
+    ) -> Result<()> {
+        let start = path.len();
+        path.push_str(k);
+        if entry::level() < 10 {
+            return self.visit(path, v, out, changed, depth);
+        }
+        if self.strict() {
+            self.check_name(path, start)?;
+        }
+        if let Some(end) = self.stop(path, start) {
+            let rest = json!({&path[end + 1..]: v});
+            path.truncate(end);
+            return self.visit(path, &rest, out, changed, depth + 1);
+        }
+        // As if there was an object without a name in it, which Elasticsearch does not see either.
+        let name = k.trim_end_matches('.');
+        if name.len() < k.len() && !name.is_empty() && self.has_subobjects(path) {
+            path.truncate(start + name.len());
+        }
+        self.visit(path, v, out, changed, depth)
+    }
+
+    /// Where a name with dots, which begins at `start`, comes to a field or a `nested` object. What follows
+    /// is an object in it then, as if it was written like that.
+    pub fn stop(&self, path: &str, start: usize) -> Option<usize> {
+        let special =
+            |p: &str| self.fields.contains_key(p) || self.aliases.contains_key(p) || self.is_nested(p);
+        let mut ends = path[start..].match_indices('.').map(|(i, _)| start + i);
+        ends.find(|end| *end > start && *end + 1 < path.len() && special(&path[..*end]))
+    }
+
+    /// Refuses the names that Elasticsearch refuses.
+    fn check_name(&self, path: &str, start: usize) -> Result<()> {
+        let k = &path[start..];
+        let around = path[..start].strip_suffix('.');
+        let unknown = |p: &str| !self.is_object(p) && self.dynamic_at(path) == Dynamic::False;
+        if around.is_some_and(unknown) {
+            return Ok(());
+        }
+        let blank = |s: &str| s.chars().all(char::is_whitespace);
+        if !self.has_subobjects(path) {
+            anyhow::ensure!(!k.is_empty(), "failed to parse: Field name cannot be an empty string");
+            anyhow::ensure!(!blank(k), "Field name cannot contain only whitespace: [{path}]");
+            return Ok(());
+        }
+        anyhow::ensure!(!k.is_empty(), "failed to parse: field name cannot be an empty string");
+        if !k.contains('.') {
+            anyhow::ensure!(!blank(k), "Field name cannot contain only whitespace: [{path}]");
+            return Ok(());
+        }
+        let name = k.trim_end_matches('.');
+        anyhow::ensure!(!name.is_empty(), "failed to parse: field name cannot contain only dots");
+        for part in name.split('.') {
+            if part.is_empty() {
+                bail!("failed to parse: field name cannot contain only whitespace: ['{k}']");
+            }
+            if blank(part) {
+                bail!("failed to parse: field name starting or ending with a [.] makes object resolution ambiguous: [{k}]");
+            }
         }
         Ok(())
     }
@@ -2439,6 +2535,10 @@ impl Mapping {
                 Ok(true)
             }
             Some(FieldType::Flattened) if v.is_object() || !self.strict() => {
+                self.leaf(path, v, out, changed)?;
+                Ok(true)
+            }
+            Some(FieldType::Percolator) if v.is_object() => {
                 self.leaf(path, v, out, changed)?;
                 Ok(true)
             }
@@ -2546,7 +2646,9 @@ impl Mapping {
         if self.computed.contains(path) {
             self.refuse(path, &Value::Null, GIVEN)?;
         }
-        if let Some(FieldType::Weights(Weights::Many | Weights::Sparse)) = self.fields.get(path) {
+        if let Some(FieldType::Weights(Weights::Many | Weights::Sparse) | FieldType::Percolator) =
+            self.fields.get(path)
+        {
             self.leaf(path, &Value::Null, out, changed)?;
         }
         if self.rules.is_empty() {
@@ -2773,6 +2875,10 @@ impl Mapping {
             FieldType::Join => {
                 let j = self.join.as_ref().filter(|j| j.field == path);
                 j.map_or(Ok(()), |j| j.link(v, &mut out.links)).map_err(|m| anyhow::anyhow!("failed to parse: {m}"))?;
+                Read::Fine
+            }
+            FieldType::Percolator => {
+                percolate::keep(self, path, v, out)?;
                 Read::Fine
             }
             // Whatever is wrong with these, Elasticsearch never leaves them out.

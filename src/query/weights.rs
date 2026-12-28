@@ -29,7 +29,13 @@ impl Ctx<'_> {
     /// Where the words of a field with weights are.
     fn weighed(&self, path: &str) -> Arc<Place> {
         let fs = &self.fields;
-        Arc::new(Place { field: fs.text, names: fs.names, path: path.into(), kind: Kind::Whole })
+        Arc::new(Place {
+            field: fs.text,
+            names: fs.names,
+            path: path.into(),
+            kind: Kind::Whole,
+            alone: self.alone,
+        })
     }
 
     /// Documents that have this word in the field. Its weight is the score.

@@ -783,7 +783,7 @@ fn known(ty: &str) -> Option<Vec<&'static [&'static str]>> {
         "completion" => vec![&complete::PARAMETERS],
         "rank_feature" => vec![&["positive_score_impact", "null_value"]],
         "rank_features" => vec![&["positive_score_impact"]],
-        "sparse_vector" => vec![],
+        "sparse_vector" | "percolator" => vec![],
         "join" => vec![&["relations", "eager_global_ordinals"]],
         _ => return None,
     })
@@ -822,6 +822,9 @@ pub fn check(path: &str, def: &Map<String, Value>) -> Result<()> {
     let Some(own) = known(ty) else { return Ok(()) };
     for (k, v) in def.iter().filter(|(k, _)| *k != "type") {
         let k = k.as_str();
+        if ty == "percolator" {
+            bail!("Mapping definition for [{path}] has unsupported parameters:  [{k} : {}]", text(v));
+        }
         if ty == "flattened" && matches!(k, "fields" | "copy_to") {
             bail!("flattened field [{path}] does not support [{k}]");
         }

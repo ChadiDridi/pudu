@@ -102,6 +102,7 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
                 | FieldType::Range(_)
                 | FieldType::Completion
                 | FieldType::Join
+                | FieldType::Percolator
                 | FieldType::Weights(Weights::Many | Weights::Sparse)
                 | FieldType::Disabled
         )
@@ -120,8 +121,13 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
                 return out.extend(in_object(path, inner));
             }
             for (k, v) in o {
-                let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
-                collect(m, v, &p, wanted, out);
+                let start = if path.is_empty() { 0 } else { path.len() + 1 };
+                let p = if start == 0 { k.clone() } else { format!("{path}.{k}") };
+                match m.stop(&p, start) {
+                    Some(end) => collect(m, &json!({&p[end + 1..]: v}), &p[..end], wanted, out),
+                    None if k.trim_end_matches('.').is_empty() => collect(m, v, &p, wanted, out),
+                    None => collect(m, v, p.trim_end_matches('.'), wanted, out),
+                }
             }
         }
         Value::Array(a)

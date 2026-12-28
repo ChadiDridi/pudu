@@ -26,7 +26,7 @@ use crate::fields::{self, Moment, Rules};
 use crate::formats::DateFormat;
 use crate::geo;
 use crate::lazy::{self, Sift};
-use crate::mapping::{Mapping, Span, Target, CHILD};
+use crate::mapping::{Mapping, Span, Target, CHILD, OWN, VERSION};
 use crate::qstring::{self, Ast, Leaf};
 use crate::scan::{Check, Found, Join, Judge, Judged, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
 use crate::score::{Bool, Boosted, Constant, Every, Nothing};
@@ -41,6 +41,7 @@ mod ask;
 mod intervals;
 pub mod kin;
 pub mod marks;
+pub mod percolate;
 pub mod similar;
 pub mod slice;
 mod spans;
@@ -85,6 +86,12 @@ pub struct Ctx<'a> {
     pub tell: bool,
     /// How many words patterns may still stand for where the places of each have to be read.
     left: Rc<Cell<usize>>,
+    /// Set while a query is looked at that will be kept in a document.
+    keeping: Option<Rc<percolate::Keeping>>,
+    /// Whether the documents are in no index, see `percolate`.
+    pub alone: bool,
+    /// Every `percolate`, unless what it finds is left out.
+    pub percolates: Rc<RefCell<Vec<Arc<percolate::Asking>>>>,
 }
 
 /// The only key of a query that says which documents of which index may be seen.
@@ -331,6 +338,15 @@ fn field_body<'a>(name: &str, v: &'a Value, key: &str) -> Result<FieldBody<'a>> 
     }
 }
 
+/// Refuses to look for a value of what every document has, but nobody can look for.
+fn not_a_word(f: &str) -> Result<()> {
+    if ["_source", VERSION].contains(&f) {
+        let m = format!("The {f} field is not searchable");
+        return Err(EsError::bad("query_shard_exception", m).into());
+    }
+    Ok(())
+}
+
 /// Queries with a field as their key.
 const NAMES_FIELD: [&str; 16] = [
     "match",
@@ -548,6 +564,9 @@ impl<'a> Ctx<'a> {
             lenient: false,
             tell: false,
             left: Rc::new(Cell::new(text::MOST_CLAUSES)),
+            keeping: None,
+            alone: false,
+            percolates: Rc::default(),
         }
     }
 
@@ -574,6 +593,7 @@ impl<'a> Ctx<'a> {
             path: None,
             inner: Rc::default(),
             names: Rc::default(),
+            percolates: Rc::default(),
             only: None,
             ..self.clone()
         };
@@ -667,7 +687,7 @@ impl<'a> Ctx<'a> {
             own.or_else(|| self.mapping.runtime.get(name).filter(|_| !self.mapping.is_computed(name)));
         match runtime {
             Some(r) => (true, r.def["type"].as_str().unwrap_or(r.ty.name()).to_string()),
-            None if name == "_index" => (false, name.into()),
+            None if OWN.contains(&name) => (false, name.into()),
             None => (false, self.mapping.type_name(self.mapping.real(name)).to_string()),
         }
     }
@@ -758,6 +778,10 @@ impl<'a> Ctx<'a> {
 
     /// The query with its `boost`.
     fn boosted(&self, name: &str, b: &Value, q: Q) -> Result<Q> {
+        // It counts what the stored query says, as in Elasticsearch.
+        if name == "percolate" {
+            return Ok(q);
+        }
         let field = NAMES_FIELD.contains(&name) && b.as_object().is_some_and(|b| b.len() == 1);
         let own = b.get("boost").filter(|_| !field);
         let boost = own.or_else(|| b.as_object()?.values().next()?.get("boost"));
@@ -778,6 +802,11 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Queries whose documents are left out, so that nothing about these is ever shown.
+    fn left_out(&self, v: Option<&Value>, depth: usize) -> Result<Vec<Q>> {
+        Ctx { percolates: Rc::default(), ..self.clone() }.list(v, depth)
+    }
+
     fn list(&self, v: Option<&Value>, depth: usize) -> Result<Vec<Q>> {
         match v {
             None => Ok(vec![]),
@@ -796,6 +825,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn one(&self, name: &str, b: &Value, depth: usize) -> Result<Q> {
+        self.may_keep(name)?;
         let q = self.one_of(name, b, depth)?;
         if !self.tell {
             return Ok(q);
@@ -846,6 +876,7 @@ impl<'a> Ctx<'a> {
         }
         match name {
             slice::SLICE => self.slice(b),
+            "percolate" => self.percolate(b),
             why::ABOUT => {
                 let (only, query) = (self.term("_id", &b["id"])?, self.parse_at(&b["query"], depth + 1)?);
                 Ok(Box::new(why::About { only, query, one: true }))
@@ -953,7 +984,7 @@ impl<'a> Ctx<'a> {
                     },
                 };
                 let (lo, hi) = (get("gte", "gt").or(get("from", "")), get("lte", "lt").or(get("to", "")));
-                let of = self.resolve(f);
+                let of = self.field(f);
                 if let Target::Range(p, s) = &of {
                     let how = m.get("relation").map_or("INTERSECTS".into(), text).to_uppercase();
                     return self.ranges(&of, (p, *s), (lo, hi), &how, format, tz);
@@ -2097,7 +2128,11 @@ impl<'a> Ctx<'a> {
             | Target::Completion(p)
             | Target::Weights(p, _)
             | Target::Range(p, _) => self.mapping.rules(p),
-            Target::Vector(..) | Target::Words(..) | Target::Index(_) | Target::Unmapped => Rules::plain(),
+            Target::Vector(..)
+            | Target::Words(..)
+            | Target::Queries(_)
+            | Target::Index(_)
+            | Target::Unmapped => Rules::plain(),
         }
     }
 
@@ -2121,7 +2156,8 @@ impl<'a> Ctx<'a> {
 
     /// Whether a field can be sorted and aggregated on, or why not.
     pub fn sorts(&self, name: Option<&str>, t: &Target) -> Result<()> {
-        let binary = || name.filter(|f| self.mapping.type_name(self.mapping.real(f)) == "binary");
+        let binary =
+            || name.filter(|f| OWN.contains(f) || self.mapping.type_name(self.mapping.real(f)) == "binary");
         // The name says more than what it stands for, where the field is a keyword inside a text.
         let name = match t {
             Target::Runtime(_) | Target::Index(_) => None,
@@ -2163,7 +2199,8 @@ impl<'a> Ctx<'a> {
             let q = self.said(q, || format!("_id:({s})"));
             return Ok(if self.mapping.analyzed { Box::new(Constant(q)) } else { q });
         }
-        let t = self.resolve(f);
+        not_a_word(f)?;
+        let t = self.field(f);
         self.searchable(f, &t)?;
         only_texts(&t, v)?;
         let same = || Some((v.clone(), true));
@@ -2265,6 +2302,7 @@ impl<'a> Ctx<'a> {
                 return perr(format!("Field [{f}] of type [dense_vector] doesn't support term queries"))
             }
             Target::Weights(p, w) => return self.with_weight(p, *w, s),
+            Target::Queries(_) => return percolate::not_directly(),
             Target::Index(_) => self.same_everywhere(f, s, false).unwrap_or_else(none),
             Target::Completion(_) | Target::Unmapped => none(),
         })
@@ -2282,7 +2320,8 @@ impl<'a> Ctx<'a> {
     }
 
     fn terms(&self, f: &str, vals: &[Value]) -> Result<Q> {
-        let of = self.resolve(f);
+        not_a_word(f)?;
+        let of = self.field(f);
         self.searchable(f, &of)?;
         vals.iter().try_for_each(|v| only_texts(&of, v))?;
         let lowercase = self.rules(&of).lowercase;
@@ -2322,7 +2361,10 @@ impl<'a> Ctx<'a> {
         if lo.is_none() && hi.is_none() {
             return self.exists(f);
         }
-        let of = self.resolve(f);
+        if ["_id", "_source", VERSION].contains(&f) {
+            return ask::refused(format!("Field [{f}] of type [{f}] does not support range queries"));
+        }
+        let of = self.field(f);
         self.searchable(f, &of)?;
         let fs = &self.fields;
         let time = |b: End, upper: bool| -> Result<Option<(i64, bool)>> {
@@ -2358,6 +2400,12 @@ impl<'a> Ctx<'a> {
         };
         let (lo, hi) = match &of {
             Target::Unmapped => return Ok(none()),
+            Target::Queries(_) => {
+                let m = format!(
+                    "failed to create query: Field [{f}] of type [percolator] does not support range queries"
+                );
+                return Err(EsError::bad("query_shard_exception", m).into());
+            }
             Target::Index(_) if f == "_index" => {
                 return perr("Field [_index] does not support [range] queries")
             }
@@ -2634,8 +2682,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn exists_in(&self, f: &str) -> Result<Q> {
-        if f == "_id" {
-            return Ok(all());
+        match f {
+            "_id" | VERSION => return Ok(all()),
+            "_field_names" => return ask::refused("Cannot run exists query on _field_names"),
+            _ => {}
         }
         // The parts of a field are there if the field is, unless nothing is known about them but their words.
         let f = self.mapping.measured(f).unwrap_or(f);
@@ -2643,12 +2693,14 @@ impl<'a> Ctx<'a> {
             Target::Weights(_, Weights::Many) => {
                 return failed("[rank_features] fields do not support [exists] queries".into())
             }
-            Target::Text(p) | Target::Completion(p) | Target::Words(p, _) | Target::Weights(p, _) => {
-                Box::new(Constant(Box::new(TermQuery::new(
-                    Term::from_field_text(self.fields.names, &p),
-                    IndexRecordOption::Basic,
-                ))))
-            }
+            Target::Text(p)
+            | Target::Completion(p)
+            | Target::Words(p, _)
+            | Target::Weights(p, _)
+            | Target::Queries(p) => Box::new(Constant(Box::new(TermQuery::new(
+                Term::from_field_text(self.fields.names, &p),
+                IndexRecordOption::Basic,
+            )))),
             Target::Keyword(p) | Target::Version(p) | Target::Bool(p) | Target::Ip(p) => {
                 Box::new(ExistsQuery::new(format!("k.{p}"), false))
             }

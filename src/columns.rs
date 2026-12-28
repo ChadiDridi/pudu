@@ -1,6 +1,8 @@
 //! Reading the columnar side of a segment in blocks.
 
-use tantivy::columnar::{Cardinality, Column, DynamicColumn, StrColumn};
+use std::sync::Arc;
+
+use tantivy::columnar::{Cardinality, Column, ColumnIndex, ColumnValues, DynamicColumn, StrColumn};
 use tantivy::postings::TermInfo;
 use tantivy::schema::IndexRecordOption;
 use tantivy::{BitSet, DocId, DocSet, SegmentReader, TantivyError, Term, TERMINATED};
@@ -8,7 +10,7 @@ use tantivy::{BitSet, DocId, DocSet, SegmentReader, TantivyError, Term, TERMINAT
 use crate::asked::Key;
 use crate::docs::{Calc, Late, Type};
 use crate::fields::Often;
-use crate::mapping::{Span, Target};
+use crate::mapping::{Span, Target, VERSION};
 use crate::query::{ip_num, ip_text};
 use crate::sketch::{hash_bytes, mix};
 use crate::storage::Fields;
@@ -39,6 +41,27 @@ pub enum Col {
     Sorted(Vec<u32>, Vec<String>, Option<Box<Late>>),
     /// The words of a text.
     Words(Box<Words>),
+}
+
+/// How often documents were changed, which is only written down for those that were changed at all.
+struct Changes(Option<Column<i64>>, DocId);
+
+impl ColumnValues<i64> for Changes {
+    fn get_val(&self, d: DocId) -> i64 {
+        self.0.as_ref().and_then(|c| c.first(d)).unwrap_or(1)
+    }
+
+    fn min_value(&self) -> i64 {
+        self.0.as_ref().map_or(1, |c| c.min_value().min(1))
+    }
+
+    fn max_value(&self) -> i64 {
+        self.0.as_ref().map_or(1, |c| c.max_value().max(1))
+    }
+
+    fn num_vals(&self) -> u32 {
+        self.1
+    }
 }
 
 /// The words of a field in a segment, put together from where the index says that they are.
@@ -185,10 +208,19 @@ impl Col {
                 let end = |e| Col::open(r, &of(format!("{p}.{e}"))).map(Box::new);
                 return Ok(Col::Pairs(end("gte")?, end("lte")?));
             }
-            Target::Text(_) | Target::Completion(_) | Target::Weights(..) | Target::Unmapped => {
-                return Ok(Col::Empty)
-            }
+            Target::Text(_)
+            | Target::Completion(_)
+            | Target::Weights(..)
+            | Target::Queries(_)
+            | Target::Unmapped => return Ok(Col::Empty),
         };
+        if matches!(t, Target::Long(p) if p == VERSION) {
+            let said = r.fast_fields().column_opt::<i64>(&name)?;
+            return Ok(Col::I(Column {
+                index: ColumnIndex::Full,
+                values: Arc::new(Changes(said, r.max_doc())),
+            }));
+        }
         let want_bool = matches!(t, Target::Bool(_));
         for h in r.fast_fields().dynamic_column_handles(&name)? {
             match h.open()? {

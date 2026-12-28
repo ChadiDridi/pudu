@@ -15,7 +15,7 @@ use crate::analysis::filters::runs;
 use crate::analysis::{Analyzer, Token, END, PAIRS, STARTS};
 use crate::docs::Type;
 use crate::error::EsError;
-use crate::mapping::Target;
+use crate::mapping::{Target, OWN, VERSION};
 use crate::score::{AnyOf, Bool, Boosted, Constant, Every, Kind, Nothing, Phrase, Place, Slot, Span, Spans};
 
 /// How long the starts are that a `search_as_you_type` field keeps.
@@ -372,7 +372,7 @@ impl Asked {
 
 impl Ctx<'_> {
     pub fn asked(&self, name: &str) -> Asked {
-        let of = self.resolve(name);
+        let of = self.field(name);
         let place = self.place(&of);
         let flat = self.is_flat(name, &of);
         Asked { name: name.to_string(), of, place, flat }
@@ -390,7 +390,7 @@ impl Ctx<'_> {
             Target::Bool(p) => (fs.keyword, p, Kind::Truth),
             _ => return None,
         };
-        Some(Arc::new(Place { field, names: fs.names, path: path.clone(), kind }))
+        Some(Arc::new(Place { field, names: fs.names, path: path.clone(), kind, alone: self.alone }))
     }
 
     /// Documents with exactly this word, or None if the field has none. Rare ones count more.
@@ -472,10 +472,21 @@ impl Ctx<'_> {
     /// Looks for a text in one field. None if there are no words in it.
     pub fn search_text(&self, name: &str, v: &Value, how: &How) -> Result<Option<Q>> {
         let a = self.asked(name);
+        match (name, how.form) {
+            ("_id", Form::PhraseStart) => return self.no_phrases(&a, "phrase prefix"),
+            ("_id", _) => return self.term(name, v).map(Some),
+            ("_source" | VERSION, _) => {
+                return refused(format!("Field [{name}] of type [{name}] does not support match queries"))
+            }
+            _ => {}
+        }
         if matches!(a.of, Target::Unmapped) && self.mapping.type_name(self.mapping.real(name)) != "binary" {
             return Ok(Some(Box::new(Nothing)));
         }
         self.searchable(name, &a.of)?;
+        if matches!(a.of, Target::Queries(_)) {
+            return refused(format!("Field [{name}] of type [percolator] does not support match queries"));
+        }
         let Some(cutter) = self.cutter(&a, how) else {
             return self.search_value(&a, v, how).map(Some);
         };
@@ -855,7 +866,13 @@ impl Ctx<'_> {
                 return self.matching_other(a, Arc::new(move |w| w.starts_with(&start) && accept(w)));
             }
         };
-        let base = Place { field, names: self.fields.names, path: path.clone(), kind: Kind::Whole };
+        let base = Place {
+            field,
+            names: self.fields.names,
+            path: path.clone(),
+            kind: Kind::Whole,
+            alone: self.alone,
+        };
         let base = base.term("").serialized_value_bytes().to_vec();
         let shown = format!("{path}:{shown}");
         Ok(Box::new(MultiTerm { field, base, prefix: start.to_string(), accept, shown }))
@@ -871,7 +888,7 @@ impl Ctx<'_> {
         }
         let place = match (&a.place, &a.of) {
             (Some(p), Target::Text(_) | Target::Keyword(_) | Target::Version(_)) => p,
-            (_, Target::Unmapped) => return Ok(Box::new(Nothing)),
+            (_, Target::Unmapped) if !OWN.contains(&&*a.name) => return Ok(Box::new(Nothing)),
             (_, Target::Runtime(b)) if b.ty == Type::Text => {
                 let (word, most, f) = (word.to_string(), f.edits.of(word).into(), *f);
                 let same = move |w: &str| {

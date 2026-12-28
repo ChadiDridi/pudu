@@ -22,9 +22,9 @@ thread_local! {
 /// `mapping::READS`; since 4 there is the field type `completion`,
 /// since 5 pipelines are checked and run as in Elasticsearch, since 7 it counts whether somebody chose the
 /// type `long`, since 8 there are `rank_feature`, `rank_features` and `sparse_vector`, and versions are in
-/// their own order, and since 9 documents keep their routing, and there is the field type `join`. 6 was only
-/// about searches, see `cluster::levels`.
-pub const LEVEL: u64 = 9;
+/// their own order, since 9 documents keep their routing, and there is the field type `join`, and since 10
+/// there is `percolator`. 6 was only about searches, see `cluster::levels`.
+pub const LEVEL: u64 = 10;
 
 /// Runs `f` as the application of log entry `index`, written at `now` for nodes that understand
 /// `level`. An error means that this node could not do what the others did.

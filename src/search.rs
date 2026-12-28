@@ -32,6 +32,7 @@ use crate::halt::{self, Halt};
 use crate::highlight::{self, Highlight};
 use crate::lazy::{self, Sift, Sifted};
 use crate::mapping::{FieldType, Mapping, Span, Target, IGNORED};
+use crate::query::percolate::Asking;
 use crate::query::slice::{self, Slice};
 use crate::query::why::{self, Why};
 use crate::query::{self, term_word, Ctx, Inner, Inside, Kin, KNN};
@@ -2138,6 +2139,8 @@ struct Shown<'a> {
     nanos: Vec<bool>,
     open: RefCell<BTreeMap<u32, Opened>>,
     names: Named,
+    /// Each `percolate` of the request.
+    percolates: Vec<Arc<Asking>>,
     /// Only if hits are to be explained.
     reasons: Option<Reasons>,
 }
@@ -2306,15 +2309,18 @@ struct Asks {
     inner: Vec<Inner>,
     /// Those that have a name, in any of the others.
     names: Vec<(String, Q)>,
+    /// Each `percolate` in what it looks for.
+    percolates: Vec<Arc<Asking>>,
 }
 
 fn asks(ctx: &Ctx<'_>, req: &Request) -> Result<Asks> {
     let query = ctx.parse(&req.query)?;
+    let percolates = ctx.percolates.take();
     let post = req.post_filter.as_ref().map(|q| ctx.parse(q)).transpose()?;
     let inner = ctx.inner.take();
     let again = req.rescore.iter().map(|r| ctx.parse(&r.query)).collect::<Result<_>>()?;
     ctx.inner.borrow_mut().clear();
-    Ok(Asks { query, post, again, inner, names: ctx.names.take() })
+    Ok(Asks { query, post, again, inner, names: ctx.names.take(), percolates })
 }
 
 /// Lets hits know which of the searches for vectors that have a name found them, and how much each of these counts.
@@ -2358,7 +2364,7 @@ fn look_at<'a>(
     let (main, q, again) = {
         let m = idx.mapping.read();
         let ctx = ctx_of(idx, &m, s, req, failure);
-        let Asks { query: mut q, post, again, inner, names } = asks(&ctx, req)?;
+        let Asks { query: mut q, post, again, inner, names, percolates } = asks(&ctx, req)?;
         let reasons = req.tell.then(|| Reasons::new(snap, p, req, &q, &again));
         if !near.is_empty() {
             let own = near.iter().zip(&req.knn).map(|(l, b)| {
@@ -2419,6 +2425,7 @@ fn look_at<'a>(
                         | Target::Vector(..)
                         | Target::Completion(_)
                         | Target::Weights(..)
+                        | Target::Queries(_)
                         | Target::Range(..),
                         ty,
                     )
@@ -2434,6 +2441,7 @@ fn look_at<'a>(
             track_scores: req.track_scores,
         };
         let mut own = Shown::new(&ctx, (*at, idx, s), req, q.box_clone(), (inner, names))?;
+        own.percolate(&percolates);
         own.name(req.names);
         own.explain(reasons);
         shown.insert(*at, own);
@@ -2532,6 +2540,7 @@ fn showing<'a>(
         let a = asks(&ctx, req)?;
         let reasons = req.tell.then(|| Reasons::new(snap, p, req, &a.query, &a.again));
         let mut own = Shown::new(&ctx, (p.at, &p.idx, &p.searcher), req, a.query, (a.inner, a.names))?;
+        own.percolate(&a.percolates);
         own.name(req.names);
         own.explain(reasons);
         own.prepare(hits)?;
@@ -2939,16 +2948,18 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
     if let (Some(c), Some(g)) = (&req.collapse, h.group.as_ref().filter(|g| !matches!(g, SortVal::Null))) {
         fields.entry(c.field.as_str()).or_insert_with(|| json!([g.json()]));
     }
+    let mut marks = match (&parsed, &req.highlight) {
+        (Some(v), Some(hl)) => on.highlighted(hl, h.addr, v, "")?,
+        _ => Map::new(),
+    };
+    on.percolated(req.highlight.as_ref(), h.addr, (&mut fields, &mut marks))?;
     if !fields.is_empty() {
         let _ = write!(o, ",\"fields\":{}", Value::Object(fields));
     }
+    if !marks.is_empty() {
+        let _ = write!(o, ",\"highlight\":{}", Value::Object(marks));
+    }
     if let Some(v) = &parsed {
-        if let Some(hl) = &req.highlight {
-            let m = on.highlighted(hl, h.addr, v, "")?;
-            if !m.is_empty() {
-                let _ = write!(o, ",\"highlight\":{}", Value::Object(m));
-            }
-        }
         if !on.inner.is_empty() {
             let r = on.searcher.segment_reader(h.addr.segment_ord);
             let first = Level::open(r, idx.fields.names, None)?.start(h.addr.doc_id);
@@ -3001,10 +3012,11 @@ impl<'a> Renderer<'a> {
         for p in snap.asked(main.only.as_ref()) {
             let m = p.idx.mapping.read();
             let ctx = ctx_of(&p.idx, &m, &p.searcher, main, &failure);
-            let Asks { query, names, again, .. } = asks(&ctx, main)?;
+            let Asks { query, names, again, percolates, .. } = asks(&ctx, main)?;
             let reasons = main.tell.then(|| Reasons::new(snap, p, main, &query, &again));
             let place = (p.at, &*p.idx, &p.searcher);
             let mut own = Shown::new(&ctx, place, &request, query, (vec![], names))?;
+            own.percolate(&percolates);
             own.name(main.names);
             own.explain(reasons);
             shown.insert(p.at, own);
@@ -3026,6 +3038,71 @@ impl<'a> Renderer<'a> {
         }
         self.failure.check()?;
         Ok(out)
+    }
+}
+
+/// Where a document is in which it is shown what queries match.
+struct Paper<'a> {
+    index: &'a str,
+    searcher: &'a Searcher,
+    fields: &'a crate::storage::Fields,
+    mapping: &'a Mapping,
+    /// How long a text may be.
+    limit: usize,
+}
+
+impl Paper<'_> {
+    /// Shows what matches in a document, or in an object of it at a path. There is one query for each field.
+    fn show(
+        &self,
+        hl: &Highlight,
+        addr: DocAddress,
+        (v, path): (&Value, &str),
+        queries: &[&dyn Query],
+    ) -> Result<Map<String, Value>> {
+        let wanted = hl.fields.iter().map(|(name, _)| {
+            let name = name.clone();
+            Wanted { name, format: None, unmapped: false, from: Whence::Source }
+        });
+        let wanted: Vec<_> = wanted.collect();
+        let mut all = Map::new();
+        values::fields_at(self.mapping, v, path, &wanted.iter().collect::<Vec<_>>(), &mut all);
+        let mut values = Map::new();
+        all.shift_remove(IGNORED_VALUES);
+        for (name, l) in all {
+            self.spread(name, l, &mut values);
+        }
+        let holds = |q: &dyn Query| {
+            let r = self.searcher.segment_reader(addr.segment_ord);
+            let w = q.weight(EnableScoring::disabled_from_searcher(self.searcher));
+            let found = w.and_then(|w| Ok(w.scorer(r, 1.0)?.seek_danger(addr.doc_id)));
+            found.is_ok_and(|f| f == SeekDangerResult::Found)
+        };
+        let page = highlight::Page {
+            index: self.index,
+            doc: addr.doc_id,
+            fields: self.fields,
+            mapping: self.mapping,
+            limit: self.limit,
+            values,
+            holds: &holds,
+        };
+        page.show(hl, queries)
+    }
+
+    /// Adds the values of a field, those in objects of `nested` fields under their own names.
+    fn spread(&self, name: String, l: Value, out: &mut Map<String, Value>) {
+        let Value::Array(l) = l else { return };
+        if !self.mapping.is_nested(&name) {
+            let to = out.entry(name).or_insert_with(|| json!([]));
+            to.as_array_mut().unwrap().extend(l);
+            return;
+        }
+        for (k, l) in
+            l.into_iter().filter_map(|v| if let Value::Object(o) = v { Some(o) } else { None }).flatten()
+        {
+            self.spread(format!("{name}.{k}"), l, out);
+        }
     }
 }
 
@@ -3085,6 +3162,7 @@ impl<'a> Shown<'a> {
                 .collect(),
             open: RefCell::default(),
             names: Named::new(names),
+            percolates: vec![],
             reasons: None,
         })
     }
@@ -3123,6 +3201,12 @@ impl<'a> Shown<'a> {
             w = r.why(w, looked.then_some(now));
         }
         Ok(Some(w))
+    }
+
+    /// Says which documents the stored queries were asked about, also to the objects inside.
+    fn percolate(&mut self, l: &[Arc<Asking>]) {
+        self.percolates = l.to_vec();
+        self.inner.iter_mut().for_each(|o| o.shown.percolate(l));
     }
 
     /// Says how the names of queries are shown, also in the objects inside.
@@ -3225,52 +3309,74 @@ impl<'a> Shown<'a> {
             };
             return Ok(Marker::new(hl).run(&*self.query, self.idx, &whole));
         }
-        let wanted = hl.fields.iter().map(|(name, _)| {
-            let name = name.clone();
-            Wanted { name, format: None, unmapped: false, from: Whence::Source }
-        });
-        let wanted: Vec<_> = wanted.collect();
-        let mut all = Map::new();
-        values::fields_at(&self.mapping, v, path, &wanted.iter().collect::<Vec<_>>(), &mut all);
-        let mut values = Map::new();
-        all.shift_remove(IGNORED_VALUES);
-        for (name, l) in all {
-            self.spread(name, l, &mut values);
-        }
-        let holds = |q: &dyn Query| {
-            let r = self.searcher.segment_reader(addr.segment_ord);
-            let w = q.weight(EnableScoring::disabled_from_searcher(self.searcher));
-            let found = w.and_then(|w| Ok(w.scorer(r, 1.0)?.seek_danger(addr.doc_id)));
-            found.is_ok_and(|f| f == SeekDangerResult::Found)
-        };
-        let settings = self.idx.settings.read();
-        let limit = setting(&settings, "highlight.max_analyzed_offset").map(fields::text);
-        let page = highlight::Page {
+        let paper = Paper {
             index: &self.idx.name,
-            doc: addr.doc_id,
+            searcher: self.searcher,
             fields: &self.idx.fields,
             mapping: &self.mapping,
-            limit: limit.and_then(|n| n.parse().ok()).unwrap_or(1_000_000),
-            values,
-            holds: &holds,
+            limit: self.most_marked(),
         };
         let queries: Vec<_> = self.marked.iter().map(|q| q.as_deref().unwrap_or(&*self.query)).collect();
-        page.show(hl, &queries)
+        paper.show(hl, addr, (v, path), &queries)
     }
 
-    /// Adds the values of a field, those in objects of `nested` fields under their own names.
-    fn spread(&self, name: String, l: Value, out: &mut Map<String, Value>) {
-        let Value::Array(l) = l else { return };
-        if !self.mapping.is_nested(&name) {
-            let to = out.entry(name).or_insert_with(|| json!([]));
-            to.as_array_mut().unwrap().extend(l);
-            return;
+    /// How long a text may be that is highlighted.
+    fn most_marked(&self) -> usize {
+        let limit = setting(&self.idx.settings.read(), "highlight.max_analyzed_offset").map(fields::text);
+        limit.and_then(|n| n.parse().ok()).unwrap_or(1_000_000)
+    }
+
+    /// For each `percolate`: which of its documents the query that is stored in a hit matches, and where.
+    fn percolated(
+        &self,
+        hl: Option<&Highlight>,
+        addr: DocAddress,
+        (fields, marks): (&mut Map<String, Value>, &mut Map<String, Value>),
+    ) -> Result<()> {
+        let r = self.searcher.segment_reader(addr.segment_ord);
+        for a in &self.percolates {
+            let Some(v) = a.open(r)?.get(addr.doc_id)? else { continue };
+            let ctx = a.ctx();
+            let query = ctx.parse(&v)?;
+            let found: Vec<usize> = a.found(&*query, false)?.into_iter().map(|x| x.0).collect();
+            let (mut key, mut start) = ("_percolator_document_slot".to_string(), String::new());
+            if self.percolates.len() > 1 {
+                key = format!("{key}_{}", a.title());
+                start = format!("{}_", a.title());
+            }
+            // Of two with the same name, the first one is shown.
+            if found.is_empty() || fields.contains_key(&key) {
+                continue;
+            }
+            let mut names: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+            for (name, q) in ctx.names.take() {
+                let l = a.found(&*ctx.whole(q), false)?;
+                l.into_iter().for_each(|(n, _)| names.entry(n).or_default().push(name.clone()));
+            }
+            fields.insert(key.clone(), json!(found));
+            for (n, l) in names.into_iter().filter(|x| found.contains(&x.0)) {
+                fields.insert(format!("{key}_{n}_matched_queries"), json!(l));
+            }
+            let Some(hl) = hl else { continue };
+            let own = hl.fields.iter().map(|(_, o)| o.query.as_ref().map(|q| ctx.parse(q)).transpose());
+            let own = own.collect::<Result<Vec<_>>>()?;
+            let queries: Vec<_> = own.iter().map(|q| q.as_deref().unwrap_or(&*query)).collect();
+            let l = &a.loose;
+            let paper = Paper {
+                index: &self.idx.name,
+                searcher: &l.searcher,
+                fields: &l.fields,
+                mapping: &l.mapping,
+                limit: self.most_marked(),
+            };
+            for n in found {
+                let Some(d) = l.number(n) else { continue };
+                let of = if a.list { format!("{start}{n}_") } else { start.clone() };
+                let m = paper.show(hl, DocAddress::new(0, d), (&l.sources[n], ""), &queries)?;
+                marks.extend(m.into_iter().map(|(f, v)| (format!("{of}{f}"), v)));
+            }
         }
-        for (k, l) in
-            l.into_iter().filter_map(|v| if let Value::Object(o) = v { Some(o) } else { None }).flatten()
-        {
-            self.spread(format!("{name}.{k}"), l, out);
-        }
+        Ok(())
     }
 
     /// Runtime fields and `script_fields`.
@@ -3365,14 +3471,16 @@ impl<'a> Shown<'a> {
         if let Some(l) = fields.shift_remove(IGNORED_VALUES) {
             o["ignored_field_values"] = l;
         }
+        let mut marks = match &req.highlight {
+            Some(hl) => self.highlighted(hl, h.addr, &v, path)?,
+            None => Map::new(),
+        };
+        self.percolated(req.highlight.as_ref(), h.addr, (&mut fields, &mut marks))?;
         if !fields.is_empty() {
             o["fields"] = Value::Object(fields);
         }
-        if let Some(hl) = &req.highlight {
-            let m = self.highlighted(hl, h.addr, &v, path)?;
-            if !m.is_empty() {
-                o["highlight"] = Value::Object(m);
-            }
+        if !marks.is_empty() {
+            o["highlight"] = Value::Object(marks);
         }
         if !self.inner.is_empty() {
             let start = Level::open(r, names, Some(path))?.start(h.addr.doc_id).max(first);
@@ -3556,22 +3664,35 @@ fn check_formats(ctx: &Ctx<'_>, wanted: &[Wanted]) -> Result<()> {
 
 /// The nth object at a path, counting those in lists of lists.
 fn object_at(v: &Value, path: &str, n: usize) -> Value {
-    fn visit<'a>(v: &'a Value, path: &[&str], left: &mut usize) -> Option<&'a Value> {
-        match (v, path) {
-            (Value::Array(a), _) => a.iter().find_map(|v| visit(v, path, left)),
-            (Value::Object(_), []) if *left == 0 => Some(v),
-            (Value::Object(_), []) => {
+    fn visit(v: &Value, path: &str, left: &mut usize) -> Option<Value> {
+        match v {
+            Value::Array(a) => a.iter().find_map(|v| visit(v, path, left)),
+            Value::Object(_) if path.is_empty() && *left == 0 => Some(v.clone()),
+            Value::Object(_) if path.is_empty() => {
                 *left -= 1;
                 None
             }
-            (Value::Object(o), _) => (1..=path.len())
-                .find_map(|i| Some((o.get(&path[..i].join("."))?, i)))
-                .and_then(|(v, i)| visit(v, &path[i..], left)),
+            Value::Object(o) => o.iter().find_map(|(k, v)| {
+                let k = k.trim_end_matches('.');
+                let after = |long: &str, short: &str| {
+                    let rest = long.strip_prefix(short)?;
+                    if rest.is_empty() {
+                        return Some(String::new());
+                    }
+                    rest.strip_prefix('.').map(str::to_string)
+                };
+                match (after(path, k), after(k, path)) {
+                    (Some(rest), _) => visit(v, &rest, left),
+                    // A name with dots that goes on in such an object.
+                    (_, Some(rest)) => visit(&json!({rest: v}), "", left),
+                    _ => None,
+                }
+            }),
             _ => None,
         }
     }
     let mut left = n;
-    visit(v, &path.split('.').collect::<Vec<_>>(), &mut left).cloned().unwrap_or(Value::Null)
+    visit(v, path, &mut left).unwrap_or(Value::Null)
 }
 
 /// Every match on this node: no window limit. Only versions before 0.12 ask for it.

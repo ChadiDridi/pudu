@@ -1,5 +1,5 @@
-//! Queries that need documents: `terms` can take its values from one, and `more_like_this` looks for others
-//! like it. What they need is put into the request before anything else sees it, so that it is read once, and
+//! Queries that need documents: `terms` can take its values from one, `more_like_this` looks for others like
+//! it, and `percolate` asks stored queries about it. What they need is put into the request before anything else sees it, so that it is read once, and
 //! with the rights of whoever asks.
 
 use super::*;
@@ -38,6 +38,36 @@ impl Place {
     }
 }
 
+/// A document for `percolate`.
+struct Whole {
+    index: String,
+    id: String,
+    routing: Option<String>,
+    /// Which one it has to be.
+    version: Option<u64>,
+}
+
+impl Whole {
+    /// `None` if none is wanted, or if something is wrong with it.
+    fn read(o: &Map<String, Value>) -> Option<Whole> {
+        let others = ["document", "documents"];
+        let texts = ["field", "name", "index", "id", "routing", "preference"];
+        let wrong = |(k, v): (&String, &Value)| {
+            let k = k.as_str();
+            others.contains(&k) || texts.contains(&k) && !v.is_string()
+        };
+        if o.iter().any(wrong) {
+            return None;
+        }
+        let text = |k: &str| Some(o.get(k)?.as_str()?.to_string());
+        let version = match o.get("version") {
+            None => None,
+            Some(v) => Some(v.as_u64().or_else(|| v.as_str()?.parse().ok())?),
+        };
+        Some(Whole { index: text("index")?, id: text("id")?, routing: text("routing"), version })
+    }
+}
+
 fn has(v: &Value, keys: &[&str]) -> bool {
     keys.iter().any(|k| v.get(k).is_some())
 }
@@ -48,6 +78,8 @@ enum Hole<'a> {
     Values(Place, &'a mut Value),
     /// A document that others should be like, which gets its words.
     Words(Box<Item>, &'a mut Map<String, Value>),
+    /// A document that `percolate` asks about.
+    Whole(Whole, &'a mut Map<String, Value>),
 }
 
 /// Finds them all. What is wrong in any way stays as it is, and the query says what that is.
@@ -62,6 +94,10 @@ fn find<'a>(v: &'a mut Value, out: &mut Vec<Hole<'a>>) {
             // What is in there belongs to somebody else.
             "script" if has(v, &["source", "id", "inline"]) => {}
             "more_like_this" if has(v, &["like"]) => find_like(v, out),
+            "percolate" if has(v, &["field"]) => {
+                let o = v.as_object_mut().and_then(|o| Some((Whole::read(o)?, o)));
+                out.extend(o.map(|(w, o)| Hole::Whole(w, o)));
+            }
             "terms" if v.is_object() => {
                 for v in v.as_object_mut().into_iter().flat_map(Map::values_mut) {
                     match Place::read(v) {
@@ -195,6 +231,7 @@ impl Call<'_> {
                     Some(n) => (n.as_str(), i.id.as_deref(), &i.routing, false),
                     None => continue,
                 },
+                Hole::Whole(w, _) => (w.index.as_str(), Some(w.id.as_str()), &w.routing, true),
             };
             if !named.contains_key(name) {
                 let many =
@@ -220,6 +257,10 @@ impl Call<'_> {
                 Hole::Values(p, _) => {
                     docs.entry((&p.index, &p.id, p.routing.as_deref())).or_default().push(n);
                     count += usize::from(places.insert(p));
+                }
+                Hole::Whole(w, _) => {
+                    docs.entry((&w.index, &w.id, w.routing.as_deref())).or_default().push(n);
+                    count += 1;
                 }
                 Hole::Words(i, _) => {
                     let l: Vec<&str> = match &i.index {
@@ -267,10 +308,32 @@ impl Call<'_> {
             });
             let rows = self.docs(app, &ask.collect::<Result<Vec<_>, EsError>>()?)?;
             for ((name, _, (idx, _), l), row) in l.iter().zip(rows) {
-                let Some(row) = row.filter(|r| !r.source.is_empty()) else { continue };
+                let Some(row) = row else { continue };
+                for n in *l {
+                    let Hole::Whole(w, _) = &holes[*n] else { continue };
+                    if let Some(v) = w.version.filter(|v| *v != row.version) {
+                        let m = format!(
+                            "[{}]: version conflict, current version [{}] is different than the one provided [{v}]",
+                            w.id, row.version
+                        );
+                        return Err(EsError::new(409, "version_conflict_engine_exception", m).into());
+                    }
+                    if row.source.is_empty() {
+                        return Err(
+                            bad(format!("indexed document [{}/{}] source disabled", w.index, w.id)).into()
+                        );
+                    }
+                }
+                if row.source.is_empty() {
+                    continue;
+                }
                 let doc: Value = serde_json::from_str(&row.source)?;
                 for n in *l {
                     match &holes[*n] {
+                        Hole::Whole(..) => {
+                            room.take(size(&doc))?;
+                            found[*n] = doc.clone();
+                        }
                         Hole::Values(p, _) => {
                             let mut out = Vec::new();
                             dig(&doc, p.path.trim_end_matches('.'), &mut out);
@@ -302,6 +365,16 @@ impl Call<'_> {
             match h {
                 // A document that is not there has no values.
                 Hole::Values(_, v) => *v = if found.is_null() { json!([]) } else { found },
+                Hole::Whole(w, _) if found.is_null() => {
+                    let m = format!("indexed document [{}/{}] couldn't be found", w.index, w.id);
+                    return Err(EsError::new(404, "resource_not_found_exception", m).into());
+                }
+                Hole::Whole(_, o) => {
+                    o.retain(|k, _| {
+                        !matches!(k.as_str(), "index" | "id" | "routing" | "preference" | "version")
+                    });
+                    o.insert("document".into(), found);
+                }
                 Hole::Words(_, o) => {
                     o.insert(WORDS.into(), if found.is_null() { json!({}) } else { found });
                 }

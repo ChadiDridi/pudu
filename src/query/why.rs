@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tantivy::query::{BooleanQuery, EmptyQuery, EnableScoring, Occur, Query, Weight};
 use tantivy::{DocId, DocSet, Score, Searcher, SeekDangerResult, SegmentReader, Term};
 
+use super::percolate::Percolate;
 use super::{End, Found, MultiTerm, Told};
 use crate::analysis::Similarity;
 use crate::fields;
@@ -342,7 +343,7 @@ impl Counted<'_> {
                 Why::real(average, "avgdl, average length of field"),
             ],
         );
-        let boost = boost * (1.0 + k1);
+        let boost = boost * self.place.more(k1);
         let mut parts = Vec::new();
         if boost != 1.0 {
             parts.push(Why::real(boost, "boost"));
@@ -417,6 +418,15 @@ impl At<'_> {
             self.covering(c, boost)
         } else if let Some(n) = q.downcast_ref::<Nested>() {
             self.nested(n, boost)
+        } else if let Some(p) = q.downcast_ref::<Percolate>() {
+            match self.score(q, boost)? {
+                Some(s) => {
+                    let why = p.0.why(self.reader, self.doc);
+                    let why = why.map_err(|e| tantivy::TantivyError::InternalError(e.to_string()))?;
+                    Ok(Why::yes(s, "PercolateQuery", why.into_iter().collect()))
+                }
+                None => Ok(Why::no("PercolateQuery", vec![])),
+            }
         } else if let Some(j) = q.downcast_ref::<Joined>() {
             let v = j.value_of(self.reader, self.doc)?.unwrap_or_default();
             Ok(match self.score(q, boost)? {

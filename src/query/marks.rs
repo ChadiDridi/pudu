@@ -550,7 +550,7 @@ mod tests {
 
     fn place(path: &str) -> Arc<Place> {
         let f = Field::from_field_id(0);
-        Arc::new(Place { field: f, names: f, path: path.into(), kind: Kind::Whole })
+        Arc::new(Place { field: f, names: f, path: path.into(), kind: Kind::Whole, alone: false })
     }
 
     fn phrase(path: &str, words: &[&str], slop: u32) -> Phrase {

@@ -8,6 +8,7 @@ use tantivy::query::{BooleanQuery, EnableScoring, Query, Scorer, Weight};
 use tantivy::schema::Field;
 use tantivy::{BitSet, DocId, DocSet, Score, Searcher, SeekDangerResult, SegmentReader, TERMINATED};
 
+use crate::query::percolate::Percolate;
 use crate::scan::{Level, Nested, Picks, Rescore, Scan};
 use crate::score::covering::Covering;
 use crate::score::{Bool, Boosted, Constant, DisMax, Maybe, Same};
@@ -160,7 +161,7 @@ pub fn slow(q: &dyn Query) -> bool {
     } else if let Some(b) = q.downcast_ref::<BooleanQuery>() {
         b.clauses().iter().any(|c| slow(&*c.1))
     } else {
-        q.is::<Scan>() || q.is::<Covering>()
+        q.is::<Scan>() || q.is::<Covering>() || q.is::<Percolate>()
     }
 }
 

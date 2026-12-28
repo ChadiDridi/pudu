@@ -227,6 +227,7 @@ impl Engine {
             FieldType::Completion => Some(("completion", 4, "0.13")),
             FieldType::Weights(w) => Some((w.es_name(), 8, "0.16")),
             FieldType::Join => Some(("join", 9, "0.17")),
+            FieldType::Percolator => Some(("percolator", 10, "0.18")),
             FieldType::Version if mapping.versions => Some(("version", 8, "0.16")),
             _ => None,
         });

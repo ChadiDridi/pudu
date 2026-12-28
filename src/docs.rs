@@ -458,7 +458,9 @@ impl DocHost {
                         return Err(format!("Fielddata is disabled on [{name}]. Use a keyword field instead"))
                     }
                     Target::Vector(..) => return self.vector_field(name),
-                    Target::Weights(..) | Target::Completion(_) => self.env.mapping.sorts(name)?,
+                    Target::Weights(..) | Target::Completion(_) | Target::Queries(_) => {
+                        self.env.mapping.sorts(name)?
+                    }
                     _ => {}
                 }
                 let col = Col::open(&self.reader, &t).map_err(|e| e.to_string())?;

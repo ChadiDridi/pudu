@@ -110,7 +110,8 @@ mod tests {
             l.heard(1, &format!("{all} 3"));
             assert_eq!((l.all(0), l.log(0)), (all, log));
         }
-        l.heard(1, "9 9");
+        // Versions that are not written yet.
+        l.heard(1, &format!("{0} {0}", KNOWS + 1));
         assert_eq!((l.all(0), l.now(0)), (KNOWS, 4));
         std::fs::write(&f, "4").unwrap();
         // Whoever has heard of all tells the others, also after a start.

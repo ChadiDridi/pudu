@@ -19,6 +19,9 @@ pub struct Place {
     pub names: Field,
     pub path: String,
     pub kind: Kind,
+    /// Whether the documents are in no index, but only looked at by `percolate`. As in Elasticsearch, what a word
+    /// counts there is what Lucene gives if nobody says anything else.
+    pub alone: bool,
 }
 
 pub enum Kind {
@@ -67,7 +70,16 @@ impl Place {
     }
 
     pub fn similarity(&self) -> Similarity {
-        self.text().map_or_else(Similarity::default, |t| t.similarity)
+        self.text().filter(|_| !self.alone).map_or_else(Similarity::default, |t| t.similarity)
+    }
+
+    /// What everything counts more than in Lucene, where that comes from the similarity.
+    pub fn more(&self, k1: f32) -> f32 {
+        if self.alone {
+            1.0
+        } else {
+            1.0 + k1
+        }
     }
 
     /// Whether the number of times that a word is in a text counts.
@@ -109,6 +121,10 @@ impl Place {
     }
 
     fn counted(&self, r: &SegmentReader) -> tantivy::Result<Totals> {
+        if self.alone {
+            // Nobody will ask again.
+            return self.count(r);
+        }
         let key = (r.segment_id(), format!("{}.{}", self.field.field_id(), self.path));
         let known = || COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(t) = known().get(&key) {
@@ -341,7 +357,7 @@ impl Counts {
     pub fn judge(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Judge> {
         let norms = self.weight.is_some() && self.place.text().is_some_and(|t| t.norms);
         Ok(Judge {
-            weight: self.weight.map_or(boost, |w| boost * (1.0 + self.k1) * w),
+            weight: self.weight.map_or(boost, |w| boost * self.place.more(self.k1) * w),
             present: self.weight.is_none(),
             lengths: self.lengths.clone(),
             length: if norms { self.place.lengths(r, LENGTH)? } else { None },
