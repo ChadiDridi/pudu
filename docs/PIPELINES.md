@@ -226,7 +226,7 @@ script into `foreach`.
 
 ### What is different
 
-- `attachment`, `inference`, `circle`, `geo_grid` and `set_security_user` are missing.
+- `attachment`, `inference` and `set_security_user` are missing.
 - Mistakes that Elasticsearch finds with the first document are found when the pipeline is stored: unknown methods
   in scripts and unknown formats of dates.
 - The texts of some errors, above all those of JSON and regular expressions that cannot be read.

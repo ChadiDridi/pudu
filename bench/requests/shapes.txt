@@ -1,0 +1,581 @@
+!DELETE gs
+PUT gs {"settings":{"number_of_replicas":0,"index.mapping.ignore_malformed":false},"mappings":{"properties":{"s":{"type":"geo_shape"},"p":{"type":"geo_point"},"n":{"type":"long"}}}}
+GET gs/_mapping
+PUT gs/_doc/pt?refresh=true {"s":{"type":"Point","coordinates":[1,1]}}
+PUT gs/_doc/wpt?refresh=true {"s":"POINT (2 2)"}
+PUT gs/_doc/ls?refresh=true {"s":{"type":"LineString","coordinates":[[0,0],[5,5]]}}
+PUT gs/_doc/pg?refresh=true {"s":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[4,4],[6,4],[6,6],[4,6],[4,4]]]}}
+PUT gs/_doc/mpt?refresh=true {"s":{"type":"MultiPoint","coordinates":[[1,1],[20,20]]}}
+PUT gs/_doc/mls?refresh=true {"s":{"type":"MultiLineString","coordinates":[[[0,0],[1,1]],[[20,20],[21,21]]]}}
+PUT gs/_doc/mpg?refresh=true {"s":{"type":"MultiPolygon","coordinates":[[[[0,0],[1,0],[1,1],[0,1],[0,0]]],[[[20,20],[21,20],[21,21],[20,21],[20,20]]]]}}
+PUT gs/_doc/gc?refresh=true {"s":{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,1]},{"type":"LineString","coordinates":[[20,20],[21,21]]}]}}
+PUT gs/_doc/env?refresh=true {"s":{"type":"envelope","coordinates":[[0,3],[3,0]]}}
+PUT gs/_doc/circ?refresh=true {"s":{"type":"circle","coordinates":[0,3],"radius":"10km"}}
+PUT gs/_doc/arr?refresh=true {"s":[{"type":"Point","coordinates":[1,1]},{"type":"Point","coordinates":[50,50]}]}
+PUT gs/_doc/arrw?refresh=true {"s":["POINT (1 1)","LINESTRING (50 50, 51 51)"]}
+PUT gs/_doc/nul?refresh=true {"s":null}
+PUT gs/_doc/emp?refresh=true {"s":[]}
+PUT gs/_doc/x1 {"s":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10]]]}}
+PUT gs/_doc/x2 {"s":{"type":"Polygon","coordinates":[[[0,0],[10,0],[0,0]]]}}
+PUT gs/_doc/x3 {"s":{"type":"Polygon","coordinates":[[[0,0],[10,10],[10,0],[0,10],[0,0]]]}}
+PUT gs/_doc/x4 {"s":{"type":"Point","coordinates":[181,1]}}
+PUT gs/_doc/x5 {"s":{"type":"Point","coordinates":[1,91]}}
+PUT gs/_doc/x6 {"s":{"type":"Nope","coordinates":[1,1]}}
+PUT gs/_doc/x7 {"s":{"coordinates":[1,1]}}
+PUT gs/_doc/x8 {"s":{"type":"Point"}}
+PUT gs/_doc/x9 {"s":{"type":"Point","coordinates":[1,2,3]}}
+PUT gs/_doc/x10 {"s":{"type":"Point","coordinates":[1]}}
+PUT gs/_doc/x11 {"s":5}
+PUT gs/_doc/x12 {"s":"nope"}
+PUT gs/_doc/x13 {"s":"POINT (1)"}
+PUT gs/_doc/x14 {"s":true}
+PUT gs/_doc/x15 {"s":{"type":"LineString","coordinates":[[1,1]]}}
+PUT gs/_doc/x16 {"s":{"type":"LineString","coordinates":[]}}
+PUT gs/_doc/x17 {"s":{"type":"Point","coordinates":["1","2"]}}
+PUT gs/_doc/x18 {"s":{"type":"Point","coordinates":[1,2],"extra":5}}
+PUT gs/_doc/x19 {"s":{"type":"point","coordinates":[1,2]}}
+PUT gs/_doc/x20 {"s":{"type":"POLYGON","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}}
+PUT gs/_doc/x21 {"s":"POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))"}
+PUT gs/_doc/x22 {"s":"BBOX (0, 3, 3, 0)"}
+PUT gs/_doc/x23 {"s":"ENVELOPE (0, 3, 3, 0)"}
+PUT gs/_doc/x24 {"s":"GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (2 2, 3 3))"}
+PUT gs/_doc/x25 {"s":"MULTIPOINT (1 1, 2 2)"}
+PUT gs/_doc/x26 {"s":"MULTIPOINT ((1 1), (2 2))"}
+PUT gs/_doc/x27 {"s":"POINT EMPTY"}
+PUT gs/_doc/x28 {"s":"POLYGON EMPTY"}
+PUT gs/_doc/x29 {"s":{"lat":1,"lon":2}}
+PUT gs/_doc/x30 {"s":[1,2]}
+PUT gs/_doc/x31 {"s":"1,2"}
+PUT gs/_doc/x32 {"s":{"type":"Polygon","coordinates":[]}}
+PUT gs/_doc/x33 {"s":{"type":"GeometryCollection","geometries":[]}}
+PUT gs/_doc/x34 {"s":{"type":"envelope","coordinates":[[3,0],[0,3]]}}
+PUT gs/_doc/x35 {"s":{"type":"Polygon","coordinates":[[[170,0],[-170,0],[-170,10],[170,10],[170,0]]]}}
+PUT gs/_doc/x36 {"s":{"type":"LineString","coordinates":[[170,0],[-170,0]]}}
+PUT gs/_doc/x37 {"s":"point (1 1)"}
+PUT gs/_doc/x38 {"s":"POINT(1 1)"}
+PUT gs/_doc/x39 {"s":"POINT Z (1 1 5)"}
+PUT gs/_doc/x40 {"s":"POINT (1 1 5)"}
+PUT gs/_doc/x41 {"s":"SRID=4326;POINT (1 1)"}
+PUT gs/_doc/x42 {"s":"CIRCLE (1 1 5)"}
+PUT gs/_doc/x43 {"s":"LINEARRING (0 0, 1 0, 1 1, 0 0)"}
+PUT gs/_doc/x44 {"s":{"type":"Polygon","orientation":"cw","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]]]}}
+PUT gs/_doc/x45 {"s":{"type":"Feature","geometry":{"type":"Point","coordinates":[1,1]}}}
+!DELETE gm
+PUT gm {"settings":{"number_of_replicas":0},"mappings":{"properties":{"s":{"type":"geo_shape","orientation":"left","coerce":true,"ignore_malformed":true,"ignore_z_value":false,"index":true,"doc_values":true}}}}
+GET gm/_mapping
+!DELETE gm
+PUT gm {"settings":{"number_of_replicas":0},"mappings":{"properties":{"s":{"type":"geo_shape","tree":"quadtree","precision":"1m"}}}}
+PUT gm {"settings":{"number_of_replicas":0},"mappings":{"properties":{"s":{"type":"geo_shape","strategy":"recursive"}}}}
+PUT gm {"settings":{"number_of_replicas":0},"mappings":{"properties":{"s":{"type":"geo_shape","store":true,"null_value":"POINT (1 1)"}}}}
+PUT gm {"settings":{"number_of_replicas":0},"mappings":{"properties":{"s":{"type":"geo_shape","orientation":"up"}}}}
+PUT gm {"settings":{"number_of_replicas":0},"mappings":{"properties":{"s":{"type":"geo_shape","index":false,"doc_values":false},"t":{"type":"geo_shape","index":false},"k":{"type":"keyword","copy_to":"u"},"u":{"type":"geo_shape"},"m":{"type":"geo_shape","fields":{"k":{"type":"keyword"}}}}}}
+GET gm/_mapping
+PUT gm/_doc/1?refresh=true {"s":"POINT (1 1)","t":"POINT (1 1)","k":"POINT (1 1)","m":"POINT (1 1)"}
+POST gm/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)"}}}}
+POST gm/_search {"query":{"geo_shape":{"t":{"shape":"POINT (1 1)"}}}}
+POST gm/_search {"query":{"geo_shape":{"u":{"shape":"POINT (1 1)"}}}}
+POST gm/_search {"query":{"term":{"m.k":"POINT (1 1)"}}}
+POST gm/_search {"query":{"exists":{"field":"s"}}}
+POST gm/_search {"query":{"exists":{"field":"t"}}}
+POST gs/_search {"query":{"exists":{"field":"s"}},"size":0}
+POST gs/_search {"query":{"term":{"s":"x"}}}
+POST gs/_search {"query":{"match":{"s":"x"}}}
+POST gs/_search {"query":{"range":{"s":{"gte":1}}}}
+POST gs/_search {"query":{"prefix":{"s":"x"}}}
+POST gs/_search {"query":{"query_string":{"query":"s:x"}}}
+POST gs/_search {"query":{"query_string":{"query":"x"}}}
+POST gs/_search {"sort":["s"]}
+POST gs/_search {"sort":[{"_geo_distance":{"s":[1,1]}}]}
+POST gs/_search {"size":0,"aggs":{"a":{"terms":{"field":"s"}}}}
+POST gs/_search {"size":0,"aggs":{"a":{"value_count":{"field":"s"}}}}
+POST gs/_search {"size":0,"aggs":{"a":{"missing":{"field":"s"}}}}
+POST gs/_search {"size":0,"aggs":{"a":{"cardinality":{"field":"s"}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg","ls"]}},"aggs":{"a":{"geo_bounds":{"field":"s"}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geo_centroid":{"field":"s"}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geotile_grid":{"field":"s","precision":4}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geohash_grid":{"field":"s","precision":2}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geohex_grid":{"field":"s","precision":2}}}}
+POST gs/_search {"size":0,"aggs":{"a":{"geo_distance":{"field":"s","origin":"1,1","ranges":[{"to":5}]}}}}
+POST gs/_search {"query":{"ids":{"values":["pg","wpt","env","gc"]}},"fields":["s"],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["wpt"]}},"fields":[{"field":"s","format":"wkt"}],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["pg"]}},"fields":[{"field":"s","format":"wkt"}],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["pg"]}},"fields":[{"field":"s","format":"nope"}],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["pg"]}},"docvalue_fields":["s"],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["pg"]}},"stored_fields":["s"],"_source":false}
+POST gs/_search {"query":{"geo_bounding_box":{"s":{"top_left":[0,2],"bottom_right":[2,0]}}},"_source":false,"size":50}
+POST gs/_search {"query":{"geo_distance":{"distance":"100km","s":[1,1]}},"_source":false,"size":50}
+POST gs/_search {"query":{"geo_polygon":{"s":{"points":[[0,0],[5,0],[5,5]]}}},"_source":false}
+POST gs/_search {"query":{"geo_grid":{"s":{"geotile":"4/8/7"}}},"_source":false,"size":50}
+POST gs/_search {"query":{"script":{"script":"doc['s'].size() > 0"}},"_source":false,"size":50}
+POST gs/_search {"query":{"distance_feature":{"field":"s","origin":[1,1],"pivot":"1km"}},"_source":false,"size":50}
+POST gs/_search {"collapse":{"field":"s"}}
+GET gs/_field_caps?fields=s
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getBoundingBox().topLeft().lat"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getCentroid().lat"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getDimensionalType()"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getLabelPosition().lat"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getMercatorWidth()"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].value.toString()"}},"query":{"ids":{"values":["pg"]}}}
+!DELETE gr
+PUT gr {"settings":{"number_of_replicas":0},"mappings":{"properties":{"s":{"type":"geo_shape"},"p":{"type":"geo_point"}}}}
+!PUT gr/_doc/pt?refresh=true {"s": "POINT (1 1)"}
+!PUT gr/_doc/pt5?refresh=true {"s": "POINT (5 5)"}
+!PUT gr/_doc/ptedge?refresh=true {"s": "POINT (0 5)"}
+!PUT gr/_doc/ls?refresh=true {"s": "LINESTRING (0 0, 5 5)"}
+!PUT gr/_doc/lsin?refresh=true {"s": "LINESTRING (1 2, 3 2)"}
+!PUT gr/_doc/lsedge?refresh=true {"s": "LINESTRING (0 1, 0 4)"}
+!PUT gr/_doc/lsthru?refresh=true {"s": "LINESTRING (-5 5, 15 5)"}
+!PUT gr/_doc/pg?refresh=true {"s": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))"}
+!PUT gr/_doc/hole?refresh=true {"s": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))"}
+!PUT gr/_doc/small?refresh=true {"s": "POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))"}
+!PUT gr/_doc/touch?refresh=true {"s": "POLYGON ((10 0, 20 0, 20 10, 10 10, 10 0))"}
+!PUT gr/_doc/corner?refresh=true {"s": "POLYGON ((10 10, 20 10, 20 20, 10 20, 10 10))"}
+!PUT gr/_doc/over?refresh=true {"s": "POLYGON ((5 5, 15 5, 15 15, 5 15, 5 5))"}
+!PUT gr/_doc/mpt?refresh=true {"s": "MULTIPOINT (1 1, 30 30)"}
+!PUT gr/_doc/far?refresh=true {"s": "POINT (40 40)"}
+!PUT gr/_doc/mpg?refresh=true {"s": "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((30 30, 31 30, 31 31, 30 31, 30 30)))"}
+!PUT gr/_doc/gc?refresh=true {"s": "GEOMETRYCOLLECTION (POINT (1 1), POLYGON ((30 30, 31 30, 31 31, 30 31, 30 30)))"}
+!PUT gr/_doc/inhole?refresh=true {"s": "POLYGON ((4.5 4.5, 5.5 4.5, 5.5 5.5, 4.5 5.5, 4.5 4.5))"}
+!PUT gr/_doc/eqhole?refresh=true {"s": "POLYGON ((4 4, 6 4, 6 6, 4 6, 4 4))"}
+!PUT gr/_doc/arr?refresh=true {"s":["POINT (1 1)","POINT (40 41)"]}
+!PUT gr/_doc/none?refresh=true {"x":1}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POINT (1 1)", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POINT (1 1)", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POINT (1 1)", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POINT (1 1)", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POINT (10 10)", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POINT (10 10)", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POINT (10 10)", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POINT (10 10)", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "LINESTRING (0 0, 10 10)", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "LINESTRING (0 0, 10 10)", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "LINESTRING (0 0, 10 10)", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "LINESTRING (0 0, 10 10)", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "LINESTRING (0 0, 0 10)", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "LINESTRING (0 0, 0 10)", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "LINESTRING (0 0, 0 10)", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "LINESTRING (0 0, 0 10)", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((30 30, 31 30, 31 31, 30 31, 30 30)))", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((30 30, 31 30, 31 31, 30 31, 30 30)))", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((30 30, 31 30, 31 31, 30 31, 30 30)))", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((30 30, 31 30, 31 31, 30 31, 30 30)))", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "MULTIPOINT (1 1, 40 40)", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "MULTIPOINT (1 1, 40 40)", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "MULTIPOINT (1 1, 40 40)", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "MULTIPOINT (1 1, 40 40)", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "BBOX (0, 10, 10, 0)", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "BBOX (0, 10, 10, 0)", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "BBOX (0, 10, 10, 0)", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "BBOX (0, 10, 10, 0)", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "GEOMETRYCOLLECTION (POINT (40 40), POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0)))", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "GEOMETRYCOLLECTION (POINT (40 40), POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0)))", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "GEOMETRYCOLLECTION (POINT (40 40), POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0)))", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "GEOMETRYCOLLECTION (POINT (40 40), POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0)))", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))", "relation": "intersects"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))", "relation": "disjoint"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))", "relation": "within"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query": {"geo_shape": {"s": {"shape": "POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))", "relation": "contains"}}}, "_source": false, "size": 50, "track_scores": true}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)"},"ignore_unmapped":true}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)","relation":"INTERSECTS"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)","relation":"nope"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"nope"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":{"type":"circle","coordinates":[1,1],"radius":"100km"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)","nope":1}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)","strategy":"recursive"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"nope":{"shape":"POINT (1 1)"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"nope":{"shape":"POINT (1 1)"},"ignore_unmapped":true}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"_id":{"shape":"POINT (1 1)"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"indexed_shape":{"index":"gr","id":"pg","path":"s"},"relation":"within"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"indexed_shape":{"index":"gr","id":"pg"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"indexed_shape":{"index":"gr","id":"gone","path":"s"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"indexed_shape":{"index":"nope","id":"pg","path":"s"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"indexed_shape":{"index":"gr","id":"none","path":"s"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"indexed_shape":{"index":"gr","path":"s"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"indexed_shape":{"id":"pg","path":"s"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"indexed_shape":{"index":"gr","id":"arr","path":"s"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)","boost":3}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)"},"boost":3,"_name":"x"}},"_source":false,"size":50}
+POST gr/_search {"query":{"constant_score":{"filter":{"geo_shape":{"s":{"shape":"POINT (1 1)"}}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)","indexed_shape":{"id":"x"}}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"MULTIPOINT (1 1, 30 30)","relation":"contains"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"MULTIPOINT (0.5 0.5, 30.5 30.5)","relation":"contains"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"MULTIPOINT (0.5 0.5, 60.5 30.5)","relation":"contains"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"LINESTRING (0.5 0.5, 0.6 0.7)","relation":"contains"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"LINESTRING (0.5 0.5, 30.5 30.5)","relation":"contains"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"LINESTRING (0 0.5, 0.6 0.7)","relation":"contains"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":{"type":"circle","coordinates":[1.5,1.5],"radius":"10km"},"relation":"contains"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":{"type":"circle","coordinates":[1.5,1.5],"radius":"100km"},"relation":"within"}}},"_source":false,"size":50}
+!DELETE gd
+PUT gd {"settings":{"number_of_replicas":0,"index.mapping.ignore_malformed":false},"mappings":{"properties":{"s":{"type":"geo_shape"},"p":{"type":"geo_point"},"c":{"type":"geo_shape","coerce":true},"z":{"type":"geo_shape","ignore_z_value":false},"l":{"type":"geo_shape","orientation":"left"},"m":{"type":"geo_shape","ignore_malformed":true}}}}
+PUT gd/_doc/1?refresh=true {"s":{"type":"LineString","coordinates":[[170,0],[190,0]]}}
+PUT gd/_doc/2?refresh=true {"s":{"type":"LineString","coordinates":[[170,0],[-170,0]]}}
+PUT gd/_doc/3?refresh=true {"s":{"type":"Polygon","coordinates":[[[170,0],[190,0],[190,10],[170,10],[170,0]]]}}
+PUT gd/_doc/4?refresh=true {"s":{"type":"Polygon","coordinates":[[[-170,0],[170,0],[170,10],[-170,10],[-170,0]]]}}
+PUT gd/_doc/5?refresh=true {"s":{"type":"Polygon","coordinates":[[[170,0],[-170,0],[-170,10],[170,10],[170,0]]]}}
+PUT gd/_doc/6?refresh=true {"l":{"type":"Polygon","coordinates":[[[-170,0],[170,0],[170,10],[-170,10],[-170,0]]]}}
+PUT gd/_doc/7?refresh=true {"s":"BBOX (170, -170, 10, 0)"}
+PUT gd/_doc/8?refresh=true {"s":{"type":"envelope","coordinates":[[170,10],[-170,0]]}}
+PUT gd/_doc/9 {"s":{"type":"LineString","coordinates":[[0,0],[0,95]]}}
+PUT gd/_doc/10 {"s":{"type":"Polygon","coordinates":[[[0,80],[10,80],[10,95],[0,95],[0,80]]]}}
+PUT gd/_doc/11 {"s":{"type":"Polygon","coordinates":[[[400,0],[410,0],[410,10],[400,10],[400,0]]]}}
+PUT gd/_doc/12 {"c":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10]]]}}
+PUT gd/_doc/13 {"z":{"type":"Point","coordinates":[1,2,3]}}
+PUT gd/_doc/14 {"z":"POINT (1 2 3)"}
+PUT gd/_doc/15 {"s":{"type":"Polygon","coordinates":[[[0,0],[0,0],[10,0],[10,10],[0,10],[0,0]]]}}
+PUT gd/_doc/16 {"s":{"type":"Polygon","coordinates":[[[0,0],[5,0],[10,0],[0,0]]]}}
+PUT gd/_doc/17 {"s":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[20,20],[21,20],[21,21],[20,20]]]}}
+PUT gd/_doc/18 {"s":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[5,5],[15,5],[15,6],[5,5]]]}}
+PUT gd/_doc/19 {"s":{"type":"GeometryCollection","geometries":[{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,1]}]}]}}
+PUT gd/_doc/20?refresh=true {"m":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10]]]}}
+PUT gd/_doc/21 {"s":{"type":"LineString","coordinates":[[1,1],[1,1]]}}
+PUT gd/_doc/22 {"s":{"type":"Polygon","coordinates":[[[0,0],[10,10],[20,0],[20,20],[10,10],[0,20],[0,0]]]}}
+PUT gd/_doc/23 {"s":{"type":"Point","coordinates":[null,1]}}
+PUT gd/_doc/24 {"s":{"type":"Point","coordinates":{"lat":1,"lon":2}}}
+PUT gd/_doc/25 {"s":{"type":"Point","coordinates":[]}}
+PUT gd/_doc/26 {"s":{"type":"MultiPoint","coordinates":[]}}
+PUT gd/_doc/27 {"s":{"type":"Point","coordinates":[1,2,3,4]}}
+PUT gd/_doc/28 {"s":{"type":5,"coordinates":[1,2]}}
+PUT gd/_doc/29 {"s":{}}
+PUT gd/_doc/30 {"s":{"type":"LineString","coordinates":[[-190,0],[-170,0],[170,5]]}}
+POST gd/_search {"query":{"geo_shape":{"s":{"shape":"BBOX (-1, 1, 10, -1)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"s":{"shape":"BBOX (175, 179, 10, -1)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"s":{"shape":"BBOX (-179, -175, 10, -1)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"s":{"shape":"BBOX (175, -175, 10, -1)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"s":{"shape":"BBOX (165, -165, 11, -1)","relation":"within"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"l":{"shape":"BBOX (-1, 1, 10, -1)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"s":{"shape":{"type":"Polygon","coordinates":[[[170,0],[-170,0],[-170,10],[170,10],[170,0]]]}}}},"_source":false,"size":50}
+POST gd/_search {"query":{"term":{"_ignored":"m"}},"_source":false,"size":50}
+PUT gd/_doc/p1?refresh=true {"p":[1,1]}
+PUT gd/_doc/p2?refresh=true {"p":[[1,1],[50,50]]}
+PUT gd/_doc/p3?refresh=true {"p":[0,5]}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"BBOX (0, 10, 10, 0)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"POINT (1 1)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"MULTIPOINT (1 1, 50 50)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"LINESTRING (0 0, 0 10)"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"BBOX (0, 10, 10, 0)","relation":"within"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"BBOX (0, 10, 10, 0)","relation":"disjoint"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"BBOX (0, 10, 10, 0)","relation":"contains"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"POINT (1 1)","relation":"contains"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"GEOMETRYCOLLECTION (POINT (1 1), BBOX (0, 10, 10, 0))"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"POLYGON ((0 0, 10 0, 10 10, 0 10))"}}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)"},"boost":1}},"_source":false,"size":50}
+POST gr/_search {"query":{"bool":{"should":[{"geo_shape":{"s":{"shape":"POINT (1 1)"}}}]}},"_source":false,"size":50}
+POST gr/_search {"query":{"bool":{"must":[{"geo_shape":{"s":{"shape":"POINT (1 1)"}}},{"exists":{"field":"s"}}]}},"_source":false,"size":50}
+POST gr/_search {"query":{"dis_max":{"queries":[{"geo_shape":{"s":{"shape":"POINT (1 1)"}}}]}},"_source":false,"size":50}
+POST gr/_search {"query":{"function_score":{"query":{"geo_shape":{"s":{"shape":"POINT (1 1)"}}},"weight":2}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)"}}},"min_score":0.5,"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)","relation":"disjoint"}}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"POINT (1 1)","relation":"disjoint"},"boost":2}},"_source":false,"size":50}
+POST gr/_search {"query":{"geo_shape":{"s":{"shape":"MULTIPOINT (1 1, 2 2)","relation":"contains"},"boost":2}},"_source":false,"size":50}
+POST gd/_search {"query":{"geo_shape":{"p":{"shape":"BBOX (0,10,10,0)"},"boost":2}},"_source":false,"size":50}
+POST gr/_search {"query":{"constant_score":{"filter":{"geo_shape":{"s":{"shape":"POINT (1 1)"}}},"boost":4}},"_source":false,"size":50}
+!DELETE gf
+PUT gf {"settings":{"number_of_replicas":0,"index.mapping.ignore_malformed":false},"mappings":{"properties":{"s":{"type":"geo_shape"},"l":{"type":"geo_shape","orientation":"left"},"c":{"type":"geo_shape","coerce":true},"m":{"type":"geo_shape","ignore_malformed":true}}}}
+PUT gf/_doc/p?refresh=true {"s": "POINT (1 1.5)"}
+PUT gf/_doc/p91?refresh=true {"s": {"type": "Point", "coordinates": [10, 91]}}
+PUT gf/_doc/p181?refresh=true {"s": {"type": "Point", "coordinates": [181, 5]}}
+PUT gf/_doc/p100?refresh=true {"s": "POINT (400 100)"}
+PUT gf/_doc/ln?refresh=true {"s": {"type": "LineString", "coordinates": [[170, 0], [190, 10]]}}
+PUT gf/_doc/ln95?refresh=true {"s": {"type": "LineString", "coordinates": [[0, 0], [0, 95]]}}
+PUT gf/_doc/pg95?refresh=true {"s": {"type": "Polygon", "coordinates": [[[0, 80], [10, 80], [10, 95], [0, 95], [0, 80]]]}}
+PUT gf/_doc/cw?refresh=true {"s": {"type": "polygon", "coordinates": [[[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]]}}
+PUT gf/_doc/o?refresh=true {"s": {"type": "Polygon", "orientation": "left", "coordinates": [[[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]]}}
+PUT gf/_doc/env?refresh=true {"s": {"type": "envelope", "coordinates": [[1, 10], [5, 0]]}}
+PUT gf/_doc/envx?refresh=true {"s": {"type": "envelope", "coordinates": [[170, 10], [-170, 0]]}}
+PUT gf/_doc/bbox?refresh=true {"s": "BBOX (1, 5, 10, 0)"}
+PUT gf/_doc/mp?refresh=true {"s": "MULTIPOINT (1 1, 2 2)"}
+PUT gf/_doc/ml?refresh=true {"s": "MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))"}
+PUT gf/_doc/mpg?refresh=true {"s": "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((30 30, 31 30, 31 31, 30 31, 30 30), (30.2 30.2, 30.4 30.2, 30.4 30.4, 30.2 30.2)))"}
+PUT gf/_doc/gc?refresh=true {"s": "GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (1 1, 2 3))"}
+PUT gf/_doc/arr?refresh=true {"s": ["POINT (1 1)", {"type": "Point", "coordinates": [2, 3]}]}
+PUT gf/_doc/z?refresh=true {"s": {"type": "Point", "coordinates": [1, 2, 3]}}
+PUT gf/_doc/wz?refresh=true {"s": "POINT (1 2 3)"}
+PUT gf/_doc/e?refresh=true {"s": "POINT EMPTY"}
+PUT gf/_doc/bits?refresh=true {"s": {"type": "Point", "coordinates": [1.123456789012345, 1e-09]}}
+PUT gf/_doc/wide?refresh=true {"s": {"type": "Polygon", "coordinates": [[[-100, 0], [100, 0], [100, 10], [-100, 10], [-100, 0]]]}}
+PUT gf/_doc/widecw?refresh=true {"s": {"type": "Polygon", "coordinates": [[[-100, 0], [-100, 10], [100, 10], [100, 0], [-100, 0]]]}}
+PUT gf/_doc/full?refresh=true {"s": "BBOX (-180, 180, 90, -90)"}
+PUT gf/_doc/widel?refresh=true {"s": {"type": "Polygon", "orientation": "left", "coordinates": [[[-100, 0], [100, 0], [100, 10], [-100, 10], [-100, 0]]]}}
+PUT gf/_doc/holex?refresh=true {"s": {"type": "Polygon", "coordinates": [[[170, 0], [190, 0], [190, 10], [170, 10], [170, 0]], [[175, 2], [185, 2], [185, 8], [175, 8], [175, 2]]]}}
+PUT gf/_doc/wkt_wide?refresh=true {"s": "POLYGON ((-100 0, 100 0, 100 10, -100 10, -100 0))"}
+PUT gf/_doc/wkt_widecw?refresh=true {"s": "POLYGON ((-100 0, -100 10, 100 10, 100 0, -100 0))"}
+PUT gf/_doc/lwide?refresh=true {"l": {"type": "Polygon", "coordinates": [[[-100, 0], [100, 0], [100, 10], [-100, 10], [-100, 0]]]}}
+PUT gf/_doc/lwidecw?refresh=true {"l": {"type": "Polygon", "coordinates": [[[-100, 0], [-100, 10], [100, 10], [100, 0], [-100, 0]]]}}
+PUT gf/_doc/lwidel?refresh=true {"l": {"type": "Polygon", "orientation": "left", "coordinates": [[[-100, 0], [100, 0], [100, 10], [-100, 10], [-100, 0]]]}}
+PUT gf/_doc/lwkt_wide?refresh=true {"l": "POLYGON ((-100 0, 100 0, 100 10, -100 10, -100 0))"}
+PUT gf/_doc/lwkt_widecw?refresh=true {"l": "POLYGON ((-100 0, -100 10, 100 10, 100 0, -100 0))"}
+PUT gf/_doc/lo?refresh=true {"l": {"type": "Polygon", "orientation": "left", "coordinates": [[[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]]}}
+PUT gf/_doc/cc?refresh=true {"c":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10]]]}}
+PUT gf/_doc/cc2?refresh=true {"c":"POLYGON ((0 0, 10 0, 10 10, 0 10))"}
+PUT gf/_doc/cc3?refresh=true {"c":{"type":"envelope","coordinates":[[1,0],[5,10]]}}
+PUT gf/_doc/cc4?refresh=true {"s":{"type":"envelope","coordinates":[[1,0],[5,10]]}}
+PUT gf/_doc/mm?refresh=true {"m":["POINT (1 1)","nope"]}
+POST gf/_search {"query":{"geo_shape":{"m":{"shape":"POINT (1 1)"}}},"_source":false,"size":60}
+POST gf/_search {"size":60,"_source":false,"fields":["s","l","c","m"],"sort":["_doc"]}
+POST gf/_search {"size":60,"_source":false,"fields":[{"field":"s","format":"wkt"},{"field":"l","format":"wkt"},{"field":"c","format":"wkt"}],"sort":["_doc"]}
+POST gf/_search {"query":{"ids":{"values":["p"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["p91"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["p181"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["p100"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["ln"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["ln95"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["pg95"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["cw"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["o"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["env"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["envx"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["bbox"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["mp"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["ml"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["mpg"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["gc"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["arr"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["z"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["wz"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["e"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["bits"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["wide"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["widecw"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["full"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["widel"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["holex"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["wkt_wide"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["wkt_widecw"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"s"}},"n":{"geo_bounds":{"field":"s","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["lwide"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"l"}},"n":{"geo_bounds":{"field":"l","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["lwidecw"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"l"}},"n":{"geo_bounds":{"field":"l","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["lwidel"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"l"}},"n":{"geo_bounds":{"field":"l","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["lwkt_wide"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"l"}},"n":{"geo_bounds":{"field":"l","wrap_longitude":false}}}}
+POST gf/_search {"query":{"ids":{"values":["lwkt_widecw"]}},"size":0,"aggs":{"b":{"geo_bounds":{"field":"l"}},"n":{"geo_bounds":{"field":"l","wrap_longitude":false}}}}
+POST gf/_search {"size":0,"aggs":{"v":{"value_count":{"field":"s"}}}}
+POST gf/_search {"size":0,"aggs":{"v":{"cardinality":{"field":"s"}}}}
+!DELETE gg
+!PUT gg {"settings":{"number_of_replicas":0,"index.mapping.ignore_malformed":false},"mappings":{"properties":{"l":{"type":"geo_shape","orientation":"left"},"s":{"type":"geo_shape"},"p":{"type":"geo_point"}}}}
+!PUT gg/_doc/1?refresh=true {"l":{"type":"Polygon","orientation":"right","coordinates":[[[-100,0],[100,0],[100,10],[-100,10],[-100,0]]]}}
+!PUT gg/_doc/2?refresh=true {"l":{"type":"Polygon","orientation":"right","coordinates":[[[-100,0],[-100,10],[100,10],[100,0],[-100,0]]]}}
+POST gg/_search {"_source":false,"fields":[{"field":"l","format":"wkt"}]}
+!DELETE gg
+!PUT gg {"settings":{"number_of_replicas":0,"index.mapping.ignore_malformed":false},"mappings":{"properties":{"l":{"type":"geo_shape","orientation":"left"},"s":{"type":"geo_shape"},"p":{"type":"geo_point"}}}}
+PUT gg/_doc/1?refresh=true {"s":{"type":"Polygon","coordinates":[[[-90,0],[-90,10],[90,10],[90,0],[-90,0]]]}}
+PUT gg/_doc/2?refresh=true {"s":{"type":"Polygon","coordinates":[[[-180,0],[-180,10],[180,10],[180,0],[-180,0]]]}}
+PUT gg/_doc/3?refresh=true {"s":{"type":"Polygon","coordinates":[[[-180,0],[180,0],[180,10],[-180,10],[-180,0]]]}}
+PUT gg/_doc/4?refresh=true {"s":{"type":"Polygon","coordinates":[[[200,0],[210,0],[210,10],[200,10],[200,0]]]}}
+PUT gg/_doc/5?refresh=true {"s":{"type":"Polygon","coordinates":[[[0,0],[200,0],[200,10],[0,10],[0,0]]]}}
+PUT gg/_doc/6?refresh=true {"s":{"type":"Polygon","coordinates":[[[0,0],[0,10],[200,10],[200,0],[0,0]]]}}
+PUT gg/_doc/7?refresh=true {"s":{"type":"Polygon","coordinates":[[[170,0],[190,0],[190,10],[185,5],[190,2],[175,2],[170,0]]]}}
+PUT gg/_doc/8?refresh=true {"s":{"type":"Polygon","coordinates":[[[170,0],[190,0],[190,4],[175,4],[175,6],[190,6],[190,10],[170,10],[170,0]]]}}
+PUT gg/_doc/9?refresh=true {"s":{"type":"Polygon","coordinates":[[[180,0],[190,0],[190,10],[180,10],[180,0]]]}}
+PUT gg/_doc/10?refresh=true {"s":{"type":"Polygon","coordinates":[[[170,0],[180,0],[180,10],[170,10],[170,0]]]}}
+PUT gg/_doc/11?refresh=true {"s":{"type":"Polygon","coordinates":[[[-190,0],[-170,0],[-170,10],[-190,10],[-190,0]]]}}
+PUT gg/_doc/12?refresh=true {"s":{"type":"Polygon","coordinates":[[[170,0],[190,0],[190,10],[170,10],[170,0]],[[182,2],[185,2],[185,8],[182,8],[182,2]]]}}
+PUT gg/_doc/13?refresh=true {"s":{"type":"LineString","coordinates":[[170,0],[180,5],[170,10]]}}
+PUT gg/_doc/14?refresh=true {"s":{"type":"LineString","coordinates":[[180,0],[180,5]]}}
+PUT gg/_doc/15?refresh=true {"s":{"type":"LineString","coordinates":[[-200,0],[200,5]]}}
+PUT gg/_doc/16?refresh=true {"s":{"type":"LineString","coordinates":[[170,0],[190,2],[170,4]]}}
+PUT gg/_doc/17?refresh=true {"s":"POINT (180 90)"}
+PUT gg/_doc/18?refresh=true {"s":"POINT (-180 -90)"}
+PUT gg/_doc/19?refresh=true {"s":"BBOX (170, 190, 10, 0)"}
+PUT gg/_doc/20?refresh=true {"s":"BBOX (5, 5, 10, 0)"}
+PUT gg/_doc/21?refresh=true {"s":"BBOX (5, 5, 5, 5)"}
+PUT gg/_doc/22?refresh=true {"s":"LINESTRING (1 1, 1 1)"}
+PUT gg/_doc/23?refresh=true {"s":{"type":"Polygon","coordinates":[[[0,80],[10,80],[10,95],[0,95],[0,80]]]}}
+PUT gg/_doc/24?refresh=true {"s":"POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0), (0.2 0.2, 0.2 0.4, 0.4 0.4, 0.4 0.2, 0.2 0.2))"}
+POST gg/_search {"_source":false,"size":50,"fields":[{"field":"s","format":"wkt"}]}
+POST gg/_search {"_source":false,"size":50,"query":{"ids":{"values":["19","21","24"]}},"fields":["s"]}
+!DELETE ge
+PUT ge {"settings":{"number_of_replicas":0,"index.mapping.ignore_malformed":false,"number_of_shards":1},"mappings":{"properties":{"s":{"type":"geo_shape"},"p":{"type":"geo_point"}}}}
+!PUT ge/_doc/left {"s":"POLYGON ((-10 1, 0 1, 0 9, -10 9, -10 1))"}
+!PUT ge/_doc/right {"s":"POLYGON ((0 1, 10 1, 10 9, 0 9, 0 1))"}
+!PUT ge/_doc/low {"s":"POLYGON ((1 -9, 9 -9, 9 0, 1 0, 1 -9))"}
+!PUT ge/_doc/pt {"s":"POINT (0 0)","p":"POINT (0 0)"}
+!PUT ge/_doc/ln {"s":"LINESTRING (0 1, 0 5)"}
+!PUT ge/_doc/pole {"s":"POINT (5 89)","p":"POINT (5 89)"}
+!PUT ge/_doc/top {"s":"LINESTRING (5 86, 6 88)"}
+!PUT ge/_doc/l45 {"s":"LINESTRING (45 1, 45 5)"}
+!PUT ge/_doc/date {"s":"POINT (180 5)","p":"POINT (180 5)"}
+!PUT ge/_doc/edge {"s":"POLYGON ((10 1, 20 1, 20 9, 10 9, 10 1), (12 2, 12 8, 18 8, 18 2, 12 2))"}
+!POST ge/_refresh
+POST ge/_search {"query":{"geo_grid":{"s":{"geotile":"4/8/7"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geotile":"4/7/7"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geotile":"4/8/8"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geotile":"4/8/0"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"p":{"geotile":"4/8/0"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geotile":"4/15/7"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geotile":"4/0/7"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohash":"s"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohash":"e"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohash":"k"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohash":"t"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohash":"x"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohash":"8"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohex":"8754e64d6ffffff"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohex":"80754e64d6fffff"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohex":"8075fffffffffff"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"geo_grid":{"s":{"geohex":"8059fffffffffff"}}},"_source":false,"size":50}
+POST ge/_search {"query":{"match_all":{}},"_source":false,"size":50,"script_fields":{"c":{"script":"doc['s'].getCentroid().lat + ' ' + doc['s'].getCentroid().lon"},"d":{"script":"doc['s'].getDimensionalType()"},"w":{"script":"doc['s'].getMercatorWidth()"},"h":{"script":"doc['s'].getMercatorHeight()"},"b":{"script":"doc['s'].getBoundingBox().bottomRight().lon"}}}
+POST gf/_search {"query":{"exists":{"field":"s"}},"_source":false,"size":50,"script_fields":{"c":{"script":"doc['s'].getCentroid().lat + ' ' + doc['s'].getCentroid().lon"},"d":{"script":"doc['s'].getDimensionalType()"},"w":{"script":"doc['s'].getMercatorWidth()"},"h":{"script":"doc['s'].getMercatorHeight()"},"b":{"script":"doc['s'].getBoundingBox().bottomRight().lon"}}}
+POST gs/_search {"query":{"exists":{"field":"s"}},"_source":false,"size":50,"script_fields":{"c":{"script":"doc['s'].getCentroid().lat + ' ' + doc['s'].getCentroid().lon"},"d":{"script":"doc['s'].getDimensionalType()"},"w":{"script":"doc['s'].getMercatorWidth()"},"h":{"script":"doc['s'].getMercatorHeight()"}}}
+POST gs/_search {"query":{"query_string":{"query":"x"}}}
+POST gs/_search {"sort":["s"]}
+POST gs/_search {"sort":[{"_geo_distance":{"s":[1,1]}}]}
+POST gs/_search {"size":0,"aggs":{"a":{"terms":{"field":"s"}}}}
+POST gs/_search {"size":0,"aggs":{"a":{"value_count":{"field":"s"}}}}
+POST gs/_search {"size":0,"aggs":{"a":{"missing":{"field":"s"}}}}
+POST gs/_search {"size":0,"aggs":{"a":{"cardinality":{"field":"s"}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg","ls"]}},"aggs":{"a":{"geo_bounds":{"field":"s"}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geo_centroid":{"field":"s"}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geotile_grid":{"field":"s","precision":4}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geohash_grid":{"field":"s","precision":2}}}}
+POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geohex_grid":{"field":"s","precision":2}}}}
+POST gs/_search {"size":0,"aggs":{"a":{"geo_distance":{"field":"s","origin":"1,1","ranges":[{"to":5}]}}}}
+POST gs/_search {"query":{"ids":{"values":["pg","wpt","env","gc"]}},"fields":["s"],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["wpt"]}},"fields":[{"field":"s","format":"wkt"}],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["pg"]}},"fields":[{"field":"s","format":"wkt"}],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["pg"]}},"fields":[{"field":"s","format":"nope"}],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["pg"]}},"docvalue_fields":["s"],"_source":false}
+POST gs/_search {"query":{"ids":{"values":["pg"]}},"stored_fields":["s"],"_source":false}
+POST gs/_search {"query":{"geo_bounding_box":{"s":{"top_left":[0,2],"bottom_right":[2,0]}}},"_source":false,"size":50}
+POST gs/_search {"query":{"geo_distance":{"distance":"100km","s":[1,1]}},"_source":false,"size":50}
+POST gs/_search {"query":{"geo_polygon":{"s":{"points":[[0,0],[5,0],[5,5]]}}},"_source":false}
+POST gs/_search {"query":{"geo_grid":{"s":{"geotile":"4/8/7"}}},"_source":false,"size":50}
+POST gs/_search {"query":{"script":{"script":"doc['s'].size() > 0"}},"_source":false,"size":50}
+POST gs/_search {"query":{"distance_feature":{"field":"s","origin":[1,1],"pivot":"1km"}},"_source":false,"size":50}
+POST gs/_search {"collapse":{"field":"s"}}
+GET gs/_field_caps?fields=s
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getBoundingBox().topLeft().lat"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getCentroid().lat"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getDimensionalType()"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getLabelPosition().lat"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getMercatorWidth()"}},"query":{"ids":{"values":["pg"]}}}
+POST gs/_search {"script_fields":{"a":{"script":"doc['s'].value.toString()"}},"query":{"ids":{"values":["pg"]}}}
+!DELETE _ingest/pipeline/pg
+!DELETE _ingest/pipeline/pw
+!DELETE _ingest/pipeline/pd
+!DELETE _ingest/pipeline/pc
+!DELETE _enrich/policy/geo
+!DELETE ecities
+!DELETE ecities2
+PUT ecities {"settings":{"number_of_replicas":0},"mappings":{"properties":{"area":{"type":"geo_shape"},"name":{"type":"keyword"},"n":{"type":"long"},"p":{"type":"geo_point"}}}}
+!PUT ecities/_doc/1 {"area":{"type":"envelope","coordinates":[[0,10],[10,0]]},"name":"big","n":1,"p":"5,5"}
+!PUT ecities/_doc/2 {"area":"POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))","name":"small","n":2,"p":"3,3"}
+!PUT ecities/_doc/3 {"area":"LINESTRING (20 20, 30 30)","name":"road","n":3,"p":"20,20"}
+!PUT ecities/_doc/4 {"name":"none","n":4}
+!POST ecities/_refresh
+PUT _enrich/policy/geo {"geo_match":{"indices":"ecities","match_field":"area","enrich_fields":["name","n"]}}
+GET _enrich/policy/geo
+POST _enrich/policy/geo/_execute
+GET .enrich-geo*/_mapping
+PUT _ingest/pipeline/pg {"processors":[{"enrich":{"policy_name":"geo","field":"at","target_field":"t","max_matches":10}}]}
+PUT _ingest/pipeline/pw {"processors":[{"enrich":{"policy_name":"geo","field":"at","target_field":"t","max_matches":10,"shape_relation":"WITHIN"}}]}
+PUT _ingest/pipeline/pd {"processors":[{"enrich":{"policy_name":"geo","field":"at","target_field":"t","max_matches":10,"shape_relation":"DISJOINT"}}]}
+PUT _ingest/pipeline/pc {"processors":[{"enrich":{"policy_name":"geo","field":"at","target_field":"t","shape_relation":"contains"}}]}
+PUT _ingest/pipeline/px {"processors":[{"enrich":{"policy_name":"geo","field":"at","target_field":"t","shape_relation":"nope"}}]}
+PUT _ingest/pipeline/px {"processors":[{"enrich":{"policy_name":"geo","field":"at","target_field":"t","shape_relation":5}}]}
+!POST _enrich/policy/geo/_execute
+POST _ingest/pipeline/pg/_simulate {"docs": [{"_source": {"at": {"lat": 3, "lon": 3}}}, {"_source": {"at": "3,3"}}, {"_source": {"at": [3, 3]}}, {"_source": {"at": "POINT (3 3)"}}, {"_source": {"at": {"type": "Point", "coordinates": [3, 3]}}}, {"_source": {"at": [5, 50]}}, {"_source": {"at": "POLYGON ((1 1, 5 1, 5 5, 1 5, 1 1))"}}, {"_source": {"at": {"type": "envelope", "coordinates": [[1, 5], [5, 1]]}}}, {"_source": {"at": "BBOX (1, 5, 5, 1)"}}, {"_source": {"at": [[3, 3], [25, 25]]}}, {"_source": {"at": ["3,3", "25,25"]}}, {"_source": {"at": [{"lat": 3, "lon": 3}, {"lat": 25, "lon": 25}]}}, {"_source": {"at": "nope"}}, {"_source": {"at": 5}}, {"_source": {"at": null}}, {"_source": {"at": true}}, {"_source": {"at": {"a": 1}}}, {"_source": {"at": []}}, {"_source": {"at": {"type": "Point"}}}, {"_source": {"at": "s0"}}, {"_source": {"at": "LINESTRING (1 1, 25 25)"}}, {"_source": {"at": ["POINT (3 3)", "POINT (25 25)"]}}, {"_source": {"at": {"lat": 95, "lon": 3}}}, {"_source": {"at": {"lat": 3}}}, {"_source": {"at": [3]}}, {"_source": {"at": ["3", "3"]}}, {"_source": {"at": "3,3,3"}}, {"_source": {"at": {"type": "circle", "coordinates": [3, 3], "radius": "1km"}}}, {"_source": {"at": {"geohash": "s0"}}}, {"_source": {"at": "POINT (3 3 3)"}}, {"_source": {"at": [3, 3, 3]}}]}
+!POST _enrich/policy/geo/_execute
+POST _ingest/pipeline/pw/_simulate {"docs": [{"_source": {"at": {"lat": 3, "lon": 3}}}, {"_source": {"at": "3,3"}}, {"_source": {"at": [3, 3]}}, {"_source": {"at": "POINT (3 3)"}}, {"_source": {"at": {"type": "Point", "coordinates": [3, 3]}}}, {"_source": {"at": [5, 50]}}, {"_source": {"at": "POLYGON ((1 1, 5 1, 5 5, 1 5, 1 1))"}}, {"_source": {"at": {"type": "envelope", "coordinates": [[1, 5], [5, 1]]}}}, {"_source": {"at": "BBOX (1, 5, 5, 1)"}}, {"_source": {"at": [[3, 3], [25, 25]]}}, {"_source": {"at": ["3,3", "25,25"]}}, {"_source": {"at": [{"lat": 3, "lon": 3}, {"lat": 25, "lon": 25}]}}, {"_source": {"at": "nope"}}, {"_source": {"at": 5}}, {"_source": {"at": null}}, {"_source": {"at": true}}, {"_source": {"at": {"a": 1}}}, {"_source": {"at": []}}, {"_source": {"at": {"type": "Point"}}}, {"_source": {"at": "s0"}}, {"_source": {"at": "LINESTRING (1 1, 25 25)"}}, {"_source": {"at": ["POINT (3 3)", "POINT (25 25)"]}}, {"_source": {"at": {"lat": 95, "lon": 3}}}, {"_source": {"at": {"lat": 3}}}, {"_source": {"at": [3]}}, {"_source": {"at": ["3", "3"]}}, {"_source": {"at": "3,3,3"}}, {"_source": {"at": {"type": "circle", "coordinates": [3, 3], "radius": "1km"}}}, {"_source": {"at": {"geohash": "s0"}}}, {"_source": {"at": "POINT (3 3 3)"}}, {"_source": {"at": [3, 3, 3]}}]}
+!POST _enrich/policy/geo/_execute
+POST _ingest/pipeline/pd/_simulate {"docs": [{"_source": {"at": {"lat": 3, "lon": 3}}}, {"_source": {"at": "3,3"}}, {"_source": {"at": [3, 3]}}, {"_source": {"at": "POINT (3 3)"}}, {"_source": {"at": {"type": "Point", "coordinates": [3, 3]}}}, {"_source": {"at": [5, 50]}}, {"_source": {"at": "POLYGON ((1 1, 5 1, 5 5, 1 5, 1 1))"}}, {"_source": {"at": {"type": "envelope", "coordinates": [[1, 5], [5, 1]]}}}, {"_source": {"at": "BBOX (1, 5, 5, 1)"}}, {"_source": {"at": [[3, 3], [25, 25]]}}, {"_source": {"at": ["3,3", "25,25"]}}, {"_source": {"at": [{"lat": 3, "lon": 3}, {"lat": 25, "lon": 25}]}}, {"_source": {"at": "nope"}}, {"_source": {"at": 5}}, {"_source": {"at": null}}, {"_source": {"at": true}}, {"_source": {"at": {"a": 1}}}, {"_source": {"at": []}}, {"_source": {"at": {"type": "Point"}}}, {"_source": {"at": "s0"}}, {"_source": {"at": "LINESTRING (1 1, 25 25)"}}, {"_source": {"at": ["POINT (3 3)", "POINT (25 25)"]}}, {"_source": {"at": {"lat": 95, "lon": 3}}}, {"_source": {"at": {"lat": 3}}}, {"_source": {"at": [3]}}, {"_source": {"at": ["3", "3"]}}, {"_source": {"at": "3,3,3"}}, {"_source": {"at": {"type": "circle", "coordinates": [3, 3], "radius": "1km"}}}, {"_source": {"at": {"geohash": "s0"}}}, {"_source": {"at": "POINT (3 3 3)"}}, {"_source": {"at": [3, 3, 3]}}]}
+!POST _enrich/policy/geo/_execute
+POST _ingest/pipeline/pc/_simulate {"docs": [{"_source": {"at": {"lat": 3, "lon": 3}}}, {"_source": {"at": "3,3"}}, {"_source": {"at": [3, 3]}}, {"_source": {"at": "POINT (3 3)"}}, {"_source": {"at": {"type": "Point", "coordinates": [3, 3]}}}, {"_source": {"at": [5, 50]}}, {"_source": {"at": "POLYGON ((1 1, 5 1, 5 5, 1 5, 1 1))"}}, {"_source": {"at": {"type": "envelope", "coordinates": [[1, 5], [5, 1]]}}}, {"_source": {"at": "BBOX (1, 5, 5, 1)"}}, {"_source": {"at": [[3, 3], [25, 25]]}}, {"_source": {"at": ["3,3", "25,25"]}}, {"_source": {"at": [{"lat": 3, "lon": 3}, {"lat": 25, "lon": 25}]}}, {"_source": {"at": "nope"}}, {"_source": {"at": 5}}, {"_source": {"at": null}}, {"_source": {"at": true}}, {"_source": {"at": {"a": 1}}}, {"_source": {"at": []}}, {"_source": {"at": {"type": "Point"}}}, {"_source": {"at": "s0"}}, {"_source": {"at": "LINESTRING (1 1, 25 25)"}}, {"_source": {"at": ["POINT (3 3)", "POINT (25 25)"]}}, {"_source": {"at": {"lat": 95, "lon": 3}}}, {"_source": {"at": {"lat": 3}}}, {"_source": {"at": [3]}}, {"_source": {"at": ["3", "3"]}}, {"_source": {"at": "3,3,3"}}, {"_source": {"at": {"type": "circle", "coordinates": [3, 3], "radius": "1km"}}}, {"_source": {"at": {"geohash": "s0"}}}, {"_source": {"at": "POINT (3 3 3)"}}, {"_source": {"at": [3, 3, 3]}}]}
+POST _query {"query": "ROW at=TO_GEOPOINT(\"POINT(3 3)\") | ENRICH geo ON at"}
+POST _query {"query": "ROW at=\"POINT(3 3)\" | ENRICH geo ON at"}
+POST _query {"query": "ROW at=5 | ENRICH geo ON at"}
+POST _query {"query": "ROW at=TO_GEOSHAPE(\"POLYGON ((1 1, 5 1, 5 5, 1 5, 1 1))\") | ENRICH geo ON at"}
+POST _query {"query": "FROM ecities | SORT n | KEEP p,n | RENAME n AS m | ENRICH geo ON p WITH name"}
+POST _query {"query": "ROW at=TO_CARTESIANPOINT(\"POINT(3 3)\") | ENRICH geo ON at"}
+POST _query {"query": "FROM ecities | SORT n | KEEP area,n | RENAME n AS m | ENRICH geo ON area WITH name"}
+PUT _enrich/policy/geobad {"geo_match":{"indices":"ecities","match_field":"name","enrich_fields":["n"]}}
+POST _enrich/policy/geobad/_execute
+!DELETE _enrich/policy/geobad
+PUT _enrich/policy/geopt {"geo_match":{"indices":"ecities","match_field":"p","enrich_fields":["n"]}}
+POST _enrich/policy/geopt/_execute
+!DELETE _enrich/policy/geopt
+PUT _enrich/policy/geono {"nope":{"indices":"ecities","match_field":"p","enrich_fields":["n"]}}
+!DELETE tq
+PUT tq {"settings":{"number_of_replicas":0,"index.mapping.ignore_malformed":false},"mappings":{"properties":{"s":{"type":"geo_shape"},"p":{"type":"geo_point"},"n":{"type":"long"}}}}
+!PUT tq/_doc/1?refresh=true {"n":1,"s":"POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))","p":"5,5"}
+!PUT tq/_doc/2?refresh=true {"n":2,"s":{"type":"Point","coordinates":[3,3]},"p":"50,5"}
+!PUT tq/_doc/3?refresh=true {"n":3,"s":["POINT (1 1)","LINESTRING (0 0, 5 5)"]}
+!PUT tq/_doc/4?refresh=true {"n":4,"p":["1,1","2,2"]}
+!PUT tq/_doc/5?refresh=true {"n":5,"s":{"type":"envelope","coordinates":[[170,10],[-170,0]]}}
+POST _query {"query":"FROM tq | SORT n | KEEP n, s, p"}
+POST _query {"query":"FROM tq | WHERE ST_INTERSECTS(s, TO_GEOSHAPE(\"POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_INTERSECTS(s, p) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_CONTAINS(s, p) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_WITHIN(p, s) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_DISJOINT(s, TO_GEOPOINT(\"POINT(3 3)\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_CONTAINS(s, TO_GEOPOINT(\"POINT(3 3)\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_WITHIN(s, TO_GEOSHAPE(\"POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | STATS c = COUNT(s)"}
+POST _query {"query":"FROM tq | SORT s"}
+POST _query {"query":"FROM tq | STATS MAX(s)"}
+POST _query {"query":"FROM tq | STATS COUNT(*) BY s"}
+POST _query {"query":"FROM tq | STATS e = ST_EXTENT_AGG(s)"}
+POST _query {"query":"FROM tq | STATS e = ST_EXTENT_AGG(p)"}
+POST _query {"query":"FROM tq | STATS e = ST_CENTROID_AGG(s)"}
+POST _query {"query":"FROM tq | SORT n | EVAL e = ST_ENVELOPE(s) | KEEP n, e"}
+POST _query {"query":"FROM tq | WHERE s IS NOT NULL | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE s == \"x\""}
+POST _query {"query":"FROM tq | SORT n | EVAL x = TO_STRING(s) | KEEP n, x"}
+POST _query {"query":"ROW x = TO_GEOSHAPE(\"nope\")"}
+POST _query {"query":"ROW x = TO_GEOSHAPE(\"POINT (1 1)\")"}
+POST _query {"query":"ROW x = TO_GEOSHAPE(TO_GEOPOINT(\"POINT (1 1)\"))"}
+POST _query {"query":"FROM tq | SORT n | EVAL d = MV_COUNT(s) | KEEP n, d"}
+POST _query {"query":"FROM tq | EVAL d = ST_DISTANCE(s, p)"}
+POST _query {"query":"FROM tq | EVAL d = ST_X(s)"}
+POST _sql {"query":"SELECT n, s FROM tq ORDER BY n LIMIT 2"}
+POST _sql {"query":"SELECT n FROM tq WHERE ST_WKTToSQL('POINT (1 1)') = s"}
+POST _sql {"query":"DESCRIBE tq"}
+POST _query {"query":"FROM tq | WHERE ST_INTERSECTS(p, TO_GEOSHAPE(\"POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | EVAL b = ST_INTERSECTS(p, TO_GEOSHAPE(\"POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))\")) | SORT n | KEEP n, b"}
+POST _query {"query":"FROM tq | EVAL b = ST_INTERSECTS(s, TO_GEOSHAPE(\"POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))\")) | SORT n | KEEP n, b"}
+POST _query {"query":"FROM tq | WHERE ST_WITHIN(p, TO_GEOSHAPE(\"POLYGON ((0 0, 1.5 0, 1.5 1.5, 0 1.5, 0 0))\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_DISJOINT(p, TO_GEOSHAPE(\"POLYGON ((0 0, 1.5 0, 1.5 1.5, 0 1.5, 0 0))\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE NOT ST_INTERSECTS(p, TO_GEOSHAPE(\"POLYGON ((0 0, 1.5 0, 1.5 1.5, 0 1.5, 0 0))\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE NOT ST_INTERSECTS(s, TO_GEOSHAPE(\"POLYGON ((0 0, 1.5 0, 1.5 1.5, 0 1.5, 0 0))\")) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_INTERSECTS(TO_GEOSHAPE(\"POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))\"), s) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_WITHIN(TO_GEOSHAPE(\"POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))\"), s) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_CONTAINS(TO_GEOSHAPE(\"POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))\"), s) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_CONTAINS(TO_GEOSHAPE(\"POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))\"), p) | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | STATS c = COUNT(*) BY p | SORT c"}
+POST _query {"query":"FROM tq | WHERE p == TO_GEOPOINT(\"POINT(5 5)\") | KEEP n"}
+POST _query {"query":"FROM tq | WHERE s == TO_GEOSHAPE(\"POINT(3 3)\") | KEEP n"}
+POST _query {"query":"FROM tq | WHERE s != TO_GEOSHAPE(\"POINT(3 3)\") | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE s IN (TO_GEOSHAPE(\"POINT(3 3)\")) | KEEP n"}
+POST _query {"query":"FROM tq | STATS COUNT_DISTINCT(s)"}
+POST _query {"query":"FROM tq | STATS VALUES(s)"}
+POST _query {"query":"FROM tq | STATS TOP(s, 1, \"asc\")"}
+POST _query {"query":"FROM tq | MV_EXPAND s | SORT n | KEEP n, s"}
+POST _query {"query":"FROM tq | EVAL f = MV_FIRST(s) | SORT n | KEEP n, f"}
+POST _query {"query":"FROM tq | WHERE ST_INTERSECTS(s, TO_GEOSHAPE(\"POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))\")) AND n > 1 | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | WHERE ST_INTERSECTS(s, TO_GEOSHAPE(\"POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))\")) OR n > 4 | SORT n | KEEP n"}
+POST _query {"query":"FROM tq | STATS c = COUNT(*) BY p | SORT c DESC, p | KEEP c"}
+POST _query {"query":"FROM tq | WHERE p IS NOT NULL | STATS c = COUNT(*), d = ST_CENTROID_AGG(p) BY n | SORT n | KEEP n, c"}
+POST _query {"query":"FROM tq | WHERE n == 1 | STATS c = COUNT(*) BY p, s"}
+POST _query {"query":"FROM tq | WHERE n == 1 | EVAL q = p | STATS c = COUNT(*) BY q"}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"geo_grid": {"field": "c", "tile_type": "geotile", "parent_field": "p", "children_field": "ch", "precision_field": "z"}}]}, "docs": [{"_source": {"c": "30/1/1"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"geo_grid": {"field": "c", "tile_type": "geotile", "parent_field": "p", "children_field": "ch", "precision_field": "z"}}]}, "docs": [{"_source": {"c": "4/8"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"geo_grid": {"field": "c", "tile_type": "geotile", "parent_field": "p", "children_field": "ch", "precision_field": "z"}}]}, "docs": [{"_source": {"c": "0/0/0"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"geo_grid": {"field": "c", "tile_type": "geotile", "parent_field": "p", "children_field": "ch", "precision_field": "z"}}]}, "docs": [{"_source": {"c": "4/8/5"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"geo_grid": {"field": "c", "tile_type": "geohash", "target_format": "wkt", "target_field": "t", "parent_field": "p", "children_field": "ch", "precision_field": "z"}}]}, "docs": [{"_source": {"c": "u"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"geo_grid": {"field": "c", "tile_type": "geohash", "target_format": "wkt", "target_field": "t", "parent_field": "p", "children_field": "ch", "precision_field": "z"}}]}, "docs": [{"_source": {"c": "u0"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"geo_grid": {"field": "c", "tile_type": "geohash", "target_format": "wkt", "target_field": "t", "parent_field": "p", "children_field": "ch", "precision_field": "z"}}]}, "docs": [{"_source": {"c": "ua"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"geo_grid": {"field": "c", "tile_type": "geohash", "target_format": "wkt", "target_field": "t", "parent_field": "p", "children_field": "ch", "precision_field": "z"}}]}, "docs": [{"_source": {"c": ""}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"circle": {"field": "c", "shape_type": "shape", "error_distance": 100}}]}, "docs": [{"_source": {"c": "CIRCLE (30 10 1000)"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"circle": {"field": "c", "shape_type": "shape", "error_distance": "x"}}]}, "docs": [{"_source": {"c": "CIRCLE (30 10 1000)"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"circle": {"field": "c", "shape_type": "shape"}}]}, "docs": [{"_source": {"c": "CIRCLE (30 10 1000)"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"circle": {"field": "c", "shape_type": "geo_shape", "error_distance": 10}}]}, "docs": [{"_source": {"c": "POINT (1 1)"}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"circle": {"field": "c", "shape_type": "geo_shape", "error_distance": 10}}]}, "docs": [{"_source": {"c": 5}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"circle": {"field": "c", "shape_type": "geo_shape", "error_distance": 10}}]}, "docs": [{"_source": {"c": null}}]}
+POST _ingest/pipeline/_simulate {"pipeline": {"processors": [{"circle": {"field": "c", "shape_type": "geo_shape", "error_distance": 10}}]}, "docs": [{"_source": {"c": "CIRCLE (30 89.999 1000)"}}]}

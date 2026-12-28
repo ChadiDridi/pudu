@@ -1,6 +1,7 @@
 //! `geo_shape`, and the other geo queries where they meet fields with shapes.
 
 use serde_json::Value;
+use tantivy::columnar::Column;
 use tantivy::{DocId, SegmentReader};
 
 use super::*;
@@ -37,6 +38,55 @@ impl Drawings {
 
     pub fn read(&self, d: DocId) -> Drawn {
         Drawn::load(&Self::all(&self.parts, d), &Self::all(&self.dots, d))
+    }
+}
+
+/// The boxes around the shapes of documents, read for many of them at once if one is asked for after the other.
+struct Boxes {
+    col: Option<Column<i64>>,
+    max: DocId,
+    /// The document that the first of the known boxes is of.
+    first: DocId,
+    known: Vec<Frame>,
+    raw: Vec<i64>,
+}
+
+impl Boxes {
+    const BLOCK: u32 = 128;
+
+    fn open(r: &SegmentReader, path: &str) -> tantivy::Result<Boxes> {
+        let col = match Col::open(r, &Target::Long(shape::frame(path)))? {
+            Col::I(c) => Some(c),
+            _ => None,
+        };
+        Ok(Boxes { col, max: r.max_doc(), first: 0, known: vec![], raw: vec![] })
+    }
+
+    fn of(&mut self, d: DocId) -> Frame {
+        let place = |b: &Boxes| d.checked_sub(b.first).map(|i| i as usize);
+        if let Some(f) = place(self).and_then(|i| self.known.get(i)) {
+            return *f;
+        }
+        let next = place(self) == Some(self.known.len());
+        self.first = d;
+        self.known.clear();
+        let Some(c) = &self.col else { return Drawn::corners(&[]) };
+        let n = if next { Self::BLOCK.min(self.max - d) } else { 1 };
+        let rows = c.index.docid_range_to_rowids(d..d + n);
+        self.raw.resize(rows.len(), 0);
+        c.values.get_range(rows.start.into(), &mut self.raw);
+        if rows.len() == 2 * n as usize {
+            self.known.extend(self.raw.chunks_exact(2).map(Drawn::corners));
+        } else {
+            // Some have no shape.
+            let mut l = &self.raw[..];
+            for d in d..d + n {
+                let (own, rest) = l.split_at(c.index.docid_range_to_rowids(d..d + 1).len());
+                self.known.push(Drawn::corners(own));
+                l = rest;
+            }
+        }
+        self.known[0]
     }
 }
 
@@ -137,9 +187,9 @@ impl Ctx<'_> {
         Ok(self.scan("geo_shape", move |r| {
             let shape = shape.clone();
             if let Target::Shape(p) = &t {
-                let c = Drawings::open(r, p)?;
+                let (c, mut boxes) = (Drawings::open(r, p)?, Boxes::open(r, p)?);
                 return Ok(Box::new(move |d| {
-                    let yes = shape.early(how, &c.frame(d)).unwrap_or_else(|| shape.answer(how, &c.read(d)));
+                    let yes = shape.early(how, &boxes.of(d)).unwrap_or_else(|| shape.answer(how, &c.read(d)));
                     yes.then_some(score)
                 }));
             }

@@ -224,6 +224,15 @@ fields and fields such as `_id` to both. 73 answers differ, for reasons that are
 errors in both, with other words. The ones about [routing, joins and scripts](JOINS.md#where-the-answers-differ) and about
 [stored queries](PERCOLATE.md#where-the-answers-differ) are counted there.
 
+## Changes in version 0.19
+
+- There are fields for [shapes on the map](SHAPES.md).
+- A `geo_shape` query on points adds nothing to the score if it has no `boost`, as in Elasticsearch. Before, it added 1.
+- Shapes in queries are read more strictly: rings with fewer than four points, unknown types and coordinates that are no
+  numbers are errors.
+- In ES|QL, `ST_INTERSECTS` and the functions like it look at all values of a list, and use the index. Tables can be grouped
+  by places.
+
 ## Changes in version 0.18
 
 - **`match`, `multi_match` and `query_string` on `_id` found nothing**, and neither did filters on `_id` in Kibana, which are

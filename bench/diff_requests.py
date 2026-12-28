@@ -16,7 +16,7 @@ import urllib.request
 DROP = {
     "index", "shard", "took", "node", "_node", "lang", "position", "script_stack", "script", "_scroll_id", "pit_id", "caused_by",
     "root_cause", "stack_trace", "num_reduce_phases", "grouped", "failed_shards", "phase", "line", "col", "uuid", "index_uuid",
-    "start_time_in_millis", "expiration_time_in_millis", "completion_time_in_millis", "number", "build_flavor", "id",
+    "start_time_in_millis", "expiration_time_in_millis", "completion_time_in_millis", "number", "build_flavor", "id", "_ingest",
 }
 
 

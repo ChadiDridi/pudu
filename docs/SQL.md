@@ -50,8 +50,8 @@ which queries are refused. 1,383 agree. The other 34 are meant to be different:
 ## What is missing
 
 - Drivers for JDBC and ODBC, and so programs that only connect with them. The REST API works.
-- `ENRICH` with places (`geo_match`), and commands that came after 8.17, such as `INLINE STATS`, `CHANGE_POINT`, `FORK` and `SAMPLE`.
-- In SQL: the type `TIME`, shapes other than points, `_sql/translate`, `runtime_mappings` in a request
+- Commands that came after 8.17, such as `INLINE STATS`, `CHANGE_POINT`, `FORK` and `SAMPLE`.
+- In SQL: the type `TIME`, functions on shapes, `_sql/translate`, `runtime_mappings` in a request
   (those in the mapping work), `PIVOT`, and `IN` with a query, which Elasticsearch does not have either.
 - The answer formats `yaml`, `cbor`, `smile` and `arrow`. Whoever asks for them with the parameter `format`
   gets an error, and with the header `Accept` gets JSON.

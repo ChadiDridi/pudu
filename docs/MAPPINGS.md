@@ -24,7 +24,7 @@ curl -XPUT localhost:9200/orders -H 'Content-Type: application/json' -d '{
 | --- | --- |
 | Texts | `text`, `match_only_text`, `search_as_you_type`, `keyword`, `constant_keyword`, `wildcard`, `version`, `token_count` |
 | Numbers | `long`, `integer`, `short`, `byte`, `unsigned_long`, `double`, `float`, `half_float`, `scaled_float` |
-| Others | `date`, `date_nanos`, `boolean`, `ip`, `binary`, `geo_point`, `dense_vector`, `flattened`, `alias`, [`completion`](SEARCH.md#while-somebody-is-typing) |
+| Others | `date`, `date_nanos`, `boolean`, `ip`, `binary`, `geo_point`, [`geo_shape`](SHAPES.md), `dense_vector`, `flattened`, `alias`, [`completion`](SEARCH.md#while-somebody-is-typing) |
 | Weights | [`rank_feature`, `rank_features`, `sparse_vector`](SEARCH.md#words-and-pages-that-count-more) |
 | Ranges | `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range` |
 | Objects | `object`, `nested` |
@@ -39,7 +39,7 @@ come with Beats use every type there is, and the field gets its type from the do
 These work as in Elasticsearch, for all types that have them there: `format`, `null_value`, `copy_to`,
 `fields`, `ignore_above`, `ignore_malformed`, `coerce`, `index`, `doc_values`, `store`, `enabled`, `dynamic`,
 `subobjects`, `include_in_parent`, `include_in_root`, `script` with `on_script_error`, `depth_limit`,
-`split_queries_on_whitespace`, `scaling_factor`, `meta`, and for texts `analyzer`, `search_analyzer`,
+`split_queries_on_whitespace`, `scaling_factor`, `orientation`, `ignore_z_value`, `meta`, and for texts `analyzer`, `search_analyzer`,
 `search_quote_analyzer`, `normalizer`, `similarity`, `norms`, `index_options`, `index_prefixes`, `index_phrases`,
 `position_increment_gap` and `fielddata`, see [text analysis](ANALYSIS.md). For the whole index: `dynamic`, `dynamic_templates`,
 `date_detection`, `dynamic_date_formats`, `numeric_detection`, `runtime`, `_source` with `enabled`, `includes`

@@ -22,6 +22,7 @@ The new copy takes the place of the old one at once, and nothing stops in betwee
 | --- | --- |
 | `match` | finds documents that have the same value. Values are compared as they are written, so `30` and `"30"` are the same, and `30` and `30.0` are not |
 | `range` | finds documents whose range has the value in it. The field has to be a `date_range`, `ip_range` or a range of numbers |
+| `geo_match` | finds documents with a [shape](SHAPES.md#which-area-is-this-in) that the value touches, or with `shape_relation` those that are `within`, `contains` or `disjoint` |
 | `query` | next to `match_field`: copies only the documents that match |
 
 A policy cannot be changed, only deleted and made again, and not deleted as long as a pipeline uses it.
@@ -86,7 +87,8 @@ themselves are only open to roles that name them: `*` in a role does not mean th
 ## Several nodes
 
 All nodes have a whole copy, also if [indices are divided](CLUSTER.md#divide-the-indices), so that nothing is asked over
-the network. Policies need all nodes of a cluster to have version 0.13. As long as one is older, they are refused.
+the network. Policies need all nodes of a cluster to have version 0.13, and those of the type
+`geo_match` version 0.19. As long as one is older, they are refused.
 
 [Snapshots](SNAPSHOTS.md) with the global state contain the policies, and the copies if they are among the indices
 (`"indices": "*,.enrich-*"`). Without them, execute the policies again after restoring.
@@ -95,7 +97,6 @@ the network. Policies need all nodes of a cluster to have version 0.13. As long 
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
-| `geo_match` | works | not yet, because there are no `geo_shape` fields |
 | A `match_field` that is missing or has different types, or an `enrich_field` below `nested` | is noticed when the policy is executed, with the status 500 | is noticed when the policy is made if the index is there, with the status 400 |
 | An alias or an object as `match_field` | is accepted, and nothing is ever found | an error |
 | `scaled_float` in `enrich_fields` | cannot be executed | works |

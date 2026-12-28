@@ -104,4 +104,4 @@ cells of `geohex_grid` were checked with the query `geo_grid`, which the free ve
 - `frequent_item_sets` and `time_series`.
 - `p_value` as the score of `significant_terms`.
 - `categorization_analyzer` of `categorize_text`. `categorization_filters` work.
-- Aggregations on ranges, vectors, and shapes.
+- Aggregations on ranges and vectors. On [shapes](SHAPES.md#aggregations-and-scripts), there are those of Elasticsearch.
