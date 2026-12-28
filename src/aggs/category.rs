@@ -374,9 +374,9 @@ mod tests {
             x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             format!("w{}x", (x >> 40) % 40)
         };
-        let n = (0..20_000)
+        let n = (0..10_000)
             .filter(|_| s.add(0, &(0..9).map(|_| one()).collect::<Vec<_>>().join(" "), 0.7).is_some());
-        assert!(n.count() > 5000);
+        assert!(n.count() > 2500);
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 

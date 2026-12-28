@@ -578,16 +578,24 @@ impl Cluster {
     /// Makes all nodes carry out a change. Returns what came of it when most nodes have it, and
     /// it is done here.
     pub fn submit(&self, change: Change) -> Result<Answer> {
-        self.submit_data(&change.encode(self.level()), Instant::now() + PATIENCE)
+        self.submit_until(&change, Instant::now() + PATIENCE)
     }
 
-    /// The same for a change that is written down already, with a time to give up.
-    pub fn submit_data(&self, data: &[u8], end: Instant) -> Result<Answer> {
+    /// The same with a time to give up.
+    pub fn submit_until(&self, change: &Change, end: Instant) -> Result<Answer> {
+        let mut written = (0, vec![]);
         loop {
             let leader = self.leader(end)?;
+            // Not any sooner: a node with a new disk hears from the leader what all of them understand. Before that it
+            // would leave out what is new, and nobody would know.
+            let level = self.level();
+            if written.0 != level {
+                written = (level, change.encode(level));
+            }
+            let data = &written.1;
             let done = if leader == self.me {
                 let (tx, rx) = mpsc::sync_channel(1);
-                self.propose(data.to_vec(), Box::new(move |r| drop(tx.send(r))));
+                self.propose(data.clone(), Box::new(move |r| drop(tx.send(r))));
                 match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
                     Ok(r) => r,
                     Err(_) => return Err(self.unknown()),

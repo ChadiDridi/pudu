@@ -1,0 +1,119 @@
+!DELETE cx
+!DELETE cx2
+!PUT cx/_doc/1?refresh=true {"n":1}
+!PUT cx/_doc/r?refresh=true&routing=a {"n":1}
+POST cx/_update/1 {"script":"ctx._id = 'z'"}
+POST cx/_update/1 {"script":"ctx._id = '1'"}
+POST cx/_update/1 {"script":"ctx._version = 7"}
+POST cx/_update/1 {"script":"ctx._index = 'q'"}
+POST cx/_update/1 {"script":"ctx._now = 1"}
+POST cx/_update/1 {"script":"ctx.foo = 1"}
+POST cx/_update/1 {"script":"ctx.remove('_routing')"}
+POST cx/_update/1 {"script":"ctx.remove('_id')"}
+POST cx/_update/1 {"script":"ctx._routing = null"}
+POST cx/_update/r {"script":"ctx._routing = null"}
+POST cx/_update/1 {"script":"ctx._type = 'x'"}
+POST cx/_update/1 {"script":"ctx._source.k = ctx.keySet().toString()"}
+GET cx/_doc/1
+POST cx/_update/2 {"scripted_upsert":true,"upsert":{},"script":"ctx._source.k = ctx.keySet().toString()"}
+GET cx/_doc/2
+POST cx/_update/3?routing=q {"scripted_upsert":true,"upsert":{},"script":"ctx._source.k = ctx.keySet().toString() + ctx._routing"}
+GET cx/_doc/3?routing=q
+POST cx/_update/3?routing=q {"scripted_upsert":true,"upsert":{},"script":"ctx._routing = 'z'"}
+POST cx/_update/4?routing=q {"scripted_upsert":true,"upsert":{},"script":"ctx._routing = 'z'"}
+POST cx/_update/5?routing=q {"scripted_upsert":true,"upsert":{},"script":"ctx._id = 'z'"}
+!POST cx/_refresh
+POST cx/_update_by_query {"query":{"term":{"_id":"1"}},"script":"ctx._id = 'z'"}
+POST cx/_update_by_query {"query":{"term":{"_id":"1"}},"script":"ctx._version = 7"}
+POST cx/_update_by_query {"query":{"term":{"_id":"1"}},"script":"ctx._index = 'e'"}
+POST cx/_update_by_query {"query":{"term":{"_id":"1"}},"script":"ctx.foo = 'e'"}
+POST cx/_update_by_query {"query":{"term":{"_id":"1"}},"script":"ctx._now = 1"}
+POST cx/_update_by_query {"query":{"term":{"_id":"1"}},"script":"ctx._source.k = ctx.keySet().toString()"}
+GET cx/_doc/1
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx._source.k = ctx.keySet().toString() + ctx.op + ctx._version + ctx._index"}
+GET cx2/_doc/1
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx.foo = 1"}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx._id = null"}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx._id = 5"}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx._index = 'cx3'"}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx.op = 'delete'"}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx.op = 'create'"}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx.op = 'noop'"}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx.op = 'none'"}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":"ctx._version = 44"}
+GET cx2/_search
+GET cx3/_search
+!DELETE cx3
+!DELETE cx
+!DELETE cx2
+!DELETE cx3
+!PUT cx/_doc/1?refresh=true {"n":1}
+!PUT cx/_doc/r?refresh=true&routing=a {"n":1}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx._source.k = ctx.keySet().toString() + ctx.op + ctx._version + ctx._index"}}
+GET cx2/_doc/1
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx.foo = 1"}}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx._id = null"}}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx._id = 5"}}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx._index = 'cx3'"}}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx.op = 'delete'"}}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx.op = 'create'"}}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx.op = 'noop'"}}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx.op = 'none'"}}
+POST _reindex {"source":{"index":"cx","query":{"term":{"_id":"1"}}},"dest":{"index":"cx2"},"script":{"source":"ctx._version = 44"}}
+GET cx2/_search
+GET cx3/_search
+!POST cx2/_refresh
+!POST cx3/_refresh
+GET cx2/_search?version=true
+GET cx3/_search
+!DELETE cx3
+!DELETE ra
+!DELETE rb
+!DELETE rc
+!PUT ra {"settings":{"number_of_shards":1,"number_of_replicas":0}}
+!PUT rb {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"n":{"type":"long"}}}}
+!POST ra/_bulk?refresh=true {"index":{"_id":"1"}}\n{"n":1}\n{"index":{"_id":"2"}}\n{"n":2}\n{"index":{"_id":"3"}}\n{"n":3}\n{"index":{"_id":"3"}}\n{"n":3}\n
+!PUT rb/_doc/2?refresh=true {"n":20}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","op_type":"create"}}
+POST _reindex?refresh=true {"conflicts":"proceed","source":{"index":"ra"},"dest":{"index":"rb","op_type":"create"}}
+POST rb/_search?version=true {"sort":["n"]}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","version_type":"external"}}
+POST _reindex?refresh=true {"conflicts":"proceed","source":{"index":"ra"},"dest":{"index":"rb","version_type":"external"}}
+GET rb/_doc/3
+POST _reindex?refresh=true {"conflicts":"proceed","source":{"index":"ra"},"dest":{"index":"rb","version_type":"external_gte"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","version_type":"internal"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","version_type":"nope"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","version_type":"external","op_type":"create"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","op_type":"nope"}}
+POST _reindex?refresh=true {"conflicts":"nope","source":{"index":"ra"},"dest":{"index":"rb"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","version_type":"external"},"script":{"source":"ctx._version = 100 + ctx._version"}}
+GET rb/_doc/3
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","version_type":"external"},"script":{"source":"ctx._version = 'x'"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb","version_type":"external"},"script":{"source":"ctx._version = null"}}
+GET rb/_doc/3
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb"},"script":{"source":"if (ctx._source.n > 1) ctx.op = 'delete'"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb"},"script":{"source":"ctx._source.n = 'word'"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb"},"script":{"source":"ctx._index = 'rc'; ctx._id = 'x' + ctx._id; ctx._routing = 'r' + ctx._source.n"}}
+!POST rc/_refresh
+GET rc/_search
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb"},"script":{"source":"ctx._index = null"}}
+POST _reindex?refresh=true {"source":{"index":"ra"},"dest":{"index":"rb"},"script":{"source":"ctx._index = 'ra'"}}
+POST _reindex?refresh=true {"max_docs":0,"source":{"index":"ra"},"dest":{"index":"rb"}}
+POST _reindex?refresh=true {"max_docs":2,"source":{"index":"ra"},"dest":{"index":"rb"}}
+POST _reindex?max_docs=1 {"source":{"index":"ra"},"dest":{"index":"rb"}}
+POST _reindex?max_docs=1 {"max_docs":2,"source":{"index":"ra"},"dest":{"index":"rb"}}
+POST _reindex?max_docs=2 {"max_docs":2,"source":{"index":"ra"},"dest":{"index":"rb"}}
+POST _reindex {"source":{"index":"ra","size":1},"dest":{"index":"rb"}}
+POST _reindex {"source":{"index":"ra","sort":["n"]},"dest":{"index":"rb"}}
+POST _reindex {"source":{"index":"ra","size":10001},"dest":{"index":"rb"}}
+POST _reindex {"source":{"index":"ra","from":1},"dest":{"index":"rb"}}
+POST _reindex {"source":{"index":"nope"},"dest":{"index":"rb"}}
+POST _reindex {"source":{"index":"ra*"},"dest":{"index":"ra"}}
+POST _reindex {"source":{"index":"ra"},"dest":{}}
+POST _reindex {"source":{},"dest":{"index":"rb"}}
+POST _reindex {"dest":{"index":"rb"}}
+POST _reindex {"source":{"index":"ra"}}
+POST _reindex {"source":{"index":"ra","runtime_mappings":{"q":{"type":"long","script":"emit(doc['n'].value*2)"}},"query":{"term":{"q":4}}},"dest":{"index":"rb"}}
+POST ra/_update_by_query {"script":{"source":"ctx._source.n = 'word'"}}
+POST rb/_update_by_query {"script":{"source":"ctx._source.n = 'word'"}}
+POST rb/_update_by_query {"script":{"source":"if (ctx._source.n == 2) ctx.op='delete'; else ctx.op='noop'"}}

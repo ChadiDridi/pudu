@@ -220,7 +220,24 @@ the first two reasons in this table. It leaves out most of what is known to diff
 
 [diff_requests.py](../bench/diff_requests.py) sends 781 requests about templates, `_msearch`, weights and versions to both.
 40 answers differ, for reasons that are here or [there](MAPPINGS.md#where-the-answers-differ), or because Pudu does not
-refuse unknown parameters in the URL. 111 more are errors in both, with other words.
+refuse unknown parameters in the URL. 111 more are errors in both, with other words. The ones about routing, joins and
+scripts are [counted there](JOINS.md#where-the-answers-differ).
+
+## Changes in version 0.17
+
+- **`"query": {}` meant all documents, and `_delete_by_query` with it deleted them all.** Now it is an error, as in
+  Elasticsearch, and so is an empty clause anywhere in a query. Use `match_all`. Filters of roles, aliases and alert rules
+  that are stored like that still mean everything.
+- **Scripts and runtime fields in a query were also asked about documents that the rest of the query leaves out**, and about
+  deleted ones. A script could fail because of these, and it took longer. Not any more.
+- [`routing`](JOINS.md#routing) is kept and used. Before, it was forgotten.
+- `_bulk`, `_mget` and `_update` refuse what they do not know. `op_type`, `version`, `if_seq_no` and `stored_fields` were
+  ignored in some places, so `_bulk?op_type=create` could replace a document. They count now.
+- `_reindex` that finds newer documents in its way ends with status 409 and says which. Before, it left them alone without
+  a word; ask for that with `"conflicts": "proceed"`. It follows `max_docs`, also in the URL.
+- A script of `_update`, `_update_by_query` or `_reindex` that sets something in `ctx` that cannot be changed there fails.
+  Before, that had no effect.
+- A search in a cluster or in another cluster could go on for a while on other nodes after its client had hung up.
 
 ## Changes in version 0.16
 

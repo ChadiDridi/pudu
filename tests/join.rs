@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::nodes::Nodes;
 use common::{config, dir, T};
@@ -493,4 +493,19 @@ fn hidden_kin() {
         assert_eq!(b["doc_count"], n, "{b}");
         assert!(b["k"]["buckets"].as_array().unwrap().iter().all(|b| b["key"] != x), "{b}");
     }
+    // What somebody may see can itself be up to the others: here shops that have an offer with an `x`, and people.
+    let own = json!({"has_child": {"type": "offer", "query": {"term": {"k": "x"}}, "ignore_unmapped": true}});
+    let own = json!({"bool": {"should": [own, {"term": {"kin": "worker"}}]}});
+    let role = json!({"indices": [{"names": ["i"], "privileges": ["read"], "query": own}]});
+    asks(&t, "root", "PUT", "/_security/role/some", role);
+    let shops: BTreeSet<_> =
+        all.values().filter(|d| d.kind == "offer" && d.k == "x").map(|d| d.parent.clone()).collect();
+    let shops: BTreeSet<_> = shops.into_iter().filter(|s| all.contains_key(s)).collect();
+    let staff = all.iter().filter(|(_, d)| d.kind == "worker");
+    let mut want: Vec<_> = shops.iter().cloned().chain(staff.clone().map(|x| x.0.clone())).collect();
+    want.sort();
+    assert!(!shops.is_empty() && find(every.clone()).0 == want);
+    assert!(find(q(&every)).0.is_empty(), "the offers themselves are hidden");
+    let known: Vec<_> = staff.filter(|(_, d)| shops.contains(&d.parent)).map(|x| x.0.clone()).collect();
+    assert_eq!(find(up(&every)).0, known);
 }

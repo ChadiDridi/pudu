@@ -101,7 +101,7 @@ cells of `geohex_grid` were checked with the query `geo_grid`, which the free ve
 
 ## What is missing
 
-- `frequent_item_sets`, `time_series`, and `children` and `parent`, since there are no `join` fields.
+- `frequent_item_sets` and `time_series`.
 - `p_value` as the score of `significant_terms`.
 - `categorization_analyzer` of `categorize_text`. `categorization_filters` work.
 - Aggregations on ranges, vectors, and shapes.

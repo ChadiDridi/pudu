@@ -17,7 +17,7 @@ A script can take 5 million steps and build 64 MB. It sees only what its place h
 
 | Where | What it gets |
 | --- | --- |
-| `_update`, `_bulk` updates, `_update_by_query`, `_reindex` | `ctx._source`, `ctx.op`, `ctx._id`, `ctx._index`, `params` |
+| `_update`, `_bulk` updates, `_update_by_query`, `_reindex` | `ctx._source`, `ctx.op`, `ctx._id`, `ctx._index`, `ctx._version`, `ctx._routing`, `params` |
 | `script` processor, `if` of any processor | `ctx`, `params` |
 | `script` query, `script_fields` | `doc`, `params`, `_source` |
 | `script_score`, `function_score` | `doc`, `params`, `_score`, `saturation`, `sigmoid`, `randomScore`, the decay functions, `cosineSimilarity`, `dotProduct`, `l1norm`, `l2norm` |
@@ -39,7 +39,13 @@ curl -XPUT localhost:9200/_scripts/double/score -H 'Content-Type: application/js
 `POST _scripts/painless/_execute` runs a script with `params` and shows what comes out. It has no document: of the contexts of
 Elasticsearch, only `painless_test` works.
 
+In `_reindex`, `_id`, `_index`, `_version` and `_routing` can be changed as well, in the others only `_source` and `op`.
+Anything else is an error.
+
 ## In searches
+
+A script in a query is only asked about documents that the rest of the query matches, wherever it stands. So with
+`{"bool": {"filter": [{"exists": {"field": "price"}}, {"script": …}]}}` it can rely on a `price`.
 
 `doc['field'].value` reads columns, which is fast. `params._source` and `_source` fetch and parse
 the document, which is not. `doc['message']` does not work, because full text has no column: use its

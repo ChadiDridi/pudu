@@ -62,7 +62,11 @@ def writer(w):
             index = f"logs-{r.randint(0, 4)}"
             # Every other one gets its id from the server.
             action = {"_index": index, "_id": k} if n % 2 else {"_index": index}
-            lines += [json.dumps({"index": action}), json.dumps({"k": k, "text": "x" * r.randint(0, 900), "v": r.random()})]
+            routing = f"r{n % 5}" if n % 4 > 1 else None
+            if routing:
+                action["routing"] = routing
+            doc = {"k": k, "text": "x" * r.randint(0, 900), "v": r.random(), "r": routing}
+            lines += [json.dumps({"index": action}), json.dumps(doc)]
             ids.append(k)
         path = "/_bulk?refresh=true" if r.random() < 0.05 else "/_bulk"
         try:
@@ -120,13 +124,15 @@ def everything(n):
             if not hits:
                 break
             after = hits[-1]["sort"]
+            if any(h.get("_routing") != h["_source"].get("r") for h in hits):
+                fail(f"another routing in {i}")
             l += [(h["_id"], h["_seq_no"], h["_version"], json.dumps(h["_source"])) for h in hits]
         out[i] = l
     return {"about": about, "docs": out, "templates": n.req("GET", "/_index_template")[1]}
 
 
 def fail(m):
-    print(f"FAILED: {m}\nseed {SEED}, data and logs in {DIR}")
+    print(f"FAILED: {m}\nseed {SEED}, data and logs in {DIR}", flush=True)
     [n.proc and n.proc.kill() for n in nodes]
     os._exit(1)
 

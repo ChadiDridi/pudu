@@ -348,14 +348,14 @@ impl Shards {
         let nobody =
             || EsError::new(503, "master_not_discovered_exception", format!("group {group} has no leader"));
         let a = match self.used(group) {
-            Some(u) => u.cluster.submit_data(&change.encode(hub.level()), end)?,
+            Some(u) => u.cluster.submit_until(change, end)?,
             None => loop {
                 let known = self.leaders.lock().get(&group).cloned();
                 let leader = known.or_else(|| self.find_leader(&hub, group));
                 // It may be this node, although it is about to leave.
                 let own = leader.as_ref().filter(|l| *l == hub.name()).and_then(|_| self.local(group));
                 if let Some(c) = own {
-                    break c.submit_data(&change.encode(hub.level()), end)?;
+                    break c.submit_until(change, end)?;
                 }
                 if let Some(leader) = leader {
                     if let Some(a) = hub.submit_to_group(group, &leader, change)? {

@@ -28,6 +28,7 @@ curl -XPUT localhost:9200/orders -H 'Content-Type: application/json' -d '{
 | Weights | [`rank_feature`, `rank_features`, `sparse_vector`](SEARCH.md#words-and-pages-that-count-more) |
 | Ranges | `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range` |
 | Objects | `object`, `nested` |
+| Other documents | [`join`](JOINS.md) |
 
 A type that is not in the list is an error in a mapping. In a template it is passed over, because those that
 come with Beats use every type there is, and the field gets its type from the documents.
@@ -41,7 +42,7 @@ These work as in Elasticsearch, for all types that have them there: `format`, `n
 `search_quote_analyzer`, `normalizer`, `similarity`, `norms`, `index_options`, `index_prefixes`, `index_phrases`,
 `position_increment_gap` and `fielddata`, see [text analysis](ANALYSIS.md). For the whole index: `dynamic`, `dynamic_templates`,
 `date_detection`, `dynamic_date_formats`, `numeric_detection`, `runtime`, `_source` with `enabled`, `includes`
-and `excludes`, and `_routing` with `required`.
+and `excludes`, and [`_routing`](JOINS.md#routing) with `required`.
 
 `term_vector` and `eager_global_ordinals` are kept and shown. They would change no answers.
 
@@ -136,4 +137,3 @@ in the scripts. Those that matter most:
 | Settings of an index that nobody knows | an error | accepted |
 | `strict_date` and February 30 | March 1 | an error |
 | Sub-fields and copies of a `geo_point` | get the geohash or a part of the point | get nothing |
-| `routing` | decides on the shard | accepted, and only checked if it is `required` |

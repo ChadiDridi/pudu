@@ -1,0 +1,263 @@
+!DELETE ma
+!PUT ma {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"n":{"type":"long"}}}}
+!DELETE jq
+!DELETE jb
+PUT jq {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"j":{"type":"join","relations":{"question":["answer","comment"],"answer":"vote"}},"n":{"type":"long"},"t":{"type":"text"},"k":{"type":"keyword"}}}}
+GET jq/_mapping
+!PUT jq/_doc/1 {"n":1,"t":"red fox","k":"a","j":"question"}
+!PUT jq/_doc/2 {"n":2,"t":"blue fox","k":"b","j":{"name":"question"}}
+!PUT jq/_doc/3 {"n":3,"t":"green dog","k":"a","j":"question"}
+!PUT jq/_doc/11?routing=1 {"n":11,"t":"quick answer","k":"x","j":{"name":"answer","parent":"1"}}
+!PUT jq/_doc/12?routing=1 {"n":12,"t":"quick quick answer","k":"y","j":{"name":"answer","parent":"1"}}
+!PUT jq/_doc/21?routing=1 {"n":21,"t":"slow answer","k":"x","j":{"name":"answer","parent":"2"}}
+!PUT jq/_doc/31?routing=1 {"n":31,"t":"quick comment","k":"z","j":{"name":"comment","parent":"3"}}
+!PUT jq/_doc/111?routing=1 {"n":111,"t":"up vote","k":"v","j":{"name":"vote","parent":"11"}}
+!PUT jq/_doc/99?refresh=true {"n":99,"t":"quick loner"}
+PUT jq/_doc/e1 {"j":{"name":"answer","parent":"1"}}
+PUT jq/_doc/e2?routing=1 {"j":{"name":"answer"}}
+PUT jq/_doc/e3?routing=1 {"j":"answer"}
+PUT jq/_doc/e4 {"j":{"name":"question","parent":"1"}}
+PUT jq/_doc/e5 {"j":"nope"}
+PUT jq/_doc/e6 {"j":{"parent":"1"}}
+PUT jq/_doc/e7 {"j":["question","question"]}
+PUT jq/_doc/e8 {"j":5}
+PUT jq/_doc/e9 {"j":{"name":"question","foo":1}}
+PUT jq/_doc/e10?refresh=true {"j":null,"n":1000}
+PUT jq/_doc/e11?routing=1&refresh=true {"j":{"name":"answer","parent":77},"n":1001}
+PUT jq/_doc/e12?routing=1 {"j":{"name":"answer","parent":true},"n":1002}
+PUT jq/_doc/e13?routing=1 {"j":{"name":"answer","parent":{"a":1}},"n":1002}
+PUT jq/_doc/e14?routing=1 {"j":{"name":"answer","parent":null},"n":1002}
+PUT jq/_doc/e15?routing=1&refresh=true {"j":{"name":"answer","parent":""},"n":1002}
+PUT jq/_doc/e16 {"j":true}
+PUT jq/_doc/e17 {"j":{}}
+!POST jq/_delete_by_query?refresh=true {"query":{"range":{"n":{"gte":1000}}}}
+POST jq/_search {"sort":["n"],"size":20}
+POST jq/_search {"query":{"term":{"j":"answer"}}}
+POST jq/_search {"query":{"term":{"j#question":"1"}},"sort":["n"]}
+POST jq/_search {"query":{"term":{"j#answer":"11"}},"sort":["n"]}
+POST jq/_search {"query":{"exists":{"field":"j"}},"sort":["n"]}
+POST jq/_search {"query":{"exists":{"field":"j#question"}},"sort":["n"]}
+POST jq/_search {"query":{"match":{"j":"answer"}}}
+POST jq/_search {"query":{"prefix":{"j":"ans"}}}
+POST jq/_search {"size":0,"aggs":{"a":{"terms":{"field":"j"}},"b":{"terms":{"field":"j#question"}},"c":{"terms":{"field":"j#answer"}}}}
+POST jq/_search {"sort":["j","n"],"_source":false,"docvalue_fields":["j","j#question"],"fields":["j","j#question"]}
+GET jq/_field_caps?fields=*
+GET jq/_mapping/field/j
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"score_mode":"max"}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"score_mode":"min"}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick answer"}},"score_mode":"sum"}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick answer"}},"score_mode":"avg"}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick answer"}},"score_mode":"none"}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick answer"}},"score_mode":"foo"}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick answer"}},"score_mode":"sum","boost":2}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"min_children":2}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"max_children":1}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"min_children":2,"max_children":1}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"min_children":0}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"min_children":-1}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"max_children":0}}}
+POST jq/_search {"query":{"has_child":{"type":"vote","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"has_child":{"type":"vote","query":{"match_all":{}}}}}}}
+POST jq/_search {"query":{"has_child":{"type":"question","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_child":{"type":"nope","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_child":{"type":"nope","query":{"match_all":{}},"ignore_unmapped":true}}}
+POST jq/_search {"query":{"has_child":{"type":"answer"}}}
+POST jq/_search {"query":{"has_child":{"query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"foo":1}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"question","query":{"match":{"t":"fox"}}}},"sort":["n"]}
+POST jq/_search {"query":{"has_parent":{"parent_type":"question","query":{"match":{"t":"red fox"}},"score":true}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"question","query":{"match":{"t":"red fox"}},"score":true,"boost":3}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"question","query":{"match":{"t":"red fox"}},"score":false,"boost":3}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"answer","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"vote","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"nope","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"nope","query":{"match_all":{}},"ignore_unmapped":true}}}
+POST jq/_search {"query":{"has_parent":{"type":"question","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"question"}}}
+POST jq/_search {"query":{"has_parent":{"query":{"match_all":{}}}}}
+POST jq/_search {"query":{"parent_id":{"type":"answer","id":"1"}}}
+POST jq/_search {"query":{"parent_id":{"type":"answer","id":1,"boost":2}}}
+POST jq/_search {"query":{"parent_id":{"type":"vote","id":"11"}}}
+POST jq/_search {"query":{"parent_id":{"type":"question","id":"1"}}}
+POST jq/_search {"query":{"parent_id":{"type":"nope","id":"1"}}}
+POST jq/_search {"query":{"parent_id":{"type":"nope","id":"1","ignore_unmapped":true}}}
+POST jq/_search {"query":{"parent_id":{"type":"answer"}}}
+POST jq/_search {"query":{"parent_id":{"id":"1"}}}
+POST jq/_search {"query":{"bool":{"must":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"score_mode":"sum"}},"filter":{"term":{"k":"a"}}}}}
+POST jq/_search {"query":{"bool":{"must_not":{"has_child":{"type":"answer","query":{"match_all":{}}}},"filter":{"term":{"j":"question"}}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"inner_hits":{}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"inner_hits":{"size":1,"sort":[{"n":"desc"}],"name":"best","_source":["n"]}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"inner_hits":{"from":1,"size":5,"version":true,"seq_no_primary_term":true,"explain":false,"track_scores":true}}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"question","query":{"match":{"t":"fox"}},"score":true,"inner_hits":{}}},"sort":["n"]}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"has_child":{"type":"vote","query":{"match_all":{}},"inner_hits":{}}},"inner_hits":{}}}}
+POST jq/_search {"query":{"bool":{"should":[{"has_child":{"type":"answer","query":{"match_all":{}},"inner_hits":{}}},{"has_child":{"type":"comment","query":{"match_all":{}},"inner_hits":{}}}]}}}
+POST jq/_search {"query":{"bool":{"should":[{"has_child":{"type":"answer","query":{"match_all":{}},"inner_hits":{}}},{"has_child":{"type":"answer","query":{"term":{"k":"x"}},"inner_hits":{}}}]}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"inner_hits":{"highlight":{"fields":{"t":{}}},"docvalue_fields":["k"],"fields":["n"],"script_fields":{"d":{"script":"doc['n'].value*2"}},"stored_fields":["_none_"],"_source":false}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"_name":"kids"}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":{"query":"quick","_name":"inner"}}},"inner_hits":{}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"score_mode":"sum"}},"explain":true}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}}}},"explain":true}
+POST jq/_search {"query":{"has_parent":{"parent_type":"question","query":{"match":{"t":"red"}},"score":true}},"explain":true}
+POST jq/_search {"query":{"parent_id":{"type":"answer","id":"1"}},"explain":true}
+POST jq/_validate/query?explain=true {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}}}}}
+POST jq/_validate/query?explain=true {"query":{"has_parent":{"parent_type":"question","query":{"match":{"t":"quick"}}}}}
+POST jq/_validate/query?explain=true {"query":{"parent_id":{"type":"answer","id":"1"}}}
+POST jq/_search {"size":0,"aggs":{"q":{"terms":{"field":"k"},"aggs":{"kids":{"children":{"type":"answer"},"aggs":{"k":{"terms":{"field":"k"}},"s":{"sum":{"field":"n"}}}}}}}}
+POST jq/_search {"size":0,"query":{"term":{"_id":"1"}},"aggs":{"kids":{"children":{"type":"answer"},"aggs":{"top":{"top_hits":{"size":1,"sort":["n"]}}}}}}
+POST jq/_search {"size":0,"aggs":{"kids":{"children":{"type":"answer"},"aggs":{"v":{"children":{"type":"vote"}},"p":{"parent":{"type":"answer"}}}}}}
+POST jq/_search {"size":0,"query":{"term":{"j":"answer"}},"aggs":{"k":{"terms":{"field":"k"},"aggs":{"q":{"parent":{"type":"answer"},"aggs":{"k":{"terms":{"field":"k"}}}}}}}}
+POST jq/_search {"size":0,"aggs":{"p":{"parent":{"type":"answer"}}}}
+POST jq/_search {"size":0,"aggs":{"p":{"parent":{"type":"question"}}}}
+POST jq/_search {"size":0,"aggs":{"p":{"parent":{"type":"nope"}}}}
+POST jq/_search {"size":0,"aggs":{"p":{"children":{"type":"nope"},"aggs":{"s":{"sum":{"field":"n"}}}}}}
+POST jq/_search {"size":0,"aggs":{"p":{"children":{"type":"question"}}}}
+POST jq/_search {"size":0,"aggs":{"p":{"children":{}}}}
+POST jq/_search {"size":0,"aggs":{"p":{"children":{"type":"answer","foo":1}}}}
+POST jq/_search {"size":0,"aggs":{"f":{"filter":{"has_child":{"type":"answer","query":{"match_all":{}}}}}}}
+POST jq/_search?typed_keys=true {"size":0,"aggs":{"p":{"children":{"type":"answer"}},"q":{"parent":{"type":"answer"}}}}
+POST jq/_count {"query":{"has_child":{"type":"answer","query":{"match_all":{}}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"y"}},"b":{"type":"join","relations":{"z":"w"}}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join"}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{}}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"x"}}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":["y"],"z":["y"]}}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":["y"],"y":["x"]}}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":"x"}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":5}}}}}
+PUT jb {"mappings":{"properties":{"o":{"properties":{"a":{"type":"join","relations":{"x":"y"}}}}}}}
+PUT jb {"mappings":{"properties":{"o":{"type":"nested","properties":{"a":{"type":"join","relations":{"x":"y"}}}}}}}
+PUT jb {"mappings":{"properties":{"k":{"type":"keyword","fields":{"a":{"type":"join","relations":{"x":"y"}}}}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"y"},"foo":1}}}}
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"y"},"eager_global_ordinals":false,"meta":{"a":"b"}}}}}
+GET jb/_mapping
+PUT jb/_mapping {"properties":{"a":{"type":"join","relations":{"x":["y","z"]}}}}
+PUT jb/_mapping {"properties":{"a":{"type":"join","relations":{"x":["z"]}}}}
+PUT jb/_mapping {"properties":{"a":{"type":"join","relations":{"x":["y","z"],"z":"w"}}}}
+PUT jb/_mapping {"properties":{"a":{"type":"join","relations":{"x":["y","z"],"r":"x"}}}}
+PUT jb/_mapping {"properties":{"a":{"type":"join","relations":{"x":["y","z"],"z":"w","n":"m"}}}}
+PUT jb/_mapping {"properties":{"a":{"type":"join","relations":{"x":["y","z","w"]}}}}
+PUT jb/_mapping {"properties":{"b":{"type":"join","relations":{"q":"p"}}}}
+PUT jb/_mapping {"properties":{"a":{"type":"keyword"}}}
+GET jb/_mapping
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"x"}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":["y"],"z":["y"]}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":["y"],"y":["x"]}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":["y"],"y":["z"],"z":["w"]}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":"x"}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":["x"]}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":5}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":["y","y"]}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"o":{"properties":{"a":{"type":"join","relations":{"x":"y"}}}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"o":{"type":"nested","properties":{"a":{"type":"join","relations":{"x":"y"}}}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"k":{"type":"keyword","fields":{"a":{"type":"join","relations":{"x":"y"}}}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"y"},"fields":{"k":{"type":"keyword"}}}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"y"},"foo":1}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"y"},"index":false}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"y"},"copy_to":"b"}}}}
+!DELETE jb
+PUT jb {"mappings":{"properties":{"a":{"type":"join","relations":{"x":"y"},"eager_global_ordinals":false,"meta":{"a":"b"}}}}}
+GET jb/_mapping
+!DELETE jb
+PUT jb {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"o":{"properties":{"a":{"type":"join","relations":{"x":"y"}}}}}}}
+PUT jb/_doc/1?refresh=true {"o":{"a":"x"}}
+PUT jb/_doc/2?refresh=true&routing=1 {"o":{"a":{"name":"y","parent":"1"}}}
+POST jb/_search {"query":{"has_child":{"type":"y","query":{"match_all":{}}}}}
+POST jb/_search {"query":{"term":{"o.a#x":"1"}}}
+POST jb/_search {"query":{"has_child":{"type":"y","query":{"match_all":{}},"inner_hits":false}}}
+POST jb/_search {"query":{"has_child":{"type":"y","query":null}}}
+POST jb/_search {"query":{"has_child":{"type":"y","query":{}}}}
+POST jb/_search {"query":{"has_child":{"type":["y"],"query":{"match_all":{}}}}}
+POST jb/_search {"query":{"has_child":{"type":"y","query":{"match_all":{}},"min_children":"2"}}}
+POST jb/_search {"query":{"has_child":{"type":"y","query":{"match_none":{}}}}}
+POST ma/_search {"query":{"has_child":{"type":"y","query":{"match_all":{}}}}}
+POST ma/_search {"query":{"has_child":{"type":"y","query":{"match_all":{}},"ignore_unmapped":true,"inner_hits":{}}}}
+POST ma/_search {"query":{"has_parent":{"parent_type":"y","query":{"match_all":{}}}}}
+POST ma/_search {"query":{"parent_id":{"type":"y","id":"1"}}}
+POST ma/_search {"size":0,"aggs":{"a":{"children":{"type":"y"}}}}
+!PUT jq/_settings {"index.max_inner_result_window":3}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"inner_hits":{"size":5}}}}
+!PUT jq/_settings {"index.max_inner_result_window":null}
+POST jq/_search {"query":{"bool":{"filter":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"score_mode":"sum"}}}}}
+POST jq/_search {"query":{"constant_score":{"filter":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"inner_hits":{}}}}}}
+POST jq/_search {"query":{"match_all":{}},"post_filter":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"inner_hits":{}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}}}},"highlight":{"fields":{"t":{}}}}
+POST jq/_search {"query":{"has_child":{"type":"comment","query":{"match_all":{}},"score_mode":"max","min_children":1,"max_children":1}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"score_mode":"max","max_children":1}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"function_score":{"script_score":{"script":"doc['n'].value"},"boost_mode":"replace"}},"score_mode":"avg"}}}
+POST jq/_search {"sort":[{"_script":{"type":"string","script":"doc['j'].value + doc['j#question'].size()"}}],"size":3}
+POST jq/_search {"query":{"range":{"j#question":{"gte":"2"}}},"sort":["n"],"_source":false}
+POST jq/_search {"runtime_mappings":{"big":{"type":"long","script":"emit(doc['n'].value*2)"}},"query":{"has_child":{"type":"answer","query":{"term":{"big":24}}}}}
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}}}},"collapse":{"field":"k"}}
+DELETE jq/_doc/1
+!POST jq/_refresh
+POST jq/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"has_parent":{"parent_type":"question","query":{"match_all":{}}}}}
+POST jq/_search {"query":{"parent_id":{"type":"answer","id":"1"}}}
+POST jq/_search {"size":0,"aggs":{"p":{"parent":{"type":"answer"}}}}
+PUT jq/_doc/1?refresh=true {"n":1,"t":"red fox","k":"a","j":"question"}
+GET jq/_explain/1 {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}},"score_mode":"sum"}}}
+GET jq/_explain/1 {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}}}}}
+GET jq/_explain/3 {"query":{"has_child":{"type":"answer","query":{"match":{"t":"quick"}}}}}
+GET jq/_explain/11?routing=1 {"query":{"has_parent":{"parent_type":"question","query":{"match":{"t":"red"}},"score":true}}}
+GET jq/_explain/11?routing=1 {"query":{"parent_id":{"type":"answer","id":"1"}}}
+!DELETE jf
+!PUT jf {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"j":{"type":"join","relations":{"q":["a","c"],"a":"v"}},"n":{"type":"long"}}}}
+!PUT jf/_doc/1 {"j":"q","n":1}
+!PUT jf/_doc/2?routing=1 {"j":{"name":"a","parent":"1"},"n":2}
+!PUT jf/_doc/3?routing=1&refresh=true {"j":{"name":"v","parent":"2"},"n":3}
+POST jf/_search {"sort":["n"],"_source":false,"fields":["*"]}
+POST jf/_search {"sort":["n"],"_source":false,"fields":["j#q"]}
+POST jf/_search {"sort":["n"],"_source":false,"fields":["j*"]}
+POST jf/_search {"sort":["n"],"_source":false,"docvalue_fields":["j*"]}
+POST jf/_search {"sort":["n"],"_source":false,"docvalue_fields":["j#q","j#a","j"]}
+POST jf/_search {"sort":["n"],"_source":false,"stored_fields":["j"]}
+POST jf/_search {"query":{"query_string":{"query":"q"}}}
+POST jf/_search {"query":{"multi_match":{"query":"a","fields":["*"],"lenient":true}}}
+POST jf/_search {"query":{"multi_match":{"query":"1","fields":["j*"]}}}
+POST jf/_search {"query":{"simple_query_string":{"query":"a"}}}
+GET jf/_mapping/field/j
+GET jf/_mapping/field/j*
+GET jf/_mapping/field/j%23q
+GET jf/_field_caps?fields=j*
+POST _sql?format=txt {"query":"SHOW COLUMNS FROM jf"}
+POST _sql {"query":"SELECT * FROM jf ORDER BY n"}
+POST _sql {"query":"SELECT j FROM jf ORDER BY n"}
+POST _query {"query":"FROM jf | SORT n"}
+POST _query {"query":"FROM jf | SORT n | KEEP j"}
+POST _query {"query":"FROM jf | SORT n | KEEP `j#q`"}
+POST _query {"query":"FROM jf | WHERE j == \"a\""}
+POST jf/_search {"query":{"term":{"j":{"value":"A","case_insensitive":true}}},"_source":false}
+POST jf/_search {"query":{"range":{"j":{"gte":"b"}}},"_source":false}
+POST jf/_search {"query":{"range":{"j#q":{"gte":"1"}}},"_source":false,"sort":["n"]}
+POST jf/_search {"query":{"wildcard":{"j":"*"}},"_source":false,"sort":["n"]}
+POST jf/_search {"query":{"fuzzy":{"j":"b"}},"_source":false,"sort":["n"]}
+POST jf/_search {"size":0,"aggs":{"c":{"cardinality":{"field":"j#q"}},"m":{"missing":{"field":"j#a"}},"v":{"value_count":{"field":"j"}}}}
+POST jf/_search {"sort":[{"j#q":"desc"},"n"],"_source":false}
+POST jf/_search {"collapse":{"field":"j"},"sort":["n"],"_source":false}
+POST jf/_search {"collapse":{"field":"j#q"},"sort":["n"],"_source":false}
+POST jf/_search {"query":{"match_all":{}},"highlight":{"fields":{"j":{}}},"sort":["n"],"_source":false}
+POST jf/_search {"query":{"match":{"j":"a"}},"highlight":{"fields":{"j":{}}},"sort":["n"],"_source":false}
+POST jf/_termvectors/1 {"fields":["n"]}
+POST jf/_search {"query":{"query_string":{"query":"1"}}}
+POST jf/_search {"query":{"multi_match":{"query":"2","fields":["*"],"lenient":true}}}
+POST jf/_search {"query":{"multi_match":{"query":"2"}}}
+POST jf/_search {"query":{"simple_query_string":{"query":"1"}}}
+POST jf/_validate/query?explain=true {"query":{"query_string":{"query":"1"}}}

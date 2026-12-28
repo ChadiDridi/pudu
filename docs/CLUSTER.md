@@ -131,6 +131,8 @@ What to know:
 - While a node is missing that has the only copy of something, searches answer with what there is, and
   say so in `_shards.failed`, like Elasticsearch. Ask with `allow_partial_search_results=false` to get an
   error instead. New documents without an `_id` go to the parts that are there.
+- The part of a document follows from its `_id`, or from its [`routing`](JOINS.md#routing) if it has one. So documents that
+  belong together can be kept in one part, and searches for them ask only that.
 - A bulk request may be done in part, because its documents go to several groups of nodes. The answer
   says so for every document.
 - Every part counts words by itself, so scores differ a little from those of an undivided index, and
@@ -212,7 +214,13 @@ over several indices of which one cannot answer are errors, as they were before.
 What a new version brings may only work when all nodes have it. With 0.13 that is so for fields of the type `completion`
 and for [enrich policies](ENRICH.md): both are refused until every node of the cluster was seen with 0.13. With 0.16 it is
 so for `rank_feature`, `rank_features` and `sparse_vector`, and an index that is made before that sorts
-[versions](MAPPINGS.md#versions) like texts. Do not add an older node after that.
+[versions](MAPPINGS.md#versions) like texts. With 0.17 it is so for [`join`](JOINS.md) fields and `routing`, and an index
+that is made before that stays like [those of older versions](JOINS.md#what-indices-from-before-017-do). Do not add an
+older node after that.
+
+Up to 0.16, a node that came back with an empty disk could write what it was asked in the first second as an old version
+would. An index that was made like that does not know everything that others do. Copy it with `_reindex` if, for example, it
+refuses the type `rank_feature`.
 
 ## Settings
 

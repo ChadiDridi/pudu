@@ -542,6 +542,30 @@ fn it_says_which_part() {
     same(&l);
 }
 
+/// A node with a new disk does not know what the others understand before it has heard from them. It is asked at once.
+#[test]
+fn a_new_disk_knows_it() {
+    for change in [two, |_: &mut Config| {}] {
+        let mut l = Nodes::with(3, change);
+        l[0].ok("PUT", "/i", Value::Null);
+        for n in 0..3 {
+            l.stop(2);
+            std::fs::remove_dir_all(l.data(2)).unwrap();
+            l.start(2);
+            let doc = lines(&[json!({"index": {"_id": n, "routing": "r"}}), json!({"n": n})]);
+            let r = l[2].ok("POST", "/i/_bulk", doc);
+            assert_eq!(r["errors"], false, "{r}");
+            let join = json!({"properties": {"j": {"type": "join", "relations": {"a": "b"}}}});
+            l[2].ok("PUT", &format!("/j{n}"), json!({"mappings": join}));
+            l.whole();
+        }
+        l[0].ok("POST", "/i/_refresh", Value::Null);
+        let want: Vec<_> = (0..3).map(|n| (n.to_string(), Some("r".to_string()), n)).collect();
+        assert_eq!(all(&l[0], "i"), want);
+        same(&l);
+    }
+}
+
 fn with_backup(c: &mut Config) {
     two(c);
     c.snapshots.paths = vec![c.data.parent().unwrap().join("backup")];

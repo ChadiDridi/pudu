@@ -47,13 +47,21 @@ def req(m, path, b=None):
 seq = [0]
 
 
+def routing(i):
+    """Some documents have one."""
+    return f"r{i % 7}" if i % 3 == 1 else None
+
+
 def writer(stop):
     while not stop.is_set():
         with lock:
             n = seq[0]
             seq[0] += 200
         ids = list(range(n, n + 200))
-        body = "".join(f'{{"index":{{"_id":"{i}"}}}}\n{{"n":{i},"message":"line {i}"}}\n' for i in ids)
+        body = ""
+        for i in ids:
+            r = f',"routing":"{routing(i)}"' if routing(i) else ""
+            body += f'{{"index":{{"_id":"{i}"{r}}}}}\n{{"n":{i},"message":"line {i}"}}\n'
         dels = [i for i in ids if i % 10 == 0]
         body += "".join(f'{{"delete":{{"_id":"{i}"}}}}\n' for i in dels)
         try:
@@ -92,6 +100,7 @@ for k in range(6):
             break
         ids = [int(x["_id"]) for x in h]
         assert len(set(ids)) == len(ids) and not have & set(ids), "duplicate"
+        assert all(x.get("_routing") == routing(int(x["_id"])) for x in h), "another routing"
         have.update(ids)
         after = h[-1]["sort"]
     bad += len(acked - have) + len(have & deleted)

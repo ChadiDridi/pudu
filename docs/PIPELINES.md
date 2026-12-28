@@ -230,7 +230,6 @@ script into `foreach`.
 - Mistakes that Elasticsearch finds with the first document are found when the pipeline is stored: unknown methods
   in scripts and unknown formats of dates.
 - The texts of some errors, above all those of JSON and regular expressions that cannot be read.
-- `_routing` can be set, but does nothing.
 
 ### Pipelines from before 0.14
 

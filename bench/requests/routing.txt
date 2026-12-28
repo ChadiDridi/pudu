@@ -1,0 +1,290 @@
+!DELETE rt
+!DELETE rtq
+!DELETE rtp
+!DELETE rtd
+!DELETE rtc
+!PUT rt {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}
+!PUT rtq {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"_routing":{"required":true},"properties":{"k":{"type":"keyword"}}}}
+PUT rt/_doc/1?routing=a&refresh=true {"k":"x","n":1}
+PUT rt/_doc/2?refresh=true {"k":"y","n":2}
+PUT rt/_doc/3?routing=b,c&refresh=true {"k":"z","n":3}
+PUT rt/_doc/4?routing=&refresh=true {"k":"z","n":4}
+PUT rt/_doc/5?routing=5&refresh=true {"k":"z","n":5}
+PUT rt/_create/6?routing=a&refresh=true {"k":"z","n":6}
+POST rt/_doc?routing=auto&refresh=true {"k":"auto","n":7}
+GET rt/_doc/1
+GET rt/_doc/1?routing=a
+GET rt/_doc/1?routing=other
+GET rt/_doc/2
+GET rt/_doc/3
+GET rt/_doc/4
+GET rt/_source/1
+GET rt/_source/1?routing=zz
+GET rt/_doc/1?stored_fields=_routing
+GET rt/_doc/1?_source=false
+GET rt/_doc/nope?routing=a
+POST rt/_search {"sort":["n"]}
+POST rt/_search {"sort":["n"],"_source":false}
+POST rt/_search {"sort":["n"],"_source":false,"stored_fields":["_routing"]}
+POST rt/_search {"sort":["n"],"_source":false,"stored_fields":"_none_"}
+POST rt/_search {"sort":["n"],"_source":false,"fields":["_routing"]}
+POST rt/_search {"sort":["n"],"_source":false,"docvalue_fields":["_routing"]}
+POST rt/_search {"sort":["_routing"],"_source":false}
+POST rt/_search {"query":{"term":{"_routing":"a"}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"term":{"_routing":"a"}},"_source":false}
+POST rt/_search {"query":{"terms":{"_routing":["a","5"]}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"match":{"_routing":"b,c"}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"exists":{"field":"_routing"}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"prefix":{"_routing":"a"}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"wildcard":{"_routing":"*u*"}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"range":{"_routing":{"gte":"a"}}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"regexp":{"_routing":"a.*"}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"fuzzy":{"_routing":"aute"}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"query_string":{"query":"_routing:a"}},"sort":["n"],"_source":false}
+POST rt/_search {"query":{"query_string":{"query":"a"}},"sort":["n"],"_source":false}
+POST rt/_search {"size":0,"aggs":{"r":{"terms":{"field":"_routing"}}}}
+POST rt/_search {"size":0,"aggs":{"r":{"missing":{"field":"_routing"}}}}
+POST rt/_search {"script_fields":{"r":{"script":"doc['_routing'].value"}},"sort":["n"]}
+POST rt/_search {"query":{"match_all":{}},"collapse":{"field":"_routing"}}
+GET rt/_field_caps?fields=_routing
+GET rt/_field_caps?fields=_routing,_id,_index
+GET rt/_mapping
+POST rt/_search?routing=a {"sort":["n"],"_source":false}
+POST rt/_search?routing=zz,yy {"sort":["n"],"_source":false}
+POST rt/_count?routing=a
+POST rt/_mget {"docs":[{"_id":"1"},{"_id":"1","routing":"q"},{"_id":"2","routing":"a"},{"_id":"3","routing":5}]}
+POST rt/_mget?routing=a {"ids":["1","2"]}
+POST rt/_mget {"docs":[{"_id":"1","_routing":"q"}]}
+POST rt/_mget {"docs":[{"_id":"1","stored_fields":["_routing"]}]}
+POST rt/_update/1?refresh=true {"doc":{"n":10}}
+GET rt/_doc/1
+POST rt/_update/1?routing=new&refresh=true {"doc":{"n":11}}
+GET rt/_doc/1
+POST rt/_update/1?refresh=true {"script":{"source":"ctx._source.r = ctx._routing; ctx._source.k2 = ctx.containsKey('_routing')"}}
+GET rt/_doc/1
+POST rt/_update/1?refresh=true {"script":{"source":"ctx._routing = 'z'"}}
+GET rt/_doc/1
+POST rt/_update/2?refresh=true {"script":{"source":"ctx._source.r = ctx._routing; ctx._source.k2 = ctx.containsKey('_routing')"}}
+GET rt/_doc/2
+POST rt/_update/9?routing=u&refresh=true {"doc":{"n":9},"doc_as_upsert":true}
+GET rt/_doc/9
+POST rt/_update/9?_source=true&refresh=true {"doc":{"n":99}}
+POST rt/_update/9?_source=true&refresh=true {"doc":{"n":99}}
+PUT rt/_doc/1?refresh=true {"k":"x","n":1}
+GET rt/_doc/1
+PUT rt/_doc/1?routing=a&refresh=true {"k":"x","n":1}
+POST rt/_bulk?refresh=true {"index":{"_id":"b1","routing":"r1"}}\n{"n":20}\n{"index":{"_id":"b2"}}\n{"n":21}\n{"create":{"_id":"b3","routing":7}}\n{"n":22}\n{"update":{"_id":"b1"}}\n{"doc":{"n":23}}\n{"update":{"_id":"b1","routing":"r2"}}\n{"doc":{"n":24}}\n{"delete":{"_id":"b2","routing":"zz"}}\n
+GET rt/_doc/b1
+GET rt/_doc/b2
+GET rt/_doc/b3
+POST rt/_bulk?refresh=true&routing=def {"index":{"_id":"b4"}}\n{"n":20}\n{"index":{"_id":"b5","routing":"own"}}\n{"n":21}\n{"index":{"_id":"b6","routing":null}}\n{"n":21}\n{"index":{"_id":"b7","routing":""}}\n{"n":21}\n
+POST rt/_mget {"ids":["b4","b5","b6","b7"]}
+POST rt/_bulk?refresh=true {"index":{"_id":"b8","_routing":"r1"}}\n{"n":20}\n
+POST rt/_bulk?refresh=true {"index":{"_id":"b8","routing":["r1"]}}\n{"n":20}\n
+POST rt/_bulk?refresh=true {"index":{"_id":"b8","routing":true}}\n{"n":20}\n
+DELETE rt/_doc/b4?routing=zz&refresh=true
+GET rt/_doc/b4
+POST rt/_update_by_query?refresh=true {"query":{"term":{"_routing":"a"}},"script":{"source":"ctx._source.u = ctx._routing"}}
+POST rt/_search {"query":{"term":{"_routing":"a"}},"sort":["n"]}
+POST rt/_update_by_query?refresh=true {"query":{"ids":{"values":["2"]}},"script":{"source":"ctx._source.u = ctx._routing == null; ctx._source.w = ctx.containsKey('_routing')"}}
+GET rt/_doc/2
+POST rt/_update_by_query?refresh=true {"query":{"term":{"_routing":"a"}},"script":{"source":"ctx._routing = 'b'"}}
+POST rt/_update_by_query?refresh=true&routing=a {"query":{"term":{"k":"y"}}}
+POST rt/_delete_by_query?refresh=true&routing=a {"query":{"term":{"_id":"b5"}}}
+GET rt/_doc/b5
+POST _reindex?refresh=true {"source":{"index":"rt"},"dest":{"index":"rtc"}}
+POST rtc/_search {"size":50,"sort":["n","k"],"_source":["n"]}
+!DELETE rtc
+POST _reindex?refresh=true {"source":{"index":"rt"},"dest":{"index":"rtc","routing":"discard"}}
+POST rtc/_search {"size":50,"sort":["n","k"],"_source":["n"]}
+!DELETE rtc
+POST _reindex?refresh=true {"source":{"index":"rt"},"dest":{"index":"rtc","routing":"=cat"}}
+POST rtc/_search {"size":50,"sort":["n","k"],"_source":["n"]}
+!DELETE rtc
+POST _reindex?refresh=true {"source":{"index":"rt"},"dest":{"index":"rtc","routing":"keep"}}
+POST rtc/_search {"size":50,"sort":["n","k"],"_source":["n"]}
+!DELETE rtc
+POST _reindex?refresh=true {"source":{"index":"rt"},"dest":{"index":"rtc","routing":"nope"}}
+POST _reindex?refresh=true {"source":{"index":"rt"},"dest":{"index":"rtc"},"script":{"source":"ctx._routing = ctx._source.n > 5 ? 'big' : null"}}
+POST rtc/_search {"size":50,"sort":["n","k"],"_source":["n"]}
+!DELETE rtc
+POST _reindex?refresh=true {"source":{"index":"rt","routing":"a"},"dest":{"index":"rtc"}}
+POST _reindex?refresh=true {"source":{"index":"rt"},"dest":{"index":"rtc","routing":"=k"},"script":{"source":"ctx._source.w = ctx._routing"}}
+POST rtc/_search {"size":50,"sort":["n","k"],"_source":["n","w"]}
+PUT rtq/_doc/1?refresh=true {"k":"a"}
+PUT rtq/_doc/1?refresh=true&routing=r {"k":"a"}
+GET rtq/_doc/1
+GET rtq/_doc/1?routing=r
+GET rtq/_source/1
+DELETE rtq/_doc/1
+POST rtq/_update/1 {"doc":{"n":1}}
+POST rtq/_update/1?routing=r&refresh=true {"doc":{"n":1}}
+GET rtq/_doc/1?routing=r
+POST rtq/_mget {"ids":["1"]}
+POST rtq/_mget {"docs":[{"_id":"1","routing":"r"},{"_id":"1"}]}
+POST rtq/_explain/1 {"query":{"match_all":{}}}
+POST rtq/_explain/1?routing=r {"query":{"match_all":{}}}
+POST rtq/_bulk {"index":{"_id":"2"}}\n{"n":1}\n{"delete":{"_id":"1"}}\n{"update":{"_id":"1"}}\n{"doc":{"n":2}}\n
+POST rtq/_update_by_query?refresh=true {"script":{"source":"ctx._source.z = 1"}}
+POST rtq/_search {}
+POST rtq/_delete_by_query?refresh=true {"query":{"match_all":{}}}
+POST _reindex?refresh=true {"source":{"index":"rt","query":{"ids":{"values":["2"]}}},"dest":{"index":"rtq"}}
+PUT rt/_mapping {"_routing":{"required":true}}
+PUT rt/_mapping {"_routing":{"required":false}}
+PUT rt/_mapping {"properties":{"_routing":{"type":"keyword"}}}
+PUT rt/_doc/bad?refresh=true {"_routing":"x"}
+PUT _ingest/pipeline/rtp {"processors":[{"set":{"field":"_routing","value":"{{k}}"}}]}
+PUT rt/_doc/p1?pipeline=rtp&refresh=true {"k":"key","n":30}
+GET rt/_doc/p1
+PUT rt/_doc/p2?pipeline=rtp&routing=before&refresh=true {"k":"key","n":31}
+GET rt/_doc/p2
+PUT _ingest/pipeline/rtp {"processors":[{"set":{"field":"was","value":"{{_routing}}"}},{"remove":{"field":"_routing","ignore_missing":true}}]}
+PUT rt/_doc/p3?pipeline=rtp&routing=before&refresh=true {"k":"key","n":32}
+GET rt/_doc/p3
+!DELETE _ingest/pipeline/rtp
+!DELETE rtm
+!DELETE rtc
+!DELETE rtn
+!PUT rtm {"settings":{"number_of_shards":4,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}
+!PUT rtn {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}
+!PUT rtc {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"},"w":{"type":"keyword"}}}}
+!POST rtm/_bulk?refresh=true {"index":{"_id":"1","routing":"a"}}\n{"n":1,"k":"x"}\n{"index":{"_id":"1","routing":"b"}}\n{"n":2,"k":"x"}\n{"index":{"_id":"1","routing":"c"}}\n{"n":3,"k":"x"}\n{"index":{"_id":"1","routing":"d"}}\n{"n":4,"k":"x"}\n{"index":{"_id":"2"}}\n{"n":5,"k":"y"}\n{"index":{"_id":"3","routing":"a"}}\n{"n":6,"k":"y"}\n
+POST rtm/_search {"sort":["n"],"_source":false}
+POST rtm/_search?routing=a {"sort":["n"],"_source":false,"query":{"term":{"_routing":"a"}}}
+GET rtm/_search?routing=a
+GET rtm/_search?routing=a,b
+GET rtm/_count?routing=a
+GET rtm/_search?routing=
+GET rtm/_doc/1
+GET rtm/_doc/1?routing=a
+GET rtm/_doc/3
+GET rtm/_doc/3?routing=a
+POST rtm/_update/3 {"doc":{"n":7}}
+DELETE rtm/_doc/3
+POST rtm/_update_by_query?refresh=true {"query":{"term":{"k":"y"}},"script":{"source":"ctx._source.n += 10"}}
+POST rtm/_search {"sort":["n"],"query":{"term":{"k":"y"}}}
+POST _reindex?refresh=true {"source":{"index":"rtm","query":{"term":{"k":"y"}}},"dest":{"index":"rtc"}}
+POST rtc/_search {"size":50,"sort":["n"],"_source":["n"]}
+POST _reindex?refresh=true {"source":{"index":"rtm","query":{"term":{"k":"y"}}},"dest":{"index":"rtc","routing":"discard"}}
+POST rtc/_search {"size":50,"sort":["n"],"_source":["n"]}
+POST _reindex?refresh=true {"source":{"index":"rtm","query":{"term":{"k":"y"}}},"dest":{"index":"rtc","routing":"=cat"}}
+POST rtc/_search {"size":50,"sort":["n"],"_source":["n"]}
+POST _reindex?refresh=true {"source":{"index":"rtm","query":{"term":{"k":"y"}}},"dest":{"index":"rtc","routing":"keep"},"script":{"source":"ctx._source.w = ctx._routing + '!'"}}
+POST rtc/_search {"size":50,"sort":["n"],"_source":["n","w"]}
+POST _reindex?refresh=true {"source":{"index":"rtm","query":{"term":{"k":"y"}}},"dest":{"index":"rtc","routing":"=cat"},"script":{"source":"ctx._source.w = ctx._routing + '!'; if (ctx._source.n > 15) ctx._routing = null"}}
+POST rtc/_search {"size":50,"sort":["n"],"_source":["n","w"]}
+POST _reindex?refresh=true {"source":{"index":"rtm","query":{"term":{"k":"y"}}},"dest":{"index":"rtc"},"script":{"source":"ctx._routing = 5"}}
+POST rtc/_search {"size":50,"sort":["n"],"_source":["n","w"]}
+POST _reindex?refresh=true {"source":{"index":"rtm","query":{"term":{"k":"y"}}},"dest":{"index":"rtc","routing":5}}
+POST _reindex?refresh=true {"source":{"index":"rtm","query":{"term":{"k":"y"}}},"dest":{"index":"rtc","routing":"="}}
+POST rtc/_search {"size":50,"sort":["n"],"_source":["n"]}
+POST _aliases {"actions":[{"add":{"index":"rtm","alias":"rta","routing":"a"}},{"add":{"index":"rtm","alias":"rti","index_routing":"b","search_routing":"b,c"}},{"add":{"index":"rtn","alias":"rta","routing":"zz"}},{"add":{"index":"rtm","alias":"rtf","routing":"a","filter":{"term":{"_routing":"a"}}}},{"add":{"index":"rtm","alias":"rt2","index_routing":"b,c"}}]}
+GET rtm/_alias
+GET _cat/aliases/rt*?format=json&s=alias,index
+POST rta/_search {"sort":["n"],"_source":false}
+POST rtf/_search {"sort":["n"],"_source":false}
+POST rti/_search {"sort":["n"],"_source":false}
+POST rti/_search?routing=b {"sort":["n"],"_source":false}
+POST rti/_search?routing=zz {"sort":["n"],"_source":false}
+GET rti/_search?routing=zz
+GET rtf/_search
+POST rtf,rtn/_search {"sort":["n"],"_source":false}
+POST rtf,rti/_search {"sort":["n"],"_source":false}
+POST rtf,rtm/_search {"sort":["n"],"_source":false}
+GET rtf/_count
+PUT rti/_doc/10?refresh=true {"n":100}
+GET rti/_doc/10
+GET rtm/_doc/10?routing=b
+PUT rti/_doc/10?refresh=true&routing=b {"n":100}
+PUT rti/_doc/10?refresh=true&routing=c {"n":100}
+GET rti/_doc/10?routing=c
+POST rti/_bulk?refresh=true {"index":{"_id":"11"}}\n{"n":1}\n{"index":{"_id":"12","routing":"b"}}\n{"n":1}\n{"index":{"_id":"13","routing":"q"}}\n{"n":1}\n{"delete":{"_id":"13","routing":"q"}}\n
+GET rti/_mget {"ids":["11","12"]}
+POST rti/_mget {"docs":[{"_id":"11","routing":"q"}]}
+PUT rt2/_doc/1 {"n":1}
+PUT rta/_doc/1 {"n":1}
+GET rta/_doc/1
+POST rti/_update/10?refresh=true {"doc":{"n":101}}
+GET rti/_doc/10
+POST rti/_update/10?refresh=true&routing=c {"doc":{"n":101}}
+DELETE rti/_doc/10?refresh=true
+POST rti/_explain/11 {"query":{"match_all":{}}}
+GET rtm/_search_shards?routing=a
+GET rti/_search_shards
+GET rtm/_search_shards?routing=a,b,c,d
+POST rti/_delete_by_query?refresh=true {"query":{"match_all":{}}}
+POST rtm/_search {"sort":["n"],"_source":false}
+PUT rtm/_alias/rtz {"routing":"a,b"}
+PUT rtm/_alias/rtz {"index_routing":5,"search_routing":["x"]}
+PUT rtm/_alias/rty {"index_routing":5,"is_write_index":true}
+GET rtm/_alias/rty
+!PUT rts {"settings":{"number_of_shards":3,"number_of_routing_shards":6,"routing_partition_size":2},"mappings":{"_routing":{"required":true}}}
+!DELETE rts
+PUT rts {"settings":{"number_of_shards":3,"routing_partition_size":2}}
+PUT rts {"settings":{"number_of_shards":3,"routing_partition_size":3},"mappings":{"_routing":{"required":true}}}
+!DELETE rts
+PUT rts {"mappings":{"_routing":{"required":true,"path":"x"}}}
+PUT rts {"mappings":{"_routing":{"required":"yes"}}}
+PUT rts {"mappings":{"_routing":{}}}
+GET rts/_mapping
+!DELETE rts
+!DELETE rti
+!DELETE rta
+!DELETE rt2
+!DELETE rtf
+!DELETE rtm
+!DELETE rtn
+!DELETE rts
+!PUT rtm {"settings":{"number_of_shards":4,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}
+!PUT rtn {"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}
+!POST rtm/_bulk?refresh=true {"index":{"_id":"1","routing":"a"}}\n{"n":1,"k":"x"}\n{"index":{"_id":"1","routing":"b"}}\n{"n":2,"k":"x"}\n{"index":{"_id":"1","routing":"c"}}\n{"n":3,"k":"x"}\n{"index":{"_id":"1","routing":"d"}}\n{"n":4,"k":"x"}\n{"index":{"_id":"2"}}\n{"n":5,"k":"y"}\n{"index":{"_id":"3","routing":"a"}}\n{"n":6,"k":"y"}\n
+POST _aliases {"actions":[{"add":{"index":"rtm","alias":"rta","routing":"a"}},{"add":{"index":"rtm","alias":"rti","index_routing":"b","search_routing":"b,c"}},{"add":{"index":"rtn","alias":"rta","routing":"zz"}},{"add":{"index":"rtm","alias":"rtf","routing":"a","filter":{"term":{"_routing":"a"}}}}]}
+GET rtm/_alias
+GET _cat/aliases/rt*?format=json&s=alias,index
+POST rta/_search {"sort":["n"],"_source":false}
+POST rtf/_search {"sort":["n"],"_source":false}
+POST rti/_search {"sort":["n"],"_source":false}
+POST rti/_search?routing=b {"sort":["n"],"_source":false}
+POST rti/_search?routing=zz {"sort":["n"],"_source":false}
+GET rti/_search?routing=zz
+GET rtf/_search
+POST rtf,rtn/_search {"sort":["n"],"_source":false}
+POST rtf,rti/_search {"sort":["n"],"_source":false}
+POST rtf,rtm/_search {"sort":["n"],"_source":false}
+GET rtf/_count
+PUT rti/_doc/10?refresh=true {"n":100}
+GET rti/_doc/10
+GET rtm/_doc/10?routing=b
+PUT rti/_doc/10?refresh=true&routing=b {"n":100}
+PUT rti/_doc/10?refresh=true&routing=c {"n":100}
+GET rti/_doc/10?routing=c
+POST rti/_bulk?refresh=true {"index":{"_id":"11"}}\n{"n":1}\n{"index":{"_id":"12","routing":"b"}}\n{"n":1}\n{"index":{"_id":"13","routing":"q"}}\n{"n":1}\n{"delete":{"_id":"13","routing":"q"}}\n
+GET rti/_mget {"ids":["11","12"]}
+POST rti/_mget {"docs":[{"_id":"11","routing":"q"}]}
+PUT rta/_doc/1 {"n":1}
+GET rta/_doc/1
+POST rti/_update/10?refresh=true {"doc":{"n":101}}
+GET rti/_doc/10
+POST rti/_update/10?refresh=true&routing=c {"doc":{"n":101}}
+DELETE rti/_doc/10?refresh=true
+POST rti/_explain/11 {"query":{"match_all":{}}}
+GET rtm/_search_shards?routing=a&filter_path=shards.shard,indices
+GET rti/_search_shards?filter_path=shards.shard,indices
+GET rtm/_search_shards?routing=a,b,c,d&filter_path=shards.shard,indices
+POST rti/_delete_by_query?refresh=true {"query":{"match_all":{}}}
+GET rti/_validate/query?q=n:1
+POST rta/_bulk {"index":{"_id":"11"}}\n{"n":1}\n
+PUT rtm/_alias/rtw {"index_routing":"q","is_write_index":true}
+PUT rtn/_alias/rtw {"index_routing":"q2"}
+PUT rtw/_doc/w1?refresh=true {"n":1000}
+GET rtm/_search?q=n:1000
+!DELETE rts
+PUT rts {"settings":{"number_of_shards":3,"routing_partition_size":3},"mappings":{"_routing":{"required":true}}}
+!DELETE rts
+PUT rts {"settings":{"number_of_shards":3,"routing_partition_size":2},"mappings":{"_routing":{"required":true}}}
+GET rts/_settings?flat_settings=true
+!DELETE rts
+PUT rts {"aliases":{"x1":{"routing":"a,b"}}}
+PUT rts {"aliases":{"x1":{"routing":7}}}
+GET rts/_alias
+!DELETE rts
