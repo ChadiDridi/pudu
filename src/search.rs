@@ -2412,18 +2412,21 @@ fn look_at<'a>(
             min_score: req.min_score,
             post,
             collapse: match req.collapse.as_ref().map(|c| &c.field) {
-                Some(f) => match ctx.resolve(f) {
-                    Target::Text(_)
-                    | Target::Geo(_)
-                    | Target::Vector(..)
-                    | Target::Completion(_)
-                    | Target::Weights(..)
-                    | Target::Range(..) => {
-                        let ty = ctx.mapping.type_name(ctx.mapping.real(f));
+                Some(f) => match (ctx.resolve(f), ctx.mapping.type_name(ctx.mapping.real(f))) {
+                    (
+                        Target::Text(_)
+                        | Target::Geo(_)
+                        | Target::Vector(..)
+                        | Target::Completion(_)
+                        | Target::Weights(..)
+                        | Target::Range(..),
+                        ty,
+                    )
+                    | (Target::Keyword(_), ty @ ("join" | "parent")) => {
                         let m = format!("collapse is not supported for the field [{f}] of the type [{ty}]");
                         return Err(EsError::bad("illegal_argument_exception", m).into());
                     }
-                    t => Some(t),
+                    (t, _) => Some(t),
                 },
                 None => None,
             },

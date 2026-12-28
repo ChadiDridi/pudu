@@ -5,7 +5,7 @@
 //! [`during`].
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -95,11 +95,10 @@ impl Halt {
     }
 
     pub fn check(&self) -> Result<()> {
-        if !self.is_gone() {
-            return Ok(());
+        if self.is_gone() {
+            return Err(stopped().into());
         }
-        let m = "stopped, because nobody waits for the answer or the server is shutting down";
-        Err(EsError::new(400, "task_cancelled_exception", m).into())
+        Ok(())
     }
 
     /// Does all of the work, and counts it as long.
@@ -124,9 +123,16 @@ impl Halt {
         self.top().name.get_or_init(|| format!("{:016x}", crate::entry::random()))
     }
 
-    /// Another node works for this as well, and `tell` lets it know that it can stop.
-    pub fn with(&self, node: &str, tell: impl FnOnce() + Send + 'static) {
-        self.top().others.lock().entry(node.into()).or_insert_with(|| Box::new(tell));
+    /// Another node will work for this as well, and `tell` lets it know that it can stop. Fails if it need not begin.
+    pub fn with(&self, node: &str, tell: impl FnOnce() + Send + 'static) -> Result<(), EsError> {
+        let top = self.top();
+        let mut others = top.others.lock();
+        // Those who are in the list by now are told, but nobody looks at it again.
+        if top.gone.load(Relaxed) {
+            return Err(stopped());
+        }
+        others.entry(node.into()).or_insert_with(|| Box::new(tell));
+        Ok(())
     }
 
     pub fn stop(&self) {
@@ -137,6 +143,55 @@ impl Halt {
                 .name("halt".into())
                 .spawn(move || l.into_values().for_each(|tell| tell()));
         }
+    }
+}
+
+fn stopped() -> EsError {
+    let m = "stopped, because nobody waits for the answer or the server is shutting down";
+    EsError::new(400, "task_cancelled_exception", m)
+}
+
+/// How long it is known that something was stopped, and of how many.
+const KNOWN: (Duration, usize) = (Duration::from_secs(60), 1024);
+
+/// What is done here for others, by the names that these gave it.
+#[derive(Default)]
+pub struct Named(Mutex<Names>);
+
+#[derive(Default)]
+struct Names {
+    running: Vec<(String, Arc<Halt>)>,
+    /// What was stopped lately. A question can take longer to get here than the word that nobody needs the answer.
+    stopped: VecDeque<(String, Instant)>,
+}
+
+impl Named {
+    /// Does something for `h` that can be stopped under this name.
+    pub fn during<T>(&self, name: String, h: &Arc<Halt>, f: impl FnOnce() -> T) -> T {
+        struct End<'a>(&'a Named, &'a Arc<Halt>);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0 .0.lock().running.retain(|(_, h)| !Arc::ptr_eq(h, self.1));
+            }
+        }
+        let mut l = self.0.lock();
+        if l.stopped.iter().any(|(n, t)| *n == name && t.elapsed() < KNOWN.0) {
+            h.stop();
+        }
+        l.running.push((name, h.clone()));
+        drop(l);
+        let _end = End(self, h);
+        f()
+    }
+
+    pub fn stop(&self, name: &str) {
+        let mut l = self.0.lock();
+        l.running.iter().filter(|(n, _)| n == name).for_each(|(_, h)| h.stop());
+        l.stopped.retain(|(n, t)| n != name && t.elapsed() < KNOWN.0);
+        if l.stopped.len() >= KNOWN.1 {
+            l.stopped.pop_front();
+        }
+        l.stopped.push_back((name.into(), Instant::now()));
     }
 }
 
@@ -171,7 +226,7 @@ mod tests {
         let w = Waits::new(&server);
         let part = w.halt.within(Some(Duration::from_secs(3600)));
         let t = told.clone();
-        part.with("b", move || t.store(true, Relaxed));
+        part.with("b", move || t.store(true, Relaxed)).unwrap();
         assert!(!part.is_over() && part.name() == w.halt.name());
         during(&part, || {
             assert!(check().is_ok());
@@ -184,6 +239,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(told.load(Relaxed));
+        assert!(part.with("c", || ()).is_err(), "nobody would tell it");
 
         let mut w = Waits::new(&server);
         let short = w.halt.within(Some(Duration::ZERO));
@@ -194,5 +250,20 @@ mod tests {
         assert!(!h.is_gone());
         server.stops.store(true, Relaxed);
         assert!(h.is_gone() && short.is_gone());
+    }
+
+    #[test]
+    fn stopped_by_name() {
+        let (server, l) = (Arc::new(Server::default()), Named::default());
+        let h = || Halt::new(&server);
+        let gone = |name: &str| l.during(name.into(), &h(), || own().is_gone());
+        let [a, b] = [h(), h()];
+        l.during("a".into(), &a, || l.during("b".into(), &b, || l.stop("a")));
+        assert!(a.is_gone() && !b.is_gone());
+        let late = h();
+        l.during("a".into(), &late, || assert!(late.is_gone(), "it came after the word to stop"));
+        assert!(!gone("b") && l.0.lock().running.is_empty());
+        (0..2 * KNOWN.1).for_each(|n| l.stop(&format!("n{n}")));
+        assert_eq!(l.0.lock().stopped.len(), KNOWN.1);
     }
 }

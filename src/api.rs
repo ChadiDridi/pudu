@@ -101,7 +101,8 @@ pub struct App {
     tables: Mutex<HashMap<String, Cursor<table::Paged>>>,
     /// What is kept for searches of other clusters.
     guests: Mutex<HashMap<String, Cursor<crate::shards::abroad::Guest>>>,
-    running: crate::shards::abroad::Running,
+    /// What other clusters ask for, by who does and what they call it.
+    running: crate::halt::Named,
     /// The last run of each alert rule.
     lasts: Mutex<crate::alerts::Lasts>,
     /// Held while the state of a rule is read, changed and stored.

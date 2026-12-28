@@ -1,6 +1,7 @@
 //! Names of indices in other clusters, such as `r1:logs-*`, and what other clusters ask this one.
 
 use super::*;
+use crate::halt;
 use crate::remote::{Clusters, Remote};
 use crate::search::partial::Broken;
 use crate::shards::abroad::{self, Ask, Find, Guest, Letter, Open, Said, Wish};
@@ -196,7 +197,7 @@ impl Call<'_> {
                 app.running.stop(&name);
                 Said::Nothing
             }
-            (Ask::Find(f), None) => Said::There(app.running.during(name, || f.there(e, &own))?),
+            (Ask::Find(f), None) => Said::There(app.running.during(name, &halt::own(), || f.there(e, &own))?),
             (Ask::Names(f), None) => Said::Names(self.names_for(app, &f).to_string()),
             (Ask::About(f, l), None) => Said::About(f.about(e, &own, &l)?),
             (Ask::Begin { find, parts, keep, wish }, None) => {
@@ -206,7 +207,8 @@ impl Call<'_> {
                 if long {
                     g.keep(ttl)?;
                 }
-                let (found, missing) = app.running.during(name, || g.first(&wish, keep > 0 && !long))?;
+                let (found, missing) =
+                    app.running.during(name, &halt::own(), || g.first(&wish, keep > 0 && !long))?;
                 let kept = (keep > 0).then(|| -> Result<String> {
                     let id = app.own_id();
                     let mut l = app.guests.lock();
@@ -241,7 +243,8 @@ impl Call<'_> {
                 if keep > 0 {
                     snap.last(ttl);
                 }
-                let (found, missing) = app.running.during(name, || Guest::again(&snap, &sees, &wish))?;
+                let (found, missing) =
+                    app.running.during(name, &halt::own(), || Guest::again(&snap, &sees, &wish))?;
                 if keep == 0 {
                     snap.close();
                 }

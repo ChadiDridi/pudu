@@ -533,10 +533,10 @@ pub enum Partial {
     Sample(Sample),
     Clusters(Vec<(Cluster, Vec<Partial>)>),
     Categories(Vec<Category>),
-    /// What documents have in the field that says who their parents or children are. Only until `settle`, so no
-    /// other node gets to see it.
+    /// What documents have in the field that says who their parents or children are, as numbers of the values in each
+    /// segment. Only until `settle`, so no other node gets to see it.
     #[serde(skip)]
-    Kin(FxHashSet<String>),
+    Kin(Vec<(u32, Vec<u32>)>),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1946,15 +1946,10 @@ impl Node {
                     Partial::Hits(list(h), max)
                 }));
             }
-            Work::Kin(col, _, _, seen) => {
-                let mut l: Vec<(u32, u64)> = seen.into_iter().collect();
-                l.sort_unstable_by_key(|x| x.1);
-                let names = col.strings(&l.iter().map(|x| x.1).collect::<Vec<_>>())?;
-                let mut out: Vec<FxHashSet<String>> = vec![FxHashSet::default(); parents];
-                for ((b, _), name) in l.into_iter().zip(names) {
-                    out[b as usize].insert(name);
-                }
-                return Ok(out.into_iter().map(Partial::Kin).collect());
+            Work::Kin(_, _, _, seen) => {
+                let mut out: Vec<Vec<u32>> = vec![vec![]; parents];
+                seen.into_iter().for_each(|(b, ord)| out[b as usize].push(ord as u32));
+                return Ok(out.into_iter().map(|l| Partial::Kin(vec![(at.segment, l)])).collect());
             }
             Work::Scripted { combine, states, .. } => {
                 return Ok(wrap(states, parents, |s| {

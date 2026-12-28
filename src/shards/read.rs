@@ -798,7 +798,7 @@ impl Shards {
                 if let Some(h) = to.upgrade() {
                     h.tell(&node, "halt", name.as_bytes());
                 }
-            });
+            })?;
             match hub.ask_group(0, &n, "read", bytes) {
                 Ok((200, b)) => {
                     self.seen.lock().insert(n.clone(), Ok(Instant::now()));
@@ -852,20 +852,13 @@ impl Shards {
             .and_then(|b| Ok(postcard::from_bytes(&b)?))
             .map_err(|_| "it does not understand the question, is it of another version?".to_string())?;
         let halt = Halt::new(&self.engine.server);
-        self.running.lock().entry(q.name.clone()).or_default().push(halt.clone());
-        let a = halt.work(|| self.serve(&hub, &q));
-        if let std::collections::hash_map::Entry::Occupied(mut l) = self.running.lock().entry(q.name) {
-            l.get_mut().retain(|h| !Arc::ptr_eq(h, &halt));
-            if l.get().is_empty() {
-                l.remove();
-            }
-        }
+        let a = self.running.during(q.name.clone(), &halt, || halt.work(|| self.serve(&hub, &q)));
         Ok(pack(postcard::to_stdvec(&a?).map_err(|e| e.to_string())?))
     }
 
     /// Another node does not need what it asked for under this name.
     pub fn halt(&self, name: &str) {
-        self.running.lock().get(name).into_iter().flatten().for_each(|h| h.stop());
+        self.running.stop(name);
     }
 
     /// Answers a question. An error means that another node should.

@@ -28,7 +28,7 @@ use crate::cluster::{leave, Cluster, Setup};
 use crate::config;
 use crate::entry;
 use crate::error::EsError;
-use crate::halt::Halt;
+use crate::halt::Named;
 use crate::storage::{glob, Engine};
 
 pub mod abroad;
@@ -76,7 +76,7 @@ pub struct Shards {
     /// What other nodes will ask about again.
     kept: Mutex<HashMap<String, read::Kept>>,
     /// What this node does for others, by the names they have for it.
-    running: Mutex<HashMap<String, Vec<Arc<Halt>>>>,
+    running: Named,
     said: Mutex<HashMap<u32, String>>,
     /// How all groups were doing a moment ago.
     state: Mutex<Option<(Instant, &'static str, Value)>>,

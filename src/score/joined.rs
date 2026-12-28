@@ -2,16 +2,15 @@
 //! be in any segment. So all of them are looked for first, and what is left of them is what their field says about
 //! who belongs together, see `relations`.
 
-use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustc_hash::FxHashMap;
-use tantivy::columnar::StrColumn;
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term, TERMINATED};
 
+use super::numbers::Numbers;
 use super::Q;
 use crate::columns::Col;
 use crate::halt::{self, Halt};
@@ -20,7 +19,7 @@ use crate::query::str_term;
 use crate::scan::{Join, Listed};
 
 /// Those who have the same value: how many of them match, and what they count.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Kin {
     count: u32,
     score: Score,
@@ -28,13 +27,14 @@ struct Kin {
 
 impl Kin {
     fn add(&mut self, o: Kin, how: Join) {
-        self.count += o.count;
         self.score = match how {
+            _ if self.count == 0 => o.score,
             Join::Max => self.score.max(o.score),
             Join::Min => self.score.min(o.score),
             Join::None => 1.0,
             Join::Avg | Join::Sum => self.score + o.score,
         };
+        self.count += o.count;
     }
 }
 
@@ -55,7 +55,14 @@ pub struct Joined {
     found: Arc<Mutex<Option<Arc<Known>>>>,
 }
 
-type Known = Vec<(String, Score)>;
+/// The values that match.
+struct Known {
+    numbers: Numbers,
+    /// What each of them counts. Those that do not match have none.
+    scores: Vec<Score>,
+    /// How many do.
+    len: usize,
+}
 
 impl Joined {
     pub fn new(
@@ -80,32 +87,33 @@ impl Joined {
             _ => EnableScoring::enabled_from_searcher(&self.searcher),
         };
         let w = self.others.weight(scoring)?;
-        let mut all: FxHashMap<String, Kin> = FxHashMap::default();
-        for r in self.searcher.segment_readers() {
-            let col = self.open(r)?;
-            let mut own: FxHashMap<u64, Kin> = FxHashMap::default();
+        let cols = Numbers::open(&self.searcher, &self.column)?;
+        let (mut ords, mut kin) = (Vec::new(), Vec::new());
+        for (r, col) in self.searcher.segment_readers().iter().zip(&cols) {
+            let mut own = Own::default();
             each(&*w, r, self.how != Join::None, |docs, scores| {
                 col.each(docs, |i, ord| {
                     let new = Kin { count: 1, score: scores.get(i).copied().unwrap_or(1.0) };
-                    own.entry(ord).and_modify(|k| k.add(new, self.how)).or_insert(new);
+                    own.add(ord, new, self.how, col);
                 });
             })?;
-            let mut own: Vec<(u64, Kin)> = own.into_iter().collect();
-            own.sort_unstable_by_key(|x| x.0);
-            let names = col.strings(&own.iter().map(|x| x.0).collect::<Vec<_>>())?;
-            for (name, (_, k)) in names.into_iter().zip(own) {
-                match all.entry(name) {
-                    Entry::Occupied(mut e) => e.get_mut().add(k, self.how),
-                    Entry::Vacant(e) => drop(e.insert(k)),
-                }
-            }
+            let (o, k): (Vec<u64>, Vec<Kin>) = own.list().into_iter().unzip();
+            ords.push(o);
+            kin.push(k);
         }
-        let enough = all.into_iter().filter(|(_, k)| (self.least..=self.most).contains(&k.count));
-        let mut l: Known = enough
-            .map(|(name, k)| (name, if self.how == Join::Avg { k.score / k.count as f32 } else { k.score }))
-            .collect();
-        l.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let l = Arc::new(l);
+        let (numbers, at) = Numbers::new(&self.searcher, &self.column, &cols, &ords)?;
+        let mut all = vec![Kin::default(); if at.iter().all(Vec::is_empty) { 0 } else { numbers.count() }];
+        for (n, k) in at.iter().flatten().zip(kin.iter().flatten()) {
+            all[*n as usize].add(*k, self.how);
+        }
+        let enough = |k: &Kin| k.count > 0 && (self.least..=self.most).contains(&k.count);
+        let len = all.iter().filter(|k| enough(k)).count();
+        let score = |k: Kin| match self.how {
+            _ if !enough(&k) => Score::NAN,
+            Join::Avg => k.score / k.count as f32,
+            _ => k.score,
+        };
+        let l = Arc::new(Known { numbers, scores: all.into_iter().map(score).collect(), len });
         *found = Some(l.clone());
         Ok(l)
     }
@@ -119,6 +127,40 @@ impl Joined {
         let (col, mut out) = (self.open(r)?, None);
         col.each(&[d], |_, ord| out = Some(col.string(ord)));
         Ok(out)
+    }
+}
+
+/// What was found in one segment, by its own numbers.
+#[derive(Default)]
+struct Own {
+    few: FxHashMap<u64, Kin>,
+    /// Instead of the others, if there are too many.
+    many: Vec<Kin>,
+}
+
+impl Own {
+    #[inline]
+    fn add(&mut self, ord: u64, new: Kin, how: Join, col: &Col) {
+        if !self.many.is_empty() {
+            return self.many[ord as usize].add(new, how);
+        }
+        self.few.entry(ord).or_default().add(new, how);
+        if let Col::S(_, c) = col {
+            if self.few.len() > c.num_terms() / 8 {
+                self.many = vec![Kin::default(); c.num_terms()];
+                self.few.drain().for_each(|(ord, k)| self.many[ord as usize] = k);
+            }
+        }
+    }
+
+    /// In order.
+    fn list(self) -> Vec<(u64, Kin)> {
+        if !self.many.is_empty() {
+            return (0..).zip(self.many).filter(|(_, k)| k.count > 0).collect();
+        }
+        let mut l: Vec<_> = self.few.into_iter().collect();
+        l.sort_unstable_by_key(|x| x.0);
+        l
     }
 }
 
@@ -148,32 +190,6 @@ pub fn each(
         scores.clear();
     }
     Ok(())
-}
-
-/// The numbers that some values have in a segment, which are in order. Those that are not there are left out.
-pub fn numbers<T>(
-    c: &StrColumn,
-    values: &[T],
-    name: impl Fn(&T) -> &str,
-) -> std::io::Result<Vec<(u64, usize)>> {
-    let mut out = Vec::new();
-    // Each one that is looked up costs a block of the dictionary.
-    if values.len() < c.num_terms() / 128 {
-        for (i, v) in values.iter().enumerate() {
-            out.extend(c.dictionary().term_ord(name(v).as_bytes())?.map(|ord| (ord, i)));
-        }
-        return Ok(out);
-    }
-    let (mut words, mut at) = (c.dictionary().stream()?, 0);
-    while at < values.len() && words.advance() {
-        while at < values.len() && name(&values[at]).as_bytes() < words.key() {
-            at += 1;
-        }
-        if at < values.len() && name(&values[at]).as_bytes() == words.key() {
-            out.push((words.term_ord(), at));
-        }
-    }
-    Ok(out)
 }
 
 impl Clone for Joined {
@@ -222,8 +238,9 @@ impl JoinedWeight {
     fn by_value(&self, r: &SegmentReader, own: &mut dyn Scorer) -> tantivy::Result<Vec<(DocId, Score)>> {
         let words = r.inverted_index(self.q.keywords)?;
         let mut l: Vec<(DocId, Score)> = Vec::new();
-        for (v, score) in self.known.iter() {
-            let term = str_term(self.q.keywords, &self.q.column, v);
+        for (n, score) in self.known.scores.iter().enumerate().filter(|(_, s)| !s.is_nan()) {
+            let Some(v) = self.known.numbers.name(n as u32) else { continue };
+            let term = str_term(self.q.keywords, &self.q.column, &v);
             if let Some(mut p) = words.read_postings(&term, IndexRecordOption::Basic)? {
                 let mut d = p.doc();
                 while d != TERMINATED {
@@ -241,24 +258,29 @@ impl JoinedWeight {
 impl Weight for JoinedWeight {
     fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         let mut own = self.own.scorer(r, 1.0)?;
-        if self.known.is_empty() || own.doc() == TERMINATED {
+        if self.known.len == 0 || own.doc() == TERMINATED {
             return Ok(Box::new(EmptyScorer));
         }
-        if self.known.len() < own.size_hint() as usize / 64 {
+        if self.known.len < own.size_hint() as usize / 64 {
             return Ok(Box::new(Listed::new(self.by_value(r, &mut *own)?, boost)));
         }
-        let col = self.q.open(r)?;
-        let Col::S(_, c) = &col else { return Ok(Box::new(EmptyScorer)) };
-        let ords: FxHashMap<u64, Score> =
-            numbers(c, &self.known, |k| &k.0)?.into_iter().map(|(ord, i)| (ord, self.known[i].1)).collect();
+        let segments = self.q.searcher.segment_readers();
+        let Some(n) = segments.iter().position(|s| s.segment_id() == r.segment_id()) else {
+            return Ok(Box::new(EmptyScorer));
+        };
+        let (numbers, scores) = (&self.known.numbers, &self.known.scores);
+        let (here, col) = (numbers.here(n)?, self.q.open(r)?);
         let (mut out, mut docs) = (Vec::new(), Vec::with_capacity(64));
         let mut d = own.doc();
-        while d != TERMINATED && !ords.is_empty() && !self.halt.is_over() {
+        while d != TERMINATED && !here.is_empty() && !self.halt.is_over() {
             while d != TERMINATED && docs.len() < 64 {
                 docs.push(d);
                 d = own.advance();
             }
-            col.each(&docs, |i, ord| out.extend(ords.get(&ord).map(|s| (docs[i], *s))));
+            col.each(&docs, |i, ord| {
+                let score = here.get(ord).map(|n| scores[n as usize]).filter(|s| !s.is_nan());
+                out.extend(score.map(|s| (docs[i], s)));
+            });
             docs.clear();
         }
         Ok(Box::new(Listed::new(out, boost)))

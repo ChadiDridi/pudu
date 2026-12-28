@@ -823,7 +823,8 @@ impl Mapping {
     /// The type a field was given, which may be a narrower one than what is stored.
     pub fn type_name(&self, path: &str) -> &str {
         let def = self.defs.get(path).and_then(|d| d["type"].as_str());
-        def.or_else(|| self.fields.get(path).map(FieldType::es_name)).unwrap_or("object")
+        let ids = || self.join.as_ref().filter(|j| j.is_column(path)).map(|_| "parent");
+        def.or_else(|| self.fields.get(path).map(FieldType::es_name)).or_else(ids).unwrap_or("object")
     }
 
     /// Merges an Elasticsearch `mappings` object. Changing the type of a field is an error.

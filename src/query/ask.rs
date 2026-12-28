@@ -737,6 +737,7 @@ impl<'a> Ctx<'a> {
             .filter(|(_, t)| matches!(t, crate::mapping::FieldType::Text { keyword: Some(_) }));
         let mut l: Vec<String> = own.chain(more.map(|(f, _)| format!("{f}.keyword"))).collect();
         l.extend(self.runtime.iter().map(|r| r.name.clone()).chain(m.runtime.keys().cloned()));
+        l.extend(m.join.iter().flat_map(|j| j.columns()));
         l.sort_unstable();
         l.dedup();
         l.retain(|f| {

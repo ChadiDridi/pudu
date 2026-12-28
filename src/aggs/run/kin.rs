@@ -9,7 +9,8 @@ use tantivy::{DocId, Searcher};
 
 use super::*;
 use crate::query::str_term;
-use crate::score::joined::{each, numbers};
+use crate::score::joined::each;
+use crate::score::numbers::Numbers;
 
 /// Who is on which side.
 pub struct Sides {
@@ -45,22 +46,19 @@ impl Sides {
         Ok((col(&self.column)?, col(&self.kinds)?))
     }
 
-    /// What the buckets with these values have on the other side: how many documents, and what the aggregations
-    /// inside of them say.
+    /// What buckets have on the other side: how many documents, and what the aggregations inside of them say.
     fn collect(
         &self,
         p: &Plan,
-        values: &[(String, Vec<u32>)],
+        values: &Shared,
         buckets: usize,
         (index, ranks): (usize, &[u32]),
     ) -> tantivy::Result<Vec<Bucket>> {
         let mut out = vec![Bucket::default(); buckets];
         for (n, r) in self.searcher.segment_readers().iter().enumerate() {
             let at = At { index, segment: n as u32, rank: ranks.get(n).copied().unwrap_or(n as u32) };
-            let (col, _) = self.open(r)?;
-            let Col::S(_, words) = &col else { continue };
-            let known: FxHashMap<u64, usize> = numbers(words, values, |v| &v.0)?.into_iter().collect();
-            if known.is_empty() {
+            let (here, (col, _)) = (values.numbers.here(n)?, self.open(r)?);
+            if here.is_empty() {
                 continue;
             }
             let scores = Scores::default();
@@ -70,7 +68,7 @@ impl Sides {
             each(&*self.others, r, false, |docs, _| {
                 l.clear();
                 col.each(docs, |i, ord| {
-                    for b in known.get(&ord).into_iter().flat_map(|v| &values[*v].1) {
+                    for b in here.get(ord).into_iter().flat_map(|v| values.of(v)) {
                         out[*b as usize].count += 1;
                         l.push((docs[i], *b));
                     }
@@ -91,6 +89,45 @@ impl Sides {
             out.iter_mut().zip(subs).for_each(|(b, l)| merge(&mut b.subs, l));
         }
         Ok(out)
+    }
+}
+
+/// What the documents in some buckets have in the field, by value.
+struct Shared {
+    numbers: Numbers,
+    /// Where the buckets of each value start, and then all of these.
+    starts: Vec<u32>,
+    buckets: Vec<u32>,
+}
+
+impl Shared {
+    fn new(s: &Sides, l: Vec<Vec<(u32, Vec<u32>)>>) -> tantivy::Result<Shared> {
+        let cols = Numbers::open(&s.searcher, &s.column)?;
+        // By segment, with the bucket of each.
+        let mut all: Vec<Vec<(u64, u32)>> = vec![vec![]; cols.len()];
+        for (b, parts) in (0..).zip(l) {
+            for (segment, ords) in parts {
+                all[segment as usize].extend(ords.into_iter().map(|o| (u64::from(o), b)));
+            }
+        }
+        all.iter_mut().for_each(|l| l.sort_unstable());
+        let ords: Vec<Vec<u64>> = all.iter().map(|l| l.iter().map(|x| x.0).collect()).collect();
+        let (numbers, at) = Numbers::new(&s.searcher, &s.column, &cols, &ords)?;
+        drop(ords);
+        let own = at.iter().flatten().zip(all.iter().flatten());
+        let mut pairs: Vec<(u32, u32)> = own.map(|(n, (_, b))| (*n, *b)).collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        let mut starts = vec![0; if pairs.is_empty() { 0 } else { numbers.count() + 1 }];
+        pairs.iter().for_each(|p| starts[p.0 as usize + 1] += 1);
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        Ok(Shared { numbers, starts, buckets: pairs.into_iter().map(|p| p.1).collect() })
+    }
+
+    fn of(&self, value: u32) -> &[u32] {
+        &self.buckets[self.starts[value as usize] as usize..self.starts[value as usize + 1] as usize]
     }
 }
 
@@ -121,15 +158,18 @@ pub fn settle(plans: &[Plan], mut all: Vec<&mut Vec<Partial>>, at: (usize, &[u32
             settle(&p.subs, here.into_iter().flat_map(|x| x.inside()).collect(), at)?;
             continue;
         }
-        let mut values: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        for (n, x) in here.iter_mut().enumerate() {
-            if let Partial::Kin(l) = std::mem::replace(*x, Partial::Buckets(FxHashMap::default(), 0)) {
-                l.into_iter().for_each(|v| values.entry(v).or_default().push(n as u32));
-            }
+        let mut buckets = Vec::with_capacity(here.len());
+        for x in &mut here {
+            buckets.push(match std::mem::replace(*x, Partial::Buckets(FxHashMap::default(), 0)) {
+                Partial::Kin(l) => l,
+                _ => vec![],
+            });
         }
-        let Some(sides) = p.sides.as_ref().filter(|_| !values.is_empty()) else { continue };
-        let mut values: Vec<_> = values.into_iter().collect();
-        values.sort_unstable();
+        let Some(sides) = &p.sides else { continue };
+        let values = Shared::new(sides, buckets)?;
+        if values.buckets.is_empty() {
+            continue;
+        }
         let mut found = sides.collect(p, &values, here.len(), at)?;
         drop(values);
         settle(&p.subs, found.iter_mut().map(|b| &mut b.subs).collect(), at)?;

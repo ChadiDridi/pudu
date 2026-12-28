@@ -9,6 +9,7 @@ pub mod feature;
 mod heap;
 mod intervals;
 pub mod joined;
+pub mod numbers;
 mod phrase;
 mod spans;
 mod stats;

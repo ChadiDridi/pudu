@@ -9,7 +9,7 @@
 //! without end, and what they name is checked, see `search::whole`.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ use super::read::{Answer, Found, Heard, On, What};
 use crate::aggs::Key;
 use crate::cluster::wire::{known, pack, unpack_most};
 use crate::error::EsError;
-use crate::halt::{self, Halt};
+use crate::halt;
 use crate::remote::{Remote, PATH};
 use crate::search::whole::{known_as, Sees, Whole};
 use crate::search::{Hit, Near, Snapshot};
@@ -255,7 +255,7 @@ impl Open {
         let (remote, url, name) = (self.remote.clone(), to.map(str::to_string), own.name().to_string());
         own.with(&format!("remote {}", remote.name), move || {
             let _ = send(&remote, url.as_deref(), None, name, Ask::Halt);
-        });
+        })?;
         match self.send(to, id.as_deref(), ask)? {
             (url, Said::Found(kept, found, missing)) => {
                 let missing = missing.map(|(n, s, k, r)| (n, EsError::new(s, known(&k), r)));
@@ -397,29 +397,5 @@ impl Guest {
 
     pub fn parts(&self) -> (Arc<Snapshot>, Sees) {
         (self.snap.clone(), self.sees.clone())
-    }
-}
-
-/// What works for other clusters now, by who asks and what they call it.
-#[derive(Default)]
-pub struct Running(parking_lot::Mutex<Vec<(String, Arc<Halt>, Instant)>>);
-
-impl Running {
-    /// Does something that can be stopped under this name.
-    pub fn during<T>(&self, name: String, f: impl FnOnce() -> T) -> T {
-        struct End<'a>(&'a Running, Arc<Halt>);
-        impl Drop for End<'_> {
-            fn drop(&mut self) {
-                self.0 .0.lock().retain(|(_, h, _)| !Arc::ptr_eq(h, &self.1));
-            }
-        }
-        let h = halt::own();
-        self.0.lock().push((name, h.clone(), Instant::now()));
-        let _end = End(self, h);
-        f()
-    }
-
-    pub fn stop(&self, name: &str) {
-        self.0.lock().iter().filter(|(n, ..)| n == name).for_each(|(_, h, _)| h.stop());
     }
 }

@@ -2984,6 +2984,7 @@ impl Engine {
         for (_, idx) in open.into_iter().take(extra) {
             idx.close();
         }
+        crate::score::numbers::tidy();
     }
 
     pub fn shutdown(&self) {
