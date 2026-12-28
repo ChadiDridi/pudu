@@ -7,18 +7,19 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tantivy::query::{BooleanQuery, EmptyQuery, EnableScoring, Occur, Query, Weight};
-use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term};
+use tantivy::{DocId, DocSet, Score, Searcher, SeekDangerResult, SegmentReader, Term};
 
 use super::{End, Found, MultiTerm, Told};
 use crate::analysis::Similarity;
 use crate::fields;
 use crate::halt;
+use crate::lazy;
 use crate::scan::{Join, Level, Nested, Rescore};
 use crate::score::covering::Covering;
 use crate::score::feature::{Feature, Function, Weighted};
 use crate::score::{
     frequency, gathered, length, rarity, rounded, AnyOf, Bool, Boosted, Combined, Constant, DisMax, Every,
-    Intervals, Nothing, Phrase, Place, Spans, Totals, Q,
+    Intervals, Joined, Nothing, Phrase, Place, Spans, Totals, Q,
 };
 
 /// More of a text about a query is not shown.
@@ -380,7 +381,7 @@ impl At<'_> {
     fn score(&self, q: &dyn Query, boost: Score) -> tantivy::Result<Option<Score>> {
         let w = q.weight(EnableScoring::enabled_from_searcher(self.searcher))?;
         let mut s = w.scorer(self.reader, boost)?;
-        let there = s.doc() == self.doc || s.doc() < self.doc && s.seek(self.doc) == self.doc;
+        let there = s.seek_danger(self.doc) == SeekDangerResult::Found;
         Ok(there.then(|| s.score()))
     }
 
@@ -416,6 +417,12 @@ impl At<'_> {
             self.covering(c, boost)
         } else if let Some(n) = q.downcast_ref::<Nested>() {
             self.nested(n, boost)
+        } else if let Some(j) = q.downcast_ref::<Joined>() {
+            let v = j.value_of(self.reader, self.doc)?.unwrap_or_default();
+            Ok(match self.score(q, boost)? {
+                Some(s) => Why::yes(s, format!("A match, join value {v}"), vec![]),
+                None => Why::no(format!("Not a match, join value {v}"), vec![]),
+            })
         } else if let Some(f) = q.downcast_ref::<Feature>() {
             self.feature(f, boost)
         } else if let Some(w) = q.downcast_ref::<Weighted>() {
@@ -680,17 +687,19 @@ impl At<'_> {
         let (mut count, mut best): (usize, Option<(DocId, Score)>) = (0, None);
         let w = n.query.weight(EnableScoring::enabled_from_searcher(self.searcher))?;
         let mut s = w.scorer(self.reader, boost)?;
-        let mut d = if s.doc() < first { s.seek(first) } else { s.doc() };
-        while d < self.doc {
-            if own.contains(d) {
+        lazy::among(
+            &mut *s,
+            first,
+            self.doc,
+            |d| own.contains(d),
+            |d, s| {
                 let x = s.score();
                 count += 1;
                 if best.is_none_or(|b| x > b.1) {
                     best = Some((d, x));
                 }
-            }
-            d = s.advance();
-        }
+            },
+        );
         let mode = match n.join {
             Join::Avg => "Avg",
             Join::Sum => "Total",

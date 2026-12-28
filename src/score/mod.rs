@@ -8,14 +8,16 @@ pub mod covering;
 pub mod feature;
 mod heap;
 mod intervals;
+pub mod joined;
 mod phrase;
 mod spans;
 mod stats;
 mod words;
 
-pub use combine::{gathered, Bool, Boosted, Constant, DisMax, Every, Nothing};
+pub use combine::{gathered, Bool, Boosted, Constant, DisMax, Every, Maybe, Nothing, Same};
 pub use heap::Heap;
 pub use intervals::{Alike, Beside, Intervals, Source, Test, TooMany};
+pub use joined::Joined;
 pub use phrase::{frequency, places, Phrase, Slot};
 pub use spans::{Hit, Span, Spans, Taken, Tree};
 pub use stats::{length, rarity, rounded, Kind, Place, Totals};

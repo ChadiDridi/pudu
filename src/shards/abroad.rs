@@ -99,14 +99,26 @@ pub struct There {
 pub enum Wish {
     Nothing,
     Near(String, i64),
-    Search { body: String, now: i64, near: Vec<Vec<Near>>, show: bool },
-    Show { body: String, now: i64, top: Option<usize>, hits: Vec<Hit> },
+    Search {
+        body: String,
+        now: i64,
+        near: Vec<Vec<Near>>,
+        show: bool,
+    },
+    Show {
+        body: String,
+        now: i64,
+        top: Option<usize>,
+        hits: Vec<Hit>,
+    },
     Terms(String, Vec<Key>, Option<String>, i64),
     Count(String, String, i64),
     Written(usize, String, usize),
     Read(Vec<(usize, DocAddress)>),
     Suggest(String, i64),
     Table(String, String),
+    /// Since 0.17, see `Idx::knows`.
+    ReadRouted(Vec<(usize, DocAddress)>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,11 +143,12 @@ impl Wish {
             What::Count(q, r, now) => Wish::Count(q, r, now),
             What::Written(at, q, max) => Wish::Written(at, q, max),
             What::Read(l) => Wish::Read(l),
+            What::ReadRouted(l) => Wish::ReadRouted(l),
             What::Suggest(b, now) => Wish::Suggest(b, now),
             What::Table(p, q) => {
                 Wish::Table(serde_json::to_string(&p).map_err(|e| EsError::parsing(e.to_string()))?, q)
             }
-            What::All(..) | What::Get(_) | What::Stats | What::Seen(..) => {
+            What::All(..) | What::Get(_) | What::GetRouted(_) | What::Stats | What::Seen(..) => {
                 return Err(EsError::bad("illegal_argument_exception", "another cluster is not asked this"))
             }
         })

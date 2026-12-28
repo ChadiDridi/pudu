@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 use tantivy::schema::OwnedValue;
 
@@ -24,6 +24,7 @@ use crate::error::EsError;
 use crate::fields::{self, text, Often, Rules};
 use crate::formats::{self, DateFormat};
 use crate::query::{ip_num, ip_text};
+use crate::relations::{Link, Relations};
 use crate::search::SourceFilter;
 use crate::storage::glob;
 use crate::weights::{self, Features, Weights};
@@ -40,7 +41,11 @@ pub const SEQ_NO: &str = "_seq_no";
 pub const VERSION: &str = "_version";
 /// The fields of a document with a value that was left out, because it does not fit or is too long.
 pub const IGNORED: &str = "_ignored";
-pub const METADATA: [&str; 7] = ["_id", "_index", "_source", "_routing", IGNORED, SEQ_NO, VERSION];
+/// Where a document belongs. All with the same one are in the same part of an index.
+pub const ROUTING: &str = "_routing";
+/// The names that belong to all documents, and cannot be those of fields.
+const OWN: [&str; 8] = ["_id", "_index", "_source", "_version", "_field_names", SEQ_NO, IGNORED, ROUTING];
+pub const METADATA: [&str; 7] = ["_id", "_index", "_source", ROUTING, IGNORED, SEQ_NO, VERSION];
 
 /// Among the field names of a document that is one object of a `nested` field.
 pub const CHILD: &str = "\u{1}child";
@@ -78,6 +83,8 @@ pub enum FieldType {
     Version,
     /// Words with a weight, or just the weight.
     Weights(Weights),
+    /// Which kind of document it is, and who its parent is.
+    Join,
     /// Kept in `_source` only.
     Disabled,
 }
@@ -189,6 +196,7 @@ impl FieldType {
             FieldType::Completion => "completion",
             FieldType::Version => "version",
             FieldType::Weights(w) => w.es_name(),
+            FieldType::Join => "join",
             FieldType::Range(Span::Date) => "date_range",
             FieldType::Range(Span::Long) => "long_range",
             FieldType::Range(Span::Double) => "double_range",
@@ -216,6 +224,7 @@ impl FieldType {
             "rank_feature" => FieldType::Weights(Weights::One),
             "rank_features" => FieldType::Weights(Weights::Many),
             "sparse_vector" => FieldType::Weights(Weights::Sparse),
+            "join" => FieldType::Join,
             "long" | "integer" | "short" | "byte" | "unsigned_long" | "token_count" => FieldType::Long,
             "double" | "float" | "half_float" | "scaled_float" => FieldType::Double,
             "boolean" => FieldType::Boolean,
@@ -351,8 +360,8 @@ const GIVEN: &str = "Cannot index data directly into a field with a [script] par
 
 /// What `reads` says for indices in which all parameters of fields count.
 /// Since 3 they have their own analyzers, and texts are in the index as those made them. Since 4 versions are
-/// not in the order of their texts.
-pub const READS: u64 = 4;
+/// not in the order of their texts, and since 5 the routing of a document says in which part it is.
+pub const READS: u64 = 5;
 
 /// The type of a field that something asks for. Nodes of older versions may have to do the same.
 fn type_for(def: &Map<String, Value>, from: From) -> Result<FieldType> {
@@ -363,6 +372,9 @@ fn type_for(def: &Map<String, Value>, from: From) -> Result<FieldType> {
         FieldType::Weights(w) if from != From::Own && entry::level() < 8 => bail!(
             "No handler for type [{}] as long as a node of this cluster may be older than version 0.16",
             w.es_name()
+        ),
+        FieldType::Join if from != From::Own && entry::level() < 9 => bail!(
+            "No handler for type [join] as long as a node of this cluster may be older than version 0.17"
         ),
         t => Ok(t),
     }
@@ -383,6 +395,8 @@ pub struct Mapping {
     /// The sub-fields among them, shown with their parent.
     subs: BTreeMap<String, String>,
     aliases: BTreeMap<String, String>,
+    /// Which documents are the children of which, if there is a field that says so.
+    pub join: Option<Arc<Relations>>,
     pub runtime: BTreeMap<String, Arc<Runtime>>,
     /// Those of them that are a `script` in the definition of a field.
     computed: BTreeSet<String>,
@@ -402,6 +416,8 @@ pub struct Mapping {
     pub analyzed: bool,
     /// Whether versions are in their own order. Before version 0.16 they were just keywords.
     pub versions: bool,
+    /// Whether the routing of a document says in which part of the index it is. Before version 0.17 it was the id.
+    pub routed: bool,
     pub analysis: Arc<Analysis>,
     /// Whether texts are taken as numbers and decimals as whole ones, for fields that do not say so.
     pub coerce: bool,
@@ -430,6 +446,7 @@ impl Default for Mapping {
             also: BTreeMap::new(),
             subs: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            join: None,
             runtime: BTreeMap::new(),
             computed: BTreeSet::new(),
             templates: Value::Null,
@@ -440,6 +457,7 @@ impl Default for Mapping {
             modern: true,
             analyzed: true,
             versions: true,
+            routed: true,
             analysis: Analysis::none(),
             coerce: true,
             ignore_beyond: false,
@@ -550,8 +568,11 @@ impl Mapping {
                 Some(p) if self.fields.contains_key(p) => (p, true),
                 _ if name == SEQ_NO || name == VERSION => return Target::Long(name.into()),
                 _ if name == "_index" => return Target::Index(self.index.clone()),
-                _ if name == IGNORED => return Target::Keyword(name.into()),
+                _ if name == IGNORED || name == ROUTING => return Target::Keyword(name.into()),
                 _ if self.open_part(name).is_some() => return Target::Text(name.into()),
+                _ if self.join.as_ref().is_some_and(|j| j.is_column(name)) => {
+                    return Target::Keyword(name.into())
+                }
                 _ if parents(name).any(|p| self.fields.get(p) == Some(&FieldType::Flattened)) => {
                     return Target::Keyword(name.into())
                 }
@@ -561,7 +582,7 @@ impl Mapping {
         let p = path.to_string();
         match self.fields.get(path) {
             Some(FieldType::Text { keyword: Some(_) }) if sub => Target::Keyword(p),
-            Some(FieldType::Keyword { .. } | FieldType::Flattened) => Target::Keyword(p),
+            Some(FieldType::Keyword { .. } | FieldType::Flattened | FieldType::Join) => Target::Keyword(p),
             _ if sub => Target::Unmapped,
             Some(FieldType::Constant(Some(v))) => Target::Index(v.clone()),
             Some(FieldType::Constant(None)) => Target::Unmapped,
@@ -728,6 +749,7 @@ impl Mapping {
             modern: self.modern,
             analyzed: self.analyzed,
             versions: self.versions,
+            routed: self.routed,
             analysis: self.analysis.clone(),
             coerce: self.coerce,
             reject_malformed: self.reject_malformed,
@@ -767,6 +789,7 @@ impl Mapping {
         };
         self.fields.keys().for_each(|f| add(f, f));
         self.aliases.iter().for_each(|(a, f)| add(a, f));
+        out.extend(self.join.iter().flat_map(|j| j.columns()).map(|c| (c, "parent".into(), true, true)));
         // Only objects with something in them are known.
         let mut objects: std::collections::BTreeSet<&str> = Default::default();
         for f in self.fields.keys().filter(|f| !self.subs.contains_key(*f)) {
@@ -849,6 +872,11 @@ impl Mapping {
         }
         if let Some(p) = m.get("properties").and_then(Value::as_object) {
             next.merge_props("", p, from)?;
+        } else if m.get("properties").is_some_and(|p| !p.is_null() && *p != json!([]))
+            && matches!(from, From::Request | From::Change)
+            && crate::entry::level() >= 9
+        {
+            bail!("properties must be a map type");
         }
         if let Some(t) = m.get("dynamic_templates") {
             if self.modern && matches!(from, From::Request | From::Change) {
@@ -887,7 +915,8 @@ impl Mapping {
             for (a, to) in next.aliases.iter().filter(|a| self.aliases.get(a.0) != Some(a.1)) {
                 if !next.fields.contains_key(to) && !next.fields.contains_key(to.trim_end_matches(".keyword"))
                 {
-                    bail!("Invalid [path] value [{to}] for field alias [{a}]: an alias must refer to an existing field in the mappings.");
+                    let m = format!("Invalid [path] value [{to}] for field alias [{a}]: an alias must refer to an existing field in the mappings.");
+                    return Err(EsError::bad("mapper_parsing_exception", m).into());
                 }
             }
             for (path, to) in next.copied() {
@@ -901,7 +930,8 @@ impl Mapping {
             }
             next.check_contexts()?;
             if next.count() > next.max_fields.max(self.count()) {
-                bail!("Limit of total fields [{}] has been exceeded", next.max_fields);
+                let m = format!("Limit of total fields [{}] has been exceeded", next.max_fields);
+                return Err(EsError::bad("illegal_argument_exception", m).into());
             }
         }
         *self = next;
@@ -965,7 +995,28 @@ impl Mapping {
                     false => Some(SourceFilter::Some { includes, excludes }),
                 };
             }
-            "_routing" => known(&["required"])?,
+            "_routing" => {
+                known(&["required"])?;
+                // Older versions let it change, and what they wrote into the log has to do the same again.
+                if strict && entry::level() >= 9 {
+                    let needed = |v: Option<&Value>| match v.and_then(|v| v.get("required")) {
+                        None => Ok(false),
+                        Some(r) => fields::is_true(r).ok_or_else(|| {
+                            anyhow!(
+                                "Failed to parse value [{}] as only [true] or [false] are allowed.",
+                                text(r)
+                            )
+                        }),
+                    };
+                    let (old, new) = (self.needs_routing(), needed(Some(v))?);
+                    if from == From::Change && old != new {
+                        bail!(
+                            "Mapper for [_routing] conflicts with existing mapper:\n\tCannot update parameter \
+                             [required] from [{old}] to [{new}]"
+                        );
+                    }
+                }
+            }
             "_data_stream_timestamp" | "_field_names" => known(&["enabled"])?,
             _ if strict => {
                 bail!("Root mapping definition has unsupported parameters:  [{name} : {}]", text(v))
@@ -1076,6 +1127,9 @@ impl Mapping {
             if strict {
                 if name.is_empty() || name.split('.').any(str::is_empty) {
                     bail!("field name cannot contain only whitespace or be empty: [{path}]");
+                }
+                if OWN.contains(&&*path) && entry::level() >= 9 {
+                    bail!("Field [{path}] is defined more than once");
                 }
                 self.check_property(&path, def)?;
             }
@@ -1333,6 +1387,10 @@ impl Mapping {
                 "No handler for type [{}] in an index that was made by a version before 0.10",
                 w.es_name()
             ),
+            // Children may be in another part of the index than their parents.
+            FieldType::Join if !self.routed => {
+                bail!("No handler for type [join] in an index that was made by a version before 0.17")
+            }
             t => t,
         })
     }
@@ -1396,13 +1454,20 @@ impl Mapping {
         cut(&mut self.aliases, path);
         cut(&mut self.also, path);
         cut(&mut self.subs, path);
+        if self.join.as_ref().is_some_and(|j| j.field == path) {
+            self.join = None;
+        }
     }
 
     fn define(&mut self, path: String, ty: FieldType, def: &Map<String, Value>, from: From) -> Result<()> {
         let lenient = from == From::Template;
         let own = matches!(
             ty,
-            FieldType::Constant(_) | FieldType::Completion | FieldType::Version | FieldType::Weights(_)
+            FieldType::Constant(_)
+                | FieldType::Completion
+                | FieldType::Version
+                | FieldType::Weights(_)
+                | FieldType::Join
         );
         let ty = if own { self.read_type(def)? } else { ty };
         let mut def = def.clone();
@@ -1414,6 +1479,19 @@ impl Mapping {
                 let subs = def.get_mut("fields").and_then(Value::as_object_mut).into_iter();
                 subs.flat_map(Map::values_mut).filter_map(Value::as_object_mut).for_each(chosen);
             }
+        }
+        let relations = if ty == FieldType::Join { Some(Relations::read(&path, &def)?) } else { None };
+        if let (Some(new), Some(old)) = (&relations, &self.join) {
+            if old.field != path {
+                let mut l = [&old.field, &path];
+                l.sort();
+                let m = format!(
+                    "Only one [parent-join] field can be defined per index, got [{}, {}]",
+                    l[0], l[1]
+                );
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+            old.change(new)?;
         }
         if let Some(old) = self.fields.get(&path) {
             let new = def.get("type").and_then(Value::as_str).unwrap_or("object");
@@ -1484,6 +1562,9 @@ impl Mapping {
             self.also.insert(path.clone(), also);
         }
         self.set_rules(&path, &def);
+        if let Some(r) = relations {
+            self.join = Some(Arc::new(r));
+        }
         if self.computed.remove(&path) {
             self.runtime.remove(&path);
         }
@@ -1856,9 +1937,18 @@ pub struct Flat {
     pub weights: Vec<(String, Features)>,
     /// What goes into the document around this object of a `nested` field.
     up: Option<Box<Flat>>,
+    /// Which parents and children the document has.
+    links: Vec<Link>,
+    /// Its id and its routing, if it is one that goes into the index.
+    own: Option<(String, Option<String>)>,
 }
 
 impl Flat {
+    /// For a document that goes into the index.
+    pub fn of(id: &str, routing: Option<&str>) -> Flat {
+        Flat { own: Some((id.into(), routing.map(str::to_string))), ..Flat::default() }
+    }
+
     /// The document so many levels above this one.
     fn above(&mut self, levels: usize) -> &mut Flat {
         (0..levels).fold(self, |f, _| f.up.get_or_insert_with(Box::default))
@@ -2116,13 +2206,33 @@ impl Mapping {
 
     fn flatten_into(&mut self, doc: &Map<String, Value>, out: &mut Flat, changed: &mut Before) -> Result<()> {
         let mut path = String::new();
+        // What names with dots say about its parent.
+        let mut link = Map::new();
         for (k, v) in doc {
+            if let Some(k) = self.join.as_ref().and_then(|j| k.strip_prefix(&*j.field)?.strip_prefix('.')) {
+                link.insert(k.to_string(), v.clone());
+                continue;
+            }
             if METADATA.contains(&k.as_str()) {
                 bail!("Field [{k}] is a metadata field and cannot be added inside a document. Use the index API request parameters.");
             }
             path.clear();
             path.push_str(k);
             self.visit(&mut path, v, out, changed, 0)?;
+        }
+        if let Some(j) = self.join.clone() {
+            if !link.is_empty() {
+                self.visit(&mut j.field.clone(), &Value::Object(link), out, changed, 0)?;
+            }
+            if let Some((id, routing)) = &out.own {
+                for (column, v) in j.values(&out.links, id, routing.as_deref())? {
+                    if v.len() > LONGEST_TERM {
+                        let m = crate::analysis::pack::immense(&column, &v);
+                        return Err(EsError::bad("illegal_argument_exception", m).into());
+                    }
+                    push(&mut out.keyword, &column, OwnedValue::Str(v));
+                }
+            }
         }
         self.settle(out)
     }
@@ -2196,6 +2306,9 @@ impl Mapping {
     ) -> Result<()> {
         if depth > 20 {
             bail!("The depth of the document exceeds the limit of [20] at [{path}]");
+        }
+        if let Some(j) = self.join.as_ref().filter(|j| j.field == *path) {
+            return j.link(v, &mut out.links).map_err(|m| anyhow::anyhow!("failed to parse: {m}"));
         }
         match v {
             Value::Null if self.strict() && self.aliases.contains_key(path.as_str()) => {
@@ -2636,6 +2749,12 @@ impl Mapping {
                         Read::Fine
                     }
                 }
+            }
+            // Only what was copied from another field gets here.
+            FieldType::Join => {
+                let j = self.join.as_ref().filter(|j| j.field == path);
+                j.map_or(Ok(()), |j| j.link(v, &mut out.links)).map_err(|m| anyhow::anyhow!("failed to parse: {m}"))?;
+                Read::Fine
             }
             // Whatever is wrong with these, Elasticsearch never leaves them out.
             FieldType::Weights(w) => {

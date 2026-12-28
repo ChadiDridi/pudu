@@ -18,6 +18,9 @@ const MOST: usize = 16 << 20;
 const TOLD: [&str; 8] =
     ["analysis.", "analyze.", "highlight.", "mapping.", "max_", "query.", "query_string.", READS];
 
+/// What the other cluster understands, as if it was a setting.
+const KNOWS: &str = "pudu.knows";
+
 /// Where the documents of an index are, if that is another cluster.
 pub struct Abroad {
     pub from: Arc<Open>,
@@ -141,18 +144,24 @@ impl Idx {
     /// What another cluster has to know about this index to search it.
     pub fn tell(&self) -> String {
         let s = flat_settings(&self.settings.read());
-        let s: Map<String, Value> = s
+        let mut s: Map<String, Value> = s
             .as_object()
             .into_iter()
             .flatten()
             .filter(|(k, _)| TOLD.iter().any(|t| k.starts_with(t)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        s.insert(KNOWS.into(), json!(entry::LEVEL));
         let mut m = self.mapping.read().to_json();
         if let Some(o) = m.as_object_mut() {
             o.shift_remove("_meta");
         }
         json!({"settings": s, "mappings": m}).to_string()
+    }
+
+    /// The level of the other cluster that this index is in, see `entry::LEVEL`. 0 before version 0.17.
+    pub fn knows(&self) -> u64 {
+        setting(&self.settings.read(), KNOWS).and_then(Value::as_u64).unwrap_or(0)
     }
 
     /// Changes with what `tell` says.

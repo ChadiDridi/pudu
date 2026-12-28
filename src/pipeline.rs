@@ -309,12 +309,17 @@ fn route<'a>(steps: &'a [OutStep], e: &'a Event, p: &mut Pending<'a>) {
 
 fn operation(t: &Target, e: &Event) -> Op {
     let id = t.id.as_ref().map(|t| t.render(e));
+    let routing = t.routing.as_ref().map(|t| t.render(e)).filter(|r| !r.is_empty());
     let check = Check::default();
     match (t.action.render(e).as_str(), id) {
-        ("delete", Some(id)) => Op::Delete { id, check },
-        ("update", Some(id)) => Op::Update { id, body: json!({"doc": e.data, "doc_as_upsert": true}), check },
+        ("delete", Some(id)) => Op::Delete { id, check, routing },
+        ("update", Some(id)) => {
+            let body = json!({"doc": e.data, "doc_as_upsert": true});
+            Op::Update { id, body, check, routing, moves: false }
+        }
         (a, id) => {
-            Op::Index { id, source: Value::Object(e.data.clone()).to_string(), create: a == "create", check }
+            let source = Value::Object(e.data.clone()).to_string();
+            Op::Index { id, source, create: a == "create", check, routing }
         }
     }
 }

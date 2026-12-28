@@ -1,6 +1,6 @@
 //! Asks the groups for what their parts of indices have, and answers such questions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +24,10 @@ use crate::search::{self, whole, Fruit, Got, Hit, Near, OfOne, Request, Snapshot
 use crate::storage::{part_of, Doc, Engine, Idx};
 use crate::table::plan::Plan;
 use crate::table::read::{self as table, Part as Rows};
+use crate::wal::Stamp;
 
+/// The level since which there are routings, see `entry::LEVEL`.
+pub const ROUTED: u64 = 9;
 /// How long a node keeps what it searched, for the second question of the same search.
 const MOMENT: Duration = Duration::from_secs(10);
 /// The most snapshots kept for others.
@@ -105,6 +108,9 @@ pub(crate) enum What {
     Suggest(String, i64),
     /// Whether these are places of documents that a query finds, or just of documents.
     Seen(Vec<(usize, DocAddress)>, Option<String>),
+    /// The same as `Read` and `Get`, with the routings. Since 0.17.
+    ReadRouted(Vec<(usize, DocAddress)>),
+    GetRouted(Vec<(usize, String)>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,6 +139,30 @@ pub enum Found {
     /// Those of several nodes.
     Suggests(Vec<Vec<Option<Got>>>),
     Tables(Vec<Rows>),
+    /// Documents, and the routing of each.
+    Routed(Vec<Option<Row>>, Vec<Option<String>>),
+}
+
+impl Found {
+    /// Documents for somebody who may not know what a routing is.
+    pub fn rows(mut l: Vec<Option<Row>>, routed: bool) -> Found {
+        if !routed {
+            return Found::Rows(l);
+        }
+        let routings = l.iter_mut().map(|r| r.as_mut()?.routing.take()).collect();
+        Found::Routed(l, routings)
+    }
+
+    fn docs(self) -> Vec<Option<Row>> {
+        match self {
+            Found::Rows(l) => l,
+            Found::Routed(l, r) => {
+                let one = |(d, routing): (Option<Row>, _)| Some(Row { routing, ..d? });
+                l.into_iter().zip(r).map(one).collect()
+            }
+            _ => vec![],
+        }
+    }
 }
 
 /// A document as it is stored.
@@ -142,11 +172,15 @@ pub struct Row {
     pub source: String,
     pub seq: u64,
     pub version: u64,
+    /// Older nodes would not understand it, so it is sent beside this.
+    #[serde(skip)]
+    pub routing: Option<String>,
 }
 
 impl Doc {
     fn row(self, id: &str) -> Row {
-        Row { id: id.into(), source: self.source, seq: self.stamp.seq, version: self.stamp.version }
+        let Stamp { seq, version } = self.stamp;
+        Row { id: id.into(), source: self.source, seq, version, routing: self.routing }
     }
 }
 
@@ -223,6 +257,8 @@ pub struct Far {
 struct Group {
     home: Home,
     parts: Vec<Part>,
+    /// Whether whoever is asked can say what the routing of a document is.
+    routed: bool,
     /// The node that keeps them, and under which name.
     kept: Option<(String, String)>,
 }
@@ -255,20 +291,26 @@ impl Group {
     }
 }
 
+/// A divided index with the place of its first part, and which parts are asked if not all.
+pub type Divided = (usize, Arc<Idx>, Option<BTreeSet<u32>>);
+
 impl Far {
-    /// The parts of divided indices, given with the place of their first one.
-    pub fn new(e: &Engine, l: &[(usize, Arc<Idx>)]) -> Result<Far> {
+    pub fn new(e: &Engine, l: &[Divided]) -> Result<Far> {
         let shards = shards(e)?;
-        let need = shards.hub.upgrade().map_or(0, |h| h.applied());
+        let hub = shards.hub.upgrade();
+        let need = hub.as_ref().map_or(0, |h| h.applied());
+        let routed = hub.is_some_and(|h| h.may_route());
         let mut groups: Vec<Group> = Vec::new();
-        for (first, i) in l {
-            for (n, g) in i.groups().unwrap_or_default().into_iter().enumerate() {
+        for (first, i, only) in l {
+            let asked = |n: usize| only.as_ref().is_none_or(|l| l.contains(&(n as u32)));
+            let l = i.groups().unwrap_or_default().into_iter().enumerate();
+            for (n, g) in l.filter(|(n, _)| asked(*n)).map(|(_, g)| g).enumerate() {
                 let part = Part { at: first + n, name: i.name.clone(), uuid: i.uuid.clone() };
                 match groups.iter_mut().find(|x| matches!(x.home, Home::Nodes(_, n) if n == g)) {
                     Some(x) => x.parts.push(part),
                     None => {
                         let home = Home::Nodes(shards.clone(), g);
-                        groups.push(Group { home, parts: vec![part], kept: None });
+                        groups.push(Group { home, parts: vec![part], routed, kept: None });
                     }
                 }
             }
@@ -290,7 +332,7 @@ impl Far {
                 Some(n) => n,
                 None => {
                     let home = Home::Abroad(a.from.clone(), vec![]);
-                    self.groups.push(Group { home, parts: vec![], kept: None });
+                    self.groups.push(Group { home, parts: vec![], routed: true, kept: None });
                     self.groups.len() - 1
                 }
             };
@@ -298,6 +340,7 @@ impl Far {
             if let Home::Abroad(_, first) = &mut g.home {
                 first.push((*at, i.uuid.clone()));
             }
+            g.routed &= i.knows() >= ROUTED;
             let part = |n| Part { at: at + n, name: i.name.clone(), uuid: i.uuid.clone() };
             g.parts.extend((0..a.places).map(part));
         }
@@ -563,7 +606,7 @@ impl Visit<'_> {
     /// Whether each of these is the place of a document that a query finds, or just of a document.
     pub fn finds(&mut self, q: Option<&Value>, l: Vec<(usize, DocAddress)>) -> Result<Vec<Option<bool>>> {
         let q = q.map(Value::to_string);
-        let what = |l| What::Seen(l, q.clone());
+        let what = |l, _| What::Seen(l, q.clone());
         let take = |f| if let Found::Seen(l) = f { l.into_iter().map(Some).collect() } else { vec![] };
         let out = self.each(l.into_iter().map(|x| (x.0, x)).collect(), what, true, take)?;
         self.complete()?;
@@ -580,7 +623,7 @@ impl Visit<'_> {
     fn each<T, R>(
         &mut self,
         l: Vec<(usize, T)>,
-        what: impl Fn(Vec<T>) -> What,
+        what: impl Fn(Vec<T>, bool) -> What,
         again: bool,
         take: impl Fn(Found) -> Vec<Option<R>>,
     ) -> Result<Vec<Option<R>>> {
@@ -594,7 +637,7 @@ impl Visit<'_> {
             }
         }
         let ask = ask.into_iter().enumerate().filter(|(_, l)| !l.is_empty());
-        for (g, f) in self.ask(ask.map(|(g, l)| (g, what(l))).collect(), again)? {
+        for (g, f) in self.ask(ask.map(|(g, l)| (g, what(l, self.far.groups[g].routed))).collect(), again)? {
             numbers[g].iter().zip(take(f)).for_each(|(n, r)| out[*n] = r);
         }
         Ok(out)
@@ -611,7 +654,7 @@ impl Visit<'_> {
         let mut out: Vec<Option<String>> = hits.iter().map(there).collect();
         let left: Vec<usize> = (0..out.len()).filter(|n| out[*n].is_none()).collect();
         let ask = hits.into_iter().enumerate().filter(|(n, _)| out[*n].is_none()).map(|(_, h)| (h.index, h));
-        let what = |hits| What::Show { body: body.into(), now, top, hits };
+        let what = |hits, _| What::Show { body: body.into(), now, top, hits };
         let take = |f| if let Found::Texts(l) = f { l.into_iter().map(Some).collect() } else { vec![] };
         let ask = ask.collect();
         left.into_iter().zip(self.each(ask, what, true, take)?).for_each(|(n, t)| out[n] = t);
@@ -620,7 +663,7 @@ impl Visit<'_> {
 
     /// Shows the documents of suggestions, whatever was shown of them as hits of the search.
     pub fn options(&mut self, (body, now): (&str, i64), hits: Vec<Hit>) -> Result<Vec<Option<String>>> {
-        let what = |hits| What::Show { body: body.into(), now, top: None, hits };
+        let what = |hits, _| What::Show { body: body.into(), now, top: None, hits };
         let take = |f| if let Found::Texts(l) = f { l.into_iter().map(Some).collect() } else { vec![] };
         self.each(hits.into_iter().map(|h| (h.index, h)).collect(), what, true, take)
     }
@@ -662,7 +705,8 @@ impl Visit<'_> {
     pub fn read(&mut self, l: &[(usize, DocAddress)]) -> Result<Vec<Option<Row>>> {
         self.far.touch();
         let l = l.iter().map(|x| (x.0, *x)).collect();
-        let out = self.each(l, What::Read, true, |f| if let Found::Rows(l) = f { l } else { vec![] })?;
+        let what = |l, routed| if routed { What::ReadRouted(l) } else { What::Read(l) };
+        let out = self.each(l, what, true, Found::docs)?;
         self.complete()?;
         Ok(out)
     }
@@ -670,7 +714,8 @@ impl Visit<'_> {
     /// Reads documents by their ids, given with the part each of them belongs to.
     pub fn get(&mut self, l: Vec<(usize, String)>) -> Result<Vec<Option<Row>>> {
         let l = l.into_iter().map(|x| (x.0, x)).collect();
-        let out = self.each(l, What::Get, false, |f| if let Found::Rows(l) = f { l } else { vec![] })?;
+        let what = |l, routed| if routed { What::GetRouted(l) } else { What::Get(l) };
+        let out = self.each(l, what, false, Found::docs)?;
         self.complete()?;
         Ok(out)
     }
@@ -852,7 +897,7 @@ impl Shards {
                     let there = self.engine.index(&p.name).filter(|i| i.uuid == p.uuid);
                     let (Some(idx), Some(part)) = (there, engine.index(&p.uuid)) else { continue };
                     let s = match &q.what {
-                        What::Get(_) => part.snapshot(),
+                        What::Get(_) | What::GetRouted(_) => part.snapshot(),
                         _ => match part.searcher() {
                             Ok(s) => s,
                             Err(e) => return fail(e),
@@ -937,18 +982,18 @@ fn find(snap: &Snapshot, what: &What) -> Result<Found> {
             let q: Option<Value> = q.as_deref().map(serde_json::from_str).transpose()?;
             Found::Seen(whole::finds(snap, q.as_ref(), l)?)
         }
-        What::Read(l) => {
+        What::Read(l) | What::ReadRouted(l) => {
             whole::exist(snap, l.iter().copied())?;
             let row = |(at, a): &(usize, DocAddress)| snap.place(*at).map(|p| p.row(*a)).transpose();
-            Found::Rows(l.iter().map(row).collect::<Result<_>>()?)
+            Found::rows(l.iter().map(row).collect::<Result<_>>()?, matches!(what, What::ReadRouted(_)))
         }
-        What::Get(l) => {
+        What::Get(l) | What::GetRouted(l) => {
             let mut out = Vec::with_capacity(l.len());
             for (at, id) in l {
                 let doc = snap.place(*at).map(|p| p.data().get(id)).transpose()?.flatten();
                 out.push(doc.map(|d| d.row(id)));
             }
-            Found::Rows(out)
+            Found::rows(out, matches!(what, What::GetRouted(_)))
         }
         What::Suggest(body, now) => Found::Suggest(search::suggestions(snap, &parse(body, *now)?)?),
         What::Table(plan, q) => Found::Table(table::find(snap, plan, &serde_json::from_str(q)?)?),
@@ -979,7 +1024,7 @@ pub fn stats_there(e: &Engine, l: &[Arc<Idx>]) -> Result<(Vec<Stat>, Option<EsEr
         out.push(match i.groups() {
             None => Stat::of(i)?,
             Some(g) => {
-                divided.push((of.len(), i.clone()));
+                divided.push((of.len(), i.clone(), None));
                 of.extend(g.iter().map(|_| n));
                 Stat { missing: g.len(), ..Stat::default() }
             }
@@ -994,12 +1039,12 @@ pub fn stats_there(e: &Engine, l: &[Arc<Idx>]) -> Result<(Vec<Stat>, Option<EsEr
     Ok((out, v.failures().map(|f| f.1)))
 }
 
-/// Reads documents by their ids.
-pub fn get(e: &Engine, l: &[(Arc<Idx>, &str)]) -> Result<Vec<Option<Row>>> {
+/// Reads documents by their ids, and by their routings if they have one.
+pub fn get(e: &Engine, l: &[(Arc<Idx>, &str, Option<&str>)]) -> Result<Vec<Option<Row>>> {
     let mut out = vec![None; l.len()];
-    let (mut divided, mut end) = (Vec::<(usize, Arc<Idx>)>::new(), 0);
+    let (mut divided, mut end) = (Vec::<(usize, Arc<Idx>, _)>::new(), 0);
     let (mut ids, mut places) = (vec![], vec![]);
-    for (n, (i, id)) in l.iter().enumerate() {
+    for (n, (i, id, routing)) in l.iter().enumerate() {
         let Some(g) = i.groups() else {
             out[n] = i.get(id)?.map(|d| d.row(id));
             continue;
@@ -1007,12 +1052,12 @@ pub fn get(e: &Engine, l: &[(Arc<Idx>, &str)]) -> Result<Vec<Option<Row>>> {
         let first = match divided.iter().find(|d| d.1.uuid == i.uuid) {
             Some(d) => d.0,
             None => {
-                divided.push((end, i.clone()));
+                divided.push((end, i.clone(), None));
                 end += g.len();
                 end - g.len()
             }
         };
-        ids.push((first + part_of(id, g.len() as u32) as usize, id.to_string()));
+        ids.push((first + part_of(i.place_of(id, *routing), g.len() as u32) as usize, id.to_string()));
         places.push(n);
     }
     if !ids.is_empty() {

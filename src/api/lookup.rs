@@ -19,7 +19,7 @@ struct Place {
     index: String,
     id: String,
     path: String,
-    routed: bool,
+    routing: Option<String>,
 }
 
 impl Place {
@@ -30,11 +30,11 @@ impl Place {
             return None;
         }
         let text = |k: &str| Some(o.get(k)?.as_str()?.to_string());
-        let routed = match o.get("routing") {
-            None => false,
-            Some(v) => v.is_string().then_some(true)?,
+        let routing = match o.get("routing") {
+            None => None,
+            Some(v) => Some(v.as_str()?.to_string()),
         };
-        Some(Place { index: text("index")?, id: text("id")?, path: text("path")?, routed })
+        Some(Place { index: text("index")?, id: text("id")?, path: text("path")?, routing })
     }
 }
 
@@ -128,7 +128,7 @@ type Seen = (Arc<Idx>, Option<Value>);
 
 /// The documents that a request needs, by the name of the index that it says and their ids, with the numbers
 /// of the holes that they are for.
-type Docs<'a> = BTreeMap<(&'a str, &'a str), Vec<usize>>;
+type Docs<'a> = BTreeMap<(&'a str, &'a str, Option<&'a str>), Vec<usize>>;
 
 /// Keeps count of how much is put into a request.
 struct Room(usize);
@@ -189,10 +189,10 @@ impl Call<'_> {
         let may = |n: &str| self.who.on(n, rights::index::READ);
         let mut named: BTreeMap<String, Option<Seen>> = BTreeMap::new();
         for h in &holes {
-            let (name, id, routed, must) = match h {
-                Hole::Values(p, _) => (p.index.as_str(), Some(p.id.as_str()), p.routed, true),
+            let (name, id, routing, must) = match h {
+                Hole::Values(p, _) => (p.index.as_str(), Some(p.id.as_str()), &p.routing, true),
                 Hole::Words(i, _) => match &i.index {
-                    Some(n) => (n.as_str(), i.id.as_deref(), i.routed, false),
+                    Some(n) => (n.as_str(), i.id.as_deref(), &i.routing, false),
                     None => continue,
                 },
             };
@@ -209,8 +209,8 @@ impl Call<'_> {
             if must && named[name].is_none() {
                 Self::the_one(app, name, &may)?;
             }
-            if id.is_some() && !routed && Self::needs_routing(app, name) {
-                return Err(Self::no_routing(name, id).into());
+            if let (Some(id), Some((idx, _))) = (id, &named[name]) {
+                Self::routing_of(app, name, idx, id, routing.as_deref())?;
             }
         }
         // Which documents are needed for what.
@@ -218,7 +218,7 @@ impl Call<'_> {
         for (n, h) in holes.iter().enumerate() {
             match h {
                 Hole::Values(p, _) => {
-                    docs.entry((&p.index, &p.id)).or_default().push(n);
+                    docs.entry((&p.index, &p.id, p.routing.as_deref())).or_default().push(n);
                     count += usize::from(places.insert(p));
                 }
                 Hole::Words(i, _) => {
@@ -228,7 +228,8 @@ impl Call<'_> {
                     };
                     count += l.len();
                     if let Some(id) = &i.id {
-                        l.iter().for_each(|name| docs.entry((name, id)).or_default().push(n));
+                        let routing = i.routing.as_deref();
+                        l.iter().for_each(|name| docs.entry((name, id, routing)).or_default().push(n));
                     }
                 }
             }
@@ -258,10 +259,13 @@ impl Call<'_> {
             }
         }
         let docs: Vec<_> =
-            docs.iter().filter_map(|((name, id), l)| Some((*name, *id, index(name)?, l))).collect();
+            docs.iter().filter_map(|((name, id, r), l)| Some((*name, (*id, *r), index(name)?, l))).collect();
         for l in docs.chunks(AT_ONCE) {
-            let ask = l.iter().map(|(_, id, s, _)| (s.0.clone(), *id, s.1.clone()));
-            let rows = self.docs(app, &ask.collect::<Vec<_>>())?;
+            let ask = l.iter().map(|(name, (id, r), (idx, sights), _)| {
+                let routing = app.engine.routing_for(name, idx, *r)?;
+                Ok(Asked { idx: idx.clone(), id, routing, sights: sights.clone() })
+            });
+            let rows = self.docs(app, &ask.collect::<Result<Vec<_>, EsError>>()?)?;
             for ((name, _, (idx, _), l), row) in l.iter().zip(rows) {
                 let Some(row) = row.filter(|r| !r.source.is_empty()) else { continue };
                 let doc: Value = serde_json::from_str(&row.source)?;
@@ -318,7 +322,7 @@ impl Call<'_> {
             }
         };
         if pit.is_some() && expr.is_empty() {
-            return Ok(Resolved { list: vec![], sights: None, clusters: None });
+            return Ok(Resolved::new(vec![], None));
         }
         if super::remote::is_abroad(&expr) {
             return self.look_abroad(app, &expr, true);

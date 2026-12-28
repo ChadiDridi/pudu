@@ -4,14 +4,17 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::fmt;
 
 use tantivy::query::{
-    AllQuery, BooleanWeight, ConstScorer, EmptyScorer, EmptyWeight, EnableScoring, Explanation, Occur, Query,
-    Scorer, SumCombiner, Weight,
+    AllQuery, BooleanWeight, EmptyScorer, EmptyWeight, EnableScoring, Explanation, Occur, Query, Scorer,
+    SumCombiner, Weight,
 };
 use tantivy::schema::Field;
-use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, Term, TERMINATED};
+use tantivy::{
+    DocId, DocSet, Score, SeekDangerResult, SegmentReader, Term, COLLECT_BLOCK_BUFFER_LEN, TERMINATED,
+};
 
 use super::words::{explained, AnyOf};
 use super::Q;
+use crate::lazy::{self, go, waits, Late, Slow};
 
 type Weights = Vec<Box<dyn Weight>>;
 
@@ -131,11 +134,53 @@ struct ConstantWeight(Box<dyn Weight>);
 
 impl Weight for ConstantWeight {
     fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        Ok(Box::new(ConstScorer::new(self.0.scorer(r, 1.0)?, boost)))
+        Ok(Box::new(Same { of: self.0.scorer(r, 1.0)?, score: boost }))
     }
 
     fn explain(&self, r: &SegmentReader, d: DocId) -> tantivy::Result<Explanation> {
         explained(self, &"ConstantScore", r, d)
+    }
+}
+
+/// The documents of another one, which all count the same.
+pub struct Same {
+    pub of: Box<dyn Scorer>,
+    score: Score,
+}
+
+impl DocSet for Same {
+    fn advance(&mut self) -> DocId {
+        self.of.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.of.seek(target)
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        self.of.seek_danger(target)
+    }
+
+    fn fill_buffer(&mut self, buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {
+        self.of.fill_buffer(buffer)
+    }
+
+    fn doc(&self) -> DocId {
+        self.of.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.of.size_hint()
+    }
+
+    fn cost(&self) -> u64 {
+        self.of.cost()
+    }
+}
+
+impl Scorer for Same {
+    fn score(&mut self) -> Score {
+        self.score
     }
 }
 
@@ -262,7 +307,8 @@ impl Query for Bool {
             return Ok(Box::new(EmptyWeight));
         }
         let quiet = silent(scoring);
-        if !scoring.is_scoring_enabled() {
+        let late = lazy::slow(self);
+        if !scoring.is_scoring_enabled() && !late {
             let mut l = Vec::new();
             for q in self.must.iter().chain(&self.filter) {
                 l.push((Occur::Must, q.weight(quiet)?));
@@ -286,6 +332,7 @@ impl Query for Bool {
             },
             not: weights(&self.not, quiet)?,
             needed,
+            on: scoring.is_scoring_enabled(),
         }))
     }
 }
@@ -296,6 +343,8 @@ struct BoolWeight {
     should: Weights,
     not: Weights,
     needed: usize,
+    /// Whether anyone looks at the scores.
+    on: bool,
 }
 
 /// Those of a list that match anything in a segment.
@@ -303,7 +352,7 @@ fn scorers(l: &Weights, r: &SegmentReader, boost: Score) -> tantivy::Result<Vec<
     let mut out = Vec::with_capacity(l.len());
     for w in l {
         let s = w.scorer(r, boost)?;
-        if s.doc() != TERMINATED {
+        if waits(&*s) || s.doc() != TERMINATED {
             out.push(s);
         }
     }
@@ -327,19 +376,17 @@ impl Weight for BoolWeight {
             0 => None,
             1 => should.pop(),
             n if n == self.needed => Some(both(should.into_iter().map(|s| (s, true)).collect())),
-            _ => Some(Box::new(Union::new(should, self.needed.max(1), None))),
+            _ => Some(Union::boxed(should, self.needed.max(1), None, self.on)),
         };
         let mut s = match (all.is_empty(), maybe) {
             (true, maybe) => maybe.unwrap_or_else(|| Box::new(EmptyScorer)),
             (_, None) => both(all),
             (_, Some(m)) if self.needed > 0 => both(vec![(both(all), true), (m, true)]),
-            (_, Some(m)) => Box::new(Maybe { must: both(all), maybe: m }),
+            (_, Some(m)) => Box::new(Maybe { must: both(all), maybe: m, last: None }),
         };
         let not = scorers(&self.not, r, 1.0)?;
         if !not.is_empty() {
-            let mut without = Without { from: s, not };
-            without.settle();
-            s = Box::new(without);
+            s = without(s, not);
         }
         Ok(s)
     }
@@ -364,9 +411,12 @@ fn both(mut list: Vec<(Box<dyn Scorer>, bool)>) -> Box<dyn Scorer> {
         return list.remove(0).0;
     }
     list.sort_by_key(|s| s.0.cost());
+    let late = waits(&*list[0].0);
     let mut b = Both { list };
-    let first = b.list[0].0.doc();
-    b.settle(first);
+    if late {
+        return Late::new(b);
+    }
+    b.settle(0);
     Box::new(b)
 }
 
@@ -374,7 +424,7 @@ impl Both {
     fn settle(&mut self, mut target: DocId) -> DocId {
         let (first, others) = self.list.split_first_mut().expect("there is at least one");
         'next: loop {
-            target = if first.0.doc() < target { first.0.seek(target) } else { first.0.doc() };
+            target = go(&mut *first.0, target);
             if target == TERMINATED {
                 return target;
             }
@@ -393,6 +443,33 @@ impl Both {
     }
 }
 
+impl Slow for Both {
+    fn find(&mut self, from: DocId) -> DocId {
+        self.settle(from)
+    }
+
+    fn look(&mut self, d: DocId) -> Result<(), DocId> {
+        for (s, _) in &mut self.list {
+            if let SeekDangerResult::SeekLowerBound(next) = s.seek_danger(d) {
+                return Err(next);
+            }
+        }
+        Ok(())
+    }
+
+    fn score(&mut self) -> Score {
+        Scorer::score(self)
+    }
+
+    fn size_hint(&self) -> u32 {
+        DocSet::size_hint(self)
+    }
+
+    fn cost(&self) -> u64 {
+        DocSet::cost(self)
+    }
+}
+
 impl DocSet for Both {
     fn advance(&mut self) -> DocId {
         match self.doc() {
@@ -406,6 +483,13 @@ impl DocSet for Both {
             return self.doc();
         }
         self.settle(target)
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        match self.look(target) {
+            Ok(()) => SeekDangerResult::Found,
+            Err(next) => SeekDangerResult::SeekLowerBound(next),
+        }
     }
 
     fn doc(&self) -> DocId {
@@ -429,9 +513,11 @@ impl Scorer for Both {
 }
 
 /// A query, and another one that only makes its documents count more.
-struct Maybe {
-    must: Box<dyn Scorer>,
+pub struct Maybe {
+    pub must: Box<dyn Scorer>,
     maybe: Box<dyn Scorer>,
+    /// The last document that the other was asked about, and what it gave.
+    last: Option<(DocId, Score)>,
 }
 
 impl DocSet for Maybe {
@@ -441,6 +527,10 @@ impl DocSet for Maybe {
 
     fn seek(&mut self, target: DocId) -> DocId {
         self.must.seek(target)
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        self.must.seek_danger(target)
     }
 
     fn doc(&self) -> DocId {
@@ -459,13 +549,14 @@ impl DocSet for Maybe {
 impl Scorer for Maybe {
     fn score(&mut self) -> Score {
         let (d, s) = (self.must.doc(), self.must.score());
-        if self.maybe.doc() < d {
-            self.maybe.seek(d);
-        }
-        if self.maybe.doc() == d {
-            s + self.maybe.score()
-        } else {
-            s
+        match self.last {
+            Some((x, more)) if x == d => s + more,
+            _ => {
+                let there = self.maybe.seek_danger(d) == SeekDangerResult::Found;
+                let more = if there { self.maybe.score() } else { 0.0 };
+                self.last = Some((d, more));
+                s + more
+            }
         }
     }
 }
@@ -474,19 +565,76 @@ impl Scorer for Maybe {
 struct Without {
     from: Box<dyn Scorer>,
     not: Vec<Box<dyn Scorer>>,
+    /// Whether the first one is slow, and is not to be asked about what is left out.
+    slow: bool,
+}
+
+fn without(from: Box<dyn Scorer>, mut not: Vec<Box<dyn Scorer>>) -> Box<dyn Scorer> {
+    not.sort_by_key(|s| s.cost());
+    let slow = waits(&*from);
+    let late = slow || not.iter().any(|n| waits(&**n));
+    let mut w = Without { from, not, slow };
+    if late {
+        return Late::new(w);
+    }
+    w.settle();
+    Box::new(w)
 }
 
 impl Without {
     fn settle(&mut self) -> DocId {
         let mut d = self.from.doc();
         while d != TERMINATED {
-            let mut has = |s: &mut Box<dyn Scorer>| if s.doc() < d { s.seek(d) == d } else { s.doc() == d };
-            if !self.not.iter_mut().any(&mut has) {
+            if !self.leaves_out(d) {
                 break;
             }
             d = self.from.advance();
         }
         d
+    }
+
+    fn leaves_out(&mut self, d: DocId) -> bool {
+        self.not.iter_mut().any(|s| s.seek_danger(d) == SeekDangerResult::Found)
+    }
+}
+
+impl Slow for Without {
+    fn find(&mut self, from: DocId) -> DocId {
+        if !self.slow {
+            go(&mut *self.from, from);
+            return self.settle();
+        }
+        let mut d = from;
+        while d != TERMINATED {
+            match self.look(d) {
+                Ok(()) => break,
+                Err(next) => d = next,
+            }
+        }
+        d
+    }
+
+    fn look(&mut self, d: DocId) -> Result<(), DocId> {
+        if self.slow && self.leaves_out(d) {
+            return Err(d + 1);
+        }
+        match self.from.seek_danger(d) {
+            SeekDangerResult::SeekLowerBound(next) => Err(next),
+            SeekDangerResult::Found if !self.slow && self.leaves_out(d) => Err(d + 1),
+            SeekDangerResult::Found => Ok(()),
+        }
+    }
+
+    fn score(&mut self) -> Score {
+        self.from.score()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.from.size_hint()
+    }
+
+    fn cost(&self) -> u64 {
+        self.from.cost()
     }
 }
 
@@ -502,6 +650,13 @@ impl DocSet for Without {
             self.settle();
         }
         self.from.doc()
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        match self.look(target) {
+            Ok(()) => SeekDangerResult::Found,
+            Err(next) => SeekDangerResult::SeekLowerBound(next),
+        }
     }
 
     fn doc(&self) -> DocId {
@@ -573,7 +728,7 @@ impl Weight for DisMaxWeight {
         Ok(match l.len() {
             0 => Box::new(EmptyScorer),
             1 => l.remove(0),
-            _ => Box::new(Union::new(l, 1, Some(self.tie))),
+            _ => Union::boxed(l, 1, Some(self.tie), true),
         })
     }
 
@@ -609,13 +764,25 @@ struct Union {
     doc: DocId,
     hint: u32,
     cost: u64,
+    on: bool,
 }
 
 impl Union {
+    /// `on` is whether anyone looks at the scores.
+    fn boxed(mut list: Vec<Box<dyn Scorer>>, least: usize, tie: Option<f32>, on: bool) -> Box<dyn Scorer> {
+        if list.iter().any(|s| waits(&**s)) {
+            list.sort_by_key(|s| s.cost());
+            return Late::new(Union { on, ..Union::new(list, least, tie) });
+        }
+        let mut u = Union::new(list, least, tie);
+        u.fill();
+        Box::new(u)
+    }
+
     fn new(list: Vec<Box<dyn Scorer>>, least: usize, tie: Option<f32>) -> Union {
         let hint = list.iter().map(|s| s.size_hint()).fold(0, u32::saturating_add);
         let cost = list.iter().map(|s| s.cost()).fold(0, u64::saturating_add);
-        let mut u = Union {
+        Union {
             list,
             least,
             tie,
@@ -628,9 +795,8 @@ impl Union {
             doc: 0,
             hint,
             cost,
-        };
-        u.fill();
-        u
+            on: true,
+        }
     }
 
     /// Goes on with the documents after the window.
@@ -649,32 +815,38 @@ impl Union {
             self.counts.iter_mut().take(self.size).for_each(|x| *x = 0);
             self.marks.fill(0);
             let end = first + self.size as u32;
-            for s in &mut self.list {
-                let mut d = s.doc();
+            for n in 0..self.list.len() {
+                let mut d = self.list[n].doc();
                 while d < end {
-                    let (i, x) = ((d - first) as usize, s.score());
-                    if self.tie.is_none() {
-                        self.sums[i] += f64::from(x);
-                    } else if x >= self.best[i] {
-                        self.sums[i] += f64::from(self.best[i]);
-                        self.best[i] = x;
-                    } else {
-                        self.sums[i] += f64::from(x);
-                    }
-                    if self.least > 1 {
-                        self.counts[i] += 1;
-                        if self.counts[i] as usize == self.least {
-                            self.marks[i / 64] |= 1 << (i % 64);
-                        }
-                    } else {
-                        self.marks[i / 64] |= 1 << (i % 64);
-                    }
-                    d = s.advance();
+                    let x = self.list[n].score();
+                    self.add((d - first) as usize, x);
+                    d = self.list[n].advance();
                 }
             }
             if self.next(0) {
                 return self.doc;
             }
+        }
+    }
+
+    /// Counts one of the queries for a document in the window.
+    #[inline]
+    fn add(&mut self, i: usize, x: Score) {
+        if self.tie.is_none() {
+            self.sums[i] += f64::from(x);
+        } else if x >= self.best[i] {
+            self.sums[i] += f64::from(self.best[i]);
+            self.best[i] = x;
+        } else {
+            self.sums[i] += f64::from(x);
+        }
+        if self.least > 1 {
+            self.counts[i] += 1;
+            if self.counts[i] as usize == self.least {
+                self.marks[i / 64] |= 1 << (i % 64);
+            }
+        } else {
+            self.marks[i / 64] |= 1 << (i % 64);
         }
     }
 
@@ -694,6 +866,59 @@ impl Union {
         }
         self.doc = self.base + (n * 64) as u32 + word.trailing_zeros();
         true
+    }
+}
+
+impl Slow for Union {
+    /// Asks all of them about each document, because none may look any further than to the one that is found.
+    fn find(&mut self, from: DocId) -> DocId {
+        let mut d = from;
+        while d != TERMINATED {
+            match self.look(d) {
+                Ok(()) => break,
+                Err(next) => d = next,
+            }
+        }
+        d
+    }
+
+    fn look(&mut self, d: DocId) -> Result<(), DocId> {
+        (self.base, self.doc) = (d, d);
+        self.sums[0] = 0.0;
+        self.best.iter_mut().take(1).for_each(|x| *x = 0.0);
+        self.counts.iter_mut().take(1).for_each(|x| *x = 0);
+        self.marks[0] = 0;
+        let mut after = TERMINATED;
+        for n in 0..self.list.len() {
+            match self.list[n].seek_danger(d) {
+                SeekDangerResult::Found => {
+                    let x = self.list[n].score();
+                    self.add(0, x);
+                    after = d + 1;
+                    // The slow ones come last.
+                    if !self.on && self.marks[0] != 0 {
+                        break;
+                    }
+                }
+                SeekDangerResult::SeekLowerBound(next) => after = after.min(next),
+            }
+        }
+        if self.marks[0] == 0 {
+            return Err(after);
+        }
+        Ok(())
+    }
+
+    fn score(&mut self) -> Score {
+        Scorer::score(self)
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.hint
+    }
+
+    fn cost(&self) -> u64 {
+        self.cost
     }
 }
 

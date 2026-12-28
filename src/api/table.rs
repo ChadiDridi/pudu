@@ -78,13 +78,7 @@ impl Here<'_> {
     }
 
     /// Some columns of an index that is small enough.
-    fn columns(
-        &self,
-        name: &str,
-        list: Vec<Arc<Idx>>,
-        sights: Option<&Value>,
-        order: &[(String, Ty)],
-    ) -> Result<read::Table, EsError> {
+    fn columns(&self, name: &str, from: Resolved, order: &[(String, Ty)]) -> Result<read::Table, EsError> {
         let at = |n: usize| n as u32;
         let plan = Plan {
             zone: "UTC".into(),
@@ -99,9 +93,9 @@ impl Here<'_> {
             ..Default::default()
         };
         let b = json!({});
-        let b = limited(&b, sights);
+        let b = limited(&b, from.sights.as_ref());
         let find = || -> Result<read::Table> {
-            let snap = search::snapshot(&self.app.engine, list)?;
+            let snap = search::snapshot(&self.app.engine, from.list, &from.routes)?;
             read::run(Some(&snap), &plan, &b["query"])
         };
         let t = find().map_err(|e| EsError::of(&e))?;
@@ -114,9 +108,9 @@ impl Here<'_> {
 
     /// All rows of an index that is small enough.
     fn rows(&self, name: &str, on: &[String]) -> Result<Other, EsError> {
-        let Resolved { list, sights, .. } = self.look(name)?;
+        let from = self.look(name)?;
         let mut types: BTreeMap<String, Ty> = BTreeMap::new();
-        for i in &list {
+        for i in &from.list {
             for (f, t) in fields_of(i) {
                 let t = Ty::of(&t);
                 types
@@ -140,7 +134,7 @@ impl Here<'_> {
             }
         }
         order.extend(types.into_iter().filter(|t| t.1 != Ty::Unsupported));
-        let t = self.columns(name, list, sights.as_ref(), &order)?;
+        let t = self.columns(name, from, &order)?;
         let row = |i: usize| {
             let mut l = t.columns.iter().map(|c| c[i].clone());
             let key: Vec<Val> = l.by_ref().take(on.len()).collect();
@@ -209,7 +203,7 @@ impl World for Here<'_> {
         let copy = e.copies.get(e, &p.name).map_err(|e| EsError::of(&e))?;
         let mut order = vec![("_seq_no".to_string(), Ty::Long)];
         order.extend(fields.iter().cloned());
-        let mut t = self.columns(&p.name, vec![copy.idx.clone()], None, &order)?;
+        let mut t = self.columns(&p.name, Resolved::new(vec![copy.idx.clone()], None), &order)?;
         // The numbers of the documents, which are also those of the rows.
         let ids: Vec<usize> = t.columns[0].iter().filter_map(|v| usize::try_from(v.as_int()?).ok()).collect();
         if ids.len() < t.rows || ids.iter().any(|n| *n > JOINED) {
@@ -440,17 +434,15 @@ impl Call<'_> {
         from: Option<Resolved>,
         filter: Option<&Value>,
     ) -> Result<(Option<Snapshot>, Value)> {
-        let Some(Resolved { list, sights, .. }) = from else { return Ok((None, Value::Null)) };
+        let Some(Resolved { list, sights, routes, .. }) = from else { return Ok((None, Value::Null)) };
         let mut b = json!({});
         if let Some(q) = filter.filter(|q| !q.is_null()) {
             b["query"] = q.clone();
         }
         app.inline_all(&mut b)?;
-        self.look_up(app, &mut b, || {
-            Ok(Resolved { list: list.clone(), sights: sights.clone(), clusters: None })
-        })?;
+        self.look_up(app, &mut b, || Ok(Resolved::new(list.clone(), sights.clone())))?;
         let b: Cow<'_, Value> = limited(&b, sights.as_ref());
-        Ok((Some(search::snapshot(&app.engine, list)?), b["query"].clone()))
+        Ok((Some(search::snapshot(&app.engine, list, &routes)?), b["query"].clone()))
     }
 
     fn esql(&self, app: &App, later: bool) -> Result<Reply> {

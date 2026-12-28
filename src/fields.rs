@@ -12,6 +12,7 @@ use crate::analysis::{Analysis, Normalizer, TextField};
 use crate::complete::{self, Complete};
 use crate::dates::Zone;
 use crate::formats::{DateFormat, Names, USUAL, USUAL_NANOS};
+use crate::relations::{self, Relations};
 use crate::{geo, weights};
 
 /// What a field of numbers can hold.
@@ -783,6 +784,7 @@ fn known(ty: &str) -> Option<Vec<&'static [&'static str]>> {
         "rank_feature" => vec![&["positive_score_impact", "null_value"]],
         "rank_features" => vec![&["positive_score_impact"]],
         "sparse_vector" => vec![],
+        "join" => vec![&["relations", "eager_global_ordinals"]],
         _ => return None,
     })
 }
@@ -922,6 +924,9 @@ pub fn check(path: &str, def: &Map<String, Value>) -> Result<()> {
     if ty == "completion" {
         complete::check(def)?;
     }
+    if ty == "join" {
+        Relations::read(path, def)?;
+    }
     if ty == "token_count" && !def.contains_key("analyzer") {
         bail!("Analyzer must be set for field [{path}] but wasn't.");
     }
@@ -945,6 +950,7 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
             def.shift_remove("doc_values");
         }
         "completion" => complete::tidy(def),
+        "join" => relations::tidy(def),
         "rank_feature" | "rank_features"
             if def.get("positive_score_impact").and_then(is_true) == Some(true) =>
         {
@@ -1023,7 +1029,7 @@ pub fn tidy(ty: &str, def: &mut Map<String, Value>) {
 
 /// Parameters that can change while there are documents. Others would make what is in the index
 /// mean something else.
-const CHANGES: [&str; 19] = [
+const CHANGES: [&str; 20] = [
     "ignore_malformed",
     "coerce",
     "ignore_above",
@@ -1042,6 +1048,8 @@ const CHANGES: [&str; 19] = [
     "ignore_z_value",
     "synthetic_source_keep",
     "max_input_length",
+    // What may change in there is looked at elsewhere.
+    "relations",
     "type",
 ];
 

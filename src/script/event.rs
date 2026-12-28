@@ -8,7 +8,7 @@ use serde_json::{Map as Json, Value};
 use super::{Host, Map, Script, V};
 use crate::dates;
 use crate::event::{Event, Path, Template};
-use crate::ingest::doc::{check_about, Doc, ABOUT};
+use crate::ingest::doc::{check_about, class, Doc, ABOUT};
 
 /// Names a `ruby` filter knows.
 pub const RUBY: &[&str] = &["event", "new_event_block", "logger"];
@@ -327,13 +327,20 @@ pub fn given(v: &Value, stored: impl Fn(&str) -> Option<Value>) -> Result<Given,
 pub struct Changed {
     /// `index`, `delete` or `none`.
     pub op: String,
-    pub index: Option<String>,
-    pub id: Option<String>,
     pub source: Value,
+    /// The other entries of `ctx`.
+    pub meta: Json<String, Value>,
 }
 
-/// Runs an update script. `meta` are the entries of `ctx` besides `_source`.
-pub fn change(script: &Value, meta: Json<String, Value>, source: &Value) -> Result<Changed, String> {
+/// Runs an update script. `meta` are the entries of `ctx` besides `_source`, of which it may only change those that are
+/// `free`. Whether an operation that is not known is a mistake depends on the request: `strict`.
+pub fn change(
+    script: &Value,
+    meta: Json<String, Value>,
+    source: &Value,
+    free: &[&str],
+    strict: bool,
+) -> Result<Changed, String> {
     let g = given(script, |_| None)?;
     let s = super::compile("update", &g.source, |s| super::painless::parse(s, INGEST, &[]))?;
     let mut m = Map::new();
@@ -342,8 +349,22 @@ pub fn change(script: &Value, meta: Json<String, Value>, source: &Value) -> Resu
     let host = Ctx { ctx: V::map(m), params: (&g.params).into() };
     s.run(&host)?;
     let mut out = host.ctx.whole()?;
-    let text = |out: &Value, k: &str| out[k].as_str().map(str::to_string);
+    // Older versions did not look at all of this, and all nodes have to do the same.
+    let new = crate::entry::level() >= 9;
     let op = match out["op"].as_str() {
+        _ if new && !matches!(out["op"], Value::String(_) | Value::Null) => {
+            let (v, kind) = (crate::event::display(&out["op"]), class(&out["op"]));
+            return Err(format!(
+                "op [{v}] is wrong type, expected assignable to [java.lang.String], not [{kind}]"
+            ));
+        }
+        None if new && strict => return Err("op cannot be null".into()),
+        Some(o) if new && strict && !matches!(o, "delete" | "index" | "noop") => {
+            return Err(format!("[op] must be one of delete, index, noop, not [{o}]"));
+        }
+        // A document that is new can only be created or left out.
+        o if new && meta["op"] == "create" && o != Some("create") => "none",
+        o if new && meta["op"] != "create" && !matches!(o, Some("index" | "delete")) => "none",
         Some("index" | "create") => "index",
         Some("none" | "noop") => "none",
         Some("delete") => "delete",
@@ -353,7 +374,24 @@ pub fn change(script: &Value, meta: Json<String, Value>, source: &Value) -> Resu
     if op == "index" && !source.is_object() {
         return Err("ctx._source must stay an object".into());
     }
-    Ok(Changed { op: op.into(), index: text(&out, "_index"), id: text(&out, "_id"), source })
+    let mut out = match out {
+        Value::Object(o) => o,
+        _ => Json::new(),
+    };
+    ["op", "_source"].iter().for_each(|k| drop(out.shift_remove(*k)));
+    if new {
+        for (k, v) in meta.iter().filter(|(k, _)| *k != "op" && !free.contains(&k.as_str())) {
+            match out.get(k) {
+                Some(new) if new == v => {}
+                Some(_) => return Err(format!("{k} cannot be updated")),
+                None => return Err(format!("{k} cannot be removed")),
+            }
+        }
+        if let Some((k, v)) = out.iter().find(|(k, _)| !meta.contains_key(*k)) {
+            return Err(format!("Cannot put key [{k}] with value [{}] into ctx", crate::event::display(v)));
+        }
+    }
+    Ok(Changed { op: op.into(), source, meta: out })
 }
 
 /// Replaces the id of a stored script by its text.

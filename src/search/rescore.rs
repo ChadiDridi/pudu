@@ -5,7 +5,7 @@
 use anyhow::Result;
 use serde_json::{Map, Value};
 use tantivy::query::{EnableScoring, Query, Weight};
-use tantivy::{DocSet, Score, Searcher, TERMINATED};
+use tantivy::{Score, Searcher, SeekDangerResult};
 
 use super::{Hit, SortVal};
 use crate::error::{token, EsError};
@@ -221,11 +221,8 @@ pub fn scores(w: &dyn Weight, s: &Searcher, order: &[usize], hits: &[Hit]) -> Re
         for &i in l {
             halt::check()?;
             let d = hits[i].addr.doc_id;
-            let at = match scorer.doc() {
-                at if at < d => scorer.seek(d),
-                at => at,
-            };
-            out.push(if at == d && at != TERMINATED { Some(scorer.score()) } else { None });
+            let there = scorer.seek_danger(d) == SeekDangerResult::Found;
+            out.push(there.then(|| scorer.score()));
         }
     }
     Ok(out)

@@ -113,11 +113,12 @@ impl Idx {
                 };
                 let source = String::from_utf8(source.to_vec())?;
                 let id = doc.get_first(self.fields.id).and_then(|v| v.as_str().map(str::to_string));
-                let version = self.stamp(&s, DocAddress::new(ord, d))?.version;
+                let at = DocAddress::new(ord, d);
+                let (version, routing) = (self.stamp(&s, at)?.version, self.routing(&s, at)?);
                 let check = Check { seq: None, external: Some((version, true)) };
                 bytes += source.len() + 100;
                 count += 1;
-                ops.push(Op::Index { id, source, create: false, check });
+                ops.push(Op::Index { id, source, create: false, check, routing });
                 if bytes >= size {
                     f(std::mem::take(&mut ops))?;
                     bytes = 0;
@@ -225,6 +226,7 @@ impl Engine {
         let news = mapping.fields.values().find_map(|t| match t {
             FieldType::Completion => Some(("completion", 4, "0.13")),
             FieldType::Weights(w) => Some((w.es_name(), 8, "0.16")),
+            FieldType::Join => Some(("join", 9, "0.17")),
             FieldType::Version if mapping.versions => Some(("version", 8, "0.16")),
             _ => None,
         });
@@ -310,7 +312,8 @@ impl Engine {
 
     /// Opens the files of an index somewhere else, to read them.
     pub fn open_files(&self, dir: &Path, i: &Value) -> Result<Idx> {
-        let meta = json!({"uuid": "", "created": 0, "settings": {}, "mappings": i["mappings"]});
+        // What its fields are depends on the version that made it, and on its own analyzers.
+        let meta = json!({"uuid": "", "created": 0, "settings": i["settings"], "mappings": i["mappings"]});
         std::fs::write(dir.join("meta.json"), meta.to_string())?;
         Idx::open(dir.to_path_buf(), "restored", None, self.cfg.clone(), self.exec.clone())
     }

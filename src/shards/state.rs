@@ -102,7 +102,7 @@ impl Shards {
         let groups = self.state().map(|s| s.1).unwrap_or_default();
         let mut out = Vec::new();
         for i in l {
-            let far = Far::new(&self.engine, &[(0, i.clone())])?;
+            let far = Far::new(&self.engine, &[(0, i.clone(), None)])?;
             let stats: BTreeMap<_, _> = far.visit().stats()?.into_iter().collect();
             for (part, g) in i.groups().unwrap_or_default().into_iter().enumerate() {
                 let group = groups.as_array().into_iter().flatten().find(|x| x["group"] == g);

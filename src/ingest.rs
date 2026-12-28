@@ -25,7 +25,7 @@ use crate::error::EsError;
 use crate::security::rights::{index as rights, Set};
 use crate::security::{forbidden, need_of, Who};
 use crate::storage::{
-    date_name, flat_settings, merged, setting, Check, Done, Engine, Idx, Merged, Op, Outcome,
+    self, date_name, flat_settings, merged, setting, Check, Done, Engine, Idx, Merged, Op, Outcome,
 };
 use crate::wal::Stamp;
 use doc::Doc;
@@ -194,7 +194,9 @@ fn write_batches(engine: &Engine, who: &Who, batches: Vec<Batch>, refresh: bool)
         let m = "this node does not have all data yet";
         return Err(EsError::new(503, "unavailable_shards_exception", m).into());
     }
-    let mut docs = Vec::with_capacity(batches.len());
+    let mut docs: Vec<Docs> = Vec::with_capacity(batches.len());
+    // Whether the documents are there already, and may have come before an index knew of routings.
+    let mut seen = Vec::with_capacity(batches.len());
     let mut open: Vec<Result<Option<Piped>, EsError>> = Vec::with_capacity(batches.len());
     for b in batches {
         let (alias, given) = (b.alias, b.index.clone());
@@ -223,6 +225,7 @@ fn write_batches(engine: &Engine, who: &Who, batches: Vec<Batch>, refresh: bool)
             continue;
         }
         docs.push(Docs { index: b.index, refresh, ops });
+        seen.push(b.seen);
         open.push(Ok(piped));
     }
     // What pipelines sent elsewhere comes after what stays.
@@ -232,7 +235,14 @@ fn write_batches(engine: &Engine, who: &Who, batches: Vec<Batch>, refresh: bool)
             docs.push(Docs { index: std::mem::take(to), refresh, ops: std::mem::take(ops) });
         }
     }
+    seen.resize(docs.len(), false);
+    let lost: Vec<_> = docs.iter_mut().zip(seen).map(|(d, seen)| routed(engine, d, seen)).collect();
     let mut done: Vec<Option<Written>> = store(engine, docs)?.into_iter().map(Some).collect();
+    for (w, l) in done.iter_mut().zip(lost) {
+        if let Some(Ok((_, w))) = w {
+            l.into_iter().for_each(|(at, e)| w.insert(at, Err(e)));
+        }
+    }
     let mut next = 0;
     let mut out = Vec::with_capacity(open.len());
     for o in open {
@@ -266,6 +276,45 @@ fn write_batches(engine: &Engine, who: &Who, batches: Vec<Batch>, refresh: bool)
         }));
     }
     Ok(out)
+}
+
+/// The routing that is needed where there is none.
+pub fn no_routing(index: &str, id: Option<&str>) -> EsError {
+    let m = format!("routing is required for [{index}]/[{}]", id.unwrap_or("null"));
+    EsError::bad("routing_missing_exception", m)
+}
+
+/// Gives documents the routing that belongs to the name they are written under. Those that cannot have it, or have none
+/// where one is needed, are taken out. Returns where they were, and what is wrong.
+fn routed(engine: &Engine, d: &mut Docs, seen: bool) -> Vec<(usize, EsError)> {
+    // What else is wrong with the name is found when it is written to.
+    let Ok(Some(idx)) = engine.find_target(&d.index) else { return vec![] };
+    let needed = !seen && idx.mapping.read().needs_routing();
+    let mut lost = Vec::new();
+    let mut own = None;
+    let (mut at, name) = (0, std::mem::take(&mut d.index));
+    d.ops.retain_mut(|op| {
+        at += 1;
+        // Nearly all have none, and then they get the same.
+        let r = match op.routing() {
+            None => own.get_or_insert_with(|| engine.routing_for(&name, &idx, None)).clone(),
+            r => engine.routing_for(&name, &idx, r),
+        };
+        let r = match r {
+            Ok(None) if needed => Err(no_routing(&idx.name, op.id())),
+            r => r,
+        };
+        match r {
+            Ok(r) => op.set_routing(r),
+            Err(e) => {
+                lost.push((at - 1, e));
+                return false;
+            }
+        }
+        true
+    });
+    d.index = name;
+    lost
 }
 
 /// The same for one batch.
@@ -438,8 +487,7 @@ fn new_part(
 /// Updates one document. Where an index has pipelines, all of the new document goes through them. So it is read
 /// here, and only written if nobody else did in the meantime.
 pub fn update(engine: &Engine, who: &Who, mut b: Batch, retries: usize, refresh: bool) -> Result<Written> {
-    let Some(Op::Update { id, body, check }) = b.ops.pop() else { return Ok(Ok((b.index, vec![]))) };
-    let op = Op::Update { id: id.clone(), body: body.clone(), check };
+    let Some(op @ Op::Update { .. }) = b.ops.pop() else { return Ok(Ok((b.index, vec![]))) };
     let is_plain = matches!(Pipes::of(engine, &b.index, None), Ok(Pipes { first: None, last: None }));
     if is_plain {
         b.ops.push(op);
@@ -450,9 +498,15 @@ pub fn update(engine: &Engine, who: &Who, mut b: Batch, retries: usize, refresh:
             return Ok(Err(e));
         }
     }
+    let mut one = Docs { index: b.index.clone(), refresh, ops: vec![op] };
+    let lost = routed(engine, &mut one, false).pop();
+    let Some(Op::Update { id, body, check, routing, moves }) = one.ops.pop() else {
+        let e = lost.map_or_else(|| EsError::new(500, "exception", "no result"), |l| l.1);
+        return Ok(Ok((b.index, vec![Err(e)])));
+    };
     let mut tries = 0;
     loop {
-        let r = update_once(engine, who, &b, &id, &body, check, refresh)?;
+        let r = update_once(engine, who, &b, (&id, &body, &routing, moves), check, refresh)?;
         let lost = r.as_ref().is_ok_and(|(_, l)| matches!(l.last(), Some(Err(e)) if e.status == 409));
         if !lost || check.seq.is_some() || tries >= retries.max(5) {
             return Ok(r);
@@ -466,32 +520,37 @@ fn update_once(
     engine: &Engine,
     who: &Who,
     b: &Batch,
-    id: &str,
-    body: &Value,
+    (id, body, routing, moves): (&str, &Value, &Option<String>, bool),
     mut check: Check,
     refresh: bool,
 ) -> Result<Written> {
     let idx = engine.find_target(&b.index)?;
     let name = idx.as_ref().map_or_else(|| b.index.clone(), |i| i.name.clone());
     let old = match idx {
-        Some(i) => crate::shards::read::get(engine, &[(i, id)])?.pop().flatten(),
+        Some(i) => crate::shards::read::get(engine, &[(i, id, routing.as_deref())])?.pop().flatten(),
         None => None,
     };
-    let version = old.as_ref().map(|r| r.version);
-    let new = merged(&name, id, || Ok(version), old.as_ref().map(|r| &*r.source), body)?;
+    let old = old.map(|r| storage::Doc {
+        source: r.source,
+        stamp: Stamp { seq: r.seq, version: r.version },
+        routing: r.routing,
+    });
+    let new = merged(&name, id, old.as_ref(), body)?;
     let new = match new {
         Ok(Merged::None) => {
-            let stamp = old.map_or(Stamp::default(), |r| Stamp { seq: r.seq, version: r.version });
+            let stamp = old.map_or(Stamp::default(), |d| d.stamp);
             let d = Done { id: id.into(), outcome: Outcome::Noop, stamp, place: None };
             return Ok(Ok((name, vec![Ok(d)])));
         }
         Ok(new) => Ok(new),
         Err(e) => Err(EsError::of(&e)),
     };
-    check.seq = check.seq.or(old.as_ref().map(|r| r.seq));
+    check.seq = check.seq.or(old.as_ref().map(|d| d.stamp.seq));
+    let create = old.is_none();
+    let routing = old.map_or(routing.clone(), |d| d.routing_after(routing, moves));
     let op = new.map(|new| match new {
-        Merged::Write(source) => Op::Index { id: Some(id.into()), source, create: old.is_none(), check },
-        _ => Op::Delete { id: id.into(), check },
+        Merged::Write(source) => Op::Index { id: Some(id.into()), source, create, check, routing },
+        _ => Op::Delete { id: id.into(), check, routing },
     });
     // What is wrong may tell what is in the document.
     let blind = is_blind(engine, who, &b.index);
@@ -520,13 +579,13 @@ fn run(engine: &Engine, pipes: &Pipes, index: &str, ops: Vec<Op>) -> (Vec<Op>, P
     let mut known = HashMap::new();
     let mut held = 0;
     for op in ops {
-        let (id, source, create, mut check) = match op {
-            Op::Index { id, source, create, check } => (id, source, create, check),
-            Op::Update { id, body, check } => {
+        let (id, source, create, mut check, routing) = match op {
+            Op::Index { id, source, create, check, routing } => (id, source, create, check, routing),
+            Op::Update { id, body, check, routing, moves } => {
                 match new_part(engine, pipes, &mut known, index, &id, body) {
                     Ok(Some(body)) => {
                         out.push(None);
-                        run.push(Op::Update { id, body, check });
+                        run.push(Op::Update { id, body, check, routing, moves });
                     }
                     Ok(None) => out.push(Some(Ok(dropped(Some(id), false)))),
                     Err(e) => out.push(Some(Err(EsError::of(&e)))),
@@ -543,6 +602,9 @@ fn run(engine: &Engine, pipes: &Pipes, index: &str, ops: Vec<Op>) -> (Vec<Op>, P
         let one = || -> Result<Option<Doc>> {
             let doc = doc.map_err(|e| Fail::new("x_content_parse_exception", e.to_string()))?;
             let mut d = Doc::new(doc, index, id.as_deref());
+            if let Some(r) = routing.filter(|r| !r.is_empty()) {
+                d.about.insert("_routing".into(), r.into());
+            }
             if create {
                 d.about.insert("_version".into(), NEW.into());
             }
@@ -566,6 +628,7 @@ fn run(engine: &Engine, pipes: &Pipes, index: &str, ops: Vec<Op>) -> (Vec<Op>, P
                 }
                 let id = d.text("_id").map(str::to_string);
                 let to = d.text("_index").unwrap_or(index).to_string();
+                let routing = d.text("_routing").map(str::to_string);
                 let source = Value::Object(d.source).to_string();
                 held += source.len();
                 if held > 4 * doc::MOST {
@@ -573,7 +636,7 @@ fn run(engine: &Engine, pipes: &Pipes, index: &str, ops: Vec<Op>) -> (Vec<Op>, P
                     out.push(Some(Err(EsError::of(&doc::too_large().into()))));
                     continue;
                 }
-                let op = Op::Index { id, source, create, check };
+                let op = Op::Index { id, source, create, check, routing };
                 if to == index {
                     run.push(op);
                 } else {

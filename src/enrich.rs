@@ -23,7 +23,7 @@ use crate::ingest::fail::Fail;
 use crate::mapping::{Mapping, Span, Target, SEQ_NO};
 use crate::query::{ip_num, str_term};
 use crate::search::{self, Pages, Snapshot};
-use crate::storage::{AliasAction, Engine, Idx};
+use crate::storage::{AliasAction, Engine, Idx, Routes};
 
 /// Where the state has the policies.
 pub const POLICIES: &str = "enrich_policy";
@@ -157,6 +157,7 @@ impl Policy {
         };
         let query = match def.get("query") {
             None => None,
+            Some(Value::Object(o)) if o.is_empty() => None,
             Some(q @ Value::Object(_)) => Some(q.clone()),
             Some(v) => return Err(wrong(format!("query doesn't support values of type: {}", token(v)))),
         };
@@ -777,7 +778,7 @@ impl Copy {
             _ => field.clone(),
         };
         drop(m);
-        let snap = search::snapshot(e, vec![idx.clone()])?;
+        let snap = search::snapshot(e, vec![idx.clone()], &Routes::default())?;
         let words = idx.fields.keyword;
         let part = |r: &SegmentReader| -> Result<Part> {
             let count = r.max_doc();

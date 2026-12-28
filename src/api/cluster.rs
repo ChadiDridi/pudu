@@ -186,7 +186,7 @@ impl Call<'_> {
             }
         }
         if let ("POST", [_, "_delete_by_query"]) = (m, p) {
-            match self.search_body(app).and_then(|b| self.deletes_some(&b)) {
+            match self.search_body(app).and_then(|b| self.deletes_some(app, p[0], &b)) {
                 Ok(false) => {}
                 Ok(true) => return None,
                 Err(e) => return Some(Err(e)),
@@ -225,9 +225,8 @@ impl Call<'_> {
         }
         let alone = match api {
             "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
-            | "_async_search" | "_query" | "_sql" | "_explain" | "_validate" | "_terms_enum" | "_render" => {
-                true
-            }
+            | "_async_search" | "_query" | "_sql" | "_explain" | "_validate" | "_terms_enum" | "_render"
+            | "_search_shards" => true,
             "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
             "_monitoring" | "_tasks" | "_security" => true,
             "_cluster" => p != ["_cluster", "settings"],
@@ -289,7 +288,7 @@ impl Call<'_> {
             a[k] = json!(a[k].as_u64().unwrap_or(0) + n);
         }
         a["batches"] = json!(a["total"].as_u64().unwrap_or(0).div_ceil(1000));
-        self.finish(app, "indices:data/write/delete/byquery", a)
+        self.finish(app, "indices:data/write/delete/byquery", 200, a)
     }
 
     /// A rollover that this node decided on. Another one may have been faster.

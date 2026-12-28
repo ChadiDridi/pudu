@@ -1,6 +1,6 @@
 //! Indices on disk: writing, refreshing, reading documents by id, cluster-wide state.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::{json, Map, Value};
-use tantivy::columnar::Column;
+use tantivy::columnar::{Column, StrColumn};
 use tantivy::index::SegmentId;
 use tantivy::indexer::{IndexWriterOptions, LogMergePolicy, NoMergePolicy, UserOperation};
 use tantivy::schema::document::{ReferenceValue, ReferenceValueLeaf};
@@ -30,7 +30,7 @@ use crate::analysis::Analysis;
 use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
-use crate::mapping::{self, DynamicStrings, Flat, Mapping, Target, IGNORED, SEQ_NO, VERSION};
+use crate::mapping::{self, DynamicStrings, Flat, Mapping, Target, IGNORED, ROUTING, SEQ_NO, VERSION};
 use crate::remote::{Clusters, Remote};
 use crate::room::Room;
 use crate::search::SourceFilter;
@@ -38,9 +38,11 @@ use crate::security::rights::{self, Sight};
 use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
 use crate::{dates, enrich, entry, error::EsError, security};
+pub use routes::Routes;
 
 pub mod abroad;
 pub mod restore;
+mod routes;
 
 /// Tantivy fields, the same in every index. See `mapping` for what goes where.
 #[derive(Clone, Copy)]
@@ -110,15 +112,21 @@ pub enum Op {
         source: String,
         create: bool,
         check: Check,
+        routing: Option<String>,
     },
     Update {
         id: String,
         body: Value,
         check: Check,
+        /// Where the document is, and what a new one gets.
+        routing: Option<String>,
+        /// Whether one that is there gets this routing too.
+        moves: bool,
     },
     Delete {
         id: String,
         check: Check,
+        routing: Option<String>,
     },
 }
 
@@ -136,6 +144,7 @@ pub struct Done {
 pub struct Doc {
     pub source: String,
     pub stamp: Stamp,
+    pub routing: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -288,8 +297,19 @@ impl Document for Queued {
     }
 }
 
-/// The columns with the sequence number and the version.
-type Stamps = (Option<Column<i64>>, Option<Column<i64>>);
+/// What documents have besides their fields.
+struct Stamps {
+    seq: Option<Column<i64>>,
+    version: Option<Column<i64>>,
+    routing: Option<StrColumn>,
+}
+
+/// A document that was written since the last commit.
+#[derive(Clone)]
+struct Fresh {
+    source: Arc<str>,
+    routing: Option<Arc<str>>,
+}
 
 struct WriteState {
     writer: Option<IndexWriter<Queued>>,
@@ -298,7 +318,7 @@ struct WriteState {
     /// Set when the log holds writes the writer does not know about.
     replay: bool,
     /// Explicit ids written since the last commit; without a source it is a deletion.
-    pending: HashMap<String, (Option<Arc<str>>, Stamp)>,
+    pending: HashMap<String, (Option<Fresh>, Stamp)>,
     pending_bytes: usize,
     next_seq: u64,
     /// The last entry of the cluster log that is in here.
@@ -389,7 +409,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 const CHARS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
 
-/// The part of an index with `n` of them that a document belongs to.
+/// The part of an index with `n` of them that a document belongs to, by its routing or its id.
 pub fn part_of(id: &str, n: u32) -> u32 {
     // Those that a part made up say which one it was.
     let b = id.as_bytes();
@@ -661,11 +681,12 @@ impl Idx {
         w.pending_bytes = 0;
         for r in w.wal.replay()? {
             match r {
-                Record::Index { id, fresh, source, stamp } => {
+                Record::Index { id, fresh, source, stamp, routing } => {
                     let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
                     w.next_seq = w.next_seq.max(stamp.seq + 1);
-                    let doc = self.build(&id, &source, stamp, w)?;
-                    self.put(w, &id, fresh, &source, stamp, doc)?;
+                    let routing = routing.as_deref();
+                    let doc = self.build(&id, &source, stamp, routing, w)?;
+                    self.put(w, (&id, fresh), (&source, routing), stamp, doc)?;
                 }
                 Record::Delete { id, stamp } => {
                     let stamp = stamp.unwrap_or(Stamp { seq: w.next_seq, version: 1 });
@@ -680,10 +701,17 @@ impl Idx {
 
     /// The document to index, after the objects of its `nested` fields. Nothing if the index has to
     /// learn about it first, see `WriteState::learned`.
-    fn build(&self, id: &str, source: &str, stamp: Stamp, w: &mut WriteState) -> Result<Vec<Built>> {
+    fn build(
+        &self,
+        id: &str,
+        source: &str,
+        stamp: Stamp,
+        routing: Option<&str>,
+        w: &mut WriteState,
+    ) -> Result<Vec<Built>> {
         let parsed: Map<String, Value> = serde_json::from_str(source)
             .map_err(|e| EsError::bad("document_parsing_exception", format!("failed to parse: {e}")))?;
-        let mut flat = Flat::default();
+        let mut flat = Flat::of(id, routing);
         // The mapping rarely changes, but finding out needs a full pass, so take the write lock.
         // Nobody else writes to this index now, and readers only hold the lock briefly.
         let changed = {
@@ -710,6 +738,9 @@ impl Idx {
         }
         for p in std::mem::take(&mut flat.ignored) {
             mapping::push(&mut flat.keyword, IGNORED, OwnedValue::Str(p));
+        }
+        if let Some(r) = routing {
+            mapping::push(&mut flat.keyword, ROUTING, OwnedValue::Str(r.into()));
         }
         flat.number.push((SEQ_NO.into(), OwnedValue::I64(stamp.seq as i64)));
         if stamp.version != 1 {
@@ -770,9 +801,8 @@ impl Idx {
     fn put(
         &self,
         w: &mut WriteState,
-        id: &str,
-        fresh: bool,
-        source: &str,
+        (id, fresh): (&str, bool),
+        (source, routing): (&str, Option<&str>),
         stamp: Stamp,
         mut docs: Vec<Built>,
     ) -> Result<()> {
@@ -784,7 +814,10 @@ impl Idx {
                 None => source.into(),
                 Some(s) => serde_json::from_str(source).map(|v| source_part(s, &v))?.into(),
             };
-            w.pending.insert(id.to_string(), (Some(seen), stamp));
+            w.pending.insert(
+                id.to_string(),
+                (Some(Fresh { source: seen, routing: routing.map(Into::into) }), stamp),
+            );
         }
         w.queue.wait();
         let last = docs.pop().map(|d| Queued::new(d, source.len(), &w.queue));
@@ -919,15 +952,19 @@ impl Idx {
                 continue;
             }
             entry::go_to(place + i as u64);
-            let (id, source, create, check) = match op {
-                Op::Index { id, source, create, check } => (id, source, create, check),
-                Op::Update { id, body, check } => {
+            let (id, source, create, check, routing) = match op {
+                Op::Index { id, source, create, check, routing } => (id, source, create, check, routing),
+                Op::Update { id, body, check, routing, moves } => {
                     if let Err(e) = self.current(w, &id).and_then(|c| check.test(&id, c)) {
                         out.push(Err(e));
                         continue;
                     }
-                    match self.merge_update(w, &id, body)? {
-                        Ok(Merged::Write(source)) => (Some(id), source, false, Check::default()),
+                    let (old, merged) = self.merge_update(w, &id, body)?;
+                    match merged {
+                        Ok(Merged::Write(source)) => {
+                            let r = old.map_or(routing.clone(), |d| d.routing_after(&routing, moves));
+                            (Some(id), source, false, Check::default(), r)
+                        }
                         Ok(Merged::Delete) => {
                             let d = self.delete_one(w, id)?;
                             out.push(Ok(d));
@@ -944,7 +981,7 @@ impl Idx {
                         }
                     }
                 }
-                Op::Delete { id, check } => {
+                Op::Delete { id, check, .. } => {
                     let r = self.current(w, &id).and_then(|c| check.test(&id, c));
                     out.push(match r {
                         Ok(()) => Ok(self.delete_one(w, id)?),
@@ -976,7 +1013,13 @@ impl Idx {
             }
             let version = check.external.map_or(current.map_or(1, |c| c.version + 1), |e| e.0);
             let stamp = Stamp { seq: w.next_seq, version };
-            let doc = match self.build(&id, &source, stamp, w) {
+            if routing.as_ref().is_some_and(|r| r.len() > routes::MAX_ROUTING) {
+                let m = format!("[routing] must not be longer than {} bytes", routes::MAX_ROUTING);
+                out.push(Err(EsError::bad("illegal_argument_exception", m).into()));
+                continue;
+            }
+            let routing = routing.as_deref();
+            let doc = match self.build(&id, &source, stamp, routing, w) {
                 Ok(d) => d,
                 Err(e) => {
                     out.push(Err(e));
@@ -987,8 +1030,8 @@ impl Idx {
                 continue;
             }
             w.next_seq += 1;
-            w.wal.buffer(if fresh { OP_FRESH } else { OP_INDEX }, &id, stamp, source.as_bytes());
-            self.put(w, &id, fresh, &source, stamp, doc)?;
+            w.wal.buffer(if fresh { OP_FRESH } else { OP_INDEX }, &id, stamp, routing, source.as_bytes());
+            self.put(w, (&id, fresh), (&source, routing), stamp, doc)?;
             let outcome = if current.is_some() { Outcome::Updated } else { Outcome::Created };
             out.push(Ok(Done { id, outcome, stamp, place: None }));
         }
@@ -1008,7 +1051,7 @@ impl Idx {
     fn look_at(&self, w: &mut WriteState, op: Op) -> Result<()> {
         let source = match op {
             Op::Index { source, .. } => source,
-            Op::Update { id, body, .. } => match self.merge_update(w, &id, body)? {
+            Op::Update { id, body, .. } => match self.merge_update(w, &id, body)?.1 {
                 Ok(Merged::Write(s)) => s,
                 _ => return Ok(()),
             },
@@ -1027,7 +1070,7 @@ impl Idx {
         let outcome = if current.is_some() { Outcome::Deleted } else { Outcome::NotFound };
         if current.is_some() {
             w.next_seq += 1;
-            w.wal.buffer(OP_DELETE, &id, stamp, b"");
+            w.wal.buffer(OP_DELETE, &id, stamp, None, b"");
             self.remove(w, &id, stamp)?;
         }
         Ok(Done { id, outcome, stamp, place: None })
@@ -1035,8 +1078,8 @@ impl Idx {
 
     /// The last write of a document, `None` if there is none or it was a deletion.
     fn current(&self, w: &WriteState, id: &str) -> Result<Option<Stamp>> {
-        if let Some((source, stamp)) = w.pending.get(id) {
-            return Ok(source.as_ref().map(|_| *stamp));
+        if let Some((doc, stamp)) = w.pending.get(id) {
+            return Ok(doc.as_ref().map(|_| *stamp));
         }
         let s = self.reader.searcher();
         find_id(&s, self.fields.id, id)?.map(|a| self.stamp(&s, a)).transpose()
@@ -1053,7 +1096,11 @@ impl Idx {
         if let Some(c) = m.get(&r.segment_id()) {
             return Ok(c.clone());
         }
-        let c = Arc::new((open(SEQ_NO)?, open(VERSION)?));
+        let routing = match Col::open(r, &Target::Keyword(ROUTING.into()))? {
+            Col::S(_, c) => Some(c),
+            _ => None,
+        };
+        let c = Arc::new(Stamps { seq: open(SEQ_NO)?, version: open(VERSION)?, routing });
         m.insert(r.segment_id(), c.clone());
         Ok(c)
     }
@@ -1063,27 +1110,32 @@ impl Idx {
         let cols = self.stamp_columns(s.segment_reader(a.segment_ord))?;
         let get =
             |c: &Option<Column<i64>>, or| c.as_ref().and_then(|c| c.first(a.doc_id)).map_or(or, |v| v as u64);
-        Ok(Stamp { seq: get(&cols.0, 0), version: get(&cols.1, 1) })
+        Ok(Stamp { seq: get(&cols.seq, 0), version: get(&cols.version, 1) })
+    }
+
+    fn doc(&self, s: &Searcher, a: DocAddress) -> Result<Doc> {
+        let (source, stamp) = (stored(s, &self.fields, a)?.1, self.stamp(s, a)?);
+        Ok(Doc { source, stamp, routing: self.routing(s, a)? })
     }
 
     /// The place of every segment when they are put in the order they were written, so that
     /// documents that are sorted alike come in that order. Tantivy puts the largest first.
     pub fn ranks(&self, s: &Searcher) -> tantivy::Result<Vec<u32>> {
-        let first = |r| Ok(self.stamp_columns(r)?.0.as_ref().map_or(0, |c| c.min_value()));
+        let first = |r| Ok(self.stamp_columns(r)?.seq.as_ref().map_or(0, |c| c.min_value()));
         Ok(in_order(s.segment_readers().iter().map(first).collect::<tantivy::Result<_>>()?))
     }
 
-    /// What a partial update makes of a document.
-    fn merge_update(&self, w: &WriteState, id: &str, body: Value) -> Result<Result<Merged>> {
+    /// What a partial update makes of a document, and what it was before.
+    fn merge_update(&self, w: &WriteState, id: &str, body: Value) -> Result<(Option<Doc>, Result<Merged>)> {
         let old = match w.pending.get(id) {
-            Some(p) => p.0.as_deref().map(str::to_string),
-            None => match find_id(&self.reader.searcher(), self.fields.id, id)? {
-                Some(a) => Some(stored(&self.reader.searcher(), &self.fields, a)?.1),
-                None => None,
-            },
+            Some((d, stamp)) => d.as_ref().map(|d| d.doc(*stamp)),
+            None => {
+                let s = self.reader.searcher();
+                find_id(&s, self.fields.id, id)?.map(|a| self.doc(&s, a)).transpose()?
+            }
         };
-        let version = || Ok(self.current(w, id)?.map(|s| s.version));
-        merged(&self.title(), id, version, old.as_deref(), &body)
+        let new = merged(&self.title(), id, old.as_ref(), &body)?;
+        Ok((old, new))
     }
 
     fn commit_locked(&self, w: &mut WriteState, force: bool) -> Result<()> {
@@ -1146,24 +1198,21 @@ impl Idx {
 
     /// Reads a document by id, including writes that are not searchable yet.
     pub fn get(&self, id: &str) -> Result<Option<Doc>> {
-        let read = |s: &Searcher, a| -> Result<Doc> {
-            Ok(Doc { source: stored(s, &self.fields, a)?.1, stamp: self.stamp(s, a)? })
-        };
         if self.dirty.load(Ordering::Acquire) {
             let mut w = self.write.lock();
             self.ensure_writer(&mut w)?;
-            if let Some(p) = w.pending.get(id) {
-                return Ok(p.0.as_deref().map(|s| Doc { source: s.to_string(), stamp: p.1 }));
+            if let Some((d, stamp)) = w.pending.get(id) {
+                return Ok(d.as_ref().map(|d| d.doc(*stamp)));
             }
             let s = self.reader.searcher();
             if let Some(a) = find_id(&s, self.fields.id, id)? {
-                return Ok(Some(read(&s, a)?));
+                return Ok(Some(self.doc(&s, a)?));
             }
             // It may have a generated id, which only the writer knows.
             self.commit_locked(&mut w, false)?;
         }
         let s = self.reader.searcher();
-        find_id(&s, self.fields.id, id)?.map(|a| read(&s, a)).transpose()
+        find_id(&s, self.fields.id, id)?.map(|a| self.doc(&s, a)).transpose()
     }
 
     pub fn delete_by_query(&self, q: &Value) -> Result<usize> {
@@ -1336,10 +1385,9 @@ impl Idx {
         let mut w = self.write.lock();
         // What was written before this has to be on disk first.
         w.wal.sync()?;
-        self.mapping
-            .write()
-            .merge_json(m)
-            .map_err(|e| EsError::bad("illegal_argument_exception", e.to_string()))?;
+        self.mapping.write().merge_json(m).map_err(|e| {
+            e.downcast().unwrap_or_else(|e| EsError::bad("illegal_argument_exception", e.to_string()))
+        })?;
         self.changed();
         self.save_meta()
     }
@@ -1570,7 +1618,7 @@ fn stored_id(s: &Searcher, f: &Fields, a: DocAddress) -> Result<String> {
 /// Whether a query only uses the inverted index and the columns, not a script.
 fn simple(q: &dyn tantivy::query::Query) -> bool {
     let s = format!("{q:?}");
-    !["Scan(", "Rescore(", "Nested(", "Found("].iter().any(|k| s.contains(k))
+    !["Scan(", "Rescore(", "Nested(", "Found(", "LateParsingQuery"].iter().any(|k| s.contains(k))
 }
 
 /// The fields that are kept beside the source, if that does not have everything.
@@ -1588,16 +1636,20 @@ pub fn stored(s: &Searcher, f: &Fields, a: DocAddress) -> Result<(String, String
     Ok((id, String::from_utf8(src)?))
 }
 
+impl Fresh {
+    fn doc(&self, stamp: Stamp) -> Doc {
+        Doc { source: self.source.to_string(), stamp, routing: self.routing.as_deref().map(str::to_string) }
+    }
+}
+
+/// In the body of an update that `_update_by_query` makes.
+pub const BY_QUERY: &str = "pudu_by_query";
+
 /// What a partial update makes of the source of a document, if there is one.
-pub fn merged(
-    title: &str,
-    id: &str,
-    version: impl FnOnce() -> Result<Option<u64>>,
-    old: Option<&str>,
-    body: &Value,
-) -> Result<Result<Merged>> {
+pub fn merged(title: &str, id: &str, old: Option<&Doc>, body: &Value) -> Result<Result<Merged>> {
+    let source = old.map(|d| &*d.source);
     // Without its other fields a document would come back with only the new ones.
-    if old == Some("") {
+    if source == Some("") {
         return Ok(Err(EsError::bad(
             "document_source_missing_exception",
             format!("[{id}]: document source missing"),
@@ -1608,7 +1660,7 @@ pub fn merged(
         let bad =
             |m: String| EsError::bad("illegal_argument_exception", format!("failed to execute script: {m}"));
         let empty = json!({});
-        let (op, source) = match (old, body.get("upsert")) {
+        let (op, source) = match (source, body.get("upsert")) {
             (Some(s), _) => ("index", serde_json::from_str(s)?),
             (None, u) if body.get("scripted_upsert") == Some(&Value::Bool(true)) => {
                 ("create", u.unwrap_or(&empty).clone())
@@ -1616,21 +1668,27 @@ pub fn merged(
             (None, Some(u)) => return Ok(Ok(Merged::Write(u.to_string()))),
             (None, None) => return Ok(Err(missing(id))),
         };
-        let meta =
-            json!({"_index": title, "_id": id, "_version": version()?, "_now": dates::now_ms(), "op": op});
+        let version = old.map(|d| d.stamp.version);
+        let mut meta =
+            json!({"_index": title, "_id": id, "_version": version, "_now": dates::now_ms(), "op": op});
+        if let (Some(d), 9..) = (old, entry::level()) {
+            meta["_routing"] = json!(d.routing);
+        }
         let meta = meta.as_object().cloned().unwrap_or_default();
-        return Ok(match crate::script::event::change(script, meta, &source) {
-            Err(m) => Err(bad(m).into()),
-            Ok(c) => Ok(match c.op.as_str() {
-                "none" => Merged::None,
-                "delete" if old.is_none() => Merged::None,
-                "delete" => Merged::Delete,
-                _ => Merged::Write(c.source.to_string()),
-            }),
-        });
+        return Ok(
+            match crate::script::event::change(script, meta, &source, &[], body.get(BY_QUERY).is_some()) {
+                Err(m) => Err(bad(m).into()),
+                Ok(c) => Ok(match c.op.as_str() {
+                    "none" => Merged::None,
+                    "delete" if old.is_none() => Merged::None,
+                    "delete" => Merged::Delete,
+                    _ => Merged::Write(c.source.to_string()),
+                }),
+            },
+        );
     }
     let doc = body.get("doc");
-    let Some(old) = old else {
+    let Some(old) = source else {
         let upsert = match body.get("upsert") {
             Some(u) => Some(u),
             None if body.get("doc_as_upsert") == Some(&Value::Bool(true)) => doc,
@@ -1757,7 +1815,7 @@ pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Result<Mapping
     m.coerce = !is("mapping.coerce", "false");
     m.ignore_beyond = is("mapping.total_fields.ignore_dynamic_beyond_limit", "true");
     let reads = settings.get(READS).and_then(Value::as_u64).unwrap_or(1);
-    (m.modern, m.analyzed, m.versions) = (reads >= 2, reads >= 3, reads >= 4);
+    (m.modern, m.analyzed, m.versions, m.routed) = (reads >= 2, reads >= 3, reads >= 4, reads >= 5);
     match setting(settings, "query.default_field") {
         None | Some(Value::Null) => {}
         Some(Value::Array(l)) => m.usual = l.iter().map(text).collect(),
@@ -1797,6 +1855,7 @@ pub struct Resolved {
     pub sights: Option<Value>,
     /// The other clusters that it is about.
     pub clusters: Option<Clusters>,
+    pub routes: Routes,
 }
 
 /// Everything that is not an index: templates, aliases, ingest pipelines, saved UI objects.
@@ -2294,12 +2353,14 @@ impl Engine {
             // The indices behind a data stream are hidden, the stream is not.
             let behind = self.shown_streams("*", hidden);
             let list = map.values().filter(|i| shown(i) || behind.contains(&i.name)).cloned().collect();
-            return Ok(Resolved { list, sights: None, clusters: None });
+            return Ok(Resolved::new(list, None));
         }
         let aliases = self.aliases();
         let streams = self.streams();
         // An index can be found in several ways. What is seen in one of them is seen.
         let mut out: BTreeMap<String, (Arc<Idx>, Vec<Sight>)> = BTreeMap::new();
+        // The routing that each of these ways has.
+        let mut ways: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
         for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             if let Some(ex) = part.strip_prefix('-') {
                 let behind = self.shown_streams(ex, true);
@@ -2309,8 +2370,9 @@ impl Engine {
             let part = &*date_name(part)?;
             let wild = part.contains('*');
             let (mut hit, mut denied) = (wild, false);
-            let mut add = |n: &str, sight: Option<Sight>| match (map.get(n), sight) {
+            let mut add = |n: &str, sight: Option<Sight>, routing: Option<&str>| match (map.get(n), sight) {
                 (Some(i), Some(s)) => {
+                    ways.entry(n.to_string()).or_default().push(routing.map(str::to_string));
                     out.entry(n.to_string()).or_insert_with(|| (i.clone(), vec![])).1.push(s);
                     hit = true;
                 }
@@ -2321,14 +2383,21 @@ impl Engine {
                 if !wild || part.starts_with('.') || shown(i) {
                     let own = streams.iter().filter(|(_, d)| d.0.contains(n)).map(|(s, _)| may(s));
                     let ways: Vec<Sight> = own.chain([may(n)]).flatten().collect();
-                    add(n, rights::any(ways));
+                    add(n, rights::any(ways), None);
                 }
             }
             for (a, t) in aliases.iter().filter(|(a, _)| glob(part, a)) {
                 let way = may(a);
                 for (n, o) in t {
                     if !wild || hidden || part.starts_with('.') || o["is_hidden"] != true {
-                        add(n, way.clone().map(|s| rights::both(s, o.get("filter").cloned())));
+                        let routing = o.get("search_routing").and_then(Value::as_str);
+                        add(
+                            n,
+                            way.clone().map(|s| {
+                                rights::both(s, o.get("filter").filter(|f| **f != json!({})).cloned())
+                            }),
+                            routing,
+                        );
                     }
                 }
             }
@@ -2336,7 +2405,7 @@ impl Engine {
                 let shown = hidden || !wild || part.starts_with('.') || !hide && !s.starts_with('.');
                 if shown {
                     let way = may(s);
-                    l.iter().for_each(|n| add(n, way.clone()));
+                    l.iter().for_each(|n| add(n, way.clone(), None));
                 }
             }
             if !hit && !ignore_missing {
@@ -2353,7 +2422,8 @@ impl Engine {
             list.push(i);
         }
         let limited = sights.values().any(|s| !s.is_null());
-        Ok(Resolved { list, sights: limited.then(|| sights.into()), clusters: None })
+        let routes = Routes::by_ways(ways.into_iter());
+        Ok(Resolved { routes, ..Resolved::new(list, limited.then(|| sights.into())) })
     }
 
     /// The indices behind each data stream, and whether it is hidden.
@@ -2591,7 +2661,10 @@ impl Engine {
         if let Some(m) = body.get("mappings") {
             mapping.merge_new(m).map_err(|e| match e.is::<EsError>() {
                 true => e,
-                false => EsError::bad("mapper_parsing_exception", e.to_string()).into(),
+                false => {
+                    let m = format!("Failed to parse mapping: {e}");
+                    EsError::bad("mapper_parsing_exception", m).into()
+                }
             })?;
         }
         // Nothing is sorted in advance here, but a name that is wrong is wrong.
@@ -2841,6 +2914,7 @@ impl Engine {
                                 opts.insert(k.clone(), v.clone());
                             }
                             "filter" if v.is_null() => {}
+                            "filter" if v == &json!({}) && entry::level() >= 9 => {}
                             "filter" => {
                                 if let Some(i) = self.index(index) {
                                     crate::search::query_for(&i, &i.snapshot(), v)?;

@@ -233,7 +233,7 @@ fn fill(app: &App, job: &Job, repo: &Repo, id: &str, uuid: &str, i: &IndexData) 
     for (n, p) in parts.iter().enumerate() {
         let stage = Stage::new(e, &format!("{id}-{uuid}-{n}"))?;
         get(&[p], &stage.0)?;
-        let from = e.open_files(&stage.0, &json!({"mappings": i.mappings}))?;
+        let from = e.open_files(&stage.0, &json!({"mappings": i.mappings, "settings": i.settings}))?;
         from.read_all(BATCH, |ops| {
             go_on()?;
             put(app, job, uuid, ops)
@@ -246,9 +246,13 @@ fn fill(app: &App, job: &Job, repo: &Repo, id: &str, uuid: &str, i: &IndexData) 
 fn put(app: &App, job: &Job, uuid: &str, ops: Vec<Op>) -> Result<()> {
     let again = |ops: &[Op]| -> Vec<Op> {
         let one = |o: &Op| match o {
-            Op::Index { id, source, create, check } => {
-                Op::Index { id: id.clone(), source: source.clone(), create: *create, check: *check }
-            }
+            Op::Index { id, source, create, check, routing } => Op::Index {
+                id: id.clone(),
+                source: source.clone(),
+                create: *create,
+                check: *check,
+                routing: routing.clone(),
+            },
             _ => unreachable!("only documents are restored"),
         };
         ops.iter().map(one).collect()

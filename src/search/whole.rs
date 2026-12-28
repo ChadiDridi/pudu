@@ -21,7 +21,7 @@ pub fn known_as(e: &Engine, mut l: Vec<(usize, Arc<Idx>)>, name: &str) -> Result
         s.names.push((shown, at + n.unwrap_or(1)));
         let searcher = i.searcher()?;
         if n.is_some() {
-            divided.push((at, i));
+            divided.push((at, i, None));
             s.here.push(Place { at, idx, searcher, part: None, number: 0 });
         } else {
             s.here.push(Place { at, idx, searcher, part: Some(i), number: 0 });
@@ -129,10 +129,7 @@ pub fn finds(snap: &Snapshot, q: Option<&Value>, l: &[(usize, DocAddress)]) -> R
             for (a, n) in l {
                 let there = a.doc_id < r.max_doc() && !r.is_deleted(a.doc_id);
                 out[*n] = there
-                    && found.as_mut().is_none_or(|s| {
-                        let at = if s.doc() < a.doc_id { s.seek(a.doc_id) } else { s.doc() };
-                        at == a.doc_id
-                    });
+                    && found.as_mut().is_none_or(|s| s.seek_danger(a.doc_id) == SeekDangerResult::Found);
             }
         }
         failure.check()?;
@@ -210,9 +207,10 @@ impl Whole<'_> {
                     _ => snap.place(*at).map_or(Ok(vec![]), |p| written(p, &q, *max))?,
                 })
             }
-            Wish::Read(l) => {
+            Wish::Read(l) | Wish::ReadRouted(l) => {
                 self.check(l)?;
-                Found::Rows(rows(snap, &mut self.visit, l)?.into_iter().map(Some).collect())
+                let l = rows(snap, &mut self.visit, l)?.into_iter().map(Some).collect();
+                Found::rows(l, matches!(wish, Wish::ReadRouted(_)))
             }
             Wish::Suggest(body, now) => {
                 let body = self.sees.body(body)?;

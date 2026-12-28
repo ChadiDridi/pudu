@@ -10,9 +10,8 @@ use indexmap::IndexSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tantivy::query::{EnableScoring, Weight};
 use tantivy::schema::Field;
-use tantivy::{BitSet, DocAddress, DocId, Score, SegmentReader};
+use tantivy::{DocAddress, DocId, Score, SegmentReader};
 
 use super::category::{Category, Sorter};
 use super::sums::{best, gather, one, Chosen, Cluster, Compared, Line, Moments, Sample, Texts, Together};
@@ -27,13 +26,18 @@ use crate::fields;
 use crate::formats::{DateFormat, Format};
 use crate::geo;
 use crate::halt;
+use crate::lazy::{Sift, Sifted};
 use crate::mapping::Target;
 use crate::query::{ip_num, Ctx};
-use crate::scan::{bitset, Level};
+use crate::scan::Level;
 use crate::script::V;
 use crate::search::{self, At, Hit, Ranked, SortColumn, SortPlan};
 use crate::sketch::{hash_bytes, mix, Distinct, Quantiles};
 use crate::version::Version;
+
+mod kin;
+pub use kin::settle;
+use kin::Sides;
 
 /// A segment only reports its largest terms beyond this many.
 const MAX_SEGMENT_TERMS: usize = 50_000;
@@ -44,7 +48,7 @@ const MAX_SEGMENT_BUCKETS: usize = 2_000_000;
 pub struct Plan {
     agg: Agg,
     target: Target,
-    weights: Vec<Arc<dyn Weight>>,
+    filters: Vec<Sift>,
     /// The values that a bucket has several of, or that a metric needs besides its own.
     parts: Vec<Target>,
     /// What documents without a value count as, here and in each of the parts.
@@ -61,6 +65,8 @@ pub struct Plan {
     level: (Option<String>, Option<String>),
     names: Field,
     env: Option<Arc<Env>>,
+    /// Who the parents or children are that it is about.
+    sides: Option<Sides>,
     subs: Vec<Plan>,
 }
 
@@ -326,14 +332,14 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
             Kind::Test { filters, .. } => filters.iter().flatten().collect(),
             _ => vec![],
         };
-        let mut weights: Vec<Arc<dyn Weight>> = Vec::new();
+        let mut filters = Vec::new();
         for q in queries {
-            weights.push(ctx.parse(q)?.weight(EnableScoring::disabled_from_searcher(ctx.searcher))?.into());
+            filters.push(Sift::new(&*ctx.parse(q)?, ctx.searcher)?);
         }
         if let (Kind::Missing { field }, Target::Text(_)) = (&a.kind, &target) {
             // Text has no column; its field name is indexed instead.
             let q = ctx.parse(&json!({"exists": {"field": field}}))?;
-            weights.push(q.weight(EnableScoring::disabled_from_searcher(ctx.searcher))?.into());
+            filters.push(Sift::new(&*q, ctx.searcher)?);
         }
         let mut level = (ctx.path.clone(), None);
         let mut inside = ctx.clone();
@@ -353,6 +359,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
                 level.1.clone_from(path);
                 inside = ctx.inside(path.clone());
             }
+            Kind::Kin { .. } => inside = ctx.inside(None),
             _ => {}
         }
         let list: Vec<&Part> = match &a.kind {
@@ -438,7 +445,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
         out.push(Plan {
             agg,
             target,
-            weights,
+            filters,
             parts,
             missing,
             missing_parts,
@@ -453,6 +460,10 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
                 | Kind::Test { .. }
                 | Kind::Categories { .. }
                 | Kind::Terms { words: Some(_), .. } => Some(ctx.env()),
+                _ => None,
+            },
+            sides: match &a.kind {
+                Kind::Kin { up, child } => Sides::new(ctx, *up, child)?,
                 _ => None,
             },
             subs: plan(&a.subs, &inside, info)?,
@@ -522,6 +533,10 @@ pub enum Partial {
     Sample(Sample),
     Clusters(Vec<(Cluster, Vec<Partial>)>),
     Categories(Vec<Category>),
+    /// What documents have in the field that says who their parents or children are. Only until `settle`, so no
+    /// other node gets to see it.
+    #[serde(skip)]
+    Kin(FxHashSet<String>),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -592,6 +607,7 @@ impl Partial {
             | Kind::Matrix { .. }
             | Kind::Nested { .. }
             | Kind::Reverse { .. }
+            | Kind::Kin { .. }
             | Kind::Global
             | Kind::Chance { .. }
             | Kind::Missing { .. } => Partial::Buckets(FxHashMap::default(), 0),
@@ -640,6 +656,7 @@ impl Partial {
             (Partial::Sample(a), Partial::Sample(b)) => a.merge(b),
             (Partial::Clusters(a), Partial::Clusters(b)) => a.extend(b),
             (Partial::Categories(a), Partial::Categories(b)) => a.extend(b),
+            (Partial::Kin(a), Partial::Kin(b)) => a.extend(b),
             _ => unreachable!("partial results of different aggregations"),
         }
     }
@@ -720,8 +737,8 @@ enum Work {
         /// Whether a cell seen before touches the bounds.
         inside: FxHashMap<u64, bool>,
     },
-    Filters(Vec<BitSet>, bool),
-    Matrix(Vec<BitSet>),
+    Filters(Vec<Sifted>, bool),
+    Matrix(Vec<Sifted>),
     All,
     /// Counts of the texts in each bucket, by their raw values.
     Texts {
@@ -737,7 +754,7 @@ enum Work {
     },
     Groups {
         cols: [Col; 2],
-        who: [Option<BitSet>; 2],
+        who: [Option<Sifted>; 2],
         paired: bool,
         out: Vec<(Moments, Moments)>,
     },
@@ -791,7 +808,10 @@ enum Work {
     Nested(Level, Level),
     /// The level to go back to, and the last document of it in each bucket.
     Reverse(Level, FxHashMap<u32, DocId>),
-    Missing(Col, Option<BitSet>),
+    /// The field that parents and children share, that with the kinds, the kind that counts, and what was in the
+    /// first for each bucket.
+    Kin(Col, Col, Option<u64>, FxHashSet<(u32, u64)>),
+    Missing(Col, Option<Sifted>),
     Stats(Col, Vec<Stats>),
     Distinct {
         col: Col,
@@ -1107,7 +1127,7 @@ impl Node {
                 Work::Together { cols, mode: *mode, out: vec![] }
             }
             Kind::Test { filters, how, .. } => {
-                let mut sets = p.weights.iter().map(|w| bitset(&**w, r));
+                let mut sets = p.filters.iter().map(|f| f.open(r));
                 let mut who = [None, None];
                 for (w, f) in who.iter_mut().zip(filters) {
                     if f.is_some() {
@@ -1181,11 +1201,11 @@ impl Node {
                 Work::Cells { col, grid: *grid, precision: *precision, bounds, inside }
             }
             Kind::Filter { .. } | Kind::Filters { .. } => Work::Filters(
-                p.weights.iter().map(|w| bitset(&**w, r)).collect::<tantivy::Result<_>>()?,
+                p.filters.iter().map(|f| f.open(r)).collect::<tantivy::Result<_>>()?,
                 matches!(p.agg.kind, Kind::Filters { other: Some(_), .. }),
             ),
             Kind::Matrix { .. } => {
-                Work::Matrix(p.weights.iter().map(|w| bitset(&**w, r)).collect::<tantivy::Result<_>>()?)
+                Work::Matrix(p.filters.iter().map(|f| f.open(r)).collect::<tantivy::Result<_>>()?)
             }
             Kind::Global | Kind::Chance { .. } => Work::All,
             Kind::Nested { .. } => Work::Nested(
@@ -1196,10 +1216,19 @@ impl Node {
                 Work::Reverse(Level::open(r, p.names, p.level.1.as_deref())?, FxHashMap::default())
             }
             // Then nothing is missing.
+            Kind::Kin { .. } => match &p.sides {
+                Some(s) => {
+                    let (col, kinds) = s.open(r)?;
+                    let kind = match &kinds {
+                        Col::S(_, words) => words.dictionary().term_ord(&s.kind)?,
+                        _ => None,
+                    };
+                    Work::Kin(col, kinds, kind, FxHashSet::default())
+                }
+                None => Work::Filters(vec![], false),
+            },
             Kind::Missing { .. } if missing.is_some() => Work::Filters(vec![], false),
-            Kind::Missing { .. } => {
-                Work::Missing(col, p.weights.first().map(|w| bitset(&**w, r)).transpose()?)
-            }
+            Kind::Missing { .. } => Work::Missing(col, p.filters.first().map(|f| f.open(r)).transpose()?),
             Kind::Metric { .. } | Kind::Rate { .. } => Work::Stats(col, vec![]),
             Kind::Cardinality { .. } => {
                 let mut hashes = Vec::new();
@@ -1699,6 +1728,15 @@ impl Node {
                     }
                 }
             }
+            Work::Kin(col, kinds, kind, seen) => {
+                let mut fits = vec![false; docs.len()];
+                kinds.each(docs, |i, ord| fits[i] = Some(ord) == *kind);
+                col.each(docs, |i, ord| {
+                    if fits[i] {
+                        seen.insert((parents[i], ord));
+                    }
+                });
+            }
             Work::Missing(_, Some(present)) => {
                 (0..docs.len()).filter(|&i| !present.contains(docs[i])).for_each(|i| hit(i, 0));
             }
@@ -1907,6 +1945,16 @@ impl Node {
                     let max = (scored && !h.is_empty()).then_some(max);
                     Partial::Hits(list(h), max)
                 }));
+            }
+            Work::Kin(col, _, _, seen) => {
+                let mut l: Vec<(u32, u64)> = seen.into_iter().collect();
+                l.sort_unstable_by_key(|x| x.1);
+                let names = col.strings(&l.iter().map(|x| x.1).collect::<Vec<_>>())?;
+                let mut out: Vec<FxHashSet<String>> = vec![FxHashSet::default(); parents];
+                for ((b, _), name) in l.into_iter().zip(names) {
+                    out[b as usize].insert(name);
+                }
+                return Ok(out.into_iter().map(Partial::Kin).collect());
             }
             Work::Scripted { combine, states, .. } => {
                 return Ok(wrap(states, parents, |s| {

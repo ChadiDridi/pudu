@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use crate::asked::java_text;
 use crate::dates::{self, Zone};
 use crate::docs::{Program, Type};
-use crate::error::EsError;
+use crate::error::{token, EsError};
 use crate::formats::{self, Format};
 use crate::geo;
 use crate::search::{Request, MAX_WINDOW};
@@ -30,7 +30,7 @@ use sums::Compared;
 
 pub use crate::asked::Key;
 pub use render::{finish, Info, More};
-pub use run::{merge, plan, Partial, Plan, Run};
+pub use run::{merge, plan, settle, Partial, Plan, Run};
 pub use typed::{typed, Kind as Named};
 
 /// Collects all `top_hits` among some aggregations.
@@ -409,6 +409,11 @@ enum Kind {
     /// From those back to the document, or to the objects of a field around them.
     Reverse {
         path: Option<String>,
+    },
+    /// The children of this kind that the documents have, or the parents of those among them that are.
+    Kin {
+        up: bool,
+        child: String,
     },
     /// All documents, whatever the query. Runs on its own, see `search::run`.
     Global,
@@ -811,6 +816,7 @@ fn sorts(aggs: &[Agg], path: &str) -> bool {
             Kind::Filter { .. }
                 | Kind::Nested { .. }
                 | Kind::Reverse { .. }
+                | Kind::Kin { .. }
                 | Kind::Global
                 | Kind::Chance { .. }
                 | Kind::Best { .. }
@@ -1393,7 +1399,8 @@ fn parse_kind(name: &str, ty: &str, b: &Value) -> Result<(Kind, Input)> {
             (Kind::Cells { field, grid, precision, size: size(10_000)?, bounds }, input)
         }
         "filter" if b.as_object().is_none_or(Map::is_empty) => {
-            return perr(format!("query malformed, empty clause found in [{name}]"))
+            let m = "query malformed, empty clause found";
+            return Err(EsError::bad("illegal_argument_exception", m).into());
         }
         "filter" => (Kind::Filter { query: b.clone() }, none),
         "filters" => {
@@ -1429,6 +1436,17 @@ fn parse_kind(name: &str, ty: &str, b: &Value) -> Result<(Kind, Input)> {
         },
         "reverse_nested" => {
             (Kind::Reverse { path: b.get("path").and_then(Value::as_str).map(str::to_string) }, none)
+        }
+        "children" | "parent" => {
+            if let Some((_, v)) =
+                b.as_object().into_iter().flatten().find(|(k, v)| *k != "type" || !v.is_string())
+            {
+                return perr(format!("Unexpected token {} in [{name}].", token(v)));
+            }
+            let Some(child) = b.get("type").and_then(Value::as_str) else {
+                return perr(format!("Missing [child_type] field for {ty} aggregation [{name}]"));
+            };
+            (Kind::Kin { up: ty == "parent", child: child.into() }, none)
         }
         "global" => {
             known(name, ty, b, &[])?;
@@ -1896,6 +1914,7 @@ impl Kind {
             | Kind::Matrix { .. }
             | Kind::Nested { .. }
             | Kind::Reverse { .. }
+            | Kind::Kin { .. }
             | Kind::Global
             | Kind::Chance { .. }
             | Kind::Weighted { .. }

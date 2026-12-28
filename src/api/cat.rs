@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use super::facts::{self, count, health, Facts};
 use super::security::limited;
-use super::{not_found, App, Call, Reply, ES_VERSION};
+use super::{not_found, ok, App, Call, Reply, ES_VERSION};
 use crate::dates::{format_ms, now_ms};
 use crate::error::EsError;
 use crate::search;
@@ -725,8 +725,8 @@ impl Call<'_> {
             }
             "segments" => self.cat_segments(app, expr)?,
             "count" => {
-                let Resolved { list, sights, .. } = self.look(app, name.unwrap_or("*"))?;
-                let s = search::snapshot(e, list)?;
+                let Resolved { list, sights, routes, .. } = self.look(app, name.unwrap_or("*"))?;
+                let s = search::snapshot(e, list, &routes)?;
                 let q = limited(&Value::Null, sights.as_ref())["query"].clone();
                 let q = if q.is_null() { json!({"match_all": {}}) } else { q };
                 let [epoch, time] = clock(Some(now_ms()));
@@ -1117,6 +1117,44 @@ impl Places {
 
     fn id(&self, node: Option<&str>) -> Cell {
         self.get(node).map_or(Cell::No, |f| f.id.as_str().into())
+    }
+}
+
+impl Call<'_> {
+    /// Which copies of which parts a search would ask.
+    pub(super) fn search_shards(&self, app: &App, expr: &str) -> Result<Reply> {
+        let Resolved { list, routes, .. } = self.look(app, expr)?;
+        let at = Places::new(app);
+        let (mut nodes, mut indices) = (Map::new(), Map::new());
+        let mut shards: Vec<((String, usize), Vec<Value>)> = Vec::new();
+        for i in &list {
+            let own = self.aliases_of(app, &i.name);
+            let names = own.as_object().into_iter().flatten().map(|a| a.0);
+            let names: Vec<_> = names.filter(|n| expr.split(',').any(|e| e == n.as_str())).collect();
+            indices
+                .insert(i.name.clone(), if names.is_empty() { json!({}) } else { json!({"aliases": names}) });
+        }
+        for c in self.copies(app, &list)? {
+            let asked = list.iter().find(|i| i.name == c.index).and_then(|i| routes.parts(i));
+            if asked.is_some_and(|l| !l.contains(&(c.part as u32))) {
+                continue;
+            }
+            let node = c.node.as_deref().and_then(|n| at.get(Some(n)));
+            if let Some(f) = node {
+                nodes.insert(f.id.clone(), json!({"name": f.name, "transport_address": f.addr}));
+            }
+            let copy = json!({
+                "state": c.state, "primary": c.first, "node": node.map(|f| &f.id), "relocating_node": null,
+                "shard": c.part, "index": c.index
+            });
+            let key = (c.index, c.part);
+            match shards.iter_mut().find(|s| s.0 == key) {
+                Some(s) => s.1.push(copy),
+                None => shards.push((key, vec![copy])),
+            }
+        }
+        let shards: Vec<_> = shards.into_iter().map(|s| s.1).collect();
+        ok(json!({"nodes": nodes, "indices": indices, "shards": shards}))
     }
 }
 

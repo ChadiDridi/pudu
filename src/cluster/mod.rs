@@ -570,6 +570,11 @@ impl Cluster {
         self.levels.now(self.me) >= levels::PARTIAL
     }
 
+    /// Whether all nodes know what the routing of a document is.
+    pub fn may_route(&self) -> bool {
+        self.levels.now(self.me) >= crate::shards::read::ROUTED
+    }
+
     /// Makes all nodes carry out a change. Returns what came of it when most nodes have it, and
     /// it is done here.
     pub fn submit(&self, change: Change) -> Result<Answer> {

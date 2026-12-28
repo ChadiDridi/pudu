@@ -151,23 +151,29 @@ impl Out {
         self.str(&v.to_string());
     }
 
-    fn ops(&mut self, l: &[Op]) {
+    /// Nodes that understand less than level 9 are not told about routings, which they do not keep.
+    fn ops(&mut self, l: &[Op], level: u64) {
         self.num(l.len() as u64);
         for op in l {
+            let routing = op.routing().filter(|_| level >= 9);
             match op {
-                Op::Index { id, source, create, check } => {
-                    self.u8(u8::from(*create) | u8::from(id.is_some()) << 1);
+                Op::Index { id, source, create, check, .. } => {
+                    let routed = u8::from(routing.is_some()) << 3;
+                    self.u8(u8::from(*create) | u8::from(id.is_some()) << 1 | routed);
                     id.iter().for_each(|i| self.str(i));
+                    routing.iter().for_each(|r| self.str(r));
                     self.check(check);
                     self.str(source);
                 }
-                Op::Update { id, body, check } => {
-                    self.u8(4);
+                Op::Update { id, body, check, moves, .. } => {
+                    self.u8(if routing.is_none() { 4 } else { 6 + u8::from(*moves) });
                     self.str(id);
+                    routing.iter().for_each(|r| self.str(r));
                     self.check(check);
                     self.json(body);
                 }
-                Op::Delete { id, check } => {
+                // It is in the right place already.
+                Op::Delete { id, check, .. } => {
                     self.u8(5);
                     self.str(id);
                     self.check(check);
@@ -269,14 +275,17 @@ impl<'a> In<'a> {
     fn ops(&mut self) -> Result<Vec<Op>> {
         self.list(|i| {
             Ok(match i.u8()? {
-                4 => {
-                    let (id, check) = (i.str()?, i.check()?);
-                    Op::Update { id, body: i.json()?, check }
+                f @ (4 | 6 | 7) => {
+                    let id = i.str()?;
+                    let routing = (f > 4).then(|| i.str()).transpose()?;
+                    let check = i.check()?;
+                    Op::Update { id, body: i.json()?, check, routing, moves: f == 7 }
                 }
-                5 => Op::Delete { id: i.str()?, check: i.check()? },
-                f @ 0..=3 => {
+                5 => Op::Delete { id: i.str()?, check: i.check()?, routing: None },
+                f if f & !11 == 0 => {
                     let id = (f & 2 > 0).then(|| i.str()).transpose()?;
-                    Op::Index { id, create: f & 1 > 0, check: i.check()?, source: i.str()? }
+                    let routing = (f & 8 > 0).then(|| i.str()).transpose()?;
+                    Op::Index { id, create: f & 1 > 0, check: i.check()?, source: i.str()?, routing }
                 }
                 f => bail!("unknown write {f}: is this node older than the leader?"),
             })
@@ -356,12 +365,12 @@ impl Change {
     /// Writes it down for nodes that understand `level`, see `entry::LEVEL`.
     pub fn encode(&self, level: u64) -> Vec<u8> {
         let mut o = Out::default();
-        self.write(&mut o);
+        self.write(&mut o, level);
         o.0[0] += STEP * (level.clamp(1, LEVEL) - 1) as u8;
         pack(o.0)
     }
 
-    fn write(&self, o: &mut Out) {
+    fn write(&self, o: &mut Out, level: u64) {
         match self {
             Change::Docs(l) => {
                 o.u8(1);
@@ -369,7 +378,7 @@ impl Change {
                 for d in l {
                     o.str(&d.index);
                     o.u8(d.refresh.into());
-                    o.ops(&d.ops);
+                    o.ops(&d.ops, level);
                 }
             }
             Change::Request(r) => {
@@ -389,7 +398,7 @@ impl Change {
                         Work::Write { ops, refresh, last } => {
                             o.u8(1);
                             o.u8(u8::from(*refresh) | u8::from(*last) << 1);
-                            o.ops(ops);
+                            o.ops(ops, level);
                         }
                         Work::Delete(q) => {
                             o.u8(2);
@@ -692,26 +701,56 @@ mod tests {
         let check = Check { seq: Some(300), external: None };
         let ext = Check { seq: None, external: Some((7, true)) };
         let long = "x".repeat(2000);
+        let update = |routing: Option<&str>, moves| Op::Update {
+            id: "u".into(),
+            body: json!({"doc": {"a": 1.5}}),
+            check,
+            routing: routing.map(String::from),
+            moves,
+        };
         let c = Change::Docs(vec![
             Docs {
                 index: "a".into(),
                 refresh: true,
                 ops: vec![
-                    Op::Index { id: None, source: "{}".into(), create: true, check: Check::default() },
-                    Op::Index { id: Some("ü".into()), source: long.clone(), create: false, check: ext },
-                    Op::Update { id: "u".into(), body: json!({"doc": {"a": 1.5}}), check },
-                    Op::Delete { id: "d".into(), check },
+                    Op::Index {
+                        id: None,
+                        source: "{}".into(),
+                        create: true,
+                        check: Check::default(),
+                        routing: None,
+                    },
+                    Op::Index {
+                        id: Some("ü".into()),
+                        source: long.clone(),
+                        create: false,
+                        check: ext,
+                        routing: Some("é".into()),
+                    },
+                    update(None, false),
+                    Op::Delete { id: "d".into(), check, routing: Some("r".into()) },
+                    update(Some("r"), false),
+                    update(Some("s"), true),
                 ],
             },
             Docs { index: "b".into(), refresh: false, ops: vec![] },
         ]);
         let b = c.encode(LEVEL);
-        assert!(b.len() < 200);
+        assert!(b.len() < 250);
         let (Change::Docs(l), LEVEL) = Change::decode(&b).unwrap() else { panic!() };
         assert_eq!((l.len(), l[0].index.as_str(), l[0].refresh, l[1].ops.len()), (2, "a", true, 0));
         assert!(matches!(&l[0].ops[0], Op::Index { id: None, create: true, .. }));
-        assert!(matches!(&l[0].ops[1], Op::Index { id: Some(i), source, create: false, check }
+        assert!(matches!(&l[0].ops[1], Op::Index { id: Some(i), source, create: false, check, .. }
             if i == "ü" && *source == long && *check == ext));
+        let routings = |l: &[Op]| l.iter().map(|o| o.routing().map(String::from)).collect::<Vec<_>>();
+        let r = |s: &str| Some(s.to_string());
+        assert_eq!(routings(&l[0].ops), [None, r("é"), None, None, r("r"), r("s")]);
+        let moves = |o: &Op| matches!(o, Op::Update { moves: true, .. });
+        assert_eq!(l[0].ops.iter().map(moves).collect::<Vec<_>>(), [false, false, false, false, false, true]);
+        // Older nodes do not know of routings, and would not understand it.
+        let (Change::Docs(l), 8) = Change::decode(&c.encode(8)).unwrap() else { panic!() };
+        assert_eq!(routings(&l[0].ops), [const { None }; 6]);
+        assert_eq!(l[0].ops[1].id(), Some("ü"));
         assert!(
             matches!(&l[0].ops[2], Op::Update { body, check: c, .. } if body["doc"]["a"] == 1.5 && *c == check)
         );
@@ -741,7 +780,7 @@ mod tests {
         assert_eq!(l[1].as_ref().unwrap_err().status, 409);
 
         let part = |work, about| PartWork { uuid: "u".into(), part: 3, version: 1 << 35, about, work };
-        let ops = vec![Op::Delete { id: "d".into(), check }];
+        let ops = vec![Op::Delete { id: "d".into(), check, routing: None }];
         let c = Change::Parts(vec![
             part(Work::Write { ops, refresh: true, last: false }, Some(json!({"name": "i"}))),
             part(Work::Delete(json!({"match_all": {}})), None),
@@ -753,7 +792,7 @@ mod tests {
         assert!(l.iter().all(|p| (p.uuid.as_str(), p.part, p.version) == ("u", 3, 1 << 35)));
         assert!(
             matches!(&l[0], PartWork { about: Some(a), work: Work::Write { ops, refresh: true, last: false }, .. }
-            if a["name"] == "i" && matches!(&ops[..], [Op::Delete { id, check: c }] if id == "d" && *c == check))
+            if a["name"] == "i" && matches!(&ops[..], [Op::Delete { id, check: c, .. }] if id == "d" && *c == check))
         );
         assert!(
             matches!(&l[1], PartWork { about: None, work: Work::Delete(q), .. } if q["match_all"].is_object())

@@ -20,10 +20,12 @@ use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader, Term};
 use crate::columns::Col;
 use crate::dates::{self, Zone};
 use crate::docs::{self, Calc, Decay, DocHost, Env, Failure, Program, Runtime, Type};
+use crate::entry;
 use crate::error::{token, EsError};
 use crate::fields::{self, Moment, Rules};
 use crate::formats::DateFormat;
 use crate::geo;
+use crate::lazy::{self, Sift};
 use crate::mapping::{Mapping, Span, Target, CHILD};
 use crate::qstring::{self, Ast, Leaf};
 use crate::scan::{Check, Found, Join, Judge, Judged, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
@@ -37,6 +39,7 @@ use why::Why;
 
 mod ask;
 mod intervals;
+pub mod kin;
 pub mod marks;
 pub mod similar;
 pub mod slice;
@@ -48,6 +51,7 @@ mod weights;
 pub mod why;
 
 pub use ask::flags;
+pub use kin::Kin;
 pub use similar::in_java;
 pub use text::Edits;
 
@@ -181,10 +185,27 @@ pub fn has_none(q: Option<&Value>) -> bool {
     }
 }
 
-/// Asks for the objects of a `nested` field that matched.
+/// What a query says about `inner_hits`.
+fn inner_hits<'v>(name: &str, b: &'v Value) -> Result<Option<&'v Value>> {
+    match b.get("inner_hits") {
+        Some(v @ Value::Object(_)) => Ok(Some(v)),
+        None | Some(Value::Null | Value::Array(_)) => Ok(None),
+        Some(_) => perr(format!("[{name}] query does not support [inner_hits]")),
+    }
+}
+
+/// What is shown with a hit.
+pub enum Inside {
+    /// The objects of a `nested` field.
+    Objects(String),
+    /// Its parent or its children.
+    Kin(Box<Kin>),
+}
+
+/// Asks for objects inside of a hit, or for its parent or children, that matched.
 pub struct Inner {
     pub name: String,
-    pub path: String,
+    pub of: Inside,
     pub request: Arc<Request>,
     pub query: Q,
     /// Those asked for inside of its query.
@@ -260,7 +281,7 @@ fn any(mut v: Vec<Q>) -> Q {
     match v.len() {
         0 => none(),
         1 => v.pop().unwrap(),
-        _ => Box::new(BooleanQuery::union(v)),
+        _ => boolean(v.into_iter().map(|q| (Occur::Should, q)).collect()),
     }
 }
 
@@ -268,12 +289,28 @@ fn every(mut v: Vec<Q>) -> Q {
     match v.len() {
         0 => all(),
         1 => v.pop().unwrap(),
-        _ => Box::new(BooleanQuery::intersection(v)),
+        _ => boolean(v.into_iter().map(|q| (Occur::Must, q)).collect()),
     }
 }
 
 fn not(q: Q) -> Q {
-    Box::new(BooleanQuery::new(vec![(Occur::Must, all()), (Occur::MustNot, q)]))
+    boolean(vec![(Occur::Must, all()), (Occur::MustNot, q)])
+}
+
+/// Several queries as one. That of Tantivy asks slow ones about more documents than it has to.
+pub fn boolean(l: Vec<(Occur, Q)>) -> Q {
+    if !l.iter().any(|q| lazy::slow(&*q.1)) {
+        return Box::new(BooleanQuery::new(l));
+    }
+    let mut b = Bool::default();
+    for (o, q) in l {
+        match o {
+            Occur::Must => b.must.push(q),
+            Occur::Should => b.should.push(q),
+            Occur::MustNot => b.not.push(q),
+        }
+    }
+    Box::new(b)
 }
 
 type FieldBody<'a> = (&'a str, &'a Value, Option<&'a Map<String, Value>>);
@@ -542,6 +579,7 @@ impl<'a> Ctx<'a> {
         };
         match self.limit() {
             Some(Value::Null) => Ok(None),
+            Some(Value::Object(o)) if o.is_empty() => Ok(None),
             None | Some(Value::Bool(false)) => Ok(Some(none())),
             Some(f) => ctx.parse(f).map(Some),
         }
@@ -670,7 +708,7 @@ impl<'a> Ctx<'a> {
         }
         let t = Term::from_field_text(self.fields.names, CHILD);
         let child = Box::new(TermQuery::new(t, IndexRecordOption::Basic));
-        self.fewer(q, |q| Box::new(BooleanQuery::new(vec![(Occur::Must, q), (Occur::MustNot, child)])))
+        self.fewer(q, |q| boolean(vec![(Occur::Must, q), (Occur::MustNot, child)]))
     }
 
     fn parse_at(&self, v: &Value, depth: usize) -> Result<Q> {
@@ -681,7 +719,14 @@ impl<'a> Ctx<'a> {
             return perr("[_na] query malformed, must be an object");
         };
         if o.is_empty() {
-            return Ok(if self.tell { Box::new(Every) } else { all() });
+            // Up to version 0.16 that was a query for everything.
+            return match entry::level() {
+                0..9 => Ok(all()),
+                _ => {
+                    Err(EsError::bad("illegal_argument_exception", "query malformed, empty clause found")
+                        .into())
+                }
+            };
         }
         if o.len() > 1 {
             return perr("query malformed, expected one query type, use [bool] to combine several");
@@ -812,7 +857,7 @@ impl<'a> Ctx<'a> {
                 let Some(f) = b.get("filter") else {
                     return perr("[constant_score] requires a [filter]");
                 };
-                Ok(Box::new(ConstScoreQuery::new(self.parse_at(f, depth + 1)?, 1.0)))
+                Ok(Box::new(Constant(self.parse_at(f, depth + 1)?)))
             }
             "dis_max" => {
                 let tie = b.get("tie_breaker").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1103,6 +1148,8 @@ impl<'a> Ctx<'a> {
                 }
             }
             "nested" => self.nested(b, depth),
+            "has_child" | "has_parent" => self.kin(name, b, depth),
+            "parent_id" => self.parent_id(b),
             "pinned" => self.pinned(b, depth),
             "terms_set" => self.terms_set(b, depth),
             "rank_feature" => self.rank_feature(b),
@@ -1122,7 +1169,7 @@ impl<'a> Ctx<'a> {
             }
             "script_score" => {
                 only(name, b.as_object(), &["query", "script", "min_score"])?;
-                let q = self.parse_at(b.get("query").unwrap_or(&json!({})), depth + 1)?;
+                let q = self.parse_at(b.get("query").unwrap_or(&json!({"match_all": {}})), depth + 1)?;
                 let f = self.script_function(&b["script"])?;
                 let failure = self.failure.clone();
                 let judge = move |r: &SegmentReader| {
@@ -1156,11 +1203,11 @@ impl<'a> Ctx<'a> {
                 let set = self.sets(&negative)?;
                 let (own, text) = (set.clone(), format!("matched boosting query ({shown})"));
                 let told = self.judged("FunctionScoreQuery(", after, None, move |r, d, _| {
-                    let part = own(r)?.contains(d).then(|| Why::real(x as f32, &text));
+                    let part = own.open(r)?.contains(d).then(|| Why::real(x as f32, &text));
                     Ok(("product of:".into(), part.into_iter().collect()))
                 });
                 let judge = move |r: &SegmentReader| {
-                    let set = set(r)?;
+                    let set = set.open(r)?;
                     Ok(Box::new(move |d, s| Some(if set.contains(d) { s * x as f32 } else { s })) as Judge)
                 };
                 Ok(self.rescore(positive, None, Arc::new(judge), false, told))
@@ -1243,10 +1290,7 @@ impl<'a> Ctx<'a> {
                 {
                     // The same for a point.
                     "intersects" | "within" => Ok(q),
-                    "disjoint" => Ok(Box::new(BooleanQuery::new(vec![
-                        (Occur::Must, self.exists(f)?),
-                        (Occur::MustNot, q),
-                    ]))),
+                    "disjoint" => Ok(boolean(vec![(Occur::Must, self.exists(f)?), (Occur::MustNot, q)])),
                     r => perr(format!("[geo_shape] relation [{r}] is not supported for points")),
                 }
             }
@@ -1353,12 +1397,15 @@ impl<'a> Ctx<'a> {
             Err(e) => Some(Err(e)),
         };
         // A mistake in the filter was or will be told elsewhere.
-        let seen = seen.map(|s| s.unwrap_or_else(|_| Arc::new(|r| Ok(BitSet::with_max_value(r.max_doc())))));
+        let seen = match seen {
+            Some(Err(_)) => Some(Sift::new(&Nothing, self.searcher).ok()?),
+            s => s.and_then(Result::ok),
+        };
         if level.is_none() && seen.is_none() {
             return None;
         }
         Some(Arc::new(move |r| {
-            let seen = seen.as_ref().map(|s| s(r)).transpose()?;
+            let seen = seen.as_ref().map(|s| s.open(r)).transpose()?;
             let open = |path: Option<&str>| level.as_ref().map(|l| Level::open(r, l.0, path)).transpose();
             let own = open(level.as_ref().and_then(|l| l.1.as_deref()))?;
             let whole = if seen.is_some() { open(None)? } else { None };
@@ -1374,10 +1421,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// Which documents of a segment a query matches.
-    #[allow(clippy::type_complexity)]
-    fn sets(&self, q: &Q) -> Result<Arc<dyn Fn(&SegmentReader) -> tantivy::Result<BitSet> + Send + Sync>> {
-        let w = q.weight(EnableScoring::disabled_from_searcher(self.searcher))?;
-        Ok(Arc::new(move |r| crate::scan::bitset(&*w, r)))
+    fn sets(&self, q: &Q) -> Result<Sift> {
+        Ok(Sift::new(&**q, self.searcher)?)
     }
 
     /// The field and what is said about it, among options of the query.
@@ -1435,6 +1480,26 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// What `inner_hits` ask for, and under which name.
+    fn shown_inside(&self, o: &Value, usual: &str) -> Result<(String, Arc<Request>)> {
+        let mut o = o.as_object().cloned().unwrap_or_default();
+        o.remove("ignore_unmapped");
+        let name = o.remove("name").map_or_else(|| usual.to_string(), |n| text(&n));
+        o.entry("size").or_insert(json!(3));
+        if let Some(k) = o.keys().find(|k| !INNER_HITS.contains(&k.as_str())) {
+            return perr(format!("[inner_hits] does not support [{k}]"));
+        }
+        let mut request = Request::parse(&Value::Object(o))?;
+        // Who asks for no fields still wants to know which ones these are.
+        request.bare = false;
+        request.within(MAX_WINDOW)?;
+        if self.inner.borrow().iter().any(|i| i.name == name) {
+            let m = format!("[inner_hits] already contains an entry for key [{name}]");
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
+        Ok((name, Arc::new(request)))
+    }
+
     fn nested(&self, b: &Value, depth: usize) -> Result<Q> {
         only("nested", b.as_object(), &["path", "query", "score_mode", "ignore_unmapped", "inner_hits"])?;
         let path = text(&b["path"]);
@@ -1459,23 +1524,11 @@ impl<'a> Ctx<'a> {
         objects.inner = Rc::default();
         objects.names = Rc::default();
         let query = objects.parse_at(q, depth + 1)?;
-        if let Some(o) = b.get("inner_hits") {
-            let mut o = o.as_object().cloned().unwrap_or_default();
-            o.remove("ignore_unmapped");
-            let name = o.remove("name").map_or_else(|| path.clone(), |n| text(&n));
-            o.entry("size").or_insert(json!(3));
-            if let Some(k) = o.keys().find(|k| !INNER_HITS.contains(&k.as_str())) {
-                return perr(format!("[inner_hits] does not support [{k}]"));
-            }
-            let request = Arc::new(Request::parse(&Value::Object(o))?);
-            request.within(MAX_WINDOW)?;
-            let mut all = self.inner.borrow_mut();
-            if all.iter().any(|i| i.name == name) {
-                let m = format!("[inner_hits] already contains an entry for key [{name}]");
-                return Err(EsError::bad("illegal_argument_exception", m).into());
-            }
+        if let Some(o) = inner_hits("nested", b)? {
+            let (name, request) = self.shown_inside(o, &path)?;
             let (inner, names) = (objects.inner.take(), objects.names.take());
-            all.push(Inner { name, path: path.clone(), request, query: query.box_clone(), inner, names });
+            let of = Inside::Objects(path.clone());
+            self.inner.borrow_mut().push(Inner { name, of, request, query: query.box_clone(), inner, names });
         }
         Ok(Box::new(Nested { names: self.fields.names, path, around: self.path.clone(), query, join }))
     }
@@ -1501,7 +1554,7 @@ impl<'a> Ctx<'a> {
         const OPTIONS: [&str; 6] =
             ["query", "functions", "score_mode", "boost_mode", "max_boost", "min_score"];
         only("function_score", b.as_object(), &[&OPTIONS[..], &FUNCTIONS].concat())?;
-        let q = self.parse_at(b.get("query").unwrap_or(&json!({})), depth + 1)?;
+        let q = self.parse_at(b.get("query").unwrap_or(&json!({"match_all": {}})), depth + 1)?;
         let own = json!([b]);
         let list = b.get("functions").unwrap_or(&own).as_array().cloned().unwrap_or_default();
         let mut functions = Vec::new();
@@ -1555,7 +1608,7 @@ impl<'a> Ctx<'a> {
                     let mut parts = Vec::new();
                     for ((filter, run, weight), (only, name)) in functions.iter().zip(&names) {
                         if let Some(f) = filter {
-                            if !f(r)?.contains(d) {
+                            if !f.open(r)?.contains(d) {
                                 continue;
                             }
                         }
@@ -1580,7 +1633,7 @@ impl<'a> Ctx<'a> {
         let judge = move |r: &SegmentReader| {
             let mut open = Vec::new();
             for (filter, run, weight) in functions.iter() {
-                let set = filter.as_ref().map(|f| f(r)).transpose()?;
+                let set = filter.as_ref().map(|f| f.open(r)).transpose()?;
                 open.push((set, run.as_ref().map(|f| f(r)).transpose()?, *weight));
             }
             let (score_mode, boost_mode, failure) = (score_mode.clone(), boost_mode.clone(), failure.clone());
@@ -1806,7 +1859,7 @@ impl<'a> Ctx<'a> {
         for (n, r) in self.searcher.segment_readers().iter().enumerate() {
             let Col::I(c) = Col::open(r, &Target::Vector(path.clone(), kind.clone()))? else { continue };
             let mut vectors = vector::Reader::new(c, &kind);
-            let set = filter.as_ref().map(|f| f(r)).transpose()?;
+            let set = filter.as_ref().map(|f| f.open(r)).transpose()?;
             let level =
                 if join { Some(Level::open(r, self.fields.names, self.path.as_deref())?) } else { None };
             let mut last: Option<(DocId, Score)> = None;
@@ -1939,7 +1992,9 @@ impl<'a> Ctx<'a> {
             ));
         }
         c.extend(must.into_iter().map(|q| (Occur::Must, q)));
-        c.extend(filter.into_iter().map(|q| (Occur::Must, Box::new(ConstScoreQuery::new(q, 0.0)) as Q)));
+        c.extend(
+            filter.into_iter().map(|q| (Occur::Must, Box::new(Boosted(Box::new(Constant(q)), 0.0)) as Q)),
+        );
         c.extend(must_not.into_iter().map(|q| (Occur::MustNot, q)));
         if min > 0 && min < should.len() || min == 0 {
             if min > 1 {
@@ -1958,11 +2013,7 @@ impl<'a> Ctx<'a> {
         } else {
             c.extend(should.into_iter().map(|q| (Occur::Must, q)));
         }
-        let q: Q = if c.len() == 1 && c[0].0 == Occur::Must {
-            c.pop().unwrap().1
-        } else {
-            Box::new(BooleanQuery::new(c))
-        };
+        let q: Q = if c.len() == 1 && c[0].0 == Occur::Must { c.pop().unwrap().1 } else { boolean(c) };
         if scans.is_empty() {
             return Ok(q);
         }
@@ -2812,7 +2863,7 @@ impl<'a> Ctx<'a> {
                     c.extend(list(should)?.into_iter().map(|q| (Occur::Should, q)));
                 }
                 c.extend(list(no)?.into_iter().map(|q| (Occur::MustNot, q)));
-                Box::new(BooleanQuery::new(c))
+                boolean(c)
             }
             Ast::Leaf(Some(f), leaf) if f.contains('*') => {
                 let l = self.expand(f);

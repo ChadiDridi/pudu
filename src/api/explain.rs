@@ -8,12 +8,12 @@ use anyhow::Result;
 use serde_json::{json, Map, Value};
 
 use super::security::limited;
-use super::{ok, with, App, Call, Reply};
+use super::{ok, with, App, Asked, Call, Reply};
 use crate::error::{token, EsError};
 use crate::mapping::Target;
 use crate::query::why::ABOUT;
 use crate::search::{self, Request};
-use crate::storage::{Idx, Resolved};
+use crate::storage::{Idx, Resolved, Routes};
 
 /// More values are not shown at once.
 const MOST_TERMS: usize = 10_000;
@@ -48,15 +48,17 @@ impl Call<'_> {
         let Some(idx) = list.pop().filter(|_| list.is_empty()) else {
             return Err(EsError::index_not_found(index).into());
         };
-        self.check_routing(app, index, Some(id))?;
-        let Some(doc) = self.docs(app, &[(idx.clone(), id, sights.clone())])?.remove(0) else {
+        let routing = Self::routing_of(app, index, &idx, id, self.param("routing"))?;
+        let at = Routes::to(idx.place_of(id, routing.as_deref()));
+        let asked = Asked { idx: idx.clone(), id, routing, sights: sights.clone() };
+        let Some(doc) = self.docs(app, &[asked])?.remove(0) else {
             return with(404, json!({"_index": idx.name, "_id": id, "matched": false}));
         };
         let b = json!({
             "query": {ABOUT: {"id": id, "query": q}}, "size": 1, "_source": false, "explain": true,
         });
         let b = limited(&b, sights.as_ref());
-        let snap = search::snapshot(&app.engine, vec![idx.clone()])?;
+        let snap = search::snapshot(&app.engine, vec![idx.clone()], &at)?;
         let r = search::run(&snap, &Request::parse(&b)?, &b)?;
         self.partial(&r.shards, None)?;
         let hit = r.hits.first().map(|h| serde_json::from_str::<Value>(h)).transpose()?;
@@ -68,7 +70,9 @@ impl Call<'_> {
         out["explanation"] = hit["_explanation"].take();
         let source = self.source_param();
         if self.param("stored_fields").is_some() || source.as_ref().is_some_and(|s| s != "false") {
-            let mut get = Self::show_doc(&idx, id, Some(doc), &source.or(Some(json!(false))))?;
+            let stored = self.stored_param();
+            let mut get =
+                Self::show_doc(&idx, id, Some(doc), &source.or(Some(json!(false))), stored.as_deref())?;
             for k in ["_index", "_id", "_version"] {
                 get.as_object_mut().map(|o| o.remove(k));
             }
@@ -140,9 +144,9 @@ impl Call<'_> {
             return Err(EsError::bad("parse_exception", m).into());
         }
         let a = Wanted::parse(&self.json()?)?;
-        let Resolved { mut list, sights, .. } = self.look(app, index)?;
+        let Resolved { mut list, sights, routes, .. } = self.look(app, index)?;
         if let Some(q) = &a.filter {
-            let snap = search::snapshot(&app.engine, list.clone())?;
+            let snap = search::snapshot(&app.engine, list.clone(), &routes)?;
             let q = json!({ "query": q });
             let (n, shards) = search::count_each(&snap, &limited(&q, sights.as_ref())["query"], None)?;
             let mut n = n.into_iter();
@@ -161,7 +165,7 @@ impl Call<'_> {
         let (mut terms, mut seen, mut complete) = (Vec::new(), BTreeSet::new(), a.size <= MOST_TERMS);
         let size = a.size.min(MOST_TERMS);
         for l in kinds.into_values() {
-            let snap = search::snapshot(&app.engine, l)?;
+            let snap = search::snapshot(&app.engine, l, &routes)?;
             let b = a.search(size);
             let b = limited(&b, sights.as_ref());
             let r = search::run(&snap, &Request::parse(&b)?, &b)?;

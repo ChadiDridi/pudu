@@ -8,7 +8,7 @@ use tantivy::query::{
     BooleanQuery, EmptyScorer, EmptyWeight, EnableScoring, Explanation, Query, Scorer, TermQuery, Weight,
 };
 use tantivy::schema::IndexRecordOption;
-use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term, TERMINATED};
+use tantivy::{DocId, DocSet, Score, Searcher, SeekDangerResult, SegmentReader, Term, TERMINATED};
 
 use super::stats::{length, rounded, Counts, Judge, Place, Totals};
 use super::Q;
@@ -134,7 +134,7 @@ pub fn explained(
     d: DocId,
 ) -> tantivy::Result<Explanation> {
     let mut s = w.scorer(r, 1.0)?;
-    let there = s.doc() <= d && s.seek(d) == d;
+    let there = s.seek_danger(d) == SeekDangerResult::Found;
     Ok(Explanation::new_with_string(format!("weight({q:?} in {d})"), if there { s.score() } else { 0.0 }))
 }
 

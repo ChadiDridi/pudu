@@ -4,12 +4,14 @@
 use std::sync::Arc;
 
 use send_wrapper::SendWrapper;
+use tantivy::fastfield::AliveBitSet;
 use tantivy::postings::BlockSegmentPostings;
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{BitSet, DocId, DocSet, Score, SeekDangerResult, SegmentReader, Term, TERMINATED};
 
 use crate::halt::{self, Halt};
+use crate::lazy::{self, Late, Slow};
 use crate::mapping::{child_of, CHILD};
 use crate::query::why::Why;
 
@@ -49,9 +51,14 @@ impl Weight for ScanWeight {
     fn scorer(&self, r: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         let check = SendWrapper::new((self.scan.open)(r)?);
         let halt = self.halt.clone();
-        let mut s = Scanner { check, doc: 0, missed: false, max: r.max_doc(), score: 0.0, boost, halt };
-        s.find(0);
-        Ok(Box::new(s))
+        Ok(Late::new(Scanner {
+            check,
+            max: r.max_doc(),
+            alive: r.alive_bitset().cloned(),
+            score: 0.0,
+            boost,
+            halt,
+        }))
     }
 
     fn explain(&self, _: &SegmentReader, _: DocId) -> tantivy::Result<Explanation> {
@@ -62,78 +69,41 @@ impl Weight for ScanWeight {
 struct Scanner {
     /// A segment is searched by one thread from start to end.
     check: SendWrapper<Check>,
-    doc: DocId,
-    /// Whether `doc` was only looked at, and is not one of those that were asked for.
-    missed: bool,
     max: DocId,
+    /// Nobody wants to know what a function says about a deleted document.
+    alive: Option<AliveBitSet>,
     score: Score,
     boost: Score,
     halt: Arc<Halt>,
 }
 
-impl Scanner {
-    /// Ends early if nobody waits any longer. Collectors take nothing after that, so it does not matter that
-    /// others may see a document that this would have kept out.
+/// Ends early if nobody waits any longer. Collectors take nothing after that, so it does not matter that others may
+/// see a document that this would have kept out.
+impl Slow for Scanner {
     fn find(&mut self, from: DocId) -> DocId {
-        self.missed = false;
-        for d in from..self.max {
-            if d % TURNS == 0 && self.halt.is_over() {
-                break;
-            }
-            if let Some(s) = (self.check)(d) {
-                (self.doc, self.score) = (d, s);
-                return d;
+        let mut d = from;
+        while d != TERMINATED {
+            match self.look(d) {
+                Ok(()) => return d,
+                Err(next) => d = next,
             }
         }
-        self.doc = TERMINATED;
         TERMINATED
     }
-}
 
-impl DocSet for Scanner {
-    fn advance(&mut self) -> DocId {
-        match self.doc {
-            TERMINATED => TERMINATED,
-            d => self.find(d + 1),
+    fn look(&mut self, d: DocId) -> Result<(), DocId> {
+        if d >= self.max || d.is_multiple_of(TURNS) && self.halt.is_over() {
+            return Err(TERMINATED);
         }
+        if self.alive.as_ref().is_some_and(|a| a.is_deleted(d)) {
+            return Err(d + 1);
+        }
+        self.score = (self.check)(d).ok_or(d + 1)?;
+        Ok(())
     }
 
-    fn seek(&mut self, target: DocId) -> DocId {
-        match self.missed {
-            true => self.find(target.max(self.doc + 1)),
-            false if self.doc >= target => self.doc,
-            false => self.find(target),
-        }
-    }
-
-    /// Looks at this document only, and not for the next one.
-    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
-        if self.doc >= target && target != TERMINATED {
-            return match self.doc {
-                // Some ask twice.
-                d if d == target && !self.missed => SeekDangerResult::Found,
-                d => SeekDangerResult::SeekLowerBound(d + u32::from(self.missed)),
-            };
-        }
-        (self.doc, self.missed) = (target, false);
-        if target >= self.max || target.is_multiple_of(TURNS) && self.halt.is_over() {
-            self.doc = TERMINATED;
-            return SeekDangerResult::SeekLowerBound(TERMINATED);
-        }
-        match (self.check)(target) {
-            Some(s) => {
-                self.score = s;
-                SeekDangerResult::Found
-            }
-            None => {
-                self.missed = true;
-                SeekDangerResult::SeekLowerBound(target + 1)
-            }
-        }
-    }
-
-    fn doc(&self) -> DocId {
-        self.doc
+    fn score(&mut self) -> Score {
+        self.score * self.boost
     }
 
     fn size_hint(&self) -> u32 {
@@ -142,13 +112,7 @@ impl DocSet for Scanner {
 
     /// Always the last to be asked.
     fn cost(&self) -> u64 {
-        u64::from(self.max) * 100
-    }
-}
-
-impl Scorer for Scanner {
-    fn score(&mut self) -> Score {
-        self.score * self.boost
+        lazy::MUCH + u64::from(self.max)
     }
 }
 
@@ -247,10 +211,18 @@ impl Weight for RescoreWeight {
         }
         let judge = SendWrapper::new((self.judge)(r)?);
         let halt = self.halt.clone();
-        let mut s =
-            Rescorer { inner, judge, picks: self.picks, on: self.on, boost, score: None, halt, refused: 0 };
-        s.settle();
-        Ok(Box::new(s))
+        let s = Rescorer {
+            inner,
+            judge,
+            picks: self.picks,
+            on: self.on,
+            boost,
+            score: None,
+            alive: r.alive_bitset().cloned(),
+            halt,
+            refused: 0,
+        };
+        Ok(Late::new(s))
     }
 
     fn explain(&self, r: &SegmentReader, d: DocId) -> tantivy::Result<Explanation> {
@@ -265,58 +237,54 @@ struct Rescorer {
     on: bool,
     boost: Score,
     score: Option<Score>,
+    alive: Option<AliveBitSet>,
     halt: Arc<Halt>,
     refused: u32,
 }
 
 impl Rescorer {
-    /// Goes on until a document is accepted.
-    fn settle(&mut self) -> DocId {
-        loop {
-            let d = self.inner.doc();
-            self.score = None;
-            if d == TERMINATED || self.picks == Picks::All {
-                return d;
-            }
-            let s = if self.on { self.inner.score() } else { 0.0 };
-            self.score = (self.judge)(d, s);
-            if self.score.is_some() {
-                return d;
-            }
-            self.refused += 1;
-            if self.refused.is_multiple_of(TURNS) && self.halt.is_over() {
-                self.inner.seek(TERMINATED);
-            } else {
-                self.inner.advance();
-            }
+    /// Whether the judge takes the document that `inner` is at.
+    fn accepts(&mut self) -> bool {
+        self.score = None;
+        let d = self.inner.doc();
+        if self.alive.as_ref().is_some_and(|a| a.is_deleted(d)) {
+            return false;
         }
+        if self.picks == Picks::All {
+            return true;
+        }
+        let s = if self.on { self.inner.score() } else { 0.0 };
+        self.score = (self.judge)(d, s);
+        self.score.is_some()
+    }
+
+    fn is_over(&mut self) -> bool {
+        self.refused += 1;
+        self.refused.is_multiple_of(TURNS) && self.halt.is_over()
     }
 }
 
-impl DocSet for Rescorer {
-    fn advance(&mut self) -> DocId {
-        self.inner.advance();
-        self.settle()
-    }
-
-    fn seek(&mut self, target: DocId) -> DocId {
-        if self.inner.doc() >= target {
-            return self.inner.doc();
+impl Slow for Rescorer {
+    fn find(&mut self, from: DocId) -> DocId {
+        let mut d = lazy::go(&mut *self.inner, from);
+        while d != TERMINATED && !self.accepts() {
+            if self.is_over() {
+                return TERMINATED;
+            }
+            d = self.inner.advance();
         }
-        self.inner.seek(target);
-        self.settle()
+        d
     }
 
-    fn doc(&self) -> DocId {
-        self.inner.doc()
+    fn look(&mut self, d: DocId) -> Result<(), DocId> {
+        match self.inner.seek_danger(d) {
+            SeekDangerResult::Found if self.accepts() => Ok(()),
+            SeekDangerResult::Found if self.is_over() => Err(TERMINATED),
+            SeekDangerResult::Found => Err(d + 1),
+            SeekDangerResult::SeekLowerBound(next) => Err(next),
+        }
     }
 
-    fn size_hint(&self) -> u32 {
-        self.inner.size_hint()
-    }
-}
-
-impl Scorer for Rescorer {
     fn score(&mut self) -> Score {
         let s = match self.score {
             Some(s) => s,
@@ -328,6 +296,15 @@ impl Scorer for Rescorer {
             }
         };
         s * self.boost
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.inner.size_hint()
+    }
+
+    /// Who refuses some is asked late.
+    fn cost(&self) -> u64 {
+        self.inner.cost().saturating_add(if self.picks == Picks::All { 0 } else { lazy::MUCH })
     }
 }
 
@@ -468,6 +445,25 @@ pub enum Join {
     None,
 }
 
+impl Join {
+    fn add(self, sum: Score, x: Score) -> Score {
+        match self {
+            Join::Max => sum.max(x),
+            Join::Min => sum.min(x),
+            _ => sum + x,
+        }
+    }
+
+    /// What `n` of them make together.
+    fn of(self, sum: Score, n: u32) -> Score {
+        match self {
+            Join::Avg => sum / n as f32,
+            Join::None => 0.0,
+            _ => sum,
+        }
+    }
+}
+
 /// Documents with an object in a `nested` field that matches a query.
 pub struct Nested {
     pub names: Field,
@@ -498,7 +494,8 @@ impl std::fmt::Debug for Nested {
 impl Query for Nested {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let on = matches!(scoring, EnableScoring::Enabled { .. }) && self.join != Join::None;
-        Ok(Box::new(NestedWeight { q: self.clone(), inner: self.query.weight(scoring)?, on }))
+        let slow = lazy::slow(&*self.query);
+        Ok(Box::new(NestedWeight { q: self.clone(), inner: self.query.weight(scoring)?, on, slow }))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -510,6 +507,7 @@ struct NestedWeight {
     q: Nested,
     inner: Box<dyn Weight>,
     on: bool,
+    slow: bool,
 }
 
 impl Weight for NestedWeight {
@@ -518,6 +516,10 @@ impl Weight for NestedWeight {
         let child = Level::open(r, q.names, Some(&q.path))?;
         let parent = Level::open(r, q.names, q.around.as_deref())?;
         let mut s = self.inner.scorer(r, boost)?;
+        if self.slow {
+            let (join, on, max) = (q.join, self.on, r.max_doc());
+            return Ok(Late::new(Objects { inner: s, child, parent, join, on, max, score: 0.0 }));
+        }
         let mut out: Vec<(DocId, Score, u32)> = Vec::new();
         let mut d = s.doc();
         // The parent of the last object, which most often is that of the next one too.
@@ -532,26 +534,85 @@ impl Weight for NestedWeight {
                 match out.last_mut() {
                     Some(l) if l.0 == p => {
                         l.2 += 1;
-                        l.1 = match q.join {
-                            Join::Max => l.1.max(x),
-                            Join::Min => l.1.min(x),
-                            _ => l.1 + x,
-                        };
+                        l.1 = q.join.add(l.1, x);
                     }
                     _ => out.push((p, x, 1)),
                 }
             }
             d = s.advance();
         }
-        let score = |(d, s, n): (DocId, Score, u32)| match q.join {
-            Join::Avg => (d, s / n as f32),
-            Join::None => (d, 0.0),
-            _ => (d, s),
-        };
-        Ok(Box::new(Listed::new(out.into_iter().map(score).collect(), 1.0)))
+        let out = out.into_iter().map(|(d, s, n)| (d, q.join.of(s, n))).collect();
+        Ok(Box::new(Listed::new(out, 1.0)))
     }
 
     fn explain(&self, _: &SegmentReader, _: DocId) -> tantivy::Result<Explanation> {
         Ok(Explanation::new("nested", 1.0))
+    }
+}
+
+/// The same as a list of all of them, for a query that is not to be asked about more objects than it has to.
+struct Objects {
+    inner: Box<dyn Scorer>,
+    child: Level,
+    parent: Level,
+    join: Join,
+    on: bool,
+    max: DocId,
+    score: Score,
+}
+
+impl Objects {
+    /// Whether any of these objects match.
+    fn any(&mut self, from: DocId, to: DocId) -> bool {
+        let (join, on, child) = (self.join, self.on, &self.child);
+        let (mut sum, mut n) = (0.0, 0);
+        lazy::among(
+            &mut *self.inner,
+            from,
+            to,
+            |d| child.contains(d),
+            |_, s| {
+                let x = if on { s.score() } else { 1.0 };
+                sum = if n == 0 { x } else { join.add(sum, x) };
+                n += 1;
+            },
+        );
+        self.score = if n == 0 { 0.0 } else { join.of(sum, n) };
+        n > 0
+    }
+}
+
+impl Slow for Objects {
+    fn find(&mut self, from: DocId) -> DocId {
+        let mut p = from;
+        while let Some(d) = self.parent.around(p, self.max) {
+            match self.look(d) {
+                Ok(()) => return d,
+                Err(next) => p = next,
+            }
+        }
+        TERMINATED
+    }
+
+    fn look(&mut self, d: DocId) -> Result<(), DocId> {
+        if d >= self.max {
+            return Err(TERMINATED);
+        }
+        match self.parent.contains(d) && self.any(self.parent.start(d), d) {
+            true => Ok(()),
+            false => Err(d + 1),
+        }
+    }
+
+    fn score(&mut self) -> Score {
+        self.score
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.max
+    }
+
+    fn cost(&self) -> u64 {
+        lazy::MUCH + u64::from(self.max)
     }
 }

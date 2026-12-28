@@ -14,7 +14,7 @@ use crate::ingest;
 use crate::outputs::url_encode;
 use crate::search::{Pages, SourceFilter};
 use crate::security::rights::index::{READ, VIEW};
-use crate::storage::{Check, Idx, Op, Resolved};
+use crate::storage::{Check, Idx, Op, Resolved, Routes};
 
 /// How many documents are copied at once.
 const PAGE: usize = 1000;
@@ -151,7 +151,8 @@ impl Call<'_> {
             }
         }
         used?;
-        self.finish(app, "cluster:admin/xpack/enrich/execute", json!({"status": {"phase": "COMPLETE"}}))
+        let r = json!({"status": {"phase": "COMPLETE"}});
+        self.finish(app, "cluster:admin/xpack/enrich/execute", 200, r)
     }
 
     /// Fills the copy of a policy.
@@ -161,7 +162,7 @@ impl Call<'_> {
         let all = json!({"match_all": {}});
         let query = p.query.as_ref().unwrap_or(&all);
         let filter = SourceFilter::parse(Some(&p.copied()));
-        let snap = self.fixed(app, from)?;
+        let snap = self.fixed(app, from, &Routes::default())?;
         let mut number = 0;
         let mut copy = || -> Result<()> {
             let mut pages = Pages::new(&snap, query, u32::MAX as usize);
@@ -171,7 +172,8 @@ impl Call<'_> {
                 for d in page {
                     let source = filter.apply(&serde_json::from_str(&d.source)?).to_string();
                     let id = Some(enrich::id(number));
-                    ops.push(Op::Index { id, source, create: true, check: Check::default() });
+                    let check = Check::default();
+                    ops.push(Op::Index { id, source, create: true, check, routing: None });
                     number += 1;
                 }
                 if now_ms() - begun > enrich::OLD / 2 {

@@ -116,3 +116,100 @@ fn ingest() {
         (&json!("big"), &json!(9))
     );
 }
+
+/// A script fails for a document without the value it asks for. That is a matter of those documents only that
+/// everything else in a request leaves for it to decide about.
+#[test]
+fn asked_about_no_more_than_needed() {
+    let t = T::new();
+    let level = json!({"properties": {
+        "k": {"type": "keyword"}, "t": {"type": "text"},
+        "o": {"type": "nested", "properties": {"x": {"type": "long"}, "c": {"type": "keyword"}}},
+    }});
+    t.ok("PUT", "/i", json!({"mappings": level}));
+    t.bulk(
+        "i",
+        &[
+            json!({"n": 1, "k": "a", "m": 5, "t": "red fox", "o": [{"x": 1, "c": "r"}, {"x": 9, "c": "g"}]}),
+            json!({"n": 2, "k": "b", "t": "red dog", "o": [{"c": "r"}, {"x": 3, "c": "g"}]}),
+            json!({"n": 3, "k": "a", "m": 50, "t": "blue fox", "o": {"x": 4, "c": "g"}}),
+            json!({"n": 4, "k": "b", "t": "fox"}),
+            json!({"n": 5, "k": "c"}),
+            json!({"n": 6, "k": "a", "m": 7, "t": "red red fox", "o": [{"x": 8, "c": "g"}, {"x": 6, "c": "g"}]}),
+            json!({"n": 7, "k": "gone", "o": {"c": "x"}}),
+        ],
+    );
+    t.ok("POST", "/i/_delete_by_query?refresh=true", json!({"query": {"term": {"k": "gone"}}}));
+    let (a, big) = (json!({"term": {"k": "a"}}), json!({"script": {"script": "doc['m'].value > 6"}}));
+    let all = json!({"match_all": {}});
+    let not_a = json!({"terms": {"k": ["b", "c"]}});
+    let (st, v) = t.req("POST", "/i/_search", json!({ "query": big }));
+    assert!(st == 400 && v.to_string().contains("doesn't have a value"), "{v}");
+    for q in [
+        json!({"bool": {"filter": [big, a]}}),
+        json!({"bool": {"filter": a, "must": big}}),
+        json!({"bool": {"must": big, "must_not": not_a}}),
+        json!({"bool": {"filter": a, "must": {"bool": {"must": big}}}}),
+        json!({"bool": {"filter": a, "must": {"constant_score": {"filter": big}}}}),
+        json!({"bool": {"filter": a, "must": {"dis_max": {"queries": [big, big]}}}}),
+        json!({"bool": {"filter": a, "should": [big, {"script": {"script": "doc['m'].value > 40"}}], "minimum_should_match": 1}}),
+        json!({"bool": {"filter": a, "must": {"function_score": {"query": all, "min_score": 6, "boost_mode": "replace", "script_score": {"script": "doc['m'].value"}}}}}),
+        json!({"function_score": {"query": a, "min_score": 6, "boost_mode": "replace", "script_score": {"script": "doc['m'].value"}}}),
+        json!({"bool": {"must_not": [{"script": {"script": "doc['m'].value <= 6"}}, not_a]}}),
+    ] {
+        assert_eq!(t.find("i", q.clone()), [3, 6], "{q}");
+    }
+    let ask = |b: Value| t.ok("POST", "/i/_search", b);
+    let count = |b: Value| ask(b)["aggregations"]["f"].clone();
+    assert_eq!(count(json!({"size": 0, "query": a, "aggs": {"f": {"filter": big}}}))["doc_count"], 2);
+    let filters = json!({"filters": {"other_bucket": true, "filters": {"x": big, "y": {"term": {"n": 1}}}}});
+    let v = count(json!({"size": 0, "query": a, "aggs": {"f": filters}}));
+    assert_eq!(
+        (&v["buckets"]["x"]["doc_count"], &v["buckets"]["_other_"]["doc_count"]),
+        (&json!(2), &json!(0))
+    );
+    assert_eq!(ask(json!({"query": a, "post_filter": big}))["hits"]["total"]["value"], 2);
+    let functions = json!([{"filter": big, "weight": 3}]);
+    let v = ask(
+        json!({"query": {"function_score": {"query": a, "functions": functions, "boost_mode": "replace"}}}),
+    );
+    assert_eq!((&v["hits"]["max_score"], &v["hits"]["hits"][2]["_score"]), (&json!(3.0), &json!(1.0)));
+    let v = ask(
+        json!({"query": {"boosting": {"positive": {"constant_score": {"filter": a}}, "negative": big, "negative_boost": 0.5}}}),
+    );
+    assert_eq!(
+        (&v["hits"]["hits"][0]["_score"], &v["hits"]["hits"][1]["_score"]),
+        (&json!(1.0), &json!(0.5))
+    );
+    // Fields that are only computed are the same.
+    let own = json!({"big": {"type": "boolean", "script": "emit(doc['m'].value > 6)"}});
+    for (q, n) in [("big:true AND k:a", 2), ("+k:a -big:true", 1), ("k:a && (big:true || big:false)", 3)] {
+        let v = ask(json!({"runtime_mappings": own, "query": {"query_string": {"query": q}}}));
+        assert_eq!(v["hits"]["total"]["value"], n, "{q}");
+    }
+    // Objects, and what is shown of them.
+    let of = |q: Value| json!({"nested": {"path": "o", "query": q, "score_mode": "sum", "inner_hits": {}}});
+    let wide = json!({"script": {"script": "doc['o.x'].value > 5"}});
+    assert_eq!(t.req("POST", "/i/_search", json!({"query": of(wide.clone())})).0, 400);
+    let v = ask(json!({"query": {"bool": {"filter": a, "must": of(wide.clone())}}}));
+    let l: Vec<_> = v["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h["_source"]["n"].as_i64().unwrap(),
+                h["_score"].as_f64().unwrap(),
+                h["inner_hits"]["o"]["hits"]["total"]["value"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(l, [(6, 2.0, 2), (1, 1.0, 1)]);
+    let green = json!({"bool": {"filter": [wide, {"term": {"o.c": "g"}}]}});
+    assert_eq!(t.find("i", of(green)), [1, 6]);
+    assert_eq!(t.find("i", json!({"script": {"script": "doc['n'].value > 4"}})), [5, 6]);
+    let sort = json!([{"o.x": {"order": "desc", "nested": {"path": "o", "filter": {"script": {"script": "doc['o.x'].value < 9"}}}}}]);
+    let v = ask(json!({"query": a, "sort": sort}));
+    let l: Vec<_> = v["hits"]["hits"].as_array().unwrap().iter().map(|h| h["sort"][0].clone()).collect();
+    assert_eq!(l, [8, 4, 1]);
+}

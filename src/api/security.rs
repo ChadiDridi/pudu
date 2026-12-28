@@ -49,6 +49,7 @@ fn need(m: &str, p: &[&str]) -> Need {
         ["_search" | "_msearch" | "_count" | "_mget" | "_async_search"] if asks => return Indices(&[READ]),
         ["_validate", "query"] | ["_search" | "_msearch", "template"] if asks => return Indices(&[READ]),
         ["_field_caps"] if asks => return Indices(&[READ | VIEW]),
+        ["_search_shards"] if asks => return Indices(&[VIEW]),
         ["_bulk"] if puts => return Body,
         ["_refresh" | "_flush"] if asks => return Indices(&[MAINTAIN]),
         ["_forcemerge"] if m == "POST" => return Indices(&[MAINTAIN]),
@@ -209,14 +210,17 @@ impl Call<'_> {
     /// The indices that an expression in the request stands for, as far as they are allowed.
     pub(super) fn look(&self, app: &App, expr: &str) -> Result<Resolved> {
         self.wildcards()?;
-        if super::remote::is_abroad(expr) {
+        let mut r = if super::remote::is_abroad(expr) {
             let r = self.look_abroad(app, expr, false)?;
             if r.list.is_empty() && self.param("allow_no_indices") == Some("false") {
                 return Err(EsError::index_not_found(expr).into());
             }
-            return Ok(r);
-        }
-        self.look_here(app, expr)
+            r
+        } else {
+            self.look_here(app, expr)?
+        };
+        r.routes = r.routes.asked(self.param("routing"));
+        Ok(r)
     }
 
     /// The same for the indices of this cluster.

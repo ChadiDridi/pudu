@@ -315,6 +315,8 @@ impl Rights {
                 ),
                 v => Some(v.clone()),
             };
+            // Up to version 0.16 such a query was taken, and meant everything.
+            let sight = sight.filter(|q: &Value| *q != serde_json::json!({}));
             if sight.as_ref().is_some_and(|q: &Value| !q.is_object() || q.get("template").is_some()) {
                 return Err(bad("[indices.query] must be a query, templates are not supported".into()));
             }

@@ -23,19 +23,21 @@ use crate::filters::url_decode;
 use crate::halt::Waits;
 use crate::mapping;
 pub use crate::outputs::url_encode;
-use crate::query::slice::{slices, Slice};
+use crate::query::slice::Slice;
 use crate::remote::Clusters;
 use crate::room::Taken;
 use crate::search::scroll::Scroll;
 use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
 use crate::shards;
-use crate::storage::{glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved};
+use crate::storage::{glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved, Routes};
 use crate::{ingest, lifecycle, pipeline};
 
 mod alert;
 mod analyze;
+mod batch;
 mod cat;
+mod changes;
 mod cluster;
 mod compat;
 mod door;
@@ -470,10 +472,20 @@ fn only_reads(path: &str) -> bool {
                     | "_explain"
                     | "_validate"
                     | "_terms_enum"
+                    | "_search_shards"
                     | "_render"
             )
         })
         || path == "/_scripts/painless/_execute"
+}
+
+/// A document that is read by its id.
+struct Asked<'a> {
+    idx: Arc<Idx>,
+    id: &'a str,
+    routing: Option<String>,
+    /// What may be seen of the index, see `query::limited`.
+    sights: Option<Value>,
 }
 
 struct Call<'a> {
@@ -736,8 +748,8 @@ impl<'a> Call<'a> {
             }
             ("POST", [i, "_pit"]) => {
                 let ttl = self.ttl("keep_alive")?;
-                let Resolved { list, sights, clusters } = self.look(app, i)?;
-                let mut snap = search::snapshot(e, list)?;
+                let Resolved { list, sights, clusters, routes } = self.look(app, i)?;
+                let mut snap = search::snapshot(e, list, &routes)?;
                 snap.keep(ttl)?;
                 let clusters = clusters.map(Clusters::present).filter(Clusters::is_abroad);
                 let (n, state) = (snap.len(), Pit { snap: Arc::new(snap), sights, clusters });
@@ -768,6 +780,8 @@ impl<'a> Call<'a> {
             ("GET" | "POST", ["_validate", "query"]) => self.validate(app, "*"),
             ("GET" | "POST", [i, "_validate", "query"]) => self.validate(app, i),
             ("GET" | "POST", [i, "_terms_enum"]) => self.terms_enum(app, i),
+            ("GET" | "POST", [i, "_search_shards"]) => self.search_shards(app, i),
+            ("GET" | "POST", ["_search_shards"]) => self.search_shards(app, "*"),
             ("POST", [i, "_delete_by_query"]) => self.delete_by_query(app, i),
             ("POST", [i, "_update_by_query"]) => self.update_by_query(app, i),
             ("GET", ["_tasks", id]) => self.task(app, id),
@@ -781,32 +795,48 @@ impl<'a> Call<'a> {
             ("PUT" | "POST", [i, "_create", id]) => self.write_doc(app, i, Some(id), true),
             ("POST", [i, "_update", id]) => {
                 let mut body = self.json()?;
+                let good = batch::check_update(&body);
                 app.inline(&mut body)?;
-                let op = Op::Update { id: id.to_string(), body, check: self.check()? };
+                let routing = self.routing();
+                // As in Elasticsearch, a new routing for the document comes with new values, not with a script.
+                let moves = routing.is_some() && body.get("doc").is_some();
+                let own = |k: &str| body.get(k).map(crate::fields::text);
+                let check = Check::from(|k| self.param(k).map(str::to_string).or_else(|| own(k)))?;
+                let op = Op::Update { id: id.to_string(), body, check, routing, moves };
+                // Who may not do it is told just that.
+                ingest::authorize(&app.engine, &self.who, i, &op)?;
+                good?;
                 self.one(app, i, op)
             }
             ("DELETE", [i, "_doc", id]) => {
                 if e.resolve(i, true)?.is_empty() {
                     return Err(EsError::index_not_found(i).into());
                 }
-                self.one(app, i, Op::Delete { id: id.to_string(), check: self.check()? })
+                let (check, routing) = (self.check()?, self.routing());
+                self.one(app, i, Op::Delete { id: id.to_string(), check, routing })
             }
             ("GET", [i, "_doc", id]) => {
-                let (idx, sights) = self.single(app, i)?;
-                self.check_routing(app, i, Some(id))?;
-                let doc = self.docs(app, &[(idx.clone(), id, sights)])?.remove(0);
-                let d = Self::show_doc(&idx, id, doc, &self.source_param())?;
+                let asked = [self.asked(app, i, id)?];
+                let doc = self.docs(app, &asked)?.remove(0);
+                let version = self.param("version").and_then(|v| v.parse().ok());
+                doc.as_ref().map_or(Ok(()), |d| Self::is_version(&asked[0].idx, id, d.version, version))?;
+                let d = Self::show_doc(
+                    &asked[0].idx,
+                    id,
+                    doc,
+                    &self.source_param(),
+                    self.stored_param().as_deref(),
+                )?;
                 with(if d["found"] == true { 200 } else { 404 }, d)
             }
             ("GET", [i, "_source", id]) => {
-                let (idx, sights) = self.single(app, i)?;
-                self.check_routing(app, i, Some(id))?;
+                let asked = [self.asked(app, i, id)?];
                 let filter = SourceFilter::parse(self.source_param().as_ref());
                 if filter == SourceFilter::None {
                     let m = "Validation Failed: 1: fetching source can not be disabled;";
                     return Err(EsError::bad("action_request_validation_exception", m).into());
                 }
-                match self.docs(app, &[(idx, id, sights)])?.remove(0) {
+                match self.docs(app, &asked)?.remove(0) {
                     Some(d) if d.source.is_empty() => Err(EsError::new(
                         404,
                         "resource_not_found_exception",
@@ -1063,23 +1093,23 @@ impl<'a> Call<'a> {
     }
 
     /// Reads documents by their ids. Those that may not be seen are not there.
-    #[allow(clippy::type_complexity)]
-    fn docs(
-        &self,
-        app: &App,
-        l: &[(Arc<Idx>, &str, Option<Value>)],
-    ) -> Result<Vec<Option<shards::read::Row>>> {
-        let whole: Vec<(Arc<Idx>, &str)> =
-            l.iter().filter(|x| x.2.is_none()).map(|(i, id, _)| (i.clone(), *id)).collect();
+    fn docs(&self, app: &App, l: &[Asked<'_>]) -> Result<Vec<Option<shards::read::Row>>> {
+        let whole: Vec<_> = l
+            .iter()
+            .filter(|x| x.sights.is_none())
+            .map(|x| (x.idx.clone(), x.id, x.routing.as_deref()))
+            .collect();
         let mut whole = shards::read::get(&app.engine, &whole)?.into_iter();
         let mut out = Vec::with_capacity(l.len());
-        for (i, id, sights) in l {
+        for Asked { idx, id, routing, sights } in l {
             let Some(s) = sights else {
                 out.push(whole.next().flatten());
                 continue;
             };
             let q = crate::query::limited(json!({"ids": {"values": [id]}}), s);
-            let snap = self.fixed(app, vec![i.clone()])?;
+            // Others with this id can be in other parts.
+            let at = Routes::to(idx.place_of(id, routing.as_deref()));
+            let snap = self.fixed(app, vec![idx.clone()], &at)?;
             let page = search::Pages::new(&snap, &q, 1).next(1);
             snap.close();
             out.push(page?.and_then(|(_, mut l)| l.pop()));
@@ -1087,310 +1117,17 @@ impl<'a> Call<'a> {
         Ok(out)
     }
 
-    /// Answers with the result, or with the number of a task that has it.
-    fn finish(&self, app: &App, action: &str, r: Value) -> Result<Reply> {
-        if self.param("wait_for_completion") != Some("false") {
-            return ok(r);
-        }
-        // It is done already, but the client asked to look for the result later.
-        let mut t = app.tasks.lock();
-        let id = t.last_key_value().map_or(1, |(k, _)| k + 1);
-        if t.len() >= 100 {
-            t.pop_first();
-        }
-        t.insert(id, (self.who.mark(), action.to_string(), r));
-        ok(json!({"task": format!("{}:{id}", app.node())}))
-    }
-
-    fn task(&self, app: &App, id: &str) -> Result<Reply> {
-        let n = id.split_once(':').filter(|(n, _)| *n == app.node()).and_then(|(_, n)| n.parse::<u64>().ok());
-        let t = app.tasks.lock();
-        let mine = n.and_then(|n| t.get(&n)).filter(|t| t.0 == self.who.mark());
-        let Some((_, action, r)) = mine else {
-            let m = format!("task [{id}] isn't running and hasn't stored its results");
-            return Err(EsError::new(404, "resource_not_found_exception", m).into());
-        };
-        let status = |k: &str| r.get(k).cloned().unwrap_or(json!(0));
-        ok(json!({
-            "completed": true,
-            "task": {
-                "node": app.node(), "id": n, "type": "transport", "action": action, "cancellable": false,
-                "status": {
-                    "total": status("total"), "updated": status("updated"), "created": status("created"),
-                    "deleted": status("deleted"), "version_conflicts": status("version_conflicts"), "noops": status("noops")
-                }
-            },
-            "response": r
-        }))
-    }
-
     /// All that was written to some indices until now, to be read page by page.
-    fn fixed(&self, app: &App, l: Vec<Arc<Idx>>) -> Result<Snapshot> {
+    fn fixed(&self, app: &App, l: Vec<Arc<Idx>>, routes: &Routes) -> Result<Snapshot> {
         for i in &l {
             if i.groups().is_none() && i.abroad.is_none() {
                 i.refresh()?;
             }
         }
         self.on_parts(app, &l, || Work::Refresh)?;
-        let mut s = search::snapshot(&app.engine, l)?;
+        let mut s = search::snapshot(&app.engine, l, routes)?;
         s.keep(LONG)?;
         Ok(s)
-    }
-
-    /// Changes documents with a script, or writes them again as they are: for a new mapping.
-    fn update_by_query(&self, app: &App, index: &str) -> Result<Reply> {
-        slices(self.param("slices"))?;
-        let mut b = self.search_body(app)?;
-        app.inline(&mut b)?;
-        self.change_by_query(app, index, b, false)
-    }
-
-    /// Whether only some of the documents that a query matches are to be deleted. Those are read first, by the node
-    /// that was asked, and then deleted one by one.
-    fn deletes_some(&self, b: &Value) -> Result<bool> {
-        slices(self.param("slices"))?;
-        if b.get("query").is_none() {
-            return Err(EsError::bad("action_request_validation_exception", "query is missing").into());
-        }
-        let known = ["query", "slice", "conflicts", "max_docs"];
-        if let Some(k) = b.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
-            return Err(EsError::parsing(format!("[_delete_by_query] does not support [{k}]")).into());
-        }
-        Ok(self.param("max_docs").is_some() || ["max_docs", "slice"].iter().any(|k| b.get(*k).is_some()))
-    }
-
-    fn delete_by_query(&self, app: &App, index: &str) -> Result<Reply> {
-        let b = self.search_body(app)?;
-        // Only versions before 0.12 put into the log that it should be some, but then delete all of them. Every node
-        // has to do the same.
-        if crate::entry::index() == 0 && self.deletes_some(&b)? {
-            return self.change_by_query(app, index, b, true);
-        }
-        let Some(q) = b.get("query") else {
-            return Err(EsError::bad("action_request_validation_exception", "query is missing").into());
-        };
-        let t = Instant::now();
-        let mut n = 0;
-        let Resolved { list, sights, .. } = self.look(app, index)?;
-        let b = json!({ "query": q });
-        let q = limited(&b, sights.as_ref());
-        for idx in list {
-            n += idx.delete_by_query(&q["query"])?;
-        }
-        let r = json!({"took": t.elapsed().as_millis() as u64, "timed_out": false, "total": n, "deleted": n,
-            "batches": n.div_ceil(1000), "version_conflicts": 0, "noops": 0, "retries": {"bulk": 0, "search": 0},
-            "throttled_millis": 0, "requests_per_second": -1.0, "throttled_until_millis": 0, "failures": []});
-        self.finish(app, "indices:data/write/delete/byquery", r)
-    }
-
-    /// The same, or deletes them one by one.
-    fn change_by_query(&self, app: &App, index: &str, b: Value, delete: bool) -> Result<Reply> {
-        let mut known = vec!["query", "max_docs", "conflicts", "slice"];
-        known.extend((!delete).then_some("script"));
-        if let Some(k) = b.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
-            let name = if delete { "_delete_by_query" } else { "_update_by_query" };
-            return Err(EsError::parsing(format!("[{name}] does not support [{k}]")).into());
-        }
-        let t = Instant::now();
-        let all = json!({"match_all": {}});
-        let query = b.get("query").unwrap_or(&all);
-        let go_on = b["conflicts"] == "proceed" || self.param("conflicts") == Some("proceed");
-        let mut left = match b["max_docs"].as_u64().or(self.param("max_docs").and_then(|n| n.parse().ok())) {
-            Some(0) => {
-                let m = "[max_docs] parameter cannot be 0";
-                return Err(EsError::bad("illegal_argument_exception", m).into());
-            }
-            Some(n) => n as usize,
-            None if self.param("max_docs").is_some() || b.get("max_docs").is_some() => {
-                let m = "[max_docs] must be a whole number that is not negative";
-                return Err(EsError::bad("illegal_argument_exception", m).into());
-            }
-            None => usize::MAX,
-        };
-        let (mut total, mut updated, mut deleted, mut noops, mut conflicts) = (0, 0, 0, 0, 0);
-        let mut failures = vec![];
-        let Resolved { list, sights, .. } = self.look(app, index)?;
-        let seen = json!({ "query": sliced(query, b.get("slice"))? });
-        let seen = limited(&seen, sights.as_ref());
-        let query = &seen["query"];
-        'all: for idx in list {
-            let snap = self.fixed(app, vec![idx.clone()])?;
-            let mut pages = search::Pages::new(&snap, query, left);
-            while let Some((_, page)) = pages.next(1000)? {
-                if !delete {
-                    Self::has_sources(&idx.name, &page).inspect_err(|_| snap.close())?;
-                }
-                left -= page.len();
-                total += page.len();
-                let op = |d: shards::read::Row| {
-                    let (id, check) = (d.id, Check { seq: Some(d.seq), external: None });
-                    match b.get("script") {
-                        _ if delete => Op::Delete { id, check },
-                        Some(script) => Op::Update { id, body: json!({ "script": script }), check },
-                        None => Op::Index { id: Some(id), source: d.source, create: false, check },
-                    }
-                };
-                let ops = page.into_iter().map(op).collect();
-                let pipeline = self.param("pipeline").map(Into::into);
-                let b = ingest::Batch { seen: true, ..ingest::Batch::new(&idx.name, pipeline, ops) };
-                let (_, l) = ingest::write(&app.engine, &self.who, b, false)?;
-                for r in l {
-                    match r {
-                        Ok(d) => match d.outcome {
-                            Outcome::Deleted => deleted += 1,
-                            Outcome::Noop => noops += 1,
-                            _ => updated += 1,
-                        },
-                        Err(e) => match e {
-                            e if e.status == 409 => {
-                                conflicts += 1;
-                                if !go_on {
-                                    failures.push(error_json(&e));
-                                }
-                            }
-                            e => failures.push(error_json(&e)),
-                        },
-                    }
-                }
-                if !failures.is_empty() {
-                    snap.close();
-                    break 'all;
-                }
-            }
-            snap.close();
-            self.after_write(app, &idx.name)?;
-        }
-        failures.truncate(100);
-        let r = json!({
-            "took": t.elapsed().as_millis() as u64, "timed_out": false, "total": total, "updated": updated,
-            "deleted": deleted, "batches": total.div_ceil(1000), "version_conflicts": conflicts, "noops": noops,
-            "retries": {"bulk": 0, "search": 0}, "throttled_millis": 0, "requests_per_second": -1.0,
-            "throttled_until_millis": 0, "failures": failures
-        });
-        self.finish(
-            app,
-            &format!("indices:data/write/{}/byquery", if delete { "delete" } else { "update" }),
-            r,
-        )
-    }
-
-    /// Fails if documents that are to be written again are not there.
-    fn has_sources(index: &str, l: &[shards::read::Row]) -> Result<()> {
-        match l.iter().find(|d| d.source.is_empty()) {
-            Some(d) => {
-                let m = format!("[{index}][{}] didn't store _source", d.id);
-                Err(EsError::bad("illegal_argument_exception", m).into())
-            }
-            None => Ok(()),
-        }
-    }
-
-    /// Copies documents to another index: to change the mapping, or to run a pipeline on them.
-    fn reindex(&self, app: &App) -> Result<Reply> {
-        let bad = |m: String| EsError::bad("illegal_argument_exception", m);
-        slices(self.param("slices"))?;
-        let mut b = self.json()?;
-        app.inline(&mut b)?;
-        let known = [
-            ("", &["source", "dest", "max_docs", "conflicts", "script"][..]),
-            ("source", &["index", "query", "size", "slice", "_source"]),
-            ("dest", &["index", "op_type", "pipeline"]),
-        ];
-        for (part, keys) in known {
-            let o = if part.is_empty() { &b } else { &b[part] };
-            let Some(o) = o.as_object() else {
-                return Err(bad(format!("[_reindex] needs [{part}]")).into());
-            };
-            if let Some(k) = o.keys().find(|k| !keys.contains(&k.as_str())) {
-                return Err(bad(format!("[_reindex] does not support [{part}.{k}]")).into());
-            }
-        }
-        let Some(dest) = b["dest"]["index"].as_str() else {
-            return Err(bad("[_reindex] needs [dest.index]".into()).into());
-        };
-        let dest = dest.to_string();
-        let dest = dest.as_str();
-        let from = match &b["source"]["index"] {
-            Value::String(s) => s.clone(),
-            Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","),
-            _ => return Err(bad("[_reindex] needs [source.index]".into()).into()),
-        };
-        self.look_up(app, &mut b["source"], || self.around(app, None, &from))?;
-        let t = Instant::now();
-        let all = json!({"match_all": {}});
-        let query = b["source"].get("query").unwrap_or(&all);
-        let create = b["dest"]["op_type"] == "create";
-        let max = b["max_docs"].as_u64().map_or(usize::MAX, |n| n as usize);
-        let (mut created, mut updated, mut noops, mut conflicts, mut failures) = (0, 0, 0, 0, vec![]);
-        let filter = SourceFilter::parse(b["source"].get("_source"));
-        let Resolved { list: sources, sights, clusters } = self.look(app, &from)?;
-        clusters.map_or(Ok(()), |c| c.complete())?;
-        let seen = json!({ "query": sliced(query, b["source"].get("slice"))? });
-        let seen = limited(&seen, sights.as_ref());
-        let query = &seen["query"];
-        if let Some(x) = sources.iter().find(|x| x.name == dest) {
-            return Err(
-                bad(format!("reindex cannot write into an index its reading from [{}]", x.name)).into()
-            );
-        }
-        let any = Op::Index { id: Some("".into()), source: String::new(), create, check: Check::default() };
-        ingest::authorize(&app.engine, &self.who, dest, &any)?;
-        let snap = self.fixed(app, sources)?;
-        let mut pages = search::Pages::new(&snap, query, max);
-        while let Some((name, page)) = pages.next(1000)? {
-            Self::has_sources(name, &page).inspect_err(|_| snap.close())?;
-            let mut ops = Vec::with_capacity(page.len());
-            for d in page {
-                let (mut id, mut source) = (d.id, d.source);
-                if filter != SourceFilter::All {
-                    source = filter.apply(&serde_json::from_str(&source)?).to_string();
-                }
-                if let Some(script) = b.get("script") {
-                    let meta =
-                        json!({"_index": dest, "_id": id, "op": "index", "_now": crate::dates::now_ms()});
-                    let meta = meta.as_object().cloned().unwrap_or_default();
-                    let old: Value = serde_json::from_str(&source)?;
-                    let c = crate::script::event::change(script, meta, &old)
-                        .map_err(|m| bad(format!("failed to execute script: {m}")))?;
-                    if c.op != "index" {
-                        noops += 1;
-                        continue;
-                    }
-                    source = c.source.to_string();
-                    id = c.id.unwrap_or(id);
-                }
-                ops.push(Op::Index { id: Some(id), source, create, check: Check::default() });
-            }
-            let b = ingest::Batch::new(dest, b["dest"]["pipeline"].as_str().map(Into::into), ops);
-            let (_, l) = ingest::write(&app.engine, &self.who, b, false)?;
-            for r in l {
-                match r {
-                    Ok(Done { outcome: Outcome::Created, .. }) => created += 1,
-                    Ok(Done { outcome: Outcome::Updated, .. }) => updated += 1,
-                    Ok(_) => {}
-                    Err(e) => match e {
-                        e if e.status == 409 => conflicts += 1,
-                        e => failures.push(error_json(&e)),
-                    },
-                }
-            }
-            if !failures.is_empty() {
-                break;
-            }
-        }
-        snap.close();
-        if created + updated > 0 {
-            self.after_write(app, dest)?;
-        }
-        failures.truncate(100);
-        let total = created + updated + noops + conflicts + failures.len();
-        let r = json!({
-            "took": t.elapsed().as_millis() as u64, "timed_out": false, "total": total, "created": created,
-            "updated": updated, "deleted": 0, "batches": total.div_ceil(1000), "version_conflicts": conflicts,
-            "noops": noops, "retries": {"bulk": 0, "search": 0}, "throttled_millis": 0, "requests_per_second": -1.0,
-            "throttled_until_millis": 0, "failures": failures
-        });
-        self.finish(app, "indices:data/write/reindex", r)
     }
 
     /// Whether searches have to find what was written as soon as this is answered.
@@ -1421,29 +1158,45 @@ impl<'a> Call<'a> {
         Ok(())
     }
 
-    /// Whether documents of an index have to come with a `routing`. It says nothing here about
-    /// where they are, but those who ask for it want to hear when it was forgotten.
-    fn needs_routing(app: &App, index: &str) -> bool {
-        let l = app.engine.resolve(index, true).unwrap_or_default();
-        l.first().is_some_and(|i| i.mapping.read().needs_routing())
-    }
-
-    fn no_routing(index: &str, id: Option<&str>) -> EsError {
-        let m = format!("routing is required for [{index}]/[{}]", id.unwrap_or("null"));
-        EsError::bad("routing_missing_exception", m)
-    }
-
-    /// Fails if a document cannot be read or written without a `routing`, and there is none.
-    fn check_routing(&self, app: &App, index: &str, id: Option<&str>) -> Result<()> {
-        if self.param("routing").is_none() && Self::needs_routing(app, index) {
-            return Err(Self::no_routing(index, id).into());
+    /// The routing to read a document with. Fails if it cannot be read without one, and there is none.
+    fn routing_of(
+        app: &App,
+        name: &str,
+        idx: &Idx,
+        id: &str,
+        given: Option<&str>,
+    ) -> Result<Option<String>, EsError> {
+        match app.engine.routing_for(name, idx, given)? {
+            None if idx.mapping.read().needs_routing() => Err(ingest::no_routing(&idx.name, Some(id))),
+            r => Ok(r),
         }
-        Ok(())
+    }
+
+    /// Fails if a document has another version than the one that was asked for.
+    fn is_version(idx: &Idx, id: &str, own: u64, asked: Option<u64>) -> Result<(), EsError> {
+        let Some(v) = asked.filter(|v| *v != own) else { return Ok(()) };
+        let m = format!(
+            "[{id}]: version conflict, current version [{own}] is different than the one provided [{v}]"
+        );
+        Err(of_index(EsError::new(409, "version_conflict_engine_exception", m), &idx.name))
+    }
+
+    /// The document that a request names.
+    fn asked<'b>(&self, app: &App, name: &str, id: &'b str) -> Result<Asked<'b>> {
+        let (idx, sights) = self.single(app, name)?;
+        let routing = Self::routing_of(app, name, &idx, id, self.param("routing"))?;
+        Ok(Asked { idx, id, routing, sights })
+    }
+
+    /// What a request says about where a document is.
+    fn routing(&self) -> Option<String> {
+        self.param("routing").filter(|r| !r.is_empty()).map(str::to_string)
     }
 
     fn write_doc(&self, app: &App, index: &str, id: Option<&str>, create: bool) -> Result<Reply> {
         let source = self.text()?.trim().to_string();
-        self.one(app, index, Op::Index { id: id.map(str::to_string), source, create, check: self.check()? })
+        let (check, routing) = (self.check()?, self.routing());
+        self.one(app, index, Op::Index { id: id.map(str::to_string), source, create, check, routing })
     }
 
     fn check(&self) -> Result<Check> {
@@ -1456,11 +1209,6 @@ impl<'a> Call<'a> {
         if shows && self.who.on(index, rights::index::READ) != Some(None) {
             return Err(access::forbidden(index).into());
         }
-        let id = match &op {
-            Op::Index { id, .. } => id.as_deref(),
-            Op::Update { id, .. } | Op::Delete { id, .. } => Some(id.as_str()),
-        };
-        self.check_routing(app, index, id)?;
         let is_update = matches!(op, Op::Update { .. });
         let mut b = ingest::Batch::new(index, self.pipeline()?, vec![op]);
         b.alias = matches!(self.param("require_alias"), Some("" | "true"));
@@ -1472,155 +1220,54 @@ impl<'a> Call<'a> {
         };
         let r = l.pop().ok_or_else(|| anyhow::anyhow!("no result"))?.map_err(|e| of_index(e, &name))?;
         let mut j = result_json(&name, &r, self.forces() && r.outcome != Outcome::Noop);
-        let place = r.place.as_deref().unwrap_or(&name);
-        if shows && (place == name || self.who.on(place, rights::index::READ) == Some(None)) {
-            let idx = app.engine.index(place).map(|i| (i, r.id.as_str()));
-            if let Some(d) = shards::read::get(&app.engine, idx.as_slice())?.pop().flatten() {
-                j["get"] = json!({"found": true, "_seq_no": d.seq, "_primary_term": 1, "_source": search::source_of(&d.source)?});
+        if is_update && r.outcome == Outcome::Noop {
+            j["_shards"] = json!({"total": 0, "successful": 0, "failed": 0});
+            // There is no document, and now there still is none.
+            if r.stamp.version == 0 {
+                let id = &r.id;
+                j = json!({"_index": name, "_id": id, "_version": -1, "result": "noop", "_shards": j["_shards"]});
+                j["get"] = json!({"found": false});
+                return ok(j);
+            }
+        }
+        if shows {
+            let own = self.json()?.get("_source").cloned().or_else(|| self.source_param());
+            let source = own.unwrap_or(json!(true));
+            if let Some(got) = self.now(app, (index, &name), &r, self.routing(), &source)? {
+                j["get"] = got;
             }
         }
         with(status_of(r.outcome), j)
     }
 
-    fn bulk(&self, app: &App, default: Option<&str>) -> Result<Reply> {
-        let t = Instant::now();
-        let mut lines = self.text()?.split('\n').map(str::trim).filter(|l| !l.is_empty());
-        /// Position in the request, action name, operation.
-        type Items = Vec<(usize, &'static str, Op)>;
-        /// Index, pipeline, and whether the index has to be an alias.
-        type Key = (String, Option<String>, bool);
-        let mut groups: Vec<(Key, Items)> = Vec::new();
-        let mut index_of: HashMap<Key, usize> = HashMap::new();
-        let usual = self.pipeline()?;
-        let alias = matches!(self.param("require_alias"), Some("" | "true"));
-        let mut routed: HashMap<String, bool> = HashMap::new();
-        let mut lost: Vec<(usize, &'static str, String, Option<String>)> = Vec::new();
-        let mut n = 0;
-        while let Some(l) = lines.next() {
-            let bad = |m: String| EsError::bad("illegal_argument_exception", m);
-            let a: Map<String, Value> = serde_json::from_str(l)
-                .map_err(|e| bad(format!("Malformed action/metadata line [{}]: {e}", n + 1)))?;
-            let Some((name, meta)) = a.iter().next() else {
-                return Err(bad("empty action line".into()).into());
-            };
-            let s = |k: &str| match meta.get(k) {
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(Value::Number(n)) => Some(n.to_string()),
-                _ => None,
-            };
-            let Some(index) = s("_index").or_else(|| default.map(str::to_string)) else {
-                return Err(EsError::bad("action_request_validation_exception", "index is missing").into());
-            };
-            let id = s("_id");
-            let check = Check::from(s)?;
-            let name = match name.as_str() {
-                "index" => "index",
-                "create" => "create",
-                "update" => "update",
-                "delete" => "delete",
-                o => {
-                    return Err(bad(format!(
-                        "Unknown action [{o}], expected index, create, update or delete"
-                    ))
-                    .into())
-                }
-            };
-            let mut body = || {
-                lines
-                    .next()
-                    .ok_or_else(|| bad("The bulk request must be terminated by a newline [\\n]".into()))
-            };
-            let need = |id: Option<String>| {
-                id.ok_or_else(|| EsError::bad("action_request_validation_exception", "id is missing"))
-            };
-            let op = match name {
-                "delete" => Op::Delete { id: need(id)?, check },
-                "update" => {
-                    let mut b = serde_json::from_str(body()?).map_err(|e| bad(e.to_string()))?;
-                    app.inline(&mut b)?;
-                    Op::Update { id: need(id)?, body: b, check }
-                }
-                _ => Op::Index { id, source: body()?.to_string(), create: name == "create", check },
-            };
-            if s("routing").is_none() && self.param("routing").is_none() {
-                let needed = match routed.get(&index) {
-                    Some(b) => *b,
-                    None => {
-                        let b = self.may(&index).is_some() && Self::needs_routing(app, &index);
-                        routed.insert(index.clone(), b);
-                        b
-                    }
-                };
-                if needed {
-                    let id = match &op {
-                        Op::Index { id, .. } => id.clone(),
-                        Op::Update { id, .. } | Op::Delete { id, .. } => Some(id.clone()),
-                    };
-                    lost.push((n, name, index, id));
-                    n += 1;
-                    continue;
-                }
-            }
-            let alias = meta.get("require_alias").map_or(alias, |v| *v == true || *v == "true");
-            // Updates do not have one of their own.
-            let own = s("pipeline").filter(|_| name != "update");
-            let key = (index, own.or_else(|| usual.clone()), alias);
-            let g = *index_of.entry(key).or_insert_with_key(|k| {
-                groups.push((k.clone(), vec![]));
-                groups.len() - 1
-            });
-            groups[g].1.push((n, name, op));
-            n += 1;
+    /// What a document that was just written to an index looks like now, if that may be seen. The index comes with the
+    /// name that it was asked for with.
+    fn now(
+        &self,
+        app: &App,
+        (asked, name): (&str, &str),
+        r: &Done,
+        routing: Option<String>,
+        source: &Value,
+    ) -> Result<Option<Value>> {
+        let place = r.place.as_deref().unwrap_or(name);
+        if self.who.on(place, rights::index::READ) != Some(None) {
+            return Ok(None);
         }
-        if n == 0 {
-            return Err(EsError::bad("action_request_validation_exception", "no requests added").into());
+        let routing = match app.engine.find_target(asked)? {
+            Some(i) => app.engine.routing_for(asked, &i, routing.as_deref())?,
+            None => routing,
+        };
+        let idx = app.engine.index(place).map(|i| (i, r.id.as_str(), routing.as_deref()));
+        let Some(d) = shards::read::get(&app.engine, idx.as_slice())?.pop().flatten() else {
+            return Ok(None);
+        };
+        let mut got = json!({"found": true, "_seq_no": d.seq, "_primary_term": 1});
+        let f = SourceFilter::parse(Some(source));
+        if f != SourceFilter::None && !d.source.is_empty() {
+            got["_source"] = f.apply(&search::source_of(&d.source)?);
         }
-        let mut items: Vec<Value> = vec![Value::Null; n];
-        let mut errors = !lost.is_empty();
-        for (i, action, index, id) in lost {
-            let e = error_json(&Self::no_routing(&index, id.as_deref()));
-            items[i] = json!({action: {"_index": index, "_id": id, "status": 400, "error": e}});
-        }
-        let mut batches = Vec::with_capacity(groups.len());
-        let mut places = Vec::with_capacity(groups.len());
-        for ((index, pipeline, alias), ops) in groups {
-            let (mut place, mut list) = (Vec::with_capacity(ops.len()), Vec::with_capacity(ops.len()));
-            for (i, name, op) in ops {
-                let id = match &op {
-                    Op::Index { id, .. } => id.clone(),
-                    Op::Update { id, .. } | Op::Delete { id, .. } => Some(id.clone()),
-                };
-                place.push((i, name, id));
-                list.push(op);
-            }
-            places.push((index.clone(), place));
-            batches.push(ingest::Batch { alias, ..ingest::Batch::new(&index, pipeline, list) });
-        }
-        let written = ingest::write_all(&app.engine, &self.who, batches, self.refreshes())?;
-        for ((index, place), w) in places.into_iter().zip(written) {
-            let mut fail = |id: &Option<String>, e: &EsError| {
-                errors = true;
-                let e = of_index(e.clone(), &index);
-                json!({"_index": index, "_id": id, "status": e.status, "error": error_json(&e)})
-            };
-            match w {
-                Ok((name, l)) => {
-                    for ((i, action, id), r) in place.into_iter().zip(l) {
-                        let v = match r {
-                            Ok(d) => {
-                                let mut v = result_json(&name, &d, self.forces());
-                                v["status"] = json!(status_of(d.outcome));
-                                v
-                            }
-                            Err(e) => fail(&id, &e),
-                        };
-                        items[i] = json!({ action: v });
-                    }
-                }
-                Err(e) => place.into_iter().for_each(|(i, a, id)| items[i] = json!({ a: fail(&id, &e) })),
-            }
-        }
-        ok(json!({"took": t.elapsed().as_millis() as u64, "errors": errors, "items": items}))
+        Ok(Some(got))
     }
 
     fn ttl(&self, k: &str) -> Result<Duration> {
@@ -1739,8 +1386,8 @@ impl<'a> Call<'a> {
         }
         // What is wrong with the request comes first.
         let mut req = Request::parse(b)?;
-        let Resolved { list, sights, clusters } = self.look(app, index)?;
-        let snap = search::snapshot(&app.engine, list)?;
+        let Resolved { list, sights, clusters, routes } = self.look(app, index)?;
+        let snap = search::snapshot(&app.engine, list, &routes)?;
         let weighed = self.weighed(app, b, &snap, clusters.as_ref())?;
         let b = &*self.limited(&weighed, &snap, sights.as_ref());
         if sights.is_some() || matches!(weighed, Cow::Owned(_)) {
@@ -1830,8 +1477,8 @@ impl<'a> Call<'a> {
         }
         // What is wrong with the request comes first.
         Request::parse(b)?;
-        let Resolved { list, sights, clusters } = self.look(app, index)?;
-        let mut snap = search::snapshot(&app.engine, list)?;
+        let Resolved { list, sights, clusters, routes } = self.look(app, index)?;
+        let mut snap = search::snapshot(&app.engine, list, &routes)?;
         let b = self.weighed(app, b, &snap, clusters.as_ref())?;
         let b = self.limited(&b, &snap, sights.as_ref());
         snap.keep(ttl)?;
@@ -1889,9 +1536,9 @@ impl<'a> Call<'a> {
             return Err(EsError::parsing(format!("request does not support [{k}]")).into());
         }
         let q = json!({"query": b.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
-        let Resolved { list, sights, clusters } = self.look(app, index)?;
+        let Resolved { list, sights, clusters, routes } = self.look(app, index)?;
         let q = limited(&q, sights.as_ref());
-        let snap = search::snapshot(&app.engine, list)?;
+        let snap = search::snapshot(&app.engine, list, &routes)?;
         let (n, shards) = search::count(&snap, &q["query"], b.get("runtime_mappings"))?;
         clusters.as_ref().map_or(Ok(()), |c| c.needed(&shards))?;
         let mut o = json!({"count": n, "_shards": shards.json()});
@@ -1902,64 +1549,46 @@ impl<'a> Call<'a> {
         ok(o)
     }
 
+    /// The names of the stored fields that a request for documents asks for.
+    fn stored_param(&self) -> Option<Vec<String>> {
+        let l = self.param("stored_fields").filter(|l| !l.is_empty())?;
+        Some(l.split(',').map(str::to_string).collect())
+    }
+
+    /// What is shown of a document. Without its source if only `stored` fields are asked for.
     fn show_doc(
         idx: &Idx,
         id: &str,
         doc: Option<shards::read::Row>,
         source: &Option<Value>,
+        stored: Option<&[String]>,
     ) -> Result<Value> {
         let Some(doc) = doc else {
             return Ok(json!({"_index": idx.name, "_id": id, "found": false}));
         };
         let mut d = json!({"_index": idx.name, "_id": id, "_version": doc.version, "_seq_no": doc.seq, "_primary_term": 1, "found": true});
-        let f = SourceFilter::parse(source.as_ref());
-        if f != SourceFilter::None && !doc.source.is_empty() {
-            d["_source"] = f.apply(&serde_json::from_str(&doc.source)?);
+        let f = match (source, stored) {
+            (None, Some(l)) if !l.iter().any(|f| f == "_source") => SourceFilter::None,
+            (s, _) => SourceFilter::parse(s.as_ref()),
+        };
+        // It is not told either when nothing of the document is asked for.
+        if let Some(r) = doc.routing.filter(|_| f != SourceFilter::None || stored.is_some()) {
+            d["_routing"] = json!(r);
+        }
+        if doc.source.is_empty() || f == SourceFilter::None && stored.is_none() {
+            return Ok(d);
+        }
+        let v: Value = serde_json::from_str(&doc.source)?;
+        if f != SourceFilter::None {
+            d["_source"] = f.apply(&v);
+        }
+        if let Some(l) = stored {
+            let l = search::values::stored_by_name(&idx.mapping.read(), &v, l)?;
+            if !l.is_empty() {
+                d["fields"] = Value::Object(l);
+            }
         }
         Ok(d)
-    }
-
-    fn mget(&self, app: &App, default: Option<&str>) -> Result<Reply> {
-        let b = self.json()?;
-        let docs = b["docs"].as_array().cloned().unwrap_or_default();
-        let ids = b["ids"].as_array().into_iter().flatten().map(|i| json!({"_id": i}));
-        let asked = docs.into_iter().chain(ids).map(|d| {
-            let index = d["_index"].as_str().or(default).unwrap_or("").to_string();
-            let source = d.get("_source").cloned().or_else(|| self.source_param());
-            let id = crate::event::display(&d["_id"]);
-            let found = self.single(app, &index).and_then(|f| {
-                if d.get("routing").is_none() {
-                    self.check_routing(app, &index, Some(&id))?;
-                }
-                Ok(f)
-            });
-            (found, index, id, source)
-        });
-        let asked: Vec<_> = asked.collect();
-        let there = asked.iter().filter_map(|(i, _, id, _)| {
-            let (i, sights) = i.as_ref().ok()?;
-            Some((i.clone(), id.as_str(), sights.clone()))
-        });
-        let there: Vec<_> = there.collect();
-        // Not all at once, because they can be large.
-        let mut later = there.chunks(100);
-        let mut found = Vec::new().into_iter();
-        let mut out = Vec::with_capacity(asked.len());
-        let mut taken = app.engine.room.start();
-        for (idx, index, id, source) in &asked {
-            let shown = match idx {
-                Ok((i, _)) => {
-                    if found.len() == 0 {
-                        found = self.docs(app, later.next().unwrap_or_default())?.into_iter();
-                    }
-                    Self::show_doc(i, id, found.next().flatten(), source)?
-                }
-                Err(e) => json!({"_index": index, "_id": id, "error": error_json(&to_es(e))}),
-            };
-            taken.add_value(&shown)?;
-            out.push(shown);
-        }
-        ok(json!({"docs": out}))
     }
 
     /// Lets the parts of those indices that are divided do something. Returns how much was done.
@@ -2193,7 +1822,7 @@ impl<'a> Call<'a> {
             // not told which of them match, so those indices stay.
             let Resolved { list: ask, sights, .. } = self.look_to_read(app, expr)?;
             let ask: Vec<_> = ask.into_iter().filter(|a| l.iter().any(|i| i.name == a.name)).collect();
-            let snap = search::snapshot(&app.engine, ask.clone())?;
+            let snap = search::snapshot(&app.engine, ask.clone(), &Routes::default())?;
             let q = json!({ "query": q });
             let q = limited(&q, sights.as_ref());
             let (n, shards) = search::count_each(&snap, &q["query"], b.get("runtime_mappings"))?;
@@ -2219,6 +1848,7 @@ impl<'a> Call<'a> {
             for (f, ty, search, sort) in [
                 ("_id", "_id", true, false),
                 ("_index", "_index", true, true),
+                ("_routing", "_routing", true, false),
                 ("_seq_no", "_seq_no", true, true),
                 ("_source", "_source", false, false),
                 ("_version", "_version", false, true),

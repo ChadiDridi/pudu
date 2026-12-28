@@ -138,7 +138,7 @@ impl Call<'_> {
         }
         let s = Split::new(&app.engine.remotes, expr)?;
         let mut clusters = Clusters::default();
-        let mut out = Resolved { list: vec![], sights: None, clusters: None };
+        let mut out = Resolved::new(vec![], None);
         if let Some(e) = &s.here {
             out = match lenient {
                 true => app.engine.look(e, true, true, &|n| self.may(n))?,

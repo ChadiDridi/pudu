@@ -39,7 +39,7 @@ pub struct Item {
     pub fields: Vec<String>,
     /// Analyzers in place of those of the fields.
     pub analyzers: Map<String, Value>,
-    pub routed: bool,
+    pub routing: Option<String>,
     pub version: Option<u64>,
 }
 
@@ -73,7 +73,7 @@ impl Item {
                     Value::Object(o) => i.analyzers = o.clone(),
                     _ => return illegal("[per_field_analyzer] needs an object with the names of analyzers"),
                 },
-                "routing" => i.routed = told(v).map(|_| true)?,
+                "routing" => i.routing = Some(told(v)?),
                 "version" => match v.as_u64().or_else(|| v.as_str()?.parse().ok()) {
                     Some(n) => i.version = Some(n),
                     None => return illegal(format!("[version] needs a number, not [{v}]")),

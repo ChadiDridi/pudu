@@ -21,9 +21,10 @@ thread_local! {
 /// out like that everywhere, also by nodes that know more. Up to 3 it was the kind of new indices, see
 /// `mapping::READS`; since 4 there is the field type `completion`,
 /// since 5 pipelines are checked and run as in Elasticsearch, since 7 it counts whether somebody chose the
-/// type `long`, and since 8 there are `rank_feature`, `rank_features` and `sparse_vector`, and versions are in
-/// their own order. 6 was only about searches, see `cluster::levels`.
-pub const LEVEL: u64 = 8;
+/// type `long`, since 8 there are `rank_feature`, `rank_features` and `sparse_vector`, and versions are in
+/// their own order, and since 9 documents keep their routing, and there is the field type `join`. 6 was only
+/// about searches, see `cluster::levels`.
+pub const LEVEL: u64 = 9;
 
 /// Runs `f` as the application of log entry `index`, written at `now` for nodes that understand
 /// `level`. An error means that this node could not do what the others did.
@@ -57,6 +58,7 @@ pub fn reads() -> u64 {
     match level() {
         n @ 0..3 => n,
         3..8 => 3,
+        8 => 4,
         _ => crate::mapping::READS,
     }
 }

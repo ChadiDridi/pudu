@@ -61,9 +61,9 @@ fn never_sent(e: &EsError) -> bool {
     e.kind == "master_not_discovered_exception"
 }
 
-/// Whether any part of the index can have this.
-fn is_free(o: &Op) -> bool {
-    matches!(o, Op::Index { id: None, .. })
+/// What says in which part of an index something belongs. `None` if any of them can have it.
+fn place_of<'a>(idx: &Idx, o: &'a Op) -> Option<&'a str> {
+    o.id().map(|id| idx.place_of(id, o.routing())).or(o.routing().filter(|_| idx.is_routed()))
 }
 
 /// Runs something for each of some things at the same time.
@@ -160,7 +160,7 @@ impl Shards {
         out: &mut Vec<Piece>,
     ) {
         let parts = groups.len() as u32;
-        let anywhere = ops.iter().filter(|o| is_free(&o.0)).count();
+        let anywhere = ops.iter().filter(|o| place_of(idx, &o.0).is_none()).count();
         let mut free: Vec<u32> = {
             let down = self.down.lock();
             (0..parts).filter(|p| !down.contains(&groups[*p as usize])).collect()
@@ -172,13 +172,11 @@ impl Shards {
         let begin = self.turn.fetch_add(chunks, Ordering::Relaxed);
         let mut count = 0;
         for (op, from) in ops {
-            let part = match &op {
-                Op::Index { id: None, .. } => {
+            let part = match place_of(idx, &op) {
+                Some(by) => part_of(by, parts),
+                None => {
                     count += 1;
                     free[(begin + (count - 1) * chunks / anywhere) % free.len()]
-                }
-                Op::Index { id: Some(id), .. } | Op::Update { id, .. } | Op::Delete { id, .. } => {
-                    part_of(id, parts)
                 }
             };
             let same = |p: &Piece| p.part == part && p.idx.uuid == idx.uuid;
@@ -217,7 +215,8 @@ impl Shards {
                 return;
             }
             let done = parallel(by.into_iter().collect(), |(g, l)| {
-                let elsewhere = |p: &Piece| p.idx.spread().0 > 1 && p.ops.iter().any(is_free);
+                let elsewhere =
+                    |p: &Piece| p.idx.spread().0 > 1 && p.ops.iter().any(|o| place_of(&p.idx, o).is_none());
                 let soon = l.iter().any(elsewhere) && !self.down.lock().contains(&g);
                 self.send(g, l, rounds >= ROUNDS, if soon { end.min(Instant::now() + SOON) } else { end })
             });

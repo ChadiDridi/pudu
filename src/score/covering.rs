@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use send_wrapper::SendWrapper;
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use tantivy::{DocId, DocSet, Score, SegmentReader, Term, TERMINATED};
+use tantivy::{DocId, Score, SegmentReader, Term, TERMINATED};
 
 use super::Q;
 use crate::halt::{self, Halt};
+use crate::lazy::{go, Late, Slow, MUCH};
 
 /// How many a document has to have. `None` if it does not match whatever it has.
 pub type Least = Box<dyn FnMut(DocId) -> Option<i64>>;
@@ -58,9 +59,7 @@ impl Weight for CoveringWeight {
         }
         let next = (0..list.len()).map(|i| Reverse((list[i].doc(), i))).collect();
         let (least, halt) = (SendWrapper::new((self.least)(r)?), self.halt.clone());
-        let mut s = CoveringScorer { list, next, at: vec![], doc: 0, least, halt, refused: 0 };
-        s.find();
-        Ok(Box::new(s))
+        Ok(Late::new(CoveringScorer { list, next, at: vec![], least, halt, refused: 0 }))
     }
 
     fn explain(&self, _: &SegmentReader, _: DocId) -> tantivy::Result<Explanation> {
@@ -72,80 +71,69 @@ struct CoveringScorer {
     list: Vec<Box<dyn Scorer>>,
     /// Where each of the others is.
     next: BinaryHeap<Reverse<(DocId, usize)>>,
-    /// Those that match `doc`.
+    /// Those that match the document that was looked at.
     at: Vec<usize>,
-    doc: DocId,
     least: SendWrapper<Least>,
     halt: Arc<Halt>,
     refused: u32,
 }
 
 impl CoveringScorer {
-    /// Goes to the next document that has enough.
-    fn find(&mut self) -> DocId {
-        while let Some(Reverse((d, _))) = self.next.peek().copied().filter(|x| x.0 .0 != TERMINATED) {
-            while let Some(Reverse((x, i))) = self.next.peek().copied().filter(|x| x.0 .0 == d) {
-                self.next.pop();
-                debug_assert_eq!(x, d);
-                self.at.push(i);
-            }
-            let least = (self.least)(d).map(|n| n.max(1));
-            if least.is_some_and(|n| self.at.len() as i64 >= n) {
-                self.doc = d;
+    /// Lets all go on to a document or behind it, and says where the first one is.
+    fn go(&mut self, to: DocId) -> DocId {
+        for i in self.at.drain(..) {
+            self.next.push(Reverse((go(&mut *self.list[i], to), i)));
+        }
+        while let Some(Reverse((d, i))) = self.next.peek().copied() {
+            if d >= to {
                 return d;
             }
-            self.refused += 1;
-            if self.refused % 4096 == 0 && self.halt.is_over() {
-                break;
-            }
-            self.leave(d + 1);
-        }
-        self.at.clear();
-        self.doc = TERMINATED;
-        TERMINATED
-    }
-
-    /// Lets all go on to a document or behind it.
-    fn leave(&mut self, to: DocId) {
-        for i in self.at.drain(..) {
-            self.next.push(Reverse((self.list[i].seek(to), i)));
-        }
-        while let Some(Reverse((_, i))) = self.next.peek().copied().filter(|x| x.0 .0 < to) {
             self.next.pop();
-            self.next.push(Reverse((self.list[i].seek(to), i)));
+            self.next.push(Reverse((go(&mut *self.list[i], to), i)));
         }
+        TERMINATED
     }
 }
 
-impl DocSet for CoveringScorer {
-    fn advance(&mut self) -> DocId {
-        if self.doc == TERMINATED {
-            return TERMINATED;
+impl Slow for CoveringScorer {
+    fn find(&mut self, from: DocId) -> DocId {
+        let mut d = from;
+        while d != TERMINATED {
+            match self.look(d) {
+                Ok(()) => break,
+                Err(next) => d = next,
+            }
         }
-        self.leave(self.doc + 1);
-        self.find()
+        d
     }
 
-    fn seek(&mut self, to: DocId) -> DocId {
-        if to <= self.doc {
-            return self.doc;
+    fn look(&mut self, d: DocId) -> Result<(), DocId> {
+        let first = self.go(d);
+        if first != d {
+            return Err(first);
         }
-        self.leave(to);
-        self.find()
+        while let Some(Reverse((_, i))) = self.next.peek().copied().filter(|x| x.0 .0 == d) {
+            self.next.pop();
+            self.at.push(i);
+        }
+        let least = (self.least)(d).map(|n| n.max(1));
+        if least.is_some_and(|n| self.at.len() as i64 >= n) {
+            return Ok(());
+        }
+        self.refused += 1;
+        Err(if self.refused.is_multiple_of(4096) && self.halt.is_over() { TERMINATED } else { d + 1 })
     }
 
-    fn doc(&self) -> DocId {
-        self.doc
+    fn score(&mut self) -> Score {
+        let sum: f64 = self.at.iter().map(|i| f64::from(self.list[*i].score())).sum();
+        sum as Score
     }
 
     fn size_hint(&self) -> u32 {
         self.list.iter().map(|s| s.size_hint()).max().unwrap_or(0)
     }
-}
 
-impl Scorer for CoveringScorer {
-    fn score(&mut self) -> Score {
-        let sum: f64 = self.at.iter().map(|i| f64::from(self.list[*i].score())).sum();
-        sum as Score
+    fn cost(&self) -> u64 {
+        self.list.iter().map(|s| s.cost()).fold(MUCH, u64::saturating_add)
     }
 }

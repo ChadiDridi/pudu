@@ -148,6 +148,7 @@ pub struct Elastic {
     id: Option<Template>,
     action: Template,
     pipeline: Option<Template>,
+    routing: Option<Template>,
     gzip: bool,
 }
 
@@ -157,6 +158,7 @@ pub struct Target {
     pub id: Option<Template>,
     pub action: Template,
     pub pipeline: Option<Template>,
+    pub routing: Option<Template>,
 }
 
 impl Target {
@@ -181,6 +183,7 @@ impl Target {
             id: o.str("document_id").map(|s| Template::new(&s)).transpose()?,
             action: Template::new(&action)?,
             pipeline: o.str("pipeline").map(|s| Template::new(&s)).transpose()?,
+            routing: o.str("routing").map(|s| Template::new(&s)).transpose()?,
         })
     }
 }
@@ -216,6 +219,7 @@ impl Elastic {
             id: t.id,
             action: t.action,
             pipeline: t.pipeline,
+            routing: t.routing,
             gzip: o.bool("http_compression", level.is_none_or(|l| l > 0))?,
         })
     }
@@ -228,6 +232,9 @@ impl Elastic {
         }
         if let Some(p) = self.pipeline.as_ref().map(|p| p.render(e)).filter(|p| !p.is_empty()) {
             meta["pipeline"] = json!(p);
+        }
+        if let Some(r) = self.routing.as_ref().map(|r| r.render(e)).filter(|r| !r.is_empty()) {
+            meta["routing"] = json!(r);
         }
         match action.as_str() {
             "delete" => format!("{}\n", json!({ "delete": meta })),

@@ -24,6 +24,7 @@ use super::{Snapshot, SortBy, SortVal, Suggested, Total, MAX_WINDOW};
 use crate::docs::Failure;
 use crate::error::EsError;
 use crate::halt;
+use crate::lazy;
 use crate::shards::read::Far;
 
 /// The fewest and the most hits that are found at once.
@@ -256,12 +257,9 @@ pub(super) fn ahead(m: &Main, q: &dyn Query, s: &Searcher) -> Result<Fruit> {
             std::cmp::Ordering::Greater => 0,
         };
         let mut l = w.scorer(r, 1.0)?;
-        let mut d = l.doc();
-        if d < from {
-            d = l.seek(from);
-        }
+        let mut d = lazy::go(&mut *l, from);
         let post = match (&m.post, d) {
-            (Some(f), d) if d != TERMINATED => Some(f(r)?),
+            (Some(f), d) if d != TERMINATED => Some(f.open(r)?),
             _ => None,
         };
         let mut n = 0u32;

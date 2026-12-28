@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{json, Map, Value};
-use tantivy::query::ConstScoreQuery;
 use tantivy::{Score, SegmentReader};
 
 use super::text::least_of;
@@ -16,7 +15,7 @@ use crate::error::{token, EsError};
 use crate::mapping::Target;
 use crate::scan::{Judge, Picks, Rescore};
 use crate::score::covering::{Covering, Least, OpenLeast};
-use crate::score::{DisMax, Q};
+use crate::score::{Boosted, Constant, DisMax, Q};
 
 /// Scores up to this one are for documents that are not pinned.
 const ORGANIC: Score = 1.701_411_8e38; // 2^127
@@ -93,7 +92,7 @@ impl Ctx<'_> {
                 q = json!({"bool": {"filter": [q, {"term": {"_index": i}}]}});
             }
             let score = Score::from_bits(LAST + n as u32);
-            let q = ConstScoreQuery::new(self.parse_at(&q, depth + 1)?, score);
+            let q = Boosted(Box::new(Constant(self.parse_at(&q, depth + 1)?)), score);
             all.push(self.said(Box::new(q), || format!("ConstantScore(_id:({id}))")));
         }
         Ok(Box::new(DisMax { list: all, tie: 0.0 }))

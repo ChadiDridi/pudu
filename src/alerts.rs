@@ -357,6 +357,7 @@ pub struct Readings {
 fn query(v: &Value) -> Value {
     match v {
         Value::Null => json!({"match_all": {}}),
+        Value::Object(o) if o.is_empty() => json!({"match_all": {}}),
         Value::String(s) if s.trim().is_empty() || s.trim() == "*" => json!({"match_all": {}}),
         Value::String(s) => json!({"query_string": {"query": s, "default_operator": "AND"}}),
         v => v.clone(),
