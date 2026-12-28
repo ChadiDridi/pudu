@@ -59,6 +59,13 @@ pub struct Policy {
     pub columns: Vec<(String, Ty)>,
 }
 
+impl Policy {
+    /// Whether it looks for shapes.
+    pub fn is_geo(&self) -> bool {
+        self.points.as_ref().is_some_and(|p| p.ty == "geo_shape")
+    }
+}
+
 const METADATA: [(&str, Ty); 8] = [
     ("_index", Ty::Keyword),
     ("_id", Ty::Keyword),
@@ -421,7 +428,17 @@ impl Binder<'_> {
                 Some(Ends::Long) => on.ty.is_whole(),
                 Some(Ends::Double) => on.ty.is_number(),
             };
-        if !allowed {
+        let is_place = matches!(on.ty, Ty::Point | Ty::Shape);
+        if policy.is_geo() && !is_place {
+            let m = format!(
+                "Unsupported type [{}] for enrich matching field [{}]; only [geo_point, geo_shape] allowed for \
+                 type [geo_match]",
+                on.ty.name(),
+                on.name
+            );
+            return self.fail(at, m);
+        }
+        if !allowed && !policy.is_geo() {
             let (ty, kind) = (on.ty.name(), if policy.points.is_some() { "range" } else { "match" });
             return self.fail(
                 at,
@@ -432,7 +449,7 @@ impl Binder<'_> {
                 ),
             );
         }
-        if !is_fit {
+        if !is_fit && !policy.is_geo() {
             let of = policy.points.as_ref().map_or("", |p| p.ty.trim_end_matches("_range"));
             let ty = on.ty.name();
             return self.fail(
@@ -608,7 +625,8 @@ impl Binder<'_> {
         let mut keys = Vec::new();
         for n in by {
             let (e, ty) = self.expr(&n.node)?;
-            if matches!(ty, Ty::Unsupported | Ty::Source | Ty::Point | Ty::Shape) || ty.is_span() {
+            let is_place = matches!(ty, Ty::Point | Ty::Shape);
+            if matches!(ty, Ty::Unsupported | Ty::Source) || ty.is_span() || is_place && self.cx.sql {
                 return self.fail(
                     n.node.at,
                     format!(

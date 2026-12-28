@@ -7,6 +7,7 @@ pub mod make;
 mod old;
 mod opts;
 mod parts;
+mod places;
 mod prints;
 pub mod run;
 pub mod simulate;

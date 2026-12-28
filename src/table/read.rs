@@ -127,7 +127,8 @@ fn origin(f: &Field, m: &Mapping, ctx: &Ctx<'_>) -> Origin {
         let copied = m.fields.keys().filter(|f| m.copies(f).any(|c| c == real)).cloned();
         std::iter::once(base).chain(copied).collect::<Vec<_>>()
     };
-    let unread = m.is_unread(real);
+    // Shapes are shown as they are after they were read.
+    let unread = m.is_unread(real) || matches!(target, Target::Shape(_));
     let how = unread.then(|| Arc::new((m.alone(real), real.to_string())));
     let doc = |column| Origin::Doc { paths: paths(), ty: own, name: real.into(), column, how };
     match target {
@@ -1013,6 +1014,12 @@ impl<'p> Job<'_, 'p> {
         }
         needs.resize(self.before.len() + 1, vec![]);
         let end = needs.len() - 1;
+        // Groups are told by places as they were written.
+        let is_place = |s: &Slot| self.origins.get(s).is_some_and(|o| o.1 == Ty::Point);
+        let written: Vec<Slot> = match self.last {
+            Some(Do::Stats(keys, _)) if !self.plan.sql => keys.iter().map(|k| k.0).filter(is_place).collect(),
+            _ => vec![],
+        };
         needs[end].extend(rest);
         // Before rows are repeated, everything has to be there.
         for i in (0..self.before.len()).rev() {
@@ -1049,6 +1056,7 @@ impl<'p> Job<'_, 'p> {
                 }
             }
             if b.n > 0 {
+                loader.load(&written, docs, scores, How::Same, &mut b)?;
                 let how = if matches!(out, Gather::Groups(_)) { How::Groups } else { How::Same };
                 loader.load(&needs[end], docs, scores, how, &mut b)?;
                 out.add(&b, |i| (spot, rank, n as u32, docs[i]), self.budget)?;

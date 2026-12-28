@@ -193,7 +193,10 @@ impl World for Here<'_> {
                 columns.push((f.clone(), ty));
             }
         }
-        let points = Points::of(&m, &p.match_field);
+        let points = match p.kind {
+            enrich::Kind::Geo => Some(Points { ty: "geo_shape".into(), format: None }),
+            _ => Points::of(&m, &p.match_field),
+        };
         drop(m);
         Ok(Policy { name: name.into(), field: p.match_field, points, columns })
     }
@@ -212,6 +215,10 @@ impl World for Here<'_> {
         }
         let find = match &p.points {
             None => Find::Same(copy.words().map_err(|e| EsError::of(&e))?),
+            Some(_) if p.is_geo() => {
+                let l = copy.areas().map_err(|e| EsError::of(&e))?.into_iter().map(|(n, d)| (n, d.store()));
+                Find::Shapes(l.map(|(n, s)| (n, s.parts, s.dots)).collect())
+            }
             Some(p) => {
                 let l = copy.ranges().map_err(|e| EsError::of(&e))?;
                 Find::Around(p.clone(), (*l).clone())

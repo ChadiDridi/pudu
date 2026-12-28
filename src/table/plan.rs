@@ -168,6 +168,8 @@ pub enum Step {
 pub enum Find {
     Same(Vec<(String, u32)>),
     Around(Points, Ranges),
+    /// What is stored of shapes: how the points belong together, and the points.
+    Shapes(Vec<(u32, Vec<i64>, Vec<i64>)>),
 }
 
 impl Step {

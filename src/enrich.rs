@@ -21,8 +21,10 @@ use crate::fields::{self, text, Moment, Rules};
 use crate::ingest::doc::{Doc, Field};
 use crate::ingest::fail::Fail;
 use crate::mapping::{Mapping, Span, Target, SEQ_NO};
+use crate::query::shapes::Drawings;
 use crate::query::{ip_num, str_term};
 use crate::search::{self, Pages, Snapshot};
+use crate::shape::{self, Asked, Drawn, Frame, Relation};
 use crate::storage::{AliasAction, Engine, Idx, Routes};
 
 /// Where the state has the policies.
@@ -49,6 +51,8 @@ pub enum Kind {
     Match,
     /// The value is in a range.
     Range,
+    /// The value is a place that has something to do with a shape.
+    Geo,
 }
 
 impl Kind {
@@ -56,6 +60,7 @@ impl Kind {
         match self {
             Kind::Match => "match",
             Kind::Range => "range",
+            Kind::Geo => "geo_match",
         }
     }
 }
@@ -121,14 +126,10 @@ impl Policy {
         let kind = match kind.as_str() {
             "match" => Kind::Match,
             "range" => Kind::Range,
-            "geo_match" => {
-                return Err(bad(
-                    "policies of type [geo_match] need fields of type [geo_shape], which Pudu does \
-                                not have yet",
-                ))
-            }
+            "geo_match" => Kind::Geo,
             k => {
-                let m = format!("unsupported policy type [{k}], supported types are [match, range]");
+                let m =
+                    format!("unsupported policy type [{k}], supported types are [match, geo_match, range]");
                 return Err(bad(m));
             }
         };
@@ -246,6 +247,14 @@ impl Policy {
             }
             // Everything is compared as it is written.
             Kind::Match => json!({"type": "keyword", "doc_values": false}),
+            Kind::Geo if ty(def) == "geo_shape" => json!({"type": "geo_shape"}),
+            Kind::Geo => {
+                return Err(bad(format!(
+                    "Field '{}' has type [{}], and policies of type [geo_match] need a [geo_shape]",
+                    self.match_field,
+                    ty(def)
+                )))
+            }
             Kind::Range if ty(def).ends_with("_range") => {
                 let mut d = json!({"type": ty(def), "doc_values": false});
                 if let Some(f) = formats(&l) {
@@ -392,6 +401,10 @@ pub fn current(e: &Engine, policy: &str) -> Option<Arc<Idx>> {
 pub fn add(e: &Engine, p: &Policy) -> Result<()> {
     if !is_known() {
         let m = "enrich policies need all nodes of the cluster to have this version of Pudu";
+        return Err(bad(m).into());
+    }
+    if p.kind == Kind::Geo && entry::level() < 11 {
+        let m = "policies of type [geo_match] need all nodes of the cluster to have version 0.19 of Pudu";
         return Err(bad(m).into());
     }
     is_new(e, &p.name)?;
@@ -681,10 +694,14 @@ struct Part {
     words: Arc<InvertedIndexReader>,
 }
 
+/// The boxes around the shapes of documents, by their numbers.
+type Frames = Vec<(u32, Frame)>;
+
 /// What is known about the documents of a copy, wherever they are in its files.
 #[derive(Default)]
 struct Known {
     ranges: Mutex<Option<Arc<Ranges>>>,
+    frames: Mutex<Option<Arc<Frames>>>,
     texts: OnceLock<Option<Texts>>,
     recent: Mutex<Recent>,
 }
@@ -700,6 +717,8 @@ pub struct Copy {
     start: Term,
     /// Of a policy about ranges.
     pub points: Option<(Points, Reader)>,
+    /// Of a policy about shapes: the columns with them.
+    shapes: Option<String>,
     known: Arc<Known>,
 }
 
@@ -773,9 +792,10 @@ impl Copy {
         let m = idx.mapping.read();
         let field = m.to_json()["_meta"]["enrich_match_field"].as_str().unwrap_or_default().to_string();
         let points = Points::of(&m, &field).map(|p| (p.clone(), p.reader()));
-        let start = match m.resolve(&field) {
-            Target::Keyword(p) => p,
-            _ => field.clone(),
+        let (start, shape) = match m.resolve(&field) {
+            Target::Keyword(p) => (p, None),
+            Target::Shape(p) => (field.clone(), Some(p)),
+            _ => (field.clone(), None),
         };
         drop(m);
         let snap = search::snapshot(e, vec![idx.clone()], &Routes::default())?;
@@ -796,7 +816,7 @@ impl Copy {
             None => vec![],
         };
         let start = str_term(words, &start, "");
-        Ok(Copy { idx, snap, parts, field, start, points, known })
+        Ok(Copy { idx, snap, parts, field, start, points, shapes: shape, known })
     }
 
     fn is_same(&self, s: &Searcher) -> bool {
@@ -823,6 +843,46 @@ impl Copy {
             }
         }
         Ok(r.insert(Arc::new(Ranges::new(out))).clone())
+    }
+
+    /// The shapes in each of the parts.
+    fn drawings(&self) -> Result<Vec<Drawings>> {
+        let (Some(p), Some(path)) = (self.snap.place(0), &self.shapes) else { return Ok(vec![]) };
+        Ok(p.searcher.segment_readers().iter().map(|r| Drawings::open(r, path)).collect::<Result<_, _>>()?)
+    }
+
+    /// The boxes around the shapes of each document.
+    fn frames(&self, l: &[Drawings]) -> Arc<Frames> {
+        let mut known = self.known.frames.lock();
+        known
+            .get_or_insert_with(|| {
+                let mut out = Vec::new();
+                for (p, s) in self.parts.iter().zip(l) {
+                    out.extend((0..p.count).map(|d| (p.first + d, s.frame(d))).filter(|f| !f.1.is_empty()));
+                }
+                Arc::new(out)
+            })
+            .clone()
+    }
+
+    fn drawn(&self, l: &[Drawings], n: u32) -> Drawn {
+        let holds = |p: &Part| n.checked_sub(p.first).is_some_and(|d| d < p.count);
+        let p = self.parts.iter().position(holds);
+        p.map_or_else(Drawn::default, |i| l[i].read(n - self.parts[i].first))
+    }
+
+    /// All shapes of the copy, by the numbers of the documents.
+    pub fn areas(&self) -> Result<Vec<(u32, Drawn)>> {
+        let l = self.drawings()?;
+        Ok(self.frames(&l).iter().map(|(n, _)| (*n, self.drawn(&l, *n))).collect())
+    }
+
+    /// The numbers of the first documents whose shapes relate to others like this.
+    fn related(&self, how: Relation, to: &Asked, max: usize) -> Result<BTreeSet<u32>> {
+        let l = self.drawings()?;
+        let fits =
+            |(n, f): &&(u32, Frame)| to.early(how, f).unwrap_or_else(|| to.answer(how, &self.drawn(&l, *n)));
+        Ok(self.frames(&l).iter().filter(fits).map(|f| f.0).take(max).collect())
     }
 
     /// Every word that the policy looks for, with the numbers of the documents that have it.
@@ -909,7 +969,16 @@ impl Copy {
     }
 
     /// The first documents with one of some values, in the order in which they were copied.
-    fn find(&self, all: &Copies, v: &Value, max: usize) -> Result<Arc<Vec<Value>>, String> {
+    fn find(&self, all: &Copies, v: &Value, how: Relation, max: usize) -> Result<Arc<Vec<Value>>, String> {
+        if self.shapes.is_some() {
+            let to = Asked::new(&shape::given(v)?)?;
+            if how == Relation::Within && to.has_lines() {
+                return Err(format!("Field [{}] found an unsupported shape Line", self.field));
+            }
+            return self.told(all, &format!("{max} {how:?} {v}"), || {
+                self.related(how, &to, max).map_err(|e| EsError::of(&e).reason)
+            });
+        }
         let is_value = |v: &&Value| !matches!(v, Value::Null | Value::Object(_) | Value::Array(_));
         let l: Vec<&Value> = match v {
             Value::Array(a) => a.iter().filter(is_value).collect(),
@@ -918,25 +987,34 @@ impl Copy {
         if l.is_empty() {
             return Ok(Arc::default());
         }
+        self.told(all, &format!("{max} {v}"), || self.numbers(&l, max))
+    }
+
+    /// The documents with some numbers. `key` says what these are the answer to.
+    fn told(
+        &self,
+        all: &Copies,
+        key: &str,
+        numbers: impl Fn() -> Result<BTreeSet<u32>, String>,
+    ) -> Result<Arc<Vec<Value>>, String> {
         let t = Instant::now();
         let time = |to: &AtomicU64| to.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         let failed = |e: anyhow::Error| EsError::of(&e).reason;
         if let Some(t) = self.texts().map_err(failed)? {
-            let l = self.numbers(&l, max)?;
+            let l = numbers()?;
             let l = l.iter().filter_map(|n| serde_json::from_str(t.get(*n)?).ok()).collect();
             all.hits.fetch_add(1, Relaxed);
             time(&all.hit_time);
             return Ok(Arc::new(l));
         }
-        let key = format!("{max} {v}");
-        if let Some(l) = self.known.recent.lock().get(&key) {
+        if let Some(l) = self.known.recent.lock().get(key) {
             all.hits.fetch_add(1, Relaxed);
             time(&all.hit_time);
             return Ok(l);
         }
-        let (l, bytes) = self.read(&self.numbers(&l, max)?).map_err(failed)?;
+        let (l, bytes) = self.read(&numbers()?).map_err(failed)?;
         let l = Arc::new(l);
-        let gone = self.known.recent.lock().put(key, bytes, l.clone());
+        let gone = self.known.recent.lock().put(key.into(), bytes, l.clone());
         all.misses.fetch_add(1, Relaxed);
         all.gone.fetch_add(gone as u64, Relaxed);
         time(&all.miss_time);
@@ -972,6 +1050,8 @@ pub struct Adder {
     /// Whether what is there already is replaced.
     pub replace: bool,
     pub max: usize,
+    /// How the shapes of a policy are to the value.
+    pub how: Relation,
 }
 
 impl Adder {
@@ -997,7 +1077,7 @@ impl Adder {
             return Ok(());
         }
         let copy = engine.copies.get(&engine, &self.policy).map_err(|e| Fail::arg(EsError::of(&e).reason))?;
-        let found = copy.find(&engine.copies, &v, self.max).map_err(Fail::arg)?;
+        let found = copy.find(&engine.copies, &v, self.how, self.max).map_err(Fail::arg)?;
         if found.is_empty() {
             return Ok(());
         }

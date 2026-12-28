@@ -94,6 +94,7 @@ impl Ty {
             "ip" => Ty::Ip,
             "version" => Ty::Version,
             "geo_point" => Ty::Point,
+            "geo_shape" => Ty::Shape,
             _ => Ty::Unsupported,
         }
     }

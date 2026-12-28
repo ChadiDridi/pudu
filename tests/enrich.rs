@@ -332,7 +332,9 @@ fn refused() {
     assert!(no(json!({"match": {"indices": "users", "nope": 1}}), 400).contains("unknown field [nope]"));
     assert!(no(of("match", "users", "nope", "name"), 400).contains("could not find the [nope] field"));
     assert!(no(of("range", "users", "email", "name"), 400).contains("doesn't appear to be a range type"));
-    assert!(no(of("geo_match", "users", "email", "name"), 400).contains("[geo_shape]"));
+    assert!(no(of("geo_match", "users", "email", "name"), 400).contains("need a [geo_shape]"));
+    let kinds = "supported types are [match, geo_match, range]";
+    assert!(no(of("nope", "users", "email", "name"), 400).contains(kinds));
     for (name, m) in
         [("A", "must be lowercase"), ("_a", "must not start with"), ("a%2Cb", "must not contain")]
     {
@@ -361,6 +363,85 @@ fn refused() {
         json!({"indices": "users", "match_field": "email", "enrich_fields": ["name"], "query": q}),
     );
     assert_eq!(t.ok("GET", "/.enrich-some/_count", Value::Null)["count"], 1);
+}
+
+/// The squares `n` to `n + 2` on both axes for all even numbers, and a road through all of them.
+#[test]
+fn areas() {
+    both(|t| {
+        let p = json!({"area": {"type": "geo_shape"}, "name": {"type": "keyword"}});
+        t.ok("PUT", "/areas", json!({"mappings": {"properties": p}}));
+        let area = |n: i32| {
+            let m = n + 2;
+            json!({"area": format!("POLYGON (({n} {n}, {m} {n}, {m} {m}, {n} {m}, {n} {n}))"), "name": format!("a{n}")})
+        };
+        let mut l: Vec<Value> = (0..80).step_by(2).map(area).collect();
+        l.push(json!({"area": "LINESTRING (1 1, 60 60)", "name": "road"}));
+        l.push(json!({"name": "nowhere"}));
+        send(t, "areas", &l);
+        policy(
+            t,
+            "areas",
+            "geo_match",
+            json!({"indices": "areas", "match_field": "area", "enrich_fields": ["name"]}),
+        );
+        let found = |at: Value, how: Option<&str>| -> Value {
+            let mut p =
+                json!({"policy_name": "areas", "field": "at", "target_field": "to", "max_matches": 100});
+            if let Some(h) = how {
+                p["shape_relation"] = json!(h);
+            }
+            let d = enriched(t, p, json!({ "at": at }));
+            if d.is_string() {
+                return d;
+            }
+            let l = d["to"].as_array().cloned().unwrap_or_default();
+            let mut l: Vec<String> = l.iter().map(|d| d["name"].as_str().unwrap().into()).collect();
+            l.sort();
+            json!(l)
+        };
+        // All ways to write a place, twice because answers are remembered.
+        for _ in 0..2 {
+            for at in [
+                json!("3.5,3"),
+                json!([3, 3.5]),
+                json!({"lat": 3.5, "lon": 3}),
+                json!("POINT (3 3.5)"),
+                json!({"type": "Point", "coordinates": [3, 3.5]}),
+                json!(["3.5,3", "70,-5"]),
+            ] {
+                assert_eq!(found(at.clone(), None), json!(["a2"]), "{at}");
+            }
+            let block = "POLYGON ((-1 -1, 6.5 -1, 6.5 6.5, -1 6.5, -1 -1))";
+            assert_eq!(found(json!(block), None), json!(["a0", "a2", "a4", "a6", "road"]));
+            assert_eq!(found(json!(block), Some("INTERSECTS")), json!(["a0", "a2", "a4", "a6", "road"]));
+            // The same value with another relation is another question.
+            assert_eq!(found(json!(block), Some("within")), json!(["a0", "a2", "a4"]));
+            assert_eq!(found(json!(block), Some("disjoint")).as_array().unwrap().len(), 36);
+            assert_eq!(found(json!("POINT (2.5 3)"), Some("CONTAINS")), json!(["a2"]));
+            assert_eq!(found(json!("POINT (-5 3)"), None), json!([]));
+        }
+        for (at, why) in [
+            (json!("nope"), "unsupported symbol [o] in geohash [nope]"),
+            (json!([]), "the list of shapes cannot be null or empty"),
+            (json!(5), "shape must be an object consisting of type and coordinates"),
+            (json!({"a": 1}), "Required [type]"),
+        ] {
+            assert_eq!(found(at, None), why);
+        }
+        assert!(found(json!("LINESTRING (0 0, 1 1)"), Some("within")).as_str().unwrap().contains("Line"));
+        let p = json!({"enrich": {"policy_name": "areas", "field": "at", "target_field": "to", "shape_relation": "near"}});
+        let r = t.req("PUT", "/_ingest/pipeline/areas", json!({"processors": [p]}));
+        assert_eq!(why(r, 400), "[shape_relation] unknown relation [near]");
+
+        let q = "ROW at = TO_GEOPOINT(\"POINT(2.5 3)\") | ENRICH areas ON at | KEEP name";
+        assert_eq!(esql(t, q), (vec!["name:keyword".into()], json!([["a2"]])));
+        let q = "FROM areas | WHERE name IN (\"a4\", \"nowhere\", \"road\") | SORT name | KEEP name, area | RENAME name AS n \
+                 | ENRICH areas ON area | EVAL c = MV_COUNT(name) | KEEP n, c";
+        assert_eq!(esql(t, q).1, json!([["a4", 4], ["nowhere", null], ["road", 32]]));
+        let r = t.req("POST", "/_query", json!({"query": "ROW at = \"3,3\" | ENRICH areas ON at"}));
+        assert!(why(r, 400).contains("only [geo_point, geo_shape] allowed for type [geo_match]"));
+    });
 }
 
 #[test]

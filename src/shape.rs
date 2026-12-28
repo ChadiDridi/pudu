@@ -121,6 +121,38 @@ pub const ASKED: Reader = Reader { coerce: true, ignore_z: true, left: false };
 
 type Read<T> = Result<T, String>;
 
+/// A value of a document in any of the ways to write a place: as points are written, as shapes are, or a list of them.
+pub fn given(v: &Value) -> Read<Shape> {
+    let point = |(lat, lon): geo::Point| settled(Shape::Point([lon, lat, f64::NAN]));
+    match v {
+        Value::Array(a) => {
+            if let [Some(lon), Some(lat)] = a.iter().map(Value::as_f64).collect::<Vec<_>>()[..] {
+                return point((lat, lon));
+            }
+            if a.is_empty() {
+                return Err("the list of shapes cannot be null or empty".into());
+            }
+            Ok(Shape::Many(a.iter().map(given).collect::<Read<_>>()?))
+        }
+        Value::Object(o) if o.len() == 2 && o.contains_key("lat") && o.contains_key("lon") => {
+            point(geo::read(v, true, false, true)?)
+        }
+        Value::String(s) if !s.contains('(') => {
+            if s.contains(',') {
+                return point(geo::read(v, true, false, true)?);
+            }
+            // The middle of a geohash.
+            let odd = || match s.chars().find(|c| geo::from_hash(&c.to_string()).is_none()) {
+                Some(c) => format!("unsupported symbol [{c}] in geohash [{s}]"),
+                None => format!("[{s}] is not a geohash"),
+            };
+            let (lo, hi) = geo::from_hash(s).ok_or_else(odd)?;
+            point(((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0))
+        }
+        v => ASKED.read(v),
+    }
+}
+
 impl Reader {
     /// Reads one shape and puts it on the map.
     pub fn read(&self, v: &Value) -> Read<Shape> {

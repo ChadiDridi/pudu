@@ -6,10 +6,12 @@ use super::doc::{class, Field};
 use super::fail::Fail;
 use super::opts::Opts;
 use super::run::{Condition, Flow, Found, Pipeline, Processor, Skip, Work};
-use super::{fields, parts, texts, times, web};
+use super::{fields, parts, places, texts, times, web};
 use crate::enrich::Adder;
+use crate::entry;
 use crate::filters::Env;
 use crate::mustache::java_order;
+use crate::shape::Relation;
 
 /// What pipelines and processors are made with.
 pub struct Maker<'a> {
@@ -139,7 +141,9 @@ impl Maker<'_> {
         o.tag = tag.clone();
         let about = o.text("description")?;
         let only = o.take("if");
-        if !KINDS.contains(&kind) {
+        // Nodes that do not know them refuse them.
+        let is_new = matches!(kind, "circle" | "geo_grid") && self.strict && entry::level() < 11;
+        if !KINDS.contains(&kind) || is_new {
             o.kind = kind.into();
             return Err(o.about(Fail::parse(format!("No processor type exists with name [{kind}]")), None));
         }
@@ -231,6 +235,8 @@ impl Maker<'_> {
             "date_index_name" => times::index_name(o)?,
             "user_agent" => web::agent(o)?,
             "geoip" | "ip_location" => web::place(o, self.env)?,
+            "circle" => places::circle(o)?,
+            "geo_grid" => places::grid(o)?,
             "community_id" => web::community(o)?,
             "network_direction" => web::direction(o)?,
             "uri_parts" => web::uri(o)?,
@@ -284,8 +290,15 @@ impl Maker<'_> {
         if !(1..=128).contains(&max) {
             return Err(o.wrong("max_matches", "should be between 1 and 128"));
         }
+        // Left over, it is an unknown option.
+        let known = !self.strict || entry::level() >= 11;
+        let how = if known { o.text("shape_relation")? } else { None };
+        let how = how.unwrap_or_else(|| "intersects".into());
+        let Some(how) = Relation::read(&how) else {
+            return Err(o.wrong("shape_relation", format!("unknown relation [{how}]")));
+        };
         let engine = self.env.engine.clone();
-        let a = Adder { engine, policy, field, target, ignore_missing, replace, max: max as usize };
+        let a = Adder { engine, policy, field, target, ignore_missing, replace, max: max as usize, how };
         if self.strict {
             a.check().map_err(|e| Fail::arg(format!("{e:#}")))?;
         }
@@ -297,9 +310,10 @@ impl Maker<'_> {
 }
 
 /// All processors there are.
-pub const KINDS: [&str; 40] = [
+pub const KINDS: [&str; 42] = [
     "append",
     "bytes",
+    "circle",
     "community_id",
     "convert",
     "csv",
@@ -312,6 +326,7 @@ pub const KINDS: [&str; 40] = [
     "fail",
     "fingerprint",
     "foreach",
+    "geo_grid",
     "geoip",
     "grok",
     "gsub",

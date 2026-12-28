@@ -22,6 +22,15 @@ impl Relation {
             _ => return None,
         })
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Relation::Intersects => "intersects",
+            Relation::Disjoint => "disjoint",
+            Relation::Within => "within",
+            Relation::Contains => "contains",
+        }
+    }
 }
 
 /// One shape of a question.

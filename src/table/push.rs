@@ -2,10 +2,12 @@
 
 use serde_json::{json, Map, Value};
 
+use super::funcs::asked;
 use super::plan::{Ex, Slot};
 use super::val::{Ty, Val};
 use crate::error::EsError;
 use crate::mapping::{FieldType, Mapping, Target};
+use crate::shape::Relation;
 
 /// Functions that only an index can answer.
 pub const SEARCHES: [&str; 7] = ["match", "match_phrase", "term", "qstr", "kql", "match_sql", "query"];
@@ -171,6 +173,18 @@ fn simple(f: &str, args: &[Ex], m: &Mapping, fields: Fields<'_>) -> Option<Pushe
             _ => json!({"term": {name: {"value": v}}}),
         })
     };
+    if let Some(how) = f.strip_prefix("st_") {
+        let how = match (how, turned) {
+            ("within", true) => Relation::Contains,
+            ("contains", true) => Relation::Within,
+            (how, _) => Relation::read(how)?,
+        };
+        let is_place = matches!(target, Target::Geo(_) | Target::Shape(_));
+        let to = asked(lits[0]).ok().filter(|to| is_place && !(how == Relation::Within && to.has_lines()));
+        let to = to.map(|_| lits[0].text(Ty::Shape, crate::dates::Zone::UTC))?;
+        let query = json!({"geo_shape": {name: {"shape": to, "relation": how.name()}}});
+        return Some(Pushed { query, exact: Some(vec![]) });
+    }
     match f {
         "is_not_null" => Some(Pushed { query: json!({"exists": {"field": name}}), exact: Some(vec![]) }),
         "is_null" => {

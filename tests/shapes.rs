@@ -323,3 +323,91 @@ fn hidden_shapes() {
     assert!(st == 200 && a["b"]["bounds"]["top_left"]["lat"].as_f64().unwrap() < 2.0, "{v}");
     assert!(a["c"]["count"] == 1 && a["g"]["buckets"].as_array().unwrap().len() == 1, "{v}");
 }
+
+/// Shapes in tables: the index finds the same rows as looking at each of them.
+#[test]
+fn in_tables() {
+    let t = T::new();
+    let p = json!({"s": {"type": "geo_shape"}, "p": {"type": "geo_point"}, "n": {"type": "long"}});
+    t.ok("PUT", "/t", json!({"mappings": {"properties": p}}));
+    let mut any = Any(5);
+    let l: Vec<Value> = (0..300)
+        .map(|n| match n % 10 {
+            0 => json!({ "n": n }),
+            1 => {
+                json!({"n": n, "s": [polygon(any.block()), polygon(any.block())], "p": [[1, 2], [n % 7, 5]]})
+            }
+            _ => json!({"n": n, "s": polygon(any.block()), "p": [any.n(30) - 10, any.n(30) - 10]}),
+        })
+        .collect();
+    t.bulk("t", &l);
+    let rows = |q: &str| t.ok("POST", "/_query", json!({ "query": q }))["values"].clone();
+    let mut some = 0;
+    for i in 0..60 {
+        let [a, b, c, d] = any.block();
+        let f = ["ST_INTERSECTS", "ST_DISJOINT", "ST_WITHIN", "ST_CONTAINS"][i % 4];
+        let col = ["s", "p"][i / 4 % 2];
+        let to = format!("TO_GEOSHAPE(\"POLYGON (({a} {b}, {c} {b}, {c} {d}, {a} {d}, {a} {b}))\")");
+        let cond = if i % 3 == 0 { format!("{f}({to}, {col})") } else { format!("{f}({col}, {to})") };
+        let found = rows(&format!("FROM t | WHERE {cond} | SORT n | KEEP n | LIMIT 1000"));
+        let each = rows(&format!("FROM t | EVAL b = {cond} | SORT n | WHERE b | KEEP n | LIMIT 1000"));
+        assert_eq!(found, each, "{cond}");
+        some += usize::from(!found.as_array().unwrap().is_empty());
+    }
+    assert!(some > 30, "{some}");
+    t.ok("PUT", "/v", json!({"mappings": {"properties": p}}));
+    let d = |n: i32, s: &str, p: &str| json!({"n": n, "s": s, "p": p});
+    t.bulk(
+        "v",
+        &[d(1, "POINT (1 2)", "2,1"), d(2, "POINT (1 2)", "2.3,1"), d(3, "BBOX (1, 2, 4, 3)", "2,1")],
+    );
+    assert_eq!(
+        rows("FROM v | STATS c = COUNT(*) BY s | SORT c DESC"),
+        json!([[2, "POINT (1.0 2.0)"], [1, "BBOX (1.0, 2.0, 4.0, 3.0)"]])
+    );
+    // Not as an index rounds them.
+    assert_eq!(
+        rows("FROM v | STATS c = COUNT(*) BY p | SORT c DESC"),
+        json!([[2, "POINT (1.0 2.0)"], [1, "POINT (1.0 2.3)"]])
+    );
+    let r = t.ok("POST", "/_sql", json!({"query": "SELECT s FROM v ORDER BY n DESC LIMIT 1"}));
+    assert_eq!(r["rows"], json!([["BBOX (1.0, 2.0, 4.0, 3.0)"]]), "{r}");
+}
+
+/// What pipelines make of circles and cells can be found.
+#[test]
+fn from_pipelines() {
+    let t = T::new();
+    let p = json!({"s": {"type": "geo_shape"}, "parent": {"type": "keyword"}});
+    t.ok("PUT", "/t", json!({"mappings": {"properties": p}}));
+    let circle = json!({"circle": {"field": "s", "shape_type": "geo_shape", "error_distance": 10}});
+    let cell = json!({"geo_grid": {"field": "s", "tile_type": "geohex", "parent_field": "parent"}});
+    t.ok("PUT", "/_ingest/pipeline/circle", json!({"processors": [circle]}));
+    t.ok("PUT", "/_ingest/pipeline/cell", json!({"processors": [cell]}));
+    // One over the date line, one around each pole.
+    for (id, pipeline, s) in [
+        ("round", "circle", json!("CIRCLE (30 10 1000)")),
+        ("across", "circle", json!({"type": "Circle", "coordinates": [179.999, 0], "radius": "10km"})),
+        ("north", "cell", json!("8001fffffffffff")),
+        ("south", "cell", json!("80f3fffffffffff")),
+    ] {
+        t.ok("PUT", &format!("/t/_doc/{id}?pipeline={pipeline}&refresh=true"), json!({ "s": s }));
+    }
+    let at = |lon: f64, lat: f64| {
+        let q = json!({"geo_shape": {"s": {"shape": {"type": "Point", "coordinates": [lon, lat]}}}});
+        ids(&t, "t", q)
+    };
+    let none = [""; 0];
+    assert_eq!(
+        (at(30.0, 10.0089), at(30.0, 10.0091)),
+        (vec!["round".into()], none.map(String::from).to_vec())
+    );
+    assert_eq!((at(179.95, 0.0), at(-179.95, 0.0)), (vec!["across".into()], vec!["across".into()]));
+    for lon in [-179.0, -90.0, 0.0, 90.0, 179.0] {
+        assert_eq!((at(lon, 89.0), at(lon, -89.0)), (vec!["north".into()], vec!["south".into()]), "{lon}");
+    }
+    let r = t.req("PUT", "/t/_doc/x?pipeline=circle", json!({"s": "CIRCLE (0 89.99 5000)"}));
+    assert_eq!(r.0, 400);
+    let why = r.1["error"]["caused_by"]["reason"].as_str().unwrap();
+    assert!(why.contains("contains the north pole"), "{}", r.1);
+}

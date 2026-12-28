@@ -21,6 +21,7 @@ use crate::error::EsError;
 use crate::grok::Grok;
 use crate::halt::{self, Halt};
 use crate::query::ip_text;
+use crate::shape::{Drawn, Frame, Relation};
 
 /// What the rows and groups of one query may take, in bytes.
 const MOST: usize = 128 << 20;
@@ -875,6 +876,7 @@ pub enum Do<'a> {
 pub enum Finder<'a> {
     Same(FxHashMap<&'a str, Vec<u32>>),
     Around(Box<Reader>, &'a Ranges),
+    Shapes(Vec<(u32, Frame, Drawn)>),
 }
 
 impl Finder<'_> {
@@ -905,6 +907,15 @@ impl Finder<'_> {
                 // One that cannot be read spoils the others.
                 let Some(l) = v.all().iter().map(point).collect::<Option<Vec<_>>>() else { return };
                 l.into_iter().for_each(|p| ranges.around(p, out));
+            }
+            Finder::Shapes(all) => {
+                let how = Relation::Intersects;
+                for to in v.all().iter().filter_map(|v| funcs::asked(v).ok()) {
+                    let fits = |(_, f, d): &&(u32, Frame, Drawn)| {
+                        to.early(how, f).unwrap_or_else(|| to.answer(how, d))
+                    };
+                    out.extend(all.iter().filter(fits).map(|s| s.0));
+                }
             }
         }
     }
@@ -945,6 +956,12 @@ impl<'a> Do<'a> {
                         Finder::Same(all)
                     }
                     Find::Around(p, r) => Finder::Around(Box::new(p.reader()), r),
+                    Find::Shapes(l) => Finder::Shapes(
+                        l.iter()
+                            .map(|(n, parts, dots)| (*n, Drawn::load(parts, dots)))
+                            .map(|(n, d)| (n, Frame::of(d.dots()), d))
+                            .collect(),
+                    ),
                 };
                 Do::Enrich { on: *on, outs, rows, find }
             }

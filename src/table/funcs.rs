@@ -579,7 +579,11 @@ pub fn cast(v: &Val, from: Ty, to: Ty, cx: &Cx) -> Res {
             let p = v.as_str().filter(wkt).and_then(|s| geo::point(&serde_json::Value::from(s)));
             p.map(|(a, b)| Val::Point(a, b)).ok_or_else(|| bad(v))
         }
-        Ty::Shape => Ok(Val::str(v.text(from, Zone::UTC))),
+        Ty::Shape => {
+            let s = v.text(from, Zone::UTC);
+            let read = shape::ASKED.read(&serde_json::Value::from(&*s));
+            read.map(|s| Val::str(s.wkt())).map_err(|e| format!("Failed to parse WKT: {e}").into())
+        }
         Ty::Period | Ty::Duration => match v.as_str().and_then(super::esql::span) {
             Some((s, t)) if t == to => Ok(s),
             _ => Err(bad(v)),
@@ -660,25 +664,34 @@ fn between_shapes(t: &[Ty]) -> Result<Ty, Bad> {
     Ok(Ty::Bool)
 }
 
-/// How shapes relate, with the second one prepared for that.
+/// How shapes relate, with the second one prepared for that. Several values are one shape.
 pub fn relate(how: Relation, first: &Val, second: &shape::Asked) -> Result<bool, String> {
     let mut l = shape::Drawn::default();
-    match first {
-        Val::Point(lat, lon) => l.point(&[*lon, *lat, f64::NAN]),
-        v => shape::ASKED.read(&text(v).into())?.draw(&mut l, false)?,
+    for v in first.all() {
+        match v {
+            Val::Point(lat, lon) => l.point(&[*lon, *lat, f64::NAN]),
+            v => shape::ASKED.read(&text(v).into())?.draw(&mut l, false)?,
+        }
     }
     Ok(second.answer(how, &l))
 }
 
 /// A value as the shape that others are compared with.
 pub fn asked(v: &Val) -> Result<shape::Asked, String> {
-    match v {
-        Val::Point(lat, lon) => shape::Asked::new(&shape::Shape::Point([*lon, *lat, f64::NAN])),
-        v => shape::Asked::new(&shape::ASKED.read(&text(v).into())?),
-    }
+    let read = |v: &Val| match v {
+        Val::Point(lat, lon) => Ok(shape::Shape::Point([*lon, *lat, f64::NAN])),
+        v => shape::ASKED.read(&text(v).into()),
+    };
+    shape::Asked::new(&match v.all() {
+        [v] => read(v)?,
+        l => shape::Shape::Many(l.iter().map(read).collect::<Result<_, _>>()?),
+    })
 }
 
 fn relates(o: &On, a: &[Val], how: Relation) -> Res {
+    if a[0].is_null() || a[1].is_null() {
+        return Ok(Val::Null);
+    }
     let yes = match o.prep {
         Prep::Second(s) => relate(how, &a[0], s),
         // Seen from the other one.
@@ -1384,10 +1397,10 @@ pub static ALL: &[Fun] = &[
     f!("st_y", 1, 1, |t| want(t, 0, |t| t == Ty::Point, "geo_point").map(|()| Ty::Double), |_, a| Ok(
         if let Val::Point(lat, _) = &a[0] { Val::Num(*lat) } else { Val::Null }
     )),
-    f!("st_intersects", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Intersects)),
-    f!("st_disjoint", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Disjoint)),
-    f!("st_within", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Within)),
-    f!("st_contains", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Contains)),
+    w!("st_intersects", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Intersects)),
+    w!("st_disjoint", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Disjoint)),
+    w!("st_within", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Within)),
+    w!("st_contains", 2, 2, between_shapes, |o, a| relates(o, a, Relation::Contains)),
     w!("mv_count", 1, 1, |t| first_type(t).map(|_| Ty::Int), |_, a| Ok(match a[0].all().len() {
         0 => Val::Null,
         n => Val::Int(n as i64),
