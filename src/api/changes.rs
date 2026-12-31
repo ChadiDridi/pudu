@@ -256,7 +256,9 @@ impl Call<'_> {
         }
         let some =
             self.param("max_docs").is_some() || ["max_docs", "slice"].iter().any(|k| b.get(*k).is_some());
-        Ok(some || self.look(app, index)?.is_routed())
+        let found = self.look(app, index)?;
+        // The log does not say which fields somebody may ask about.
+        Ok(some || found.is_routed() || found.list.iter().any(|i| i.whole.is_some()))
     }
 
     pub(super) fn delete_by_query(&self, app: &App, index: &str) -> Result<Reply> {
@@ -320,6 +322,10 @@ impl Call<'_> {
         let mut t = Tally { go_on: self.goes_on(&b)?, ..Tally::default() };
         let mut left = self.max_docs(&b)?;
         let Resolved { list, sights, routes, .. } = self.look(app, index)?;
+        if let Some(i) = list.iter().find(|i| !delete && i.whole.is_some()) {
+            // The fields that they do not see would be gone.
+            return Err(ingest::unseen(&i.name).into());
+        }
         let seen = json!({ "query": sliced(query, b.get("slice"))? });
         let seen = limited(&seen, sights.as_ref());
         for idx in list {

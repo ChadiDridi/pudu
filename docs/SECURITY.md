@@ -81,8 +81,6 @@ name it.
   says whether it did. Give programs that only send data `create_doc`.
 - Restoring snapshots needs `all`. Snapshots contain neither users nor roles nor keys: keep a copy
   of `pudu.toml`, and make others again after a disaster.
-- Permissions for single fields (`field_security`) are not supported. A role that has them is refused
-  instead of doing nothing.
 
 ### Some documents only
 
@@ -99,6 +97,44 @@ documents.
 
 Aliases can have a `filter` as well. That is for convenience: who may read the index itself is not held
 back by it.
+
+### Some fields only
+
+With `field_security`, those who have the role only see some of the fields. Since version 0.20:
+
+```sh
+curl -u admin -XPUT localhost:9200/_security/role/support -H 'Content-Type: application/json' -d '{
+  "indices": [{
+    "names": ["customers"],
+    "privileges": ["read", "view_index_metadata"],
+    "field_security": {"grant": ["*"], "except": ["iban", "notes.*"]}
+  }]
+}'
+```
+
+The other fields are not there for them: not in documents, searches, aggregations, highlights, scripts, suggestions, ES|QL,
+SQL and copies, and not in mappings. A search for them finds nothing, as for a name that was never used.
+
+- `grant` names what they see, `except` what they do not see of that. Without `grant`, it is about all fields.
+- `*` stands for any characters, also dots. Without it, a name is only about that field: for what is in an object, write
+  `address.*`. An exception is also about everything below it.
+- Sub-fields such as `title.raw` are seen with their field, unless they are an exception themselves.
+- An alias to a hidden field is hidden. A `flattened` field in which something is hidden is shown without that, but cannot be
+  searched, because everything in it is found by its name as well.
+- What comes from `copy_to`, or from a script that ran when the document was written, is a field like any other. Hide the copy too.
+- Names that begin with `_` are always seen. `_ignored` has the names of fields with values that did not fit, also of hidden ones.
+
+If somebody has several roles for an index, they see what any of them shows: **documents and fields add up on their own**, as in
+Elasticsearch. One role that shows all fields of some documents, and one that shows some fields of all documents, together
+show everything. An API key shows what both the key and its maker may see.
+
+Those who do not see all fields cannot update documents or use `_update_by_query`, since the rest would be lost without a word, and
+cannot execute enrich policies about the index. They can replace whole documents if they have the right to write, and then
+what was hidden is gone. Who has `manage` can make a copy of a field with another name in the mapping, so do not give them that. Sizes
+that `monitor` shows are those of the whole index, and an error can say that a value does not fit a hidden field when they write one.
+
+For [other clusters](REMOTE.md#who-may-do-it), `field_security` works in `remote_indices` and in the key that this cluster has
+there. Clusters before 0.20 refuse the first.
 
 ## API keys
 

@@ -5,95 +5,10 @@ mod common;
 use std::time::Duration;
 
 use common::nodes::Nodes;
+use common::who::*;
 use common::*;
-use pudu::config::{Audit, Config, User, Watch};
+use pudu::config::{Audit, Watch};
 use serde_json::{json, Value};
-
-const PW: &str = "pass-word:1";
-
-/// Somebody who uses a server.
-struct As<'a>(&'a T, String);
-
-impl As<'_> {
-    fn raw(&self, m: &str, p: &str, b: Value) -> (u16, String) {
-        let b = match b {
-            Value::Null => String::new(),
-            Value::String(s) => s,
-            v => v.to_string(),
-        };
-        let h = format!("Authorization: {}\r\nContent-Type: application/json\r\n", self.1);
-        let (st, _, b) = self.0.raw(m, p, &b, &h);
-        (st, b)
-    }
-
-    fn req(&self, m: &str, p: &str, b: Value) -> (u16, Value) {
-        let (st, b) = self.raw(m, p, b);
-        (st, serde_json::from_str(&b).unwrap_or(Value::String(b)))
-    }
-
-    #[track_caller]
-    fn ok(&self, m: &str, p: &str, b: Value) -> Value {
-        let (st, v) = self.req(m, p, b);
-        assert!(st < 300, "{m} {p}: {st} {v}");
-        v
-    }
-
-    #[track_caller]
-    fn no(&self, m: &str, p: &str, b: Value) {
-        let (st, v) = self.req(m, p, b.clone());
-        assert_eq!(st, 403, "{m} {p} {b}: {v}");
-        assert_eq!(v["error"]["type"], "security_exception", "{v}");
-    }
-
-    /// The `n` of what a search finds.
-    #[track_caller]
-    fn find(&self, i: &str, b: Value) -> Vec<i64> {
-        ns(&self.ok("POST", &format!("/{i}/_search"), b))
-    }
-}
-
-fn ns(r: &Value) -> Vec<i64> {
-    let l = r["hits"]["hits"].as_array().unwrap_or_else(|| panic!("{r}"));
-    let mut l: Vec<i64> = l.iter().map(|h| h["_source"]["n"].as_i64().unwrap()).collect();
-    l.sort();
-    l
-}
-
-fn of<'a>(t: &'a T, user: &str) -> As<'a> {
-    As(t, pudu::net::basic(user, PW))
-}
-
-fn with_root(cfg: &mut Config) {
-    // Making one takes a while.
-    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let hash = HASH.get_or_init(|| pudu::auth::hash(PW).unwrap());
-    cfg.auth.users = vec![User::new("root", hash.clone(), "admin")];
-}
-
-fn server(change: impl Fn(&mut Config)) -> T {
-    let d = dir();
-    let mut cfg = config(&d);
-    with_root(&mut cfg);
-    change(&mut cfg);
-    T::with(cfg, d)
-}
-
-/// Makes a user with a role of the same name.
-fn add(t: &T, name: &str, role: Value) {
-    let root = of(t, "root");
-    root.ok("PUT", &format!("/_security/role/{name}"), role);
-    root.ok("PUT", &format!("/_security/user/{name}"), json!({"password": PW, "roles": [name]}));
-}
-
-fn can(names: &[&str], privileges: &[&str]) -> Value {
-    json!({"indices": [{"names": names, "privileges": privileges}]})
-}
-
-fn keys(v: &Value) -> Vec<&str> {
-    let mut l: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    l.sort();
-    l
-}
 
 #[test]
 fn roles_and_indices() {
@@ -255,8 +170,12 @@ fn roles_that_would_not_protect() {
     let root = of(&t, "root");
     for (why, r) in [
         (
-            "fields",
-            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["x"]}}]}),
+            "exceptions that were never granted",
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["x"], "except": ["y"]}}]}),
+        ),
+        (
+            "unknown option for fields",
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grants": ["x"]}}]}),
         ),
         ("unknown privilege", can(&["a"], &["raed"])),
         (

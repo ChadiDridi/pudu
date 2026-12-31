@@ -197,14 +197,12 @@ impl Call<'_> {
     /// Whether this request may use something with this name, and what it may see of it.
     pub(super) fn may(&self, name: &str) -> Option<Sight> {
         if self.who.is_all() {
-            return Some(None);
+            return Some(Sight::default());
         }
         let Need::Indices(l) = need(self.method.as_str(), &self.words()) else { return None };
-        let mut last = None;
-        for n in l {
-            last = Some(self.who.on(name, *n)?);
-        }
-        last
+        // What needs several privileges is only about what may be seen with each of them.
+        let l: Option<Vec<Sight>> = l.iter().map(|n| self.who.on(name, *n)).collect();
+        l?.into_iter().reduce(rights::both)
     }
 
     /// The indices that an expression in the request stands for, as far as they are allowed.
@@ -327,7 +325,14 @@ impl Call<'_> {
     /// An alias must not let its maker see more of an index than they do without it.
     pub(super) fn no_way_around(&self, alias: &str, index: &str) -> Result<()> {
         let sees = |n: &str| self.who.on(n, index::READ);
-        if self.who.is_all() || sees(alias).is_none_or(|a| a.is_some()) || sees(index) == Some(None) {
+        let fine = match (sees(alias), sees(index)) {
+            (None, _) => true,
+            (Some(a), None) => a.docs.is_some(),
+            (Some(a), Some(i)) => {
+                (a.docs.is_some() || i.docs.is_none()) && (i.fields.is_none() || a.fields == i.fields)
+            }
+        };
+        if self.who.is_all() || fine {
             return Ok(());
         }
         let m = format!("[{alias}] would show more of [{index}] than this user may see");
@@ -758,7 +763,14 @@ fn check_name(n: &str) -> Result<()> {
 /// Finds mistakes in a role before it is kept, including in its queries.
 fn check_role(d: &Value) -> Result<()> {
     Rights::parse(d)?;
-    for g in [&d["indices"], &d["index"]].into_iter().filter_map(Value::as_array).flatten() {
+    let of = |k: &str| d[k].as_array().into_iter().flatten();
+    for g in of("indices").chain(of("index")).chain(of("remote_indices")) {
+        if crate::entry::level() < 12 && crate::veil::Sees::of_role(&g["field_security"])?.is_some() {
+            let m = "[field_security] needs all nodes of the cluster to have version 0.20 of Pudu";
+            return Err(bad(m));
+        }
+    }
+    for g in of("indices").chain(of("index")) {
         let q = match &g["query"] {
             Value::Null => continue,
             Value::String(s) if s.is_empty() => continue,

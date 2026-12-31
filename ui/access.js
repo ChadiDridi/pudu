@@ -130,7 +130,7 @@ export async function access() {
             act(n, u.enabled ? 'Disable' : 'Enable', async () => { await api('PUT', `/_security/user/${enc(n)}/${u.enabled ? '_disable' : '_enable'}`); await load(); }),
             act(n, 'Delete', async () => { if (confirm(`Delete the user ${n}? Their API keys stop working too.`)) { await api('DELETE', `/_security/user/${enc(n)}`); await load(); } }, 'danger')]));
       });
-      const what = (r) => [r.cluster?.length > 0 && `cluster: ${r.cluster.join(', ')}`, ...(r.indices || []).map((i) => `${[i.names].flat().join(', ')}: ${[i.privileges].flat().join(', ')}${i.query ? ' (some documents)' : ''}`)].filter(Boolean).join('; ');
+      const what = (r) => [r.cluster?.length > 0 && `cluster: ${r.cluster.join(', ')}`, ...(r.indices || []).map((i) => `${[i.names].flat().join(', ')}: ${[i.privileges].flat().join(', ')}${i.query ? ' (some documents)' : ''}${i.field_security ? ' (some fields)' : ''}`)].filter(Boolean).join('; ');
       const some = Object.entries(roles).sort(([a, x], [b, y]) => !!x.metadata?._reserved - !!y.metadata?._reserved || a.localeCompare(b)).map(([n, r]) => h('tr', {}, h('td', {}, n), h('td', {}, what(r) || h('span', { class: 'muted' }, 'nothing')),
         h('td', { class: 'num nowrap' }, r.metadata?._reserved ? h('span', { class: 'muted' }, 'Always there') : change && [act(n, 'Edit', () => editRole(n, r, known, load)),
           act(n, 'Delete', async () => { if (confirm(`Delete the role ${n}? Those who have it lose what it allows.`)) { await api('DELETE', `/_security/role/${enc(n)}`); await load(); } }, 'danger')])));

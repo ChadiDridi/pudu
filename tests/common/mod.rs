@@ -12,6 +12,7 @@ use pudu::server::{self, Server};
 use serde_json::{json, Value};
 
 pub mod nodes;
+pub mod who;
 
 pub struct T {
     pub addr: SocketAddr,

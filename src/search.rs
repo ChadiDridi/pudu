@@ -38,10 +38,10 @@ use crate::query::why::{self, Why};
 use crate::query::{self, term_word, Ctx, Inner, Inside, Kin, KNN};
 use crate::remote::Clusters;
 use crate::room::{Room, Taken};
-use crate::scan::{self, Level};
+use crate::scan::{self, Level, Numbers};
 use crate::score::{Boosted, Q};
 use crate::shards::read::{Far, Row, Visit};
-use crate::storage::{analyzer, glob, ranks, setting, stored, Engine, Idx, Routes};
+use crate::storage::{analyzer, glob, ranks, setting, stored, Doc, Engine, Idx, Routes};
 use crate::table;
 use crate::version::{self, Version};
 
@@ -85,9 +85,19 @@ impl Place {
         self.part.as_ref().unwrap_or(&self.idx)
     }
 
+    /// Reads a document by id, including writes that are not searchable yet.
+    pub fn get(&self, id: &str) -> Result<Option<Doc>> {
+        let Some(part) = &self.part else { return self.idx.get(id) };
+        // The part does not know what is hidden.
+        let shown = |d: Doc| Doc { source: self.idx.mapping.read().source_seen(d.source), ..d };
+        Ok(part.get(id)?.map(shown))
+    }
+
     pub fn row(&self, a: DocAddress) -> Result<Row> {
-        let ((id, source), st) =
-            (stored(&self.searcher, &self.idx.fields, a)?, self.data().stamp(&self.searcher, a)?);
+        let ((id, source), st) = (
+            stored(&self.searcher, &self.idx.fields, &self.idx.mapping.read(), a)?,
+            self.data().stamp(&self.searcher, a)?,
+        );
         let routing = self.data().routing(&self.searcher, a)?;
         Ok(Row { id, source, seq: st.seq, version: st.version, routing })
     }
@@ -1002,6 +1012,7 @@ pub struct SortColumn {
     mode: Option<Mode>,
     /// Added to the document number for [`SortBy::Doc`].
     base: i64,
+    numbers: Numbers,
     /// The values are in the objects of a `nested` field: which ones, and the whole documents.
     nested: Option<(Sifted, Level)>,
 }
@@ -1171,6 +1182,8 @@ pub struct SortPlan {
     names: tantivy::schema::Field,
     /// The `nested` field whose objects are sorted.
     path: Option<String>,
+    /// Those whose objects do not count in the numbers of documents.
+    hidden: Vec<String>,
 }
 
 /// For each value that hits are collapsed on, the best one.
@@ -1315,6 +1328,7 @@ pub fn open_sort(plans: &[SortPlan], at: At, r: &SegmentReader) -> tantivy::Resu
             versions: s.versions,
             mode: s.mode,
             base: doc_base(at.index, at.rank),
+            numbers: Numbers::open(r, p.names, &p.hidden)?,
             nested,
         };
         if let Some(v) = &p.empty {
@@ -1338,7 +1352,7 @@ pub fn rank(sort: &[SortColumn], docs: &[DocId], scores: &[Score], keys: &mut Ve
             }
             SortBy::Doc => {
                 for (k, &d) in keys.iter_mut().zip(docs) {
-                    let r = rank_i(c.base | i64::from(d));
+                    let r = rank_i(c.base | i64::from(c.numbers.of(d)));
                     k[n] = if c.desc { !r } else { r };
                 }
             }
@@ -2270,7 +2284,8 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         }
         _ => None,
     };
-    Ok(SortPlan { sort: s.clone(), target, empty, nested, names, path: ctx.path.clone() })
+    let hidden = if s.by == SortBy::Doc { ctx.mapping.hidden_objects() } else { vec![] };
+    Ok(SortPlan { sort: s.clone(), target, empty, nested, names, path: ctx.path.clone(), hidden })
 }
 
 /// Finds the vectors closest to those asked for, for each time that something was asked for.
@@ -2880,7 +2895,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
         taken.add_value(&o)?;
         return Ok(o.to_string());
     }
-    let (id, src) = stored(s, &idx.fields, h.addr)?;
+    let (id, src) = stored(s, &idx.fields, &on.mapping, h.addr)?;
     let score = h.score.map_or(Value::Null, fields::score_of);
     let mut o = String::from("{");
     if let Some(r) = on.reasons.as_ref().filter(|_| req.explain && !h.is_suggested()) {
@@ -2926,7 +2941,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
         on.fields(v, &of(Whence::Source), &mut fields);
         let stored = of(Whence::Stored);
         if !stored.is_empty() {
-            let own = crate::storage::kept(s, &idx.fields, h.addr)?;
+            let own = crate::storage::kept(s, &idx.fields, &on.mapping, h.addr)?;
             let own = own.map(|s| source_of(&s)).transpose()?;
             on.stored(own.as_ref().unwrap_or(v), &stored, &mut fields);
         }
@@ -3153,7 +3168,7 @@ impl<'a> Shown<'a> {
             searcher,
             columns: columns_of(ctx, &req.fields)?,
             mapping: if req.fields.is_empty() && req.highlight.is_none() {
-                Mapping::default()
+                ctx.mapping.emptied()
             } else {
                 ctx.mapping.clone()
             },
@@ -3195,7 +3210,9 @@ impl<'a> Shown<'a> {
     fn why(&self, req: &Request, h: &Hit) -> Result<Option<Why>> {
         let Some(Reasons { query: Some(q), boost, again, .. }) = &self.reasons else { return Ok(None) };
         let reader = self.searcher.segment_reader(h.addr.segment_ord);
-        let at = why::At { searcher: self.searcher, reader, doc: h.addr.doc_id };
+        let hidden = self.idx.mapping.read().hidden_objects();
+        let numbers = Numbers::open(reader, self.idx.fields.names, &hidden)?;
+        let at = why::At { searcher: self.searcher, reader, doc: h.addr.doc_id, numbers: &numbers };
         let mut w = at.why(&**q, *boost)?;
         if let Some(s) = h.score.filter(|_| !req.knn.is_empty()) {
             w = w.with_vectors(s);
@@ -3245,7 +3262,8 @@ impl<'a> Shown<'a> {
         let (r, d) = (self.searcher.segment_reader(h.addr.segment_ord), h.addr.doc_id);
         let whole = Level::open(r, self.idx.fields.names, None)?;
         let Some(root) = whole.around(d, r.max_doc()).filter(|root| *root != d) else { return Ok(None) };
-        let (id, src) = stored(self.searcher, &self.idx.fields, DocAddress::new(h.addr.segment_ord, root))?;
+        let at = DocAddress::new(h.addr.segment_ord, root);
+        let (id, src) = stored(self.searcher, &self.idx.fields, &m, at)?;
         for path in m.nested_paths() {
             if Level::open(r, self.idx.fields.names, Some(&path))?.contains(d) {
                 let mut o = self.object_hit(req, h, &path, (root, &id, &source_of(&src)?))?;

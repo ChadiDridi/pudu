@@ -15,7 +15,7 @@ use crate::analysis::Similarity;
 use crate::fields;
 use crate::halt;
 use crate::lazy;
-use crate::scan::{Join, Level, Nested, Rescore};
+use crate::scan::{Join, Level, Nested, Numbers, Rescore};
 use crate::score::covering::Covering;
 use crate::score::feature::{Feature, Function, Weighted};
 use crate::score::{
@@ -367,6 +367,8 @@ pub struct At<'a> {
     pub searcher: &'a Searcher,
     pub reader: &'a SegmentReader,
     pub doc: DocId,
+    /// What documents are called in the texts.
+    pub numbers: &'a Numbers,
 }
 
 /// How much something counts, unless it is as usual.
@@ -390,7 +392,7 @@ impl At<'_> {
     fn flat(&self, q: &dyn Query, text: String, boost: Score) -> tantivy::Result<Why> {
         Ok(match self.score(q, boost)? {
             Some(s) => Why::yes(s, format!("{text}{}", power(s)), vec![]),
-            None => Why::no(format!("{text} doesn't match id {}", self.doc), vec![]),
+            None => Why::no(format!("{text} doesn't match id {}", self.numbers.of(self.doc)), vec![]),
         })
     }
 
@@ -468,13 +470,16 @@ impl At<'_> {
         } else {
             Ok(match self.score(q, boost)? {
                 Some(s) => Why::yes(s, shown(q), vec![]),
-                None => Why::no(format!("{} doesn't match id {}", shown(q), self.doc), vec![]),
+                None => {
+                    Why::no(format!("{} doesn't match id {}", shown(q), self.numbers.of(self.doc)), vec![])
+                }
             })
         }
     }
 
     fn weight(&self, q: &dyn Query, counted: Counted<'_>, value: Score, boost: Score) -> Why {
-        let text = format!("weight({} in {}) [PerFieldSimilarity], result of:", shown(q), self.doc);
+        let text =
+            format!("weight({} in {}) [PerFieldSimilarity], result of:", shown(q), self.numbers.of(self.doc));
         Why::yes(value, text, vec![counted.why(value, boost)])
     }
 
@@ -514,7 +519,7 @@ impl At<'_> {
             called: format!("termFreq={:?}", told.freq),
             length: told.length,
         };
-        let text = format!("weight({} in {}), result of:", shown(q), self.doc);
+        let text = format!("weight({} in {}), result of:", shown(q), self.numbers.of(self.doc));
         Ok(Why::yes(value, text, vec![counted.why(value, boost)]))
     }
 
@@ -564,7 +569,11 @@ impl At<'_> {
         let s = match q.weight_in(self.reader, self.doc)? {
             Ok(s) => s,
             Err(why) => {
-                let text = format!("weight({} in {}) [{f}]. Feature {word} {why}.", shown(q), self.doc);
+                let text = format!(
+                    "weight({} in {}) [{f}]. Feature {word} {why}.",
+                    shown(q),
+                    self.numbers.of(self.doc)
+                );
                 return Ok(Why::no(text, vec![]));
             }
         };
@@ -718,9 +727,9 @@ impl At<'_> {
             Join::None => "None",
         };
         let best = best.filter(|_| !matches!(n.join, Join::None));
+        let (from, to) = (self.numbers.of(first), self.numbers.of(self.doc).saturating_sub(1));
         let text = format!(
-            "Score based on {count} child docs in range from {first} to {}, using score mode {mode}",
-            self.doc.saturating_sub(1)
+            "Score based on {count} child docs in range from {from} to {to}, using score mode {mode}"
         );
         let inner = match best {
             Some((doc, _)) => vec![At { doc, ..*self }.why(&*n.query, boost)?],

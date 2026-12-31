@@ -29,6 +29,7 @@ use crate::relations::{Link, Relations};
 use crate::search::SourceFilter;
 use crate::shape::{self, Drawn, Shape};
 use crate::storage::glob;
+use crate::veil::Sees;
 use crate::weights::{self, Features, Weights};
 use crate::{dates, geo, vector};
 
@@ -449,6 +450,16 @@ pub struct Mapping {
     pub usual: Vec<String>,
     /// Whether a `query_string` leaves out what a field cannot have if it does not say so.
     pub lenient: bool,
+    /// Set if this is what somebody is left with who does not see all fields, see `under`.
+    pub veil: Option<Arc<Veil>>,
+}
+
+/// What hides some fields.
+#[derive(Debug)]
+pub struct Veil {
+    pub sees: Arc<Sees>,
+    /// The mapping with all fields. The query that says which documents may be seen can be about any of them.
+    pub whole: Arc<Mapping>,
 }
 
 /// The mapping of an index at this moment. Those who read it keep it as it was then. If they held on to a lock, a search
@@ -519,6 +530,7 @@ impl Default for Mapping {
             max_fields: DEFAULT_MAX_FIELDS,
             usual: vec!["*".into()],
             lenient: false,
+            veil: None,
         }
     }
 }
@@ -613,7 +625,7 @@ fn join(prefix: &str, name: &str) -> String {
 }
 
 /// The paths of the objects around a field, the innermost first.
-fn parents(path: &str) -> impl Iterator<Item = &str> {
+pub fn parents(path: &str) -> impl Iterator<Item = &str> {
     path.rmatch_indices('.').map(|(i, _)| &path[..i])
 }
 
@@ -673,6 +685,95 @@ impl Mapping {
                 Target::Text(self.real(name).to_string())
             }
             t => t,
+        }
+    }
+
+    /// The mapping for somebody who sees only some of the fields. The others are not there: nothing can be asked about
+    /// them, and `source` takes them out of the documents.
+    pub fn under(self: &Arc<Mapping>, sees: Arc<Sees>) -> Mapping {
+        let mut m = Mapping::clone(self);
+        // A sub-field has nothing that its parent does not have.
+        let seen = |f: &str| {
+            let own = match self.fields.get(f) {
+                // What is in there can be looked for without its name.
+                Some(FieldType::Flattened | FieldType::Weights(_)) => sees.sees_whole(f),
+                _ => sees.sees(f),
+            };
+            own || self.subs.get(f).is_some_and(|p| sees.sees(p) && !sees.denies(f))
+        };
+        m.fields.retain(|f, _| seen(f));
+        for (f, t) in &mut m.fields {
+            if let FieldType::Text { keyword } = t {
+                *keyword = keyword.take().filter(|_| !sees.denies(&format!("{f}.keyword")));
+            }
+        }
+        let there = |f: &str| m.fields.contains_key(f);
+        m.runtime.retain(|f, _| sees.sees(f));
+        m.computed.retain(|f| m.runtime.contains_key(f));
+        // Another name for something that is hidden would show it.
+        m.aliases.retain(|a, f| sees.sees(a) && there(f));
+        m.subs.retain(|f, p| there(f) && there(p));
+        m.also.retain(|f, l| {
+            l.retain(|to| there(to));
+            there(f) && !l.is_empty()
+        });
+        m.join = m.join.take().filter(|j| there(&j.field));
+        // Some rules are about the keyword in a text.
+        m.rules.retain(|f, _| there(f) || f.strip_suffix(".keyword").is_some_and(there));
+        m.defs.retain(|f, _| there(f));
+        for (f, def) in &mut m.defs {
+            if let Some(l) = def.get_mut("fields").and_then(Value::as_object_mut) {
+                l.retain(|k, _| there(&format!("{f}.{k}")) || !sees.denies(&format!("{f}.{k}")));
+            }
+            if let Some(l) = def.get_mut("copy_to").and_then(Value::as_array_mut) {
+                l.retain(|to| to.as_str().is_some_and(there));
+            }
+            if let Some(d) = def.as_object_mut() {
+                let empty = |v: &Value| v.as_object().is_some_and(|o| o.is_empty()) || v == &json!([]);
+                d.retain(|k, v| !(matches!(k.as_str(), "fields" | "copy_to") && empty(v)));
+            }
+        }
+        let shown: std::collections::BTreeSet<&str> = m
+            .fields
+            .keys()
+            .chain(m.aliases.keys())
+            .chain(m.runtime.keys())
+            .flat_map(|f| parents(f))
+            .collect();
+        m.objects.retain(|o, _| shown.contains(o.as_str()) || sees.sees(o));
+        m.veil = Some(Arc::new(Veil { sees, whole: self.clone() }));
+        m
+    }
+
+    /// Whether the same is hidden in both.
+    pub fn hides_like(&self, other: &Mapping) -> bool {
+        self.veil.as_ref().map(|v| &v.sees) == other.veil.as_ref().map(|v| &v.sees)
+    }
+
+    /// The `nested` fields whose objects somebody does not see.
+    pub fn hidden_objects(&self) -> Vec<String> {
+        let all = self.veil.iter().flat_map(|v| v.whole.nested_paths());
+        all.filter(|p| !self.is_nested(p)).collect()
+    }
+
+    /// Without any fields, for those who only need the documents. It hides the same.
+    pub fn emptied(&self) -> Mapping {
+        Mapping { veil: self.veil.clone(), ..Mapping::default() }
+    }
+
+    /// What may be shown of the source of a document.
+    pub fn source_seen(&self, text: String) -> String {
+        match &self.veil {
+            Some(v) => v.sees.source(&text, &|f| v.whole.fields.contains_key(f)),
+            None => text,
+        }
+    }
+
+    /// The same, if it was read already.
+    pub fn value_seen(&self, v: Value) -> Value {
+        match &self.veil {
+            Some(_) => serde_json::from_str(&self.source_seen(v.to_string())).unwrap_or_default(),
+            None => v,
         }
     }
 

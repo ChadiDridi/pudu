@@ -1207,7 +1207,7 @@ impl<'a> Call<'a> {
     fn one(&self, app: &App, index: &str, op: Op) -> Result<Reply> {
         let shows =
             self.param("_source").is_some_and(|s| s != "false") || self.json()?.get("_source").is_some();
-        if shows && self.who.on(index, rights::index::READ) != Some(None) {
+        if shows && !self.who.sees_all(index, rights::index::READ) {
             return Err(access::forbidden(index).into());
         }
         let is_update = matches!(op, Op::Update { .. });
@@ -1252,7 +1252,7 @@ impl<'a> Call<'a> {
         source: &Value,
     ) -> Result<Option<Value>> {
         let place = r.place.as_deref().unwrap_or(name);
-        if self.who.on(place, rights::index::READ) != Some(None) {
+        if !self.who.sees_all(place, rights::index::READ) {
             return Ok(None);
         }
         let routing = match app.engine.find_target(asked)? {
@@ -1342,7 +1342,8 @@ impl<'a> Call<'a> {
     fn limited<'b>(&self, b: &'b Value, snap: &Snapshot, sights: Option<&Value>) -> Cow<'b, Value> {
         let mut b = limited(b, sights);
         if sights.is_some() && b.get("suggest").is_some_and(|s| !s.is_null()) {
-            let open = snap.indices().filter(|i| self.may(i) == Some(None)).map(str::to_string);
+            let open =
+                snap.indices().filter(|i| self.may(i).is_some_and(|s| s.docs.is_none())).map(str::to_string);
             crate::query::with_open(&mut b.to_mut()["query"], open.collect());
         }
         b

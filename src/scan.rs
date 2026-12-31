@@ -390,18 +390,57 @@ pub fn bitset(w: &dyn Weight, r: &SegmentReader) -> tantivy::Result<BitSet> {
 /// The documents with a certain field name: how the objects of `nested` fields are marked.
 fn marked(r: &SegmentReader, names: Field, name: &str) -> tantivy::Result<BitSet> {
     let mut b = BitSet::with_max_value(r.max_doc());
+    each_marked(r, names, name, |d| {
+        b.insert(d);
+    })?;
+    Ok(b)
+}
+
+fn each_marked(r: &SegmentReader, names: Field, name: &str, mut f: impl FnMut(DocId)) -> tantivy::Result<()> {
     let inv = r.inverted_index(names)?;
     if let Some(info) = inv.get_term_info(&Term::from_field_text(names, name))? {
         let mut p: BlockSegmentPostings =
             inv.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
         while !p.docs().is_empty() {
-            for &d in p.docs() {
-                b.insert(d);
-            }
+            p.docs().iter().for_each(|d| f(*d));
             p.advance();
         }
     }
-    Ok(b)
+    Ok(())
+}
+
+/// What documents are numbered like for somebody who does not see the objects of some `nested` fields: as if those were
+/// not there. Their numbers in the segment would tell how many objects each document has.
+#[derive(Default)]
+pub struct Numbers {
+    /// For 64 documents each: which of them are hidden, and how many are before them.
+    hidden: Vec<(u64, u32)>,
+}
+
+impl Numbers {
+    /// `paths` are the fields that are hidden.
+    pub fn open(r: &SegmentReader, names: Field, paths: &[String]) -> tantivy::Result<Numbers> {
+        if paths.is_empty() {
+            return Ok(Numbers::default());
+        }
+        let mut hidden = vec![(0u64, 0u32); r.max_doc() as usize / 64 + 1];
+        for p in paths {
+            each_marked(r, names, &child_of(p), |d| hidden[d as usize / 64].0 |= 1 << (d % 64))?;
+        }
+        let mut before = 0;
+        for h in &mut hidden {
+            h.1 = before;
+            before += h.0.count_ones();
+        }
+        Ok(Numbers { hidden })
+    }
+
+    pub fn of(&self, d: DocId) -> DocId {
+        match self.hidden.get(d as usize / 64) {
+            Some((l, before)) => d - before - (l & ((1 << (d % 64)) - 1)).count_ones(),
+            None => d,
+        }
+    }
 }
 
 /// The documents at one level: the objects of a `nested` field, or whole documents.

@@ -1,12 +1,14 @@
 //! What somebody may do: the privileges of Elasticsearch, as far as there is something to do with them.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
 use crate::enrich::PREFIX;
 use crate::error::EsError;
 use crate::storage::glob;
+use crate::veil::{self, Sees};
 
 /// Privileges as bits.
 pub type Set = u32;
@@ -36,6 +38,8 @@ pub mod index {
     /// Read from another cluster, which takes `READ` as well.
     pub const ABROAD: Set = 1 << 13;
     pub const ALL: Set = (1 << 14) - 1;
+    /// What has to do with the fields of documents. For the rest it does not matter which of them somebody may see.
+    pub const FIELDS: Set = READ | INDEX | UPDATE | CREATE | DELETE | VIEW | ABROAD;
 
     pub const NAMES: [(&str, Set); 20] = [
         ("all", ALL),
@@ -154,8 +158,20 @@ pub fn builtin(name: &str) -> Option<Value> {
 pub const BUILTIN: [&str; 8] =
     ["admin", "superuser", "read", "viewer", "write", "monitoring_user", "ingest_admin", "enrich_user"];
 
-/// What a request may see of an index: everything, or what a query matches.
-pub type Sight = Option<Value>;
+/// What a request may see of an index. By default that is everything.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sight {
+    /// What the documents have to match, if not all of them are seen.
+    pub docs: Option<Value>,
+    /// Which fields are seen, if not all.
+    pub fields: Option<Arc<Sees>>,
+}
+
+impl Sight {
+    pub fn is_all(&self) -> bool {
+        self.docs.is_none() && self.fields.is_none()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct Grant {
@@ -178,26 +194,31 @@ fn means(name: &str, index: &str) -> bool {
     glob(name, index) && (!index.starts_with(PREFIX) || name.starts_with(PREFIX))
 }
 
-/// A document is seen if one of these sees it.
-pub fn any(mut l: Vec<Sight>) -> Option<Sight> {
-    if l.iter().any(Option::is_none) {
-        return Some(None);
+/// A document is seen if one of these sees it, and so is a field. As in Elasticsearch, that is asked for each of the two
+/// on its own: who sees some documents by one role, and some fields of all by another one, sees everything.
+pub fn any(l: Vec<Sight>) -> Option<Sight> {
+    if l.is_empty() {
+        return None;
     }
-    l.dedup();
-    match l.len() {
-        0 => None,
-        1 => l.pop(),
-        _ => Some(Some(json!({"bool": {"should": l, "minimum_should_match": 1}}))),
-    }
+    let (docs, fields): (Vec<_>, Vec<_>) = l.into_iter().map(|s| (s.docs, s.fields)).unzip();
+    let docs = docs.into_iter().collect::<Option<Vec<Value>>>().and_then(|mut l| {
+        l.dedup();
+        match l.len() {
+            1 => l.pop(),
+            _ => Some(json!({"bool": {"should": l, "minimum_should_match": 1}})),
+        }
+    });
+    Some(Sight { docs, fields: veil::any(fields) })
 }
 
-/// A document is seen if both see it.
+/// A document or a field is seen if both see it.
 pub fn both(a: Sight, b: Sight) -> Sight {
-    match (a, b) {
+    let docs = match (a.docs, b.docs) {
         (Some(a), Some(b)) if a == b => Some(a),
         (Some(a), Some(b)) => Some(json!({"bool": {"filter": [a, b]}})),
         (a, b) => a.or(b),
-    }
+    };
+    Sight { docs, fields: veil::both(a.fields, b.fields) }
 }
 
 fn bad(m: String) -> EsError {
@@ -290,12 +311,8 @@ impl Rights {
                 return Err(EsError::parsing("[indices] must be a list of objects"));
             };
             for (k, v) in o {
-                let fine = match k.as_str() {
-                    "names" | "privileges" | "query" | "allow_restricted_indices" => true,
-                    "field_security" => nothing(v) || nothing(&v["except"]) && v["grant"] == json!(["*"]),
-                    _ => nothing(v),
-                };
-                if !fine {
+                let known = ["names", "privileges", "query", "field_security", "allow_restricted_indices"];
+                if !known.contains(&k.as_str()) && !nothing(v) {
                     return Err(bad(format!(
                         "[indices.{k}] is not supported, and would not protect anything"
                     )));
@@ -308,7 +325,7 @@ impl Rights {
             if let Some(n) = names.iter().find(|n| n.starts_with('/') || n.contains('?') || n.is_empty()) {
                 return Err(bad(format!("[{n}]: only [*] is supported in names of indices")));
             }
-            let sight = match &g["query"] {
+            let docs = match &g["query"] {
                 v if nothing(v) || *v == "" => None,
                 Value::String(s) => Some(
                     serde_json::from_str(s).map_err(|e| EsError::parsing(format!("[indices.query] {e}")))?,
@@ -316,10 +333,11 @@ impl Rights {
                 v => Some(v.clone()),
             };
             // Up to version 0.16 such a query was taken, and meant everything.
-            let sight = sight.filter(|q: &Value| *q != serde_json::json!({}));
-            if sight.as_ref().is_some_and(|q: &Value| !q.is_object() || q.get("template").is_some()) {
+            let docs = docs.filter(|q: &Value| *q != serde_json::json!({}));
+            if docs.as_ref().is_some_and(|q: &Value| !q.is_object() || q.get("template").is_some()) {
                 return Err(bad("[indices.query] must be a query, templates are not supported".into()));
             }
+            let sight = Sight { docs, fields: Sees::of_role(&g["field_security"])?.map(Arc::new) };
             grants.push(Grant { names, set: set(&g["privileges"], &index::NAMES, "index")?, sight });
         }
         Ok(Rights { cluster: set(&role["cluster"], &cluster::NAMES, "cluster")?, grants, limit: None })
@@ -341,7 +359,7 @@ impl Rights {
 
     pub fn is_all(&self) -> bool {
         let everything = |g: &Grant| {
-            g.set & index::ALL == index::ALL && g.sight.is_none() && g.names.iter().any(|n| n == "*")
+            g.set & index::ALL == index::ALL && g.sight.is_all() && g.names.iter().any(|n| n == "*")
         };
         self.cluster & cluster::ALL == cluster::ALL
             && self.grants.iter().any(everything)
@@ -362,7 +380,8 @@ impl Rights {
     /// privileges. `None` if that is not allowed.
     pub fn on(&self, name: &str, need: Set) -> Option<Sight> {
         let fits = |g: &&Grant| g.set & need != 0 && g.names.iter().any(|n| means(n, name));
-        let own = any(self.grants.iter().filter(fits).map(|g| g.sight.clone()).collect())?;
+        let mut own = any(self.grants.iter().filter(fits).map(|g| g.sight.clone()).collect())?;
+        own.fields = own.fields.filter(|_| need & index::FIELDS != 0);
         match &self.limit {
             Some(l) => Some(both(own, l.on(name, need)?)),
             None => Some(own),
@@ -430,9 +449,10 @@ mod tests {
             {"names": "logs-a*", "privileges": ["create_doc", "view_index_metadata"]},
         ]}));
         assert!(r.cluster(cluster::MONITOR) && !r.cluster(cluster::ILM_READ) && !r.is_all());
-        assert_eq!(r.on("logs-b", index::READ), Some(None));
+        let all = || Some(Sight::default());
+        assert_eq!(r.on("logs-b", index::READ), all());
         assert_eq!(r.on("logs-b", index::CREATE), None);
-        assert_eq!(r.on("logs-a1", index::CREATE), Some(None));
+        assert_eq!(r.on("logs-a1", index::CREATE), all());
         assert_eq!(r.on("logs-a1", index::INDEX), None);
         assert_eq!(r.on("xy", index::READ), None);
         assert!(
@@ -453,12 +473,13 @@ mod tests {
                 l.into_iter().map(|q| json!({"names": ["a"], "privileges": ["read"], "query": q})).collect();
             rights(json!({"cluster": ["all"], "indices": l}))
         };
-        assert_eq!(of(vec![q(1)]).on("a", index::READ), Some(Some(q(1))));
+        let on = |r: &Rights| r.on("a", index::READ).map(|s| s.docs);
+        assert_eq!(on(&of(vec![q(1)])), Some(Some(q(1))));
         let two = json!({"bool": {"should": [q(1), q(2)], "minimum_should_match": 1}});
-        assert_eq!(of(vec![q(1), json!(q(2).to_string())]).on("a", index::READ), Some(Some(two)));
-        assert_eq!(of(vec![q(1), Value::Null]).on("a", index::READ), Some(None));
+        assert_eq!(on(&of(vec![q(1), json!(q(2).to_string())])), Some(Some(two)));
+        assert_eq!(on(&of(vec![q(1), Value::Null])), Some(None));
         let key = of(vec![q(1)]).within(of(vec![q(2)]));
-        assert_eq!(key.on("a", index::READ), Some(Some(json!({"bool": {"filter": [q(1), q(2)]}}))));
+        assert_eq!(on(&key), Some(Some(json!({"bool": {"filter": [q(1), q(2)]}}))));
         let all = || rights(builtin("admin").unwrap());
         assert_eq!(all().within(of(vec![Value::Null])).on("b", index::READ), None);
         assert_eq!(of(vec![Value::Null]).within(all()).on("b", index::READ), None);
@@ -470,6 +491,25 @@ mod tests {
     }
 
     #[test]
+    fn fields() {
+        let of = |l: &[Value]| {
+            let one =
+                |f: &Value| json!({"names": ["a"], "privileges": ["read", "manage"], "field_security": f});
+            rights(json!({"cluster": ["all"], "indices": l.iter().map(one).collect::<Vec<_>>()}))
+        };
+        let sees = |r: &Rights, f: &str| r.on("a", index::READ).unwrap().fields.is_none_or(|s| s.sees(f));
+        let r = of(&[json!({"grant": ["x*"], "except": ["xy"]}), json!({"grant": ["z"]})]);
+        assert_eq!(["x", "xy", "z", "w"].map(|f| sees(&r, f)), [true, false, true, false]);
+        assert!(!r.is_all() && !r.on("a", index::READ).unwrap().is_all());
+        // Whoever refreshes an index sees nothing of it.
+        assert!(r.on("a", index::MAINTAIN).unwrap().is_all());
+        assert!(!r.on("a", index::VIEW | index::MONITOR).unwrap().is_all());
+        assert!(of(&[json!({"grant": ["x"]}), Value::Null]).on("a", index::READ).unwrap().is_all());
+        let key = r.within(of(&[json!({"grant": ["x", "xy", "w"]})]));
+        assert_eq!(["x", "xy", "z", "w"].map(|f| sees(&key, f)), [true, false, false, false]);
+    }
+
+    #[test]
     fn nothing_is_ignored() {
         for v in [
             json!({"cluster": ["everything"]}),
@@ -477,8 +517,8 @@ mod tests {
             json!({"indices": [{"names": ["a"], "privileges": ["reed"]}]}),
             json!({"indices": [{"privileges": ["read"]}]}),
             json!({"indices": [{"names": ["/a.*/"], "privileges": ["read"]}]}),
-            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["b"]}}]}),
-            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["*"], "except": ["b"]}}]}),
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["b"], "except": ["c"]}}]}),
+            json!({"indices": [{"names": ["a"], "privileges": ["read"], "field_security": {"grant": ["b"], "deny": ["c"]}}]}),
             json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": {"template": {"source": "{}"}}}]}),
             json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": "{"}]}),
             json!([]),

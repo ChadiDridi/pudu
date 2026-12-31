@@ -247,7 +247,8 @@ impl Open {
         let wish = Wish::new(what)?;
         let (id, ask) = match on {
             On::Kept { id, keep } => (Some(id), Ask::Go { keep, wish }),
-            On::Now { keep, .. } | On::Named { keep, .. } => {
+            // What is hidden there is up to the other cluster.
+            On::Now { keep, .. } | On::Named { keep, .. } | On::Veiled { keep, .. } => {
                 (None, Ask::Begin { find: self.find.clone(), parts: parts.to_vec(), keep, wish })
             }
         };
@@ -358,11 +359,11 @@ impl Guest {
         let Resolved { list, sights, .. } = find.look(e, own)?;
         let shown = |n: &str| format!("{}:{n}", find.name);
         let may = find.may(own);
+        let sees_all = |n: &str| may(n).is_some_and(|s| s.docs.is_none());
         // Those that are gone by now have nothing.
         let own = |(at, uuid): (usize, String)| Some((at, list.iter().find(|i| i.uuid == uuid)?.clone()));
         let l: Vec<(usize, Arc<Idx>)> = parts.into_iter().filter_map(own).collect();
-        let open =
-            l.iter().filter(|(_, i)| may(&i.name) == Some(None)).map(|(_, i)| shown(&i.name)).collect();
+        let open = l.iter().filter(|(_, i)| sees_all(&i.name)).map(|(_, i)| shown(&i.name)).collect();
         let sights = sights.map(|s| {
             let l = s.as_object().into_iter().flatten();
             Value::Object(l.map(|(n, s)| (shown(n), s.clone())).collect::<Map<_, _>>())

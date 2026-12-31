@@ -267,6 +267,7 @@ enum How {
 /// Reads some fields of one segment.
 struct Loader<'a> {
     fields: Fields,
+    mapping: Arc<Mapping>,
     searcher: &'a Searcher,
     segment: u32,
     reader: &'a SegmentReader,
@@ -407,7 +408,8 @@ impl Loader<'_> {
                     continue;
                 }
                 if last.as_ref().is_none_or(|l| l.0 != *d) {
-                    let (id, src) = stored(self.searcher, &self.fields, DocAddress::new(self.segment, *d))?;
+                    let at = DocAddress::new(self.segment, *d);
+                    let (id, src) = stored(self.searcher, &self.fields, &self.mapping, at)?;
                     last = Some((*d, id, src));
                 }
                 let Some((_, id, src)) = &last else { continue };
@@ -821,6 +823,7 @@ fn fetch(
         let (Some(p), Some(from)) = (snap.place(at as usize), origins.get(&at)) else { continue };
         let mut loader = Loader {
             fields: p.idx.fields,
+            mapping: p.idx.mapping.read(),
             searcher: &p.searcher,
             segment,
             reader: p.searcher.segment_reader(segment),
@@ -960,6 +963,7 @@ impl<'p> Job<'_, 'p> {
         }
         let mut loader = Loader {
             fields: self.place.idx.fields,
+            mapping: self.place.idx.mapping.read(),
             searcher,
             segment: n as u32,
             reader,

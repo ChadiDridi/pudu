@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use super::*;
 use crate::shards::abroad::Open;
+use crate::veil::Sees;
 
 /// How an index is mapped, and its settings.
 type Look = (Arc<Current>, Arc<RwLock<Value>>);
@@ -96,7 +97,7 @@ impl Idx {
         name: &str,
         (uuid, created): (&str, i64),
         (mapping, settings): (Arc<Current>, Arc<RwLock<Value>>),
-        abroad: Option<Abroad>,
+        (abroad, whole): (Option<Abroad>, Option<Arc<Idx>>),
         (cfg, crew): (Arc<Config>, Crew),
     ) -> Result<Idx> {
         let (index, reader, fields) = nothing(mapping.read().analyzed)?;
@@ -106,6 +107,7 @@ impl Idx {
             created,
             part: None,
             abroad,
+            whole,
             version: AtomicU64::new(0),
             turn: AtomicU64::new(0),
             told: Mutex::default(),
@@ -178,9 +180,11 @@ impl Idx {
 
     /// The same index under another name. It has no documents.
     pub fn under(&self, name: &str, e: &Engine) -> Result<Arc<Idx>> {
-        let turn = self.turn.load(Ordering::Acquire);
-        // Another cluster may have something with the same name. Both are kept.
-        let own = e.guises.get(&format!("here/{name}"), &format!("{}/{turn}", self.uuid), || {
+        let turn = self.whole.as_deref().unwrap_or(self).turn.load(Ordering::Acquire);
+        // Another cluster may have something with the same name. Both are kept. So are those with other fields.
+        let veil =
+            self.mapping.read().veil.as_ref().map(|v| v.sees.to_json().to_string()).unwrap_or_default();
+        let own = e.guises.get(&format!("here/{name}/{veil}"), &format!("{}/{turn}", self.uuid), || {
             let mut m = Mapping::clone(&self.mapping.read());
             m.index = name.into();
             // How large it is, more or less.
@@ -191,7 +195,26 @@ impl Idx {
             name,
             (&self.uuid, self.created),
             own,
-            None,
+            (None, self.whole.clone()),
+            (self.cfg.clone(), self.crew.clone()),
+        )?))
+    }
+
+    /// The same index for somebody who sees only some of its fields.
+    pub fn veiled(self: &Arc<Idx>, sees: &Arc<Sees>, e: &Engine) -> Result<Arc<Idx>> {
+        let turn = self.turn.load(Ordering::Acquire);
+        let of = format!("veil/{}/{}", self.name, sees.to_json());
+        let own = e.guises.get(&of, &format!("{}/{turn}", self.uuid), || {
+            let m = self.mapping.read();
+            // The other mapping is there anyway, until it changes.
+            let size = 1000 + 600 * m.fields.len();
+            Ok::<_, anyhow::Error>((m.under(sees.clone()), self.settings.read().clone(), size))
+        })?;
+        Ok(Arc::new(Idx::hollow(
+            &self.name,
+            (&self.uuid, self.created),
+            own,
+            (None, Some(self.clone())),
             (self.cfg.clone(), self.crew.clone()),
         )?))
     }
@@ -224,7 +247,7 @@ impl Engine {
             name,
             (uuid, created),
             own,
-            Some(abroad),
+            (Some(abroad), None),
             (self.cfg.clone(), self.crew.clone()),
         )?))
     }

@@ -1,7 +1,7 @@
 //! Documents as scripts see them: `doc['field']`, `params`, `_score`, and what is computed with
 //! those: runtime fields, and the values that aggregations and sorting take from a script.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -22,6 +22,7 @@ use crate::error::EsError;
 use crate::fields::Rules;
 use crate::mapping::{Mapping, Target};
 use crate::query::shapes::Drawings;
+use crate::scan::Numbers;
 use crate::script::{self, event::given, Host, Script, V};
 use crate::storage::Fields;
 use crate::{geo, vector};
@@ -305,16 +306,19 @@ pub struct DocHost {
     script: Option<Arc<Script>>,
     /// Failures are kept here instead of being reported, if it is not `None`.
     quiet: RefCell<Option<Option<String>>>,
+    /// `None` if they cannot be read.
+    numbers: OnceCell<Option<Numbers>>,
 }
 
 /// The source of a document, for the objects of `nested` fields too.
-fn root_of(r: &SegmentReader, f: &Fields, store: &StoreReader, d: DocId) -> Option<Value> {
+fn root_of(r: &SegmentReader, env: &Env, store: &StoreReader, d: DocId) -> Option<Value> {
     // Only the root has one, and it comes after the objects in it.
     (d..r.max_doc()).take(100_000).find_map(|d| {
         let doc: TantivyDocument = store.get(d).ok()?;
-        let b = doc.get_first(f.source)?.as_bytes()?.to_vec();
+        let b = doc.get_first(env.fields.source)?.as_bytes()?.to_vec();
         // An index may not keep it.
-        Some(if b.is_empty() { json!({}) } else { serde_json::from_slice(&b).unwrap_or_default() })
+        let v = if b.is_empty() { json!({}) } else { serde_json::from_slice(&b).unwrap_or_default() };
+        Some(env.mapping.value_seen(v))
     })
 }
 
@@ -345,7 +349,7 @@ impl Lines {
             return l.clone();
         }
         let mut out = Vec::new();
-        if let Some(v) = root_of(&self.reader, &self.env.fields, &self.store, d) {
+        if let Some(v) = root_of(&self.reader, &self.env, &self.store, d) {
             crate::search::flat(&v, "", &mut |p, v| {
                 if self.paths.iter().any(|x| x == p) {
                     out.push(v.as_str().map_or_else(|| v.to_string(), str::to_string));
@@ -380,7 +384,14 @@ impl DocHost {
             runs: Cell::new(0),
             script: p.map(|p| p.script.clone()),
             quiet: RefCell::default(),
+            numbers: OnceCell::new(),
         }
+    }
+
+    /// The number of the document, as far as somebody may know it.
+    fn number(&self) -> DocId {
+        let open = || Numbers::open(&self.reader, self.env.fields.names, &self.env.mapping.hidden_objects());
+        self.numbers.get_or_init(|| open().ok()).as_ref().map_or(0, |n| n.of(self.doc.get()))
     }
 
     /// Runs the script for a document. After a failure it does nothing any more.
@@ -436,7 +447,7 @@ impl DocHost {
         if store.is_none() {
             *store = self.reader.get_store_reader(1).ok();
         }
-        let v = store.as_ref().and_then(|s| root_of(&self.reader, &self.env.fields, s, d));
+        let v = store.as_ref().and_then(|s| root_of(&self.reader, &self.env, s, d));
         let v = v.as_ref().map_or(V::Null, V::from);
         *self.source.borrow_mut() = Some((d, v.clone()));
         v
@@ -650,7 +661,7 @@ impl Host for DocHost {
                 Ok(V::Float(v / (n(1)?.powf(n(2)?) + v)))
             }
             ("", "randomScore", _) => {
-                let d = u64::from(self.doc.get());
+                let d = u64::from(self.number());
                 let salt = args.get(1).map(|f| self.field(&f.text())).transpose()?;
                 let salt = match &salt {
                     Some(V::Field(_, l)) => {

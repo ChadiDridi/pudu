@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +24,7 @@ use crate::search::{self, whole, Fruit, Got, Hit, Near, OfOne, Request, Snapshot
 use crate::storage::{part_of, Doc, Engine, Idx};
 use crate::table::plan::Plan;
 use crate::table::read::{self as table, Part as Rows};
+use crate::veil::Sees;
 use crate::wal::Stamp;
 
 /// The level since which there are routings, see `entry::LEVEL`.
@@ -67,6 +68,9 @@ pub(crate) enum On {
     Kept { id: String, keep: u64 },
     /// The same as `Now`, for another cluster: the names of indices begin with what this one is called there.
     Named { need: u64, parts: Vec<Part>, keep: u64, name: String },
+    /// The same as one of them, for somebody who does not see all fields of some indices. With the places of those, there
+    /// is what `Sees::to_json` wrote. Nodes before 0.20 do not understand this, and so show nothing.
+    Veiled { need: u64, parts: Vec<Part>, keep: u64, name: Option<String>, veils: Vec<(usize, String)> },
 }
 
 /// A search body is sent as text, with the time that it was received.
@@ -248,6 +252,8 @@ pub struct Far {
     groups: Vec<Group>,
     /// What other clusters call this one, if this is for one of them.
     name: Option<String>,
+    /// Which fields may be seen of some places, as `Sees::to_json` writes it.
+    veils: Vec<(usize, String)>,
     /// For how many milliseconds the nodes keep what they have, each time that they are asked.
     keep: AtomicU64,
     /// When all groups were last asked to keep what they have.
@@ -300,12 +306,13 @@ impl Far {
         let hub = shards.hub.upgrade();
         let need = hub.as_ref().map_or(0, |h| h.applied());
         let routed = hub.is_some_and(|h| h.may_route());
-        let mut groups: Vec<Group> = Vec::new();
+        let (mut groups, mut veils): (Vec<Group>, _) = (Vec::new(), Vec::new());
         for (first, i, only) in l {
             let asked = |n: usize| only.as_ref().is_none_or(|l| l.contains(&(n as u32)));
             let l = i.groups().unwrap_or_default().into_iter().enumerate();
             for (n, g) in l.filter(|(n, _)| asked(*n)).map(|(_, g)| g).enumerate() {
                 let part = Part { at: first + n, name: i.name.clone(), uuid: i.uuid.clone() };
+                veils.extend(i.mapping.read().veil.iter().map(|v| (part.at, v.sees.to_json().to_string())));
                 match groups.iter_mut().find(|x| matches!(x.home, Home::Nodes(_, n) if n == g)) {
                     Some(x) => x.parts.push(part),
                     None => {
@@ -315,12 +322,12 @@ impl Far {
                 }
             }
         }
-        Ok(Far { need, groups, ..Far::empty() })
+        Ok(Far { need, groups, veils, ..Far::empty() })
     }
 
     pub fn empty() -> Far {
         let touched = Mutex::new(Instant::now());
-        Far { need: 0, groups: vec![], name: None, keep: AtomicU64::new(0), touched }
+        Far { need: 0, groups: vec![], name: None, veils: vec![], keep: AtomicU64::new(0), touched }
     }
 
     /// Adds indices of other clusters, given with their first places.
@@ -360,7 +367,10 @@ impl Far {
     /// Asks for the parts of a group as they are now.
     fn now(&self, g: &Group, keep: u64) -> On {
         let (need, parts) = (self.need, g.parts.clone());
+        let of = |v: &&(usize, String)| parts.iter().any(|p| p.at == v.0);
+        let veils: Vec<_> = self.veils.iter().filter(of).cloned().collect();
         match &self.name {
+            name if !veils.is_empty() => On::Veiled { need, parts, keep, name: name.clone(), veils },
             Some(n) => On::Named { need, parts, keep, name: n.clone() },
             None => On::Now { need, parts, keep },
         }
@@ -863,13 +873,19 @@ impl Shards {
 
     /// Answers a question. An error means that another node should.
     fn serve(&self, hub: &Cluster, q: &Question) -> Result<Outcome, String> {
-        let abroad = if let On::Named { name, .. } = &q.on { Some(name) } else { None };
+        let (abroad, veils) = match &q.on {
+            On::Named { name, .. } => (Some(name), &[][..]),
+            On::Veiled { name, veils, .. } => (name.as_ref(), &veils[..]),
+            _ => (None, &[][..]),
+        };
         let fail = |e: anyhow::Error| {
             let e = Broken::told(&e, hub.may_leave_out());
             Ok(Err((e.status, e.kind.to_string(), e.reason)))
         };
         let (here, kept) = match &q.on {
-            On::Now { need, parts, keep } | On::Named { need, parts, keep, .. } => {
+            On::Now { need, parts, keep }
+            | On::Named { need, parts, keep, .. }
+            | On::Veiled { need, parts, keep, .. } => {
                 let used = self.used(q.group).filter(|u| !u.cluster.is_witness());
                 let used = used.ok_or("it does not have the data of this group")?;
                 let c = &used.cluster;
@@ -897,6 +913,12 @@ impl Shards {
                         },
                     };
                     let number = idx.groups().and_then(|l| l.iter().position(|g| *g == q.group)).unwrap_or(0);
+                    let veil = veils.iter().find(|v| v.0 == p.at);
+                    let idx = match veil.map(|v| self.veiled(&idx, &v.1)) {
+                        Some(Ok(i)) => i,
+                        Some(Err(e)) => return fail(e),
+                        None => idx,
+                    };
                     let idx = match abroad.map(|n| idx.under(&format!("{n}:{}", idx.name), &self.engine)) {
                         Some(Ok(i)) => i,
                         Some(Err(e)) => return fail(e),
@@ -926,6 +948,11 @@ impl Shards {
             Ok(found) => Ok(Ok(Answer { kept, found })),
             Err(e) => fail(e),
         }
+    }
+
+    fn veiled(&self, idx: &Arc<Idx>, sees: &str) -> Result<Arc<Idx>> {
+        let sees = serde_json::from_str(sees).ok().and_then(|v| Sees::from_json(&v));
+        idx.veiled(&Arc::new(sees.context("it is not clear which fields may be seen")?), &self.engine)
     }
 
     fn keep(&self, here: Arc<Snapshot>, d: Duration) -> String {
@@ -983,7 +1010,7 @@ fn find(snap: &Snapshot, what: &What) -> Result<Found> {
         What::Get(l) | What::GetRouted(l) => {
             let mut out = Vec::with_capacity(l.len());
             for (at, id) in l {
-                let doc = snap.place(*at).map(|p| p.data().get(id)).transpose()?.flatten();
+                let doc = snap.place(*at).map(|p| p.get(id)).transpose()?.flatten();
                 out.push(doc.map(|d| d.row(id)));
             }
             Found::rows(out, matches!(what, What::GetRouted(_)))
@@ -1042,7 +1069,9 @@ pub fn get(e: &Engine, l: &[(Arc<Idx>, &str, Option<&str>)]) -> Result<Vec<Optio
             out[n] = i.get(id)?.map(|d| d.row(id));
             continue;
         };
-        let first = match divided.iter().find(|d| d.1.uuid == i.uuid) {
+        // Under another name, somebody may see other fields of the same index.
+        let same = |o: &Idx| o.uuid == i.uuid && o.mapping.read().hides_like(&i.mapping.read());
+        let first = match divided.iter().find(|d| same(&d.1)) {
             Some(d) => d.0,
             None => {
                 divided.push((end, i.clone(), None));

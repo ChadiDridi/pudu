@@ -88,7 +88,8 @@ A cluster that refuses connections is noticed at once. One that is silent holds 
 Both sides decide:
 
 - **The other cluster** gives what the API key or user in `pudu.toml` may do there. That needs `read` and
-  `read_cross_cluster` for the indices. Filters for documents in its roles count.
+  `read_cross_cluster` for the indices. Filters for documents and
+  [hidden fields](SECURITY.md#some-fields-only) in its roles count.
 - **This cluster** decides who of its own users gets there. Those with all rights may see what the API key can. Others
   need a role with `remote_indices`:
 
@@ -97,7 +98,7 @@ curl -u admin -XPUT localhost:9200/_security/role/web-everywhere -H 'Content-Typ
   "indices": [{"names": ["logs-web"], "privileges": ["read"]}],
   "remote_indices": [{
     "clusters": ["berlin", "o*"], "names": ["logs-web"], "privileges": ["read", "read_cross_cluster"],
-    "query": {"term": {"public": true}}
+    "query": {"term": {"public": true}}, "field_security": {"grant": ["*"], "except": ["client.ip"]}
   }]
 }'
 ```

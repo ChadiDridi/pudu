@@ -27,7 +27,9 @@ use crate::formats::DateFormat;
 use crate::lazy::{self, Sift};
 use crate::mapping::{Mapping, Span, Target, CHILD, OWN, VERSION};
 use crate::qstring::{self, Ast, Leaf};
-use crate::scan::{Check, Found, Join, Judge, Judged, Level, Nested, Open, OpenJudge, Picks, Rescore, Scan};
+use crate::scan::{
+    Check, Found, Join, Judge, Judged, Level, Nested, Numbers, Open, OpenJudge, Picks, Rescore, Scan,
+};
 use crate::score::{Bool, Boosted, Constant, Every, Nothing};
 use crate::search::{Request, MAX_WINDOW};
 use crate::storage::{analyzer, glob, Fields};
@@ -596,6 +598,8 @@ impl<'a> Ctx<'a> {
             names: Rc::default(),
             percolates: Rc::default(),
             only: None,
+            // It can be about fields that are hidden from those that it is for.
+            mapping: self.mapping.veil.as_ref().map_or(self.mapping, |v| &v.whole),
             ..self.clone()
         };
         match self.limit() {
@@ -1725,11 +1729,13 @@ impl<'a> Ctx<'a> {
                     None => crate::entry::random(),
                 };
                 let t = b.get("field").and_then(Value::as_str).map(|f| self.resolve(f));
+                let (names, hidden) = (self.fields.names, self.mapping.hidden_objects());
                 return Ok(Arc::new(move |r| {
+                    let numbers = Numbers::open(r, names, &hidden)?;
                     let c = Col::open(r, t.as_ref().unwrap_or(&Target::Unmapped))?;
                     let base = crate::sketch::hash_bytes(r.segment_id().uuid_string().as_bytes());
                     Ok(Box::new(move |d, _| {
-                        let mut n = base ^ u64::from(d);
+                        let mut n = base ^ u64::from(numbers.of(d));
                         c.each(&[d], |_, v| {
                             n = if c.is_text() {
                                 crate::sketch::hash_bytes(c.string(v).as_bytes())
@@ -1952,8 +1958,8 @@ impl<'a> Ctx<'a> {
             top.into_iter().map(|e| (segment(u32::MAX - e.0 .1), e.0 .2 .0, e.0 .0 .0)).collect();
         if !kind.exact && !join && self.path.is_none() {
             for (seg, d, s) in &mut out {
-                let (_, src) =
-                    crate::storage::stored(self.searcher, &self.fields, tantivy::DocAddress::new(*seg, *d))?;
+                let at = tantivy::DocAddress::new(*seg, *d);
+                let (_, src) = crate::storage::stored(self.searcher, &self.fields, self.mapping, at)?;
                 let mut v = crate::search::source_of(&src)?;
                 let direct = v.get_mut(&path).map(Value::take);
                 let v = direct.unwrap_or_else(|| path.split('.').fold(v, |mut v, k| v[k].take()));
@@ -2505,16 +2511,19 @@ impl<'a> Ctx<'a> {
                     b.map(|(v, incl)| Ok((truth(&text(&v))?, incl))).transpose()
                 };
                 let (lo, hi) = (end(lo)?, end(hi)?);
+                let shown =
+                    |e: Option<(bool, bool)>| e.map(|(v, incl)| (json!(if v { "T" } else { "F" }), incl));
+                let said = if self.tell { why::between(f, &shown(lo), &shown(hi)) } else { String::new() };
                 let fits = move |v: bool| {
                     lo.is_none_or(|(b, incl)| v & !b || (incl && v == b))
                         && hi.is_none_or(|(b, incl)| !v & b || (incl && v == b))
                 };
                 return Ok(match &of {
-                    Target::Bool(p) => any([false, true]
-                        .into_iter()
-                        .filter(|v| fits(*v))
-                        .map(|v| self.boolean(p, v))
-                        .collect()),
+                    Target::Bool(p) => {
+                        let l = [false, true].into_iter().filter(|v| fits(*v)).map(|v| self.boolean(p, v));
+                        // How rare a value is does not count in a range.
+                        self.said(Box::new(ConstScoreQuery::new(any(l.collect()), 1.0)), || said)
+                    }
                     Target::Runtime(b) => self.computed(b.clone(), move |_, x| fits(x == 1)),
                     _ => none(),
                 });

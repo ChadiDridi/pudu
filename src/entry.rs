@@ -23,8 +23,8 @@ thread_local! {
 /// since 5 pipelines are checked and run as in Elasticsearch, since 7 it counts whether somebody chose the
 /// type `long`, since 8 there are `rank_feature`, `rank_features` and `sparse_vector`, and versions are in
 /// their own order, since 9 documents keep their routing, and there is the field type `join`, since 10
-/// there is `percolator`, and since 11 `geo_shape`. 6 was only about searches, see `cluster::levels`.
-pub const LEVEL: u64 = 11;
+/// there is `percolator`, since 11 `geo_shape`, and since 12 roles can hide fields. 6 was only about searches, see `cluster::levels`.
+pub const LEVEL: u64 = 12;
 
 /// Runs `f` as the application of log entry `index`, written at `now` for nodes that understand
 /// `level`. An error means that this node could not do what the others did.

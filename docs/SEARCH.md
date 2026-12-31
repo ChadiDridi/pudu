@@ -224,6 +224,12 @@ fields and fields such as `_id` to both. 73 answers differ, for reasons that are
 errors in both, with other words. The ones about [routing, joins and scripts](JOINS.md#where-the-answers-differ) and about
 [stored queries](PERCOLATE.md#where-the-answers-differ) are counted there.
 
+## Changes in version 0.20
+
+- Roles can [hide fields](SECURITY.md#some-fields-only).
+- `range` on a field of the type `boolean` adds 1 to the score of every match, as in Elasticsearch. Before, it depended on how
+  many documents had the value.
+
 ## Changes in version 0.19
 
 - There are fields for [shapes on the map](SHAPES.md).

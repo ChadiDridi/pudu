@@ -118,7 +118,7 @@ fn refusals(engine: &Engine, who: &Who, index: &str, ops: &[Op]) -> Vec<Option<E
     let stream = engine.stream_of(&name);
     let on = |need: Set| {
         let way = who.on(&name, need).or_else(|| who.on(stream.as_deref()?, need));
-        way.map(|s| s.is_some())
+        way.map(|s| !s.is_all())
     };
     // Whether something is in the way of all of them.
     let is_new = matches!(engine.find_target(&name), Ok(None));
@@ -131,12 +131,15 @@ fn refusals(engine: &Engine, who: &Who, index: &str, ops: &[Op]) -> Vec<Option<E
         // It would become a part of the new document, and scripts can tell what is in the old one.
         let blind = matches!(op, Op::Update { .. })
             && (on(rights::UPDATE) == Some(true) || on(rights::READ) == Some(true));
-        blind.then(|| {
-            let m = format!("documents of [{name}] cannot be updated by those who only see some of them");
-            EsError::new(403, "security_exception", m)
-        })
+        blind.then(|| unseen(&name))
     };
     ops.iter().map(one).collect()
+}
+
+/// Refuses to change documents for those who do not see everything in there.
+pub fn unseen(index: &str) -> EsError {
+    let m = format!("documents of [{index}] cannot be updated by those who only see a part of them");
+    EsError::new(403, "security_exception", m)
 }
 
 /// Whether somebody may change documents but not read them. Mistakes in scripts and values would tell them

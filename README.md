@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.19). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.20). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -119,7 +119,7 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | Several nodes | [full copies or divided indices](docs/CLUSTER.md), and others take over when a node fails |
 | Several clusters | [one search over all of them](docs/REMOTE.md), as with cross-cluster search |
 | Backups | [snapshots](docs/SNAPSHOTS.md) to a directory or S3 (`_snapshot`), by the clock (`_slm`), only what is new is copied |
-| Security | HTTPS, client certificates, TLS for inputs and outputs; [users, roles, permissions for indices and for documents, API keys, LDAP, single sign-on (OpenID Connect), audit log](docs/SECURITY.md) |
+| Security | HTTPS, client certificates, TLS for inputs and outputs; [users, roles, permissions for indices, documents and fields, API keys, LDAP, single sign-on (OpenID Connect), audit log](docs/SECURITY.md) |
 | Web UI | login; search with filters, field statistics and live refresh; dashboards with bars, lines, top lists, tables and single numbers; console; index management; backups; alert rules; users, roles and API keys |
 | Kibana | [8.17 runs on Pudu](docs/KIBANA.md); its dashboards can be imported into Pudu's own UI |
 
@@ -133,7 +133,7 @@ something else. The exception are settings of indices.
   `_termvectors`.
 - Machine learning, APM, Fleet and Elastic's security solution.
 - Inputs: `gelf`, `jdbc` with other databases, and all that is not in the list above.
-- Permissions for single fields, SAML and Kerberos.
+- SAML and Kerberos.
 - Field types: `shape`, `histogram`, `aggregate_metric_double`, and those of plugins.
 - Processors: `attachment`, `inference`, `set_security_user`.
 - Text analysis: dictionaries and lists of synonyms in files, plugins such as `icu`, `kuromoji` and `phonetic`, and

@@ -33,7 +33,7 @@ use crate::error::{token, EsError};
 use crate::halt::{self, Halt};
 use crate::lazy::{Late, Slow, MUCH};
 use crate::mapping::{push, Flat, Mapping, Target};
-use crate::scan::{Nested, Rescore};
+use crate::scan::{Nested, Numbers, Rescore};
 use crate::score::{AnyOf, Bool, Boosted, Combined, Constant, DisMax, Every, Phrase};
 use crate::sketch::hash_bytes;
 use crate::storage::loose::{blank, Loose};
@@ -528,7 +528,7 @@ impl Asking {
         else {
             return Ok(None);
         };
-        Ok(Some(At { searcher: s, reader, doc }.why(&*q, 1.0)?))
+        Ok(Some(At { searcher: s, reader, doc, numbers: &Numbers::default() }.why(&*q, 1.0)?))
     }
 
     /// Which of the documents a query finds.

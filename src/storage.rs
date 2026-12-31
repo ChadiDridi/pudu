@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use tantivy::columnar::{Column, StrColumn};
@@ -408,6 +408,9 @@ pub struct Idx {
     pub part: Option<u32>,
     /// If it is in another cluster. Then this only knows what its fields are.
     pub abroad: Option<abroad::Abroad>,
+    /// The index itself, if this is what is left of it for somebody who does not see all fields. Then only the mapping
+    /// is its own, and nothing can be read past that: it is asked for each field and for each document.
+    pub whole: Option<Arc<Idx>>,
     /// The last entry of the cluster log that changed the settings or the mapping.
     version: AtomicU64,
     /// Another one whenever the settings or the mapping change, see `abroad::turn`.
@@ -562,6 +565,7 @@ impl Idx {
         Ok(Idx {
             part,
             abroad: None,
+            whole: None,
             turn: AtomicU64::new(abroad::turn()),
             told: Mutex::default(),
             version: AtomicU64::new(version),
@@ -600,6 +604,11 @@ impl Idx {
         })
     }
 
+    /// The one that has the data.
+    fn data(&self) -> &Idx {
+        self.whole.as_deref().unwrap_or(self)
+    }
+
     fn save_meta(&self) -> Result<()> {
         let (m, s) = (self.mapping.read(), self.settings.read());
         let b = meta_json(&m, &s, &self.uuid, self.created, self.version(), self.part);
@@ -608,7 +617,7 @@ impl Idx {
 
     /// Changes with the settings and the mapping.
     pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
+        self.data().version.load(Ordering::Acquire)
     }
 
     fn changed(&self) {
@@ -854,7 +863,7 @@ impl Idx {
 
     /// Whether writes are allowed.
     pub fn check_blocks(&self) -> Result<()> {
-        if self.blocked.load(Ordering::Relaxed) {
+        if self.data().blocked.load(Ordering::Relaxed) {
             let m = format!("index [{}] blocked by: [FORBIDDEN/8/index write (api)];", self.title());
             return Err(EsError::new(403, "cluster_block_exception", m).into());
         }
@@ -1101,7 +1110,7 @@ impl Idx {
                 _ => None,
             })
         };
-        let mut m = self.stamps.lock();
+        let mut m = self.data().stamps.lock();
         if let Some(c) = m.get(&r.segment_id()) {
             return Ok(c.clone());
         }
@@ -1123,7 +1132,7 @@ impl Idx {
     }
 
     fn doc(&self, s: &Searcher, a: DocAddress) -> Result<Doc> {
-        let (source, stamp) = (stored(s, &self.fields, a)?.1, self.stamp(s, a)?);
+        let (source, stamp) = (stored(s, &self.fields, &self.mapping.read(), a)?.1, self.stamp(s, a)?);
         Ok(Doc { source, stamp, routing: self.routing(s, a)? })
     }
 
@@ -1180,6 +1189,9 @@ impl Idx {
 
     /// Makes all acknowledged writes visible to searches.
     pub fn refresh(&self) -> Result<()> {
+        if let Some(w) = &self.whole {
+            return w.refresh();
+        }
         if self.dirty.load(Ordering::Acquire) {
             self.commit_locked(&mut self.write.lock(), false)?;
         }
@@ -1189,6 +1201,9 @@ impl Idx {
     /// A snapshot to search. Writes are committed lazily, when somebody searches, instead of
     /// every second: ingestion nobody is watching makes fewer and larger segments.
     pub fn searcher(&self) -> Result<Searcher> {
+        if let Some(w) = &self.whole {
+            return w.searcher();
+        }
         let max_age = Duration::from_millis(self.cfg.storage.refresh_interval_ms);
         if self.dirty.load(Ordering::Acquire) && self.last_commit.lock().elapsed() >= max_age {
             self.refresh()?;
@@ -1198,15 +1213,22 @@ impl Idx {
 
     /// The current snapshot, without committing anything.
     pub fn snapshot(&self) -> Searcher {
+        if let Some(w) = &self.whole {
+            return w.snapshot();
+        }
         self.reader.searcher()
     }
 
     pub fn tantivy(&self) -> &Index {
-        &self.index
+        &self.data().index
     }
 
     /// Reads a document by id, including writes that are not searchable yet.
     pub fn get(&self, id: &str) -> Result<Option<Doc>> {
+        if let Some(w) = &self.whole {
+            let shown = |d: Doc| Doc { source: self.mapping.read().source_seen(d.source), ..d };
+            return Ok(w.get(id)?.map(shown));
+        }
         if self.dirty.load(Ordering::Acquire) {
             let mut w = self.write.lock();
             self.ensure_writer(&mut w)?;
@@ -1225,6 +1247,8 @@ impl Idx {
     }
 
     pub fn delete_by_query(&self, q: &Value) -> Result<usize> {
+        // This finds whatever is there, also by fields that somebody may not see.
+        ensure!(self.whole.is_none(), "[{}] is only a part of an index", self.name);
         guard(&self.cfg)?;
         let mut w = self.write.lock();
         self.ensure_writer(&mut w)?;
@@ -1267,6 +1291,9 @@ impl Idx {
 
     /// Merges into as few segments as memory allows, usually one. Writes go on meanwhile.
     pub fn force_merge(&self) -> Result<()> {
+        if let Some(w) = &self.whole {
+            return w.force_merge();
+        }
         for left in (0..100).rev() {
             match self.merge_all() {
                 // One that the server had begun by itself took some of the segments. It is done now,
@@ -1342,6 +1369,9 @@ impl Idx {
 
     /// Changes settings; `null` removes one.
     pub fn put_settings(&self, new: &Value) -> Result<()> {
+        if let Some(w) = &self.whole {
+            return w.put_settings(new);
+        }
         guard(&self.cfg)?;
         let mut w = self.write.lock();
         // What was written before this has to be on disk first.
@@ -1392,6 +1422,9 @@ impl Idx {
     }
 
     pub fn put_mapping(&self, m: &Value) -> Result<()> {
+        if let Some(w) = &self.whole {
+            return w.put_mapping(m);
+        }
         guard(&self.cfg)?;
         // Same order as in `apply`: the writer lock first.
         let mut w = self.write.lock();
@@ -1406,25 +1439,25 @@ impl Idx {
 
     /// Size on disk.
     pub fn bytes(&self) -> u64 {
-        dir_size(&self.dir)
+        dir_size(&self.data().dir)
     }
 
     /// Counts what a search would see now.
     pub fn stats(&self) -> IdxStats {
-        let s = self.searcher().unwrap_or_else(|_| self.reader.searcher());
+        let s = self.searcher().unwrap_or_else(|_| self.snapshot());
         let segs = s.segment_readers();
         IdxStats {
             docs: s.num_docs(),
             deleted: segs.iter().map(|s| s.num_deleted_docs() as u64).sum(),
             segments: segs.len(),
-            bytes: dir_size(&self.dir),
+            bytes: self.bytes(),
         }
     }
 
     /// How large each segment is. The names of its files begin with its id.
     pub fn sizes(&self) -> BTreeMap<String, u64> {
         let mut out = BTreeMap::new();
-        for f in std::fs::read_dir(self.dir.join("index")).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(self.data().dir.join("index")).into_iter().flatten().flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
             let id = name.split('.').next().unwrap_or_default().to_string();
             *out.entry(id).or_insert(0) += f.metadata().map_or(0, |m| m.len());
@@ -1633,19 +1666,19 @@ fn simple(q: &dyn tantivy::query::Query) -> bool {
     !["Scan(", "Rescore(", "Nested(", "Found(", "LateParsingQuery"].iter().any(|k| s.contains(k))
 }
 
-/// The fields that are kept beside the source, if that does not have everything.
-pub fn kept(s: &Searcher, f: &Fields, a: DocAddress) -> Result<Option<String>> {
+/// The fields that are kept beside the source, if that does not have everything. Only those that `m` has.
+pub fn kept(s: &Searcher, f: &Fields, m: &Mapping, a: DocAddress) -> Result<Option<String>> {
     let d: TantivyDocument = s.doc(a)?;
     let own = d.get_all(f.source).nth(1).and_then(|v| v.as_bytes().map(<[u8]>::to_vec));
-    Ok(own.map(String::from_utf8).transpose()?)
+    Ok(own.map(String::from_utf8).transpose()?.map(|s| m.source_seen(s)))
 }
 
-/// The id and the source of a stored document.
-pub fn stored(s: &Searcher, f: &Fields, a: DocAddress) -> Result<(String, String)> {
+/// The id and the source of a stored document, as whoever has this mapping may see it.
+pub fn stored(s: &Searcher, f: &Fields, m: &Mapping, a: DocAddress) -> Result<(String, String)> {
     let d: TantivyDocument = s.doc(a)?;
     let id = d.get_first(f.id).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     let src = d.get_first(f.source).and_then(|v| v.as_bytes().map(<[u8]>::to_vec)).unwrap_or_default();
-    Ok((id, String::from_utf8(src)?))
+    Ok((id, m.source_seen(String::from_utf8(src)?)))
 }
 
 impl Fresh {
@@ -2338,7 +2371,7 @@ impl Engine {
 
     /// Wildcards leave out what is hidden, unless they start with a dot or `hidden` is set.
     pub fn resolve_with(&self, expr: &str, ignore_missing: bool, hidden: bool) -> Result<Vec<Arc<Idx>>> {
-        Ok(self.look(expr, ignore_missing, hidden, &|_| Some(None))?.list)
+        Ok(self.look(expr, ignore_missing, hidden, &|_| Some(Sight::default()))?.list)
     }
 
     /// The same for somebody who may not do everything. Wildcards leave out what they may not use,
@@ -2355,7 +2388,8 @@ impl Engine {
         let shown = |i: &Idx| hidden || !i.hidden();
         let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
         // What enrich policies copied is not meant by a role about all indices.
-        let sees_all = || may("*") == Some(None) && (!hidden || may(enrich::PREFIX) == Some(None));
+        let all = |n: &str| may(n).is_some_and(|s| s.is_all());
+        let sees_all = || all("*") && (!hidden || all(enrich::PREFIX));
         if expr == "*" && sees_all() {
             // The indices behind a data stream are hidden, the stream is not.
             let behind = self.shown_streams("*", hidden);
@@ -2401,7 +2435,8 @@ impl Engine {
                         add(
                             n,
                             way.clone().map(|s| {
-                                rights::both(s, o.get("filter").filter(|f| **f != json!({})).cloned())
+                                let docs = o.get("filter").filter(|f| **f != json!({})).cloned();
+                                rights::both(s, Sight { docs, fields: None })
                             }),
                             routing,
                         );
@@ -2425,8 +2460,12 @@ impl Engine {
         }
         let (mut list, mut sights) = (Vec::with_capacity(out.len()), Map::new());
         for (n, (i, ways)) in out {
-            sights.insert(n, rights::any(ways).flatten().unwrap_or(Value::Null));
-            list.push(i);
+            let sight = rights::any(ways).unwrap_or_default();
+            sights.insert(n, sight.docs.unwrap_or(Value::Null));
+            list.push(match sight.fields {
+                Some(f) => i.veiled(&f, self)?,
+                None => i,
+            });
         }
         let limited = sights.values().any(|s| !s.is_null());
         let routes = Routes::by_ways(ways.into_iter());

@@ -173,9 +173,14 @@ impl Who {
 
     pub fn on(&self, name: &str, need: Set) -> Option<Sight> {
         if self.all {
-            return Some(None);
+            return Some(Sight::default());
         }
         self.rights.on(name, need)
+    }
+
+    /// Whether everything in an index is seen, when something is done that needs one of some privileges.
+    pub fn sees_all(&self, name: &str, need: Set) -> bool {
+        self.on(name, need).is_some_and(|s| s.is_all())
     }
 
     pub fn rights(&self) -> &Rights {
@@ -663,8 +668,9 @@ mod tests {
 
     #[test]
     fn other_nodes_know_the_same() {
-        let role =
-            json!({"indices": [{"names": ["a"], "privileges": ["read"], "query": {"term": {"x": 1}}}]});
+        let role = json!({"indices": [
+            {"names": ["a"], "privileges": ["read"], "query": {"term": {"x": 1}}, "field_security": {"grant": ["x"]}},
+        ]});
         let login = Login { name: "ada".into(), realm: "native".into(), roles: vec!["r".into()] };
         let w = Who::new(
             login,
@@ -674,7 +680,9 @@ mod tests {
         );
         let x = Who::decode(&w.encode()).unwrap();
         assert_eq!((x.rights(), &x.login, &x.key, x.is_all()), (w.rights(), &w.login, &w.key, false));
-        assert_eq!(x.on("a", index::READ), Some(Some(json!({"term": {"x": 1}}))));
+        let sight = x.on("a", index::READ).unwrap();
+        assert_eq!(sight.docs, Some(json!({"term": {"x": 1}})));
+        assert!(sight.fields.is_some_and(|f| f.sees("x") && !f.sees("y")));
         assert_eq!((w.simple(), Who::builtin("a", "file", "write").simple()), (None, Some("write")));
     }
 
