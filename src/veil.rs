@@ -39,7 +39,7 @@ const KNOWN: [&str; 14] = [
 
 /// Whether a pattern can mean something below a path.
 fn reaches_below(pattern: &str, path: &str) -> bool {
-    let mut l = path.bytes().chain([b'.']);
+    let mut l = path.bytes().chain(*b".");
     for c in pattern.bytes() {
         match l.next() {
             _ if c == b'*' => return true,

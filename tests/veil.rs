@@ -923,6 +923,19 @@ fn searches_know_nothing_on_several_nodes() {
     wait("everywhere", || n.up().all(there));
     compare(&People::here(&n[1]), true);
     n.up().for_each(|t| compare_others(&People::here(t)));
+
+    let root = of(&n[0], "root");
+    staff(&n[0]);
+    root.ok("PUT", "/staff/_alias/everything", Value::Null);
+    let few = json!({"grant": ["n", "name"]});
+    let role = json!({"indices": [
+        {"names": ["staff"], "privileges": ["read"], "field_security": few},
+        {"names": ["everything"], "privileges": ["read"]}]});
+    add(&n[0], "joe", role);
+    wait("joe", || {
+        n.up().all(|t| of(t, "joe").req("GET", "/everything/_count", Value::Null).1["count"] == 4)
+    });
+    n.up().for_each(|t| two_names(&of(t, "joe")));
 }
 
 /// The indices are in another cluster. What is hidden is up to a role here, or to the key that this one has there.
@@ -1171,6 +1184,29 @@ fn roles_and_keys_together() {
     assert_eq!(st, 400);
 }
 
+/// By its two names, the same index has different fields, also in the same request.
+fn two_names(ann: &As) {
+    let row = |name: &str, id: &str| json!({"_index": name, "_id": id});
+    let l = [("staff", "1"), ("everything", "1"), ("staff", "2"), ("everything", "2"), ("staff", "3")];
+    for l in [l.to_vec(), l[1..].to_vec()] {
+        let docs: Vec<Value> = l.iter().map(|(name, id)| row(name, id)).collect();
+        let r = ann.ok("POST", "/_mget", json!({"docs": docs}));
+        for ((name, id), d) in l.iter().zip(r["docs"].as_array().unwrap()) {
+            let n: i64 = id.parse().unwrap();
+            match *name {
+                "staff" => assert_eq!(d["_source"], json!({"n": n, "name": format!("p{n}")}), "{r}"),
+                _ => assert_eq!(d["_source"]["pay"], n * 100, "{r}"),
+            }
+        }
+    }
+    let pay = json!({"size": 0, "aggs": {"m": {"max": {"field": "pay"}}}});
+    for (i, max) in [("staff", Value::Null), ("everything", json!(400.0)), ("staff,everything", json!(400.0))]
+    {
+        let r = ann.ok("POST", &format!("/{i}/_search"), pay.clone());
+        assert_eq!(r["aggregations"]["m"]["value"], max, "{i}");
+    }
+}
+
 #[test]
 fn other_names_and_places() {
     let t = server(|_| {});
@@ -1190,18 +1226,7 @@ fn other_names_and_places() {
     let ann = of(&t, "ann");
     let part = json!({"n": 1, "name": "p1"});
 
-    // By its two names, the same index has different fields, also in the same request.
-    let b = json!({"docs": [{"_index": "staff", "_id": "1"}, {"_index": "everything", "_id": "1"}, {"_index": "staff", "_id": "2"}]});
-    let r = ann.ok("POST", "/_mget", b);
-    assert_eq!(r["docs"][0]["_source"], part);
-    assert_eq!(r["docs"][1]["_source"]["pay"], 100);
-    assert_eq!(r["docs"][2]["_source"], json!({"n": 2, "name": "p2"}));
-    let pay = json!({"size": 0, "aggs": {"m": {"max": {"field": "pay"}}}});
-    for (i, max) in [("staff", Value::Null), ("everything", json!(400.0)), ("staff,everything", json!(400.0))]
-    {
-        let r = ann.ok("POST", &format!("/{i}/_search"), pay.clone());
-        assert_eq!(r["aggregations"]["m"]["value"], max, "{i}");
-    }
+    two_names(&ann);
 
     // Nobody gives themselves a name that shows more.
     ann.no("PUT", "/staff/_alias/mine", Value::Null);
