@@ -18,6 +18,8 @@ const KNOWS: u64 = LEVEL;
 /// From here on (0.15), searches can leave out indices that cannot do what is asked, see `search::partial`. Nodes
 /// that understand no more than this cannot read a log of this level, only one of the level before.
 pub const PARTIAL: u64 = 6;
+/// From here on (0.20), roles can hide fields.
+pub const HIDES: u64 = 12;
 const _: () = assert!(LEVEL <= KNOWS);
 
 pub struct Levels {

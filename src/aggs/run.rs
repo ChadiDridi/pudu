@@ -65,6 +65,8 @@ pub struct Plan {
     sort: Vec<SortPlan>,
     /// The `nested` field around this aggregation, and the one that it goes to.
     level: (Option<String>, Option<String>),
+    /// There is no such field to go to, or those who ask do not see it.
+    nowhere: bool,
     names: Field,
     env: Option<Arc<Env>>,
     /// Who the parents or children are that it is about.
@@ -351,9 +353,11 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
             filters.push(Sift::new(&*q, ctx.searcher)?);
         }
         let mut level = (ctx.path.clone(), None);
+        let mut nowhere = false;
         let mut inside = ctx.clone();
         match &a.kind {
             Kind::Nested { path } => {
+                nowhere = !ctx.mapping.is_nested(path);
                 level.1 = Some(path.clone());
                 inside = ctx.inside(Some(path.clone()));
             }
@@ -365,6 +369,12 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
                     );
                     return Err(EsError::bad("illegal_argument_exception", m).into());
                 }
+                // Only what is around these objects is a way back.
+                let around = |p: &String| {
+                    ctx.path.as_ref() == Some(p)
+                        || ctx.path.iter().any(|at| ctx.mapping.nested_around(at).contains(p))
+                };
+                nowhere = path.as_ref().is_some_and(|p| !ctx.mapping.is_nested(p) || !around(p));
                 level.1.clone_from(path);
                 inside = ctx.inside(path.clone());
             }
@@ -463,6 +473,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
             ends,
             sort,
             level,
+            nowhere,
             names: ctx.fields.names,
             env: match a.kind {
                 Kind::Scripted(_)
@@ -1254,6 +1265,7 @@ impl Node {
                 Work::Matrix(p.filters.iter().map(|f| f.open(r)).collect::<tantivy::Result<_>>()?)
             }
             Kind::Global | Kind::Chance { .. } => Work::All,
+            Kind::Nested { .. } | Kind::Reverse { .. } if p.nowhere => Work::Filters(vec![], false),
             Kind::Nested { .. } => Work::Nested(
                 Level::open(r, p.names, p.level.1.as_deref())?,
                 Level::open(r, p.names, p.level.0.as_deref())?,

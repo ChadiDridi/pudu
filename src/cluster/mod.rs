@@ -570,6 +570,11 @@ impl Cluster {
         self.levels.now(self.me) >= levels::PARTIAL
     }
 
+    /// Whether all nodes know that roles can hide fields. Those that do not know it show nothing to who has such a role.
+    pub fn may_hide(&self) -> bool {
+        self.levels.all(self.me) >= levels::HIDES
+    }
+
     /// Whether all nodes know what the routing of a document is.
     pub fn may_route(&self) -> bool {
         self.levels.now(self.me) >= crate::shards::read::ROUTED

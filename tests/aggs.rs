@@ -466,3 +466,39 @@ fn too_much() {
     }
     assert_eq!(t.ok("GET", "/much/_count", Value::Null)["count"], 300);
 }
+
+/// From objects back to those around them, and to where there are none.
+#[test]
+fn objects_and_back() {
+    let settings = json!({"properties": {"n": {"type": "long"}, "o": {"properties": {"x": {"type": "long"}}},
+        "a": {"type": "nested", "properties": {"b": {"type": "nested"}}}, "z": {"type": "nested"}}});
+    let docs: Vec<Value> = (0..9)
+        .map(
+            |n| json!({"n": n, "o": {"x": 1}, "a": [{"b": [{"w": 1}, {"w": 2}]}, {"v": 2}], "z": [{"v": 1}]}),
+        )
+        .collect();
+    both("deep", settings, &docs, |t| {
+        for (path, back, objects, there) in [
+            ("a.b", None, 18, 9),
+            ("a.b", Some("a"), 18, 9),
+            ("a.b", Some("a.b"), 18, 18),
+            ("a", None, 18, 9),
+            ("a", Some("a"), 18, 18),
+            // Nothing of that is around them.
+            ("a", Some("a.b"), 18, 0),
+            ("z", Some("a"), 9, 0),
+            ("a", Some("o"), 18, 0),
+            ("a", Some("none"), 18, 0),
+            ("none", None, 0, 0),
+            ("o", None, 0, 0),
+        ] {
+            let to = back.map_or(json!({}), |b| json!({"path": b}));
+            let ends = json!({"r": {"reverse_nested": to, "aggs": {"m": {"max": {"field": "n"}}}}});
+            let r = agg(t, "deep", json!({"nested": {"path": path}, "aggs": ends}));
+            assert_eq!(r["doc_count"], objects, "{path} {back:?}: {r}");
+            assert_eq!(r["r"]["doc_count"].as_i64().unwrap_or(0), there, "{path} {back:?}: {r}");
+            let whole = there > 0 && back.is_none();
+            assert_eq!(r["r"]["m"]["value"].as_f64(), whole.then_some(8.0), "{path} {back:?}: {r}");
+        }
+    });
+}

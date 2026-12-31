@@ -567,7 +567,7 @@ impl Call<'_> {
         if !b.is_object() {
             return Err(EsError::parsing("request body is required").into());
         }
-        check_role(&b)?;
+        check_role(app, &b)?;
         if let Some(l) = b.as_object_mut().and_then(|o| o.shift_remove("index")) {
             b["indices"] = l;
         }
@@ -597,7 +597,7 @@ impl Call<'_> {
             },
         };
         for d in b["role_descriptors"].as_object().into_iter().flatten() {
-            check_role(d.1)?;
+            check_role(app, d.1)?;
         }
         let secret: [u8; 24] = secret()?;
         let secret = b64url(&secret);
@@ -761,11 +761,12 @@ fn check_name(n: &str) -> Result<()> {
 }
 
 /// Finds mistakes in a role before it is kept, including in its queries.
-fn check_role(d: &Value) -> Result<()> {
+fn check_role(app: &App, d: &Value) -> Result<()> {
     Rights::parse(d)?;
     let of = |k: &str| d[k].as_array().into_iter().flatten();
+    let known = app.engine.cluster().is_none_or(|c| c.may_hide());
     for g in of("indices").chain(of("index")).chain(of("remote_indices")) {
-        if crate::entry::level() < 12 && crate::veil::Sees::of_role(&g["field_security"])?.is_some() {
+        if !known && crate::veil::Sees::of_role(&g["field_security"])?.is_some() {
             let m = "[field_security] needs all nodes of the cluster to have version 0.20 of Pudu";
             return Err(bad(m));
         }

@@ -473,12 +473,15 @@ fn general() -> Vec<Value> {
         json!({"query": {"exists": {"field": "_ignored"}}}),
         json!({"query": {"terms": {"_id": ["1", "7", "11"]}}}),
         json!({"query": {"function_score": {"random_score": {"seed": 5, "field": "n"}}}}),
+        json!({"query": {"function_score": {"random_score": {"seed": 5, "field": "h_long"}}}}),
+        json!({"query": {"function_score": {"random_score": {"seed": 5, "field": "h_more"}}}}),
         json!({"query": {"function_score": {"random_score": {"seed": 5, "field": "_seq_no"}}}}),
         json!({"query": {"more_like_this": {"like": [{"_id": "4"}], "min_term_freq": 1, "min_doc_freq": 1}}}),
         json!({"query": {"more_like_this": {"like": ["canary abc"], "min_term_freq": 1, "min_doc_freq": 1}}}),
         json!({"size": 0, "aggs": {"n": {"nested": {"path": "nest"}, "aggs": {
             "h": {"terms": {"field": "nest.h"}}, "v": {"terms": {"field": "nest.v"}},
             "back": {"reverse_nested": {}, "aggs": {"t": {"terms": {"field": "h_word"}}}},
+            "away": {"reverse_nested": {"path": "h_more"}, "aggs": {"n": {"value_count": {"field": "n"}}}},
             "top": {"top_hits": {"size": 50, "sort": ["nest.x"]}}}}}}),
         json!({"size": 0, "aggs": {"a": {"adjacency_matrix": {"filters": {
             "a": {"match": {"h_word": "canary"}}, "b": {"match": {"v_word": "abc"}}}}}}}),
@@ -497,6 +500,9 @@ fn general() -> Vec<Value> {
         json!({"terminate_after": 5, "size": 0, "query": {"range": {"n": {"gt": 5}}}}),
         // `random_score` without a field also depends on what the segment is called. This does not.
         json!({"query": {"script_score": {"query": {"match_all": {}}, "script": "randomScore(5)"}}}),
+        // The text of the error says which document it was.
+        json!({"query": {"script_score": {"query": {"term": {"_id": "30"}}, "script": "Double.NaN"}}}),
+        json!({"query": {"function_score": {"query": {"term": {"_id": "30"}}, "script_score": {"script": "Double.NaN"}}}}),
         json!({"profile": true, "query": {"match": {"h_word": "canary"}}}),
         json!({"from": 3, "size": 4, "collapse": {"field": "v_word", "inner_hits": {"name": "x", "size": 3}}, "sort": ["n"]}),
         json!({"size": 0, "aggs": {"a": {"random_sampler": {"probability": 0.4, "seed": 3}, "aggs": {"t": {"terms": {"field": "v_word"}}}}}}),
@@ -600,6 +606,8 @@ fn compare(p: &People, short: bool) {
                     "h_other",
                     "v_way",
                     "h_twice",
+                    "h_more",
+                    "h_more.a",
                 ] {
                     jobs.push((f.into(), about(f, &json!("canary"))));
                 }
@@ -649,7 +657,7 @@ fn compare(p: &People, short: bool) {
     for (f, (asked, shown)) in noticed {
         let hidden = !f.starts_with("v_") || f == "v_way";
         // Nothing can be asked about some of them.
-        let mute = ["h_off", "h_blob", "secret", "mix.v", "nest.v"].contains(&&*f);
+        let mute = ["h_off", "h_blob", "h_more", "secret", "mix.v", "nest.v"].contains(&&*f);
         assert!(
             !hidden || mute || shown * 4 > asked,
             "only {shown} of {asked} searches for {f} would show something"
@@ -936,6 +944,50 @@ fn searches_know_nothing_on_several_nodes() {
         n.up().all(|t| of(t, "joe").req("GET", "/everything/_count", Value::Null).1["count"] == 4)
     });
     n.up().for_each(|t| two_names(&of(t, "joe")));
+}
+
+/// While some node may have an older version, there is no role that hides something.
+#[test]
+fn only_when_all_nodes_know_it() {
+    let mut n = Nodes::down(3, with_root);
+    (0..3).for_each(|i| n.start(i));
+    let made = |t: &T, name: &str, b: &Value| {
+        of(t, "root").req("PUT", &format!("/_security/role/{name}"), b.clone())
+    };
+    let plain = json!({"indices": [{"names": ["x"], "privileges": ["read"]}]});
+    wait("a leader", || made(&n[0], "first", &plain).0 == 200);
+    // What they have heard of each other. The third one is away after that, and nobody knows what it is now.
+    (0..3).for_each(|i| n.stop(i));
+    for i in 0..3 {
+        std::fs::write(n.data(i).join("cluster/level"), "11").unwrap();
+    }
+    (0..2).for_each(|i| n.start(i));
+    wait("a leader", || made(&n[0], "second", &plain).0 == 200);
+    let veil = json!({"grant": ["a"]});
+    let roles = ["indices", "index", "remote_indices"].map(|k| {
+        let mut g = json!({"names": ["x"], "privileges": ["read"], "field_security": veil});
+        if k == "remote_indices" {
+            g["clusters"] = json!(["*"]);
+        }
+        json!({ k: [g] })
+    });
+    let key = json!({"name": "k", "role_descriptors": {"r": roles[0]}});
+    for t in n.up() {
+        for b in &roles {
+            let (st, r) = made(t, "hides", b);
+            assert!(st == 400 && r.to_string().contains("needs all nodes of the cluster"), "{b}: {st} {r}");
+        }
+        assert_eq!(of(t, "root").req("POST", "/_security/api_key", key.clone()).0, 400);
+        // This one hides nothing.
+        let all = json!({"indices": [{"names": ["x"], "privileges": ["read"], "field_security": {"grant": ["*"]}}]});
+        assert_eq!(made(t, "all", &all).0, 200);
+    }
+    n.start(2);
+    for t in n.up() {
+        wait("all of them", || made(t, "hides", &roles[0]).0 == 200);
+        roles.iter().for_each(|b| assert_eq!(made(t, "hides", b).0, 200));
+        of(t, "root").ok("POST", "/_security/api_key", key.clone());
+    }
 }
 
 /// The indices are in another cluster. What is hidden is up to a role here, or to the key that this one has there.

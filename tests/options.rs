@@ -571,6 +571,53 @@ fn functions_next_to_others() {
     });
 }
 
+/// With a seed and a field, chance is always the same, also when segments were merged.
+#[test]
+fn the_same_chance() {
+    both(|t| {
+        t.ok(
+            "PUT",
+            "/a",
+            json!({"mappings": {"properties": {"x": {"type": "text"}, "k": {"type": "keyword"}}}}),
+        );
+        t.ok("PUT", "/empty", Value::Null);
+        for part in [0..7, 7..15] {
+            send(t, "a", part.map(|n| (n.to_string(), json!({"n": n, "k": format!("k{n}"), "x": "a"}))));
+        }
+        let ask = |b: &Value| {
+            let q = json!({"query": {"function_score": {"random_score": b}}, "size": 20});
+            t.req("POST", "/a/_search", q)
+        };
+        let l = [json!({"seed": 5, "field": "n"}), json!({"seed": "x", "field": "k"})];
+        let before = l.each_ref().map(|b| ask(b).1["hits"]["hits"].clone());
+        assert_ne!(ids_of(&before[0]), ids_of(&before[1]));
+        t.ok("POST", "/a/_forcemerge?max_num_segments=1", Value::Null);
+        assert_eq!(before, l.each_ref().map(|b| ask(b).1["hits"]["hits"].clone()));
+        for (b, wrong) in [
+            (json!({"seed": 5, "field": "none"}), "Field [none] is not mapped"),
+            (json!({"seed": 5, "field": "x"}), "Fielddata is disabled on [x]"),
+            (json!({"seed": 5, "field": {"a": 1}}), "[random_score]"),
+            (json!({"seed": 1.5, "field": "n"}), "not 'VALUE_NUMBER'"),
+            (json!({"seed": true, "field": "n"}), "not 'VALUE_BOOLEAN'"),
+        ] {
+            let (st, r) = ask(&b);
+            assert!(st == 400 && r.to_string().contains(wrong), "{b}: {st} {r}");
+        }
+        for b in
+            [json!({}), json!({"seed": 5}), json!({"field": "none"}), json!({"seed": null, "field": null})]
+        {
+            assert_eq!(ask(&b).0, 200, "{b}");
+        }
+        // Nothing is mapped where nothing is.
+        let q = json!({"query": {"function_score": {"random_score": {"seed": 5, "field": "none"}}}});
+        t.ok("POST", "/empty/_search", q);
+    });
+}
+
+fn ids_of(l: &Value) -> Vec<&str> {
+    l.as_array().unwrap().iter().map(|h| h["_id"].as_str().unwrap()).collect()
+}
+
 /// Answers that need too much memory are refused, and nothing of that stays.
 #[test]
 fn answers_have_a_limit() {

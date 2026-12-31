@@ -1208,11 +1208,14 @@ impl<'a> Ctx<'a> {
                 let q = self.parse_at(b.get("query").unwrap_or(&json!({"match_all": {}})), depth + 1)?;
                 let f = self.script_function(&b["script"])?;
                 let failure = self.failure.clone();
+                let (names, hidden) = (self.fields.names, self.mapping.hidden_objects());
                 let judge = move |r: &SegmentReader| {
                     let (mut f, failure) = (f(r)?, failure.clone());
+                    let numbers = Numbers::open(r, names, &hidden)?;
                     Ok(Box::new(move |d, s| {
                         let v = f(d, s);
                         if as_score(v).is_none() {
+                            let d = numbers.of(d);
                             failure.set(format!("script_score script returned an invalid score [{v}] for doc [{d}]. Must be a non-negative score!"));
                         }
                         as_score(v)
@@ -1670,7 +1673,9 @@ impl<'a> Ctx<'a> {
             )
         };
         let failure = self.failure.clone();
+        let (field, hidden) = (self.fields.names, self.mapping.hidden_objects());
         let judge = move |r: &SegmentReader| {
+            let numbers = Numbers::open(r, field, &hidden)?;
             let mut open = Vec::new();
             for (filter, run, weight) in functions.iter() {
                 let set = filter.as_ref().map(|f| f.open(r)).transpose()?;
@@ -1711,6 +1716,7 @@ impl<'a> Ctx<'a> {
                     _ => q * f,
                 };
                 if as_score(v).is_none() {
+                    let d = numbers.of(d);
                     failure.set(format!("function score query returned an invalid score: {v} for doc: {d}"));
                 }
                 as_score(v)
@@ -1724,18 +1730,47 @@ impl<'a> Ctx<'a> {
             "script_score" => return self.script_function(&b["script"]),
             "random_score" => {
                 only(kind, b.as_object(), &["seed", "field"])?;
-                let seed = match b.get("seed") {
+                let seed = b.get("seed").filter(|s| !s.is_null());
+                match seed {
+                    Some(Value::Number(n)) if n.as_i64().is_none() => {
+                        return perr("random_score seed must be an int, long or string, not 'VALUE_NUMBER'")
+                    }
+                    None | Some(Value::Number(_) | Value::String(_)) => {}
+                    Some(s) => {
+                        let m = "random_score seed must be an int/long or string, not";
+                        return perr(format!("{m} '{}'", token(s)));
+                    }
+                }
+                // Without a seed, it is different each time anyway.
+                let t = match b.get("field").filter(|f| !f.is_null() && seed.is_some()) {
+                    Some(f @ (Value::Array(_) | Value::Object(_))) => {
+                        return perr(format!("[random_score] unknown token [{}] after [field]", token(f)))
+                    }
+                    Some(f) => {
+                        let (f, bare) = (text(f), self.mapping.fields.is_empty());
+                        let t = self.column(&f);
+                        if matches!(t, Target::Unmapped) && !bare && !OWN.contains(&&*f) {
+                            let m = "and cannot be used as a source of random numbers.";
+                            return failed(format!("Field [{f}] is not mapped on this index {m}"));
+                        }
+                        self.sorts(Some(&f), &t)?;
+                        Some(t)
+                    }
+                    None => None,
+                };
+                let seed = match seed {
                     Some(s) => crate::sketch::hash_bytes(text(s).as_bytes()),
                     None => crate::entry::random(),
                 };
-                let t = b.get("field").and_then(Value::as_str).map(|f| self.resolve(f));
                 let (names, hidden) = (self.fields.names, self.mapping.hidden_objects());
                 return Ok(Arc::new(move |r| {
                     let numbers = Numbers::open(r, names, &hidden)?;
                     let c = Col::open(r, t.as_ref().unwrap_or(&Target::Unmapped))?;
                     let base = crate::sketch::hash_bytes(r.segment_id().uuid_string().as_bytes());
+                    // With a field, only its values count: they stay the same when segments are merged.
+                    let by_field = t.is_some();
                     Ok(Box::new(move |d, _| {
-                        let mut n = base ^ u64::from(numbers.of(d));
+                        let mut n = if by_field { 0 } else { base ^ u64::from(numbers.of(d)) };
                         c.each(&[d], |_, v| {
                             n = if c.is_text() {
                                 crate::sketch::hash_bytes(c.string(v).as_bytes())

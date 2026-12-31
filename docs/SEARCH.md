@@ -229,6 +229,10 @@ errors in both, with other words. The ones about [routing, joins and scripts](JO
 - Roles can [hide fields](SECURITY.md#some-fields-only).
 - `range` on a field of the type `boolean` adds 1 to the score of every match, as in Elasticsearch. Before, it depended on how
   many documents had the value.
+- `random_score` with a `seed` and a `field` gives the same scores as long as the values are the same. Before, documents
+  without a value got other ones when segments were merged. An unknown field or a `seed` that is no whole number and no
+  text is an error, as in Elasticsearch.
+- **`reverse_nested` with a `path` that is not around the objects** was an internal error. Now it finds nothing.
 
 ## Changes in version 0.19
 

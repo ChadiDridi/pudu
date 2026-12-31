@@ -93,6 +93,7 @@ Others that the comparison leaves out:
 | `ip_prefix` without `is_ipv6` | shows IPv6 addresses as `0.0.0.0` | leaves them out |
 | `diversified_sampler`, documents with several values | refused | the first one counts |
 | `t_test` with `paired`, documents with several values | refused | the first one counts |
+| `reverse_nested` with the `path` of `nested` objects that are not around these | counts objects of other documents | finds nothing |
 | `rate` | must be right below a `date_histogram` for `month`, `quarter` and `year` | can be deeper |
 
 Not compared at all: `geo_line`, `geohex_grid` and `categorize_text`, because the free version of
