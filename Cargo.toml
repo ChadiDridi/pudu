@@ -27,6 +27,7 @@ levenshtein_automata = "0.2"
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 parking_lot = { version = "0.12", features = ["arc_lock"] }
 h3o = { version = "0.12", default-features = false }
+rayon = "1"
 regex = "1"
 regex-syntax = "0.8"
 rustc-hash = "2"

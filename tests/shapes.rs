@@ -45,7 +45,7 @@ fn shaped(shape: Value, how: &str) -> Value {
     json!({"geo_shape": {"s": {"shape": shape, "relation": how}}})
 }
 
-/// Every document has one block, or two. What is right can be told from their edges.
+/// Every document has one block, or two, or none. What is right can be told from their edges.
 fn check(t: &T, index: &str, all: &[Vec<[i64; 4]>], r: &mut Any) {
     for _ in 0..25 {
         let q = r.block();
@@ -53,8 +53,12 @@ fn check(t: &T, index: &str, all: &[Vec<[i64; 4]>], r: &mut Any) {
         let within = |d: &[i64; 4]| q[0] <= d[0] && q[1] <= d[1] && d[2] <= q[2] && d[3] <= q[3];
         let holds = |d: &[i64; 4]| d[0] < q[0] && d[1] < q[1] && q[2] < d[2] && q[3] < d[3];
         let of = |f: &dyn Fn(&[[i64; 4]]) -> bool| {
-            let mut l: Vec<String> =
-                all.iter().enumerate().filter(|(_, d)| f(d)).map(|(i, _)| i.to_string()).collect();
+            let mut l: Vec<String> = all
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| !d.is_empty() && f(d))
+                .map(|(i, _)| i.to_string())
+                .collect();
             l.sort();
             l
         };
@@ -75,7 +79,11 @@ fn write(t: &T, index: &str, all: &[Vec<[i64; 4]>]) {
     let mut b = String::new();
     for (i, d) in all.iter().enumerate() {
         let s: Vec<Value> = d.iter().map(|b| polygon(*b)).collect();
-        let s = if s.len() == 1 { s[0].clone() } else { json!(s) };
+        let s = match &s[..] {
+            [] => Value::Null,
+            [one] => one.clone(),
+            l => json!(l),
+        };
         b += &format!("{}\n{}\n", json!({"index": {"_id": i.to_string()}}), json!({"s": s, "n": i}));
     }
     let r = t.ok("POST", &format!("/{index}/_bulk?refresh=true"), Value::String(b));
@@ -106,6 +114,17 @@ fn many_of_them() {
         t = T::with(config(&t.dir), t.dir.clone());
         check(&t, name, &all, &mut r);
     }
+}
+
+/// As many without a shape as there are with two. Together they have as many boxes as there are documents.
+#[test]
+fn some_have_none() {
+    let t = T::new();
+    let mut r = Any(11);
+    t.ok("PUT", "/x", index());
+    let all: Vec<_> = (0..400).map(|n| (0..[0, 2, 1, 1][n % 4]).map(|_| r.block()).collect()).collect();
+    write(&t, "x", &all);
+    check(&t, "x", &all, &mut r);
 }
 
 fn divided(c: &mut Config) {

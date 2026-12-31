@@ -307,7 +307,7 @@ impl Engine {
         std::fs::rename(&old.dir, &gone)?;
         std::fs::rename(from, &old.dir)?;
         std::fs::remove_dir_all(&gone)?;
-        let new = Idx::open(old.dir.clone(), &old.name, None, self.cfg.clone(), self.exec.clone())?;
+        let new = Idx::open(old.dir.clone(), &old.name, None, self.cfg.clone(), self.crew.clone())?;
         self.indices.write().insert(old.name.clone(), Arc::new(new));
         Ok(())
     }
@@ -317,6 +317,6 @@ impl Engine {
         // What its fields are depends on the version that made it, and on its own analyzers.
         let meta = json!({"uuid": "", "created": 0, "settings": i["settings"], "mappings": i["mappings"]});
         std::fs::write(dir.join("meta.json"), meta.to_string())?;
-        Idx::open(dir.to_path_buf(), "restored", None, self.cfg.clone(), self.exec.clone())
+        Idx::open(dir.to_path_buf(), "restored", None, self.cfg.clone(), self.crew.clone())
     }
 }

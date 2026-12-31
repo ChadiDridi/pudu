@@ -1,7 +1,8 @@
 //! `geo_shape`, and the other geo queries where they meet fields with shapes.
 
 use serde_json::Value;
-use tantivy::columnar::Column;
+use tantivy::columnar::column_index::{MultiValueIndex, Set};
+use tantivy::columnar::{Column, ColumnIndex};
 use tantivy::{DocId, SegmentReader};
 
 use super::*;
@@ -75,10 +76,17 @@ impl Boxes {
         let rows = c.index.docid_range_to_rowids(d..d + n);
         self.raw.resize(rows.len(), 0);
         c.values.get_range(rows.start.into(), &mut self.raw);
-        if rows.len() == 2 * n as usize {
-            self.known.extend(self.raw.chunks_exact(2).map(Drawn::corners));
+        // Whoever has a shape has two numbers or more. So if nobody has none, and there are two for each, all have two.
+        let all = match &c.index {
+            ColumnIndex::Multivalued(MultiValueIndex::MultiValueIndexV2(i)) => {
+                i.optional_index.rank(d + n) - i.optional_index.rank(d) == n
+            }
+            _ => false,
+        };
+        if all && rows.len() == 2 * n as usize {
+            self.known.extend(self.raw.as_chunks::<2>().0.iter().map(|c| Drawn::corners(c)));
         } else {
-            // Some have no shape.
+            // Some have no shape, or several.
             let mut l = &self.raw[..];
             for d in d..d + n {
                 let (own, rest) = l.split_at(c.index.docid_range_to_rowids(d..d + 1).len());

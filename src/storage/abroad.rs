@@ -10,7 +10,7 @@ use super::*;
 use crate::shards::abroad::Open;
 
 /// How an index is mapped, and its settings.
-type Look = (Arc<RwLock<Mapping>>, Arc<RwLock<Value>>);
+type Look = (Arc<Current>, Arc<RwLock<Value>>);
 
 /// All of these take no more than this, going by their JSON.
 const MOST: usize = 16 << 20;
@@ -30,7 +30,7 @@ pub struct Abroad {
 
 /// What an index is like, under the name that it has at another cluster.
 struct Guise {
-    mapping: Arc<RwLock<Mapping>>,
+    mapping: Arc<Current>,
     settings: Arc<RwLock<Value>>,
     size: usize,
     /// When it was last of use.
@@ -62,7 +62,7 @@ impl Guises {
             return Ok((g.mapping.clone(), g.settings.clone()));
         }
         let (m, s, size) = make()?;
-        let (m, s) = (Arc::new(RwLock::new(m)), Arc::new(RwLock::new(s)));
+        let (m, s) = (Arc::new(Current::new(m)), Arc::new(RwLock::new(s)));
         let mut l = self.0.lock();
         // What it was before is of no use any more.
         l.retain(|(n, _), _| n != name);
@@ -95,9 +95,9 @@ impl Idx {
     fn hollow(
         name: &str,
         (uuid, created): (&str, i64),
-        (mapping, settings): (Arc<RwLock<Mapping>>, Arc<RwLock<Value>>),
+        (mapping, settings): (Arc<Current>, Arc<RwLock<Value>>),
         abroad: Option<Abroad>,
-        cfg: Arc<Config>,
+        (cfg, crew): (Arc<Config>, Crew),
     ) -> Result<Idx> {
         let (index, reader, fields) = nothing(mapping.read().analyzed)?;
         Ok(Idx {
@@ -137,6 +137,7 @@ impl Idx {
             last_commit: Mutex::new(Instant::now()),
             blocked: AtomicBool::new(true),
             stamps: Default::default(),
+            crew,
             cfg,
         })
     }
@@ -180,13 +181,19 @@ impl Idx {
         let turn = self.turn.load(Ordering::Acquire);
         // Another cluster may have something with the same name. Both are kept.
         let own = e.guises.get(&format!("here/{name}"), &format!("{}/{turn}", self.uuid), || {
-            let mut m = self.mapping.read().clone();
+            let mut m = Mapping::clone(&self.mapping.read());
             m.index = name.into();
             // How large it is, more or less.
             let size = 1000 + 300 * m.fields.len();
             Ok::<_, anyhow::Error>((m, self.settings.read().clone(), size))
         })?;
-        Ok(Arc::new(Idx::hollow(name, (&self.uuid, self.created), own, None, self.cfg.clone())?))
+        Ok(Arc::new(Idx::hollow(
+            name,
+            (&self.uuid, self.created),
+            own,
+            None,
+            (self.cfg.clone(), self.crew.clone()),
+        )?))
     }
 }
 
@@ -213,6 +220,12 @@ impl Engine {
             m.merge_saved(&v["mappings"])?;
             Ok::<_, anyhow::Error>((m, s, 1000 + 3 * told.len()))
         })?;
-        Ok(Arc::new(Idx::hollow(name, (uuid, created), own, Some(abroad), self.cfg.clone())?))
+        Ok(Arc::new(Idx::hollow(
+            name,
+            (uuid, created),
+            own,
+            Some(abroad),
+            (self.cfg.clone(), self.crew.clone()),
+        )?))
     }
 }

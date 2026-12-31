@@ -30,6 +30,39 @@ fn slow(kind: &str) -> Value {
     }
 }
 
+/// Begins a search and gives the connection that its answer will come on. It ends when that is dropped.
+fn begin(t: &T, path: &str, b: &Value) -> TcpStream {
+    let b = b.to_string();
+    let mut s = TcpStream::connect(t.addr).unwrap();
+    let h = "Content-Type: application/json\r\n";
+    write!(s, "POST {path} HTTP/1.1\r\nHost: {}\r\n{h}Content-Length: {}\r\n\r\n{b}", t.addr, b.len())
+        .unwrap();
+    s
+}
+
+/// Whoever wants little gets it while long searches go on, also from the same index and while it is written to.
+#[test]
+fn others_do_not_wait() {
+    let t = T::new();
+    fill(&t, 1);
+    t.bulk("other", &[json!({"n": 1})]);
+    let one = json!({"query": {"term": {"n": 1}}});
+    let everything = json!({"size": 0, "query": {"match_none": {}}, "aggs": {"g": {"global": {}, "aggs": slow("aggs")["aggs"]}}});
+    // More of them than there are threads for searches, and one that looks at all documents beside its query.
+    for (long, many) in [(slow("aggs"), 6), (everything, 1)] {
+        let l: Vec<TcpStream> = (0..many).map(|_| begin(&t, "/slow/_search", &long)).collect();
+        wait("the searches to begin", || busy(&t) == many);
+        t.ok("PUT", "/slow/_doc/new", json!({"n": -1}));
+        for index in ["slow", "other"] {
+            let r = t.ok("POST", &format!("/{index}/_search"), one.clone());
+            assert_eq!(r["hits"]["total"]["value"], 1, "{r}");
+        }
+        assert_eq!(busy(&t), many, "it had to wait for others");
+        drop(l);
+        wait("the searches to stop", || busy(&t) == 0);
+    }
+}
+
 const KINDS: [&str; 5] = ["query", "nothing", "aggs", "sampler", "sort"];
 
 fn fill(t: &T, shards: i64) {

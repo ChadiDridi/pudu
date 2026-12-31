@@ -13,6 +13,7 @@ pub mod columns;
 pub mod complete;
 pub mod conf;
 pub mod config;
+pub mod crew;
 pub mod dates;
 pub mod docs;
 pub mod enrich;

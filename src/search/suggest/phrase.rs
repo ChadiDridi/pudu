@@ -809,6 +809,6 @@ impl Phrase {
     fn finds(&self, from: &Source<'_, '_>, q: &Value, p: &super::Place) -> Result<bool> {
         let q = from.ctx.visible(from.ctx.parse(q)?)?;
         halt::check()?;
-        Ok(p.searcher.search(&q, &Count)? > 0)
+        Ok(p.idx.crew.search(&p.searcher, &q, &Count)? > 0)
     }
 }

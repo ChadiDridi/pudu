@@ -14,7 +14,8 @@ durability = "request"
 writer_memory_mb = 0
 # How many indices may keep a buffer at once.
 max_open_writers = 4
-# Threads shared by all searches. 0 means one per CPU, at most 4.
+# How many threads may work on a search. All but one of them are shared by all searches, so that none waits for
+# another one. 0 means one per CPU, at most 4.
 search_threads = 0
 # A search sees every write older than this.
 refresh_interval_ms = 1000

@@ -232,6 +232,10 @@ errors in both, with other words. The ones about [routing, joins and scripts](JO
   numbers are errors.
 - In ES|QL, `ST_INTERSECTS` and the functions like it look at all values of a list, and use the index. Tables can be grouped
   by places.
+- **Long searches held up all others.** A few of them took all threads, and quick searches had to wait for them, also those
+  on other indices. An index that was written to during a long `global` aggregation did not answer at all until that was
+  done. Now every search has a thread of its own, and those that have nothing to do help. With eight clients at once, a mix
+  of searches got about a third more done. `storage.search_threads` says how many threads may work on one search.
 
 ## Changes in version 0.18
 

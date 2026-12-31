@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
+use parking_lot::{RwLock, RwLockWriteGuard};
 use serde_json::{json, Map, Value};
 use tantivy::schema::OwnedValue;
 
@@ -448,6 +449,42 @@ pub struct Mapping {
     pub usual: Vec<String>,
     /// Whether a `query_string` leaves out what a field cannot have if it does not say so.
     pub lenient: bool,
+}
+
+/// The mapping of an index at this moment. Those who read it keep it as it was then. If they held on to a lock, a search
+/// that takes long would stop the next document, and that one all other searches.
+pub struct Current(RwLock<Arc<Mapping>>);
+
+/// What is changed here is seen by others when it is dropped.
+pub struct Change<'a>(RwLockWriteGuard<'a, Arc<Mapping>>);
+
+impl Current {
+    pub fn new(m: Mapping) -> Current {
+        Current(RwLock::new(Arc::new(m)))
+    }
+
+    pub fn read(&self) -> Arc<Mapping> {
+        self.0.read().clone()
+    }
+
+    pub fn write(&self) -> Change<'_> {
+        Change(self.0.write())
+    }
+}
+
+impl std::ops::Deref for Change<'_> {
+    type Target = Mapping;
+
+    fn deref(&self) -> &Mapping {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Change<'_> {
+    /// Copies it if somebody still reads it.
+    fn deref_mut(&mut self) -> &mut Mapping {
+        Arc::make_mut(&mut self.0)
+    }
 }
 
 impl Default for Mapping {

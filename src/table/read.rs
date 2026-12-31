@@ -745,8 +745,8 @@ pub fn find(snap: &Snapshot, plan: &Plan, base: &Value) -> Result<Part> {
         let mut order: Vec<usize> = (0..job.ranks.len()).collect();
         order.sort_by_key(|n| job.ranks[*n]);
         let halt = budget.halt();
-        let run = |n: usize| Ok::<_, tantivy::TantivyError>(halt::during(halt, || job.segment(n, &done)));
-        let found = p.searcher.index().search_executor().map(run, order.into_iter())?;
+        let run = |n: usize| Ok(halt::during(halt, || job.segment(order[n], &done)));
+        let found = p.idx.crew.map(order.len(), run)?;
         halt.check()?;
         failure.check()?;
         let mut l = Vec::with_capacity(found.len());

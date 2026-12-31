@@ -119,7 +119,8 @@ to the query helps, since only the documents that it leaves are looked at.
 ## Where the answers differ
 
 Random shapes were asked for with random shapes in both, and what was not the same was checked with
-[GEOS](https://libgeos.org).
+[GEOS](https://libgeos.org). Of 479 other requests about shapes ([diff_requests.py](../bench/diff_requests.py)), 46 have
+another answer than in Elasticsearch 8.17.4 with its free license, and 57 only other words in an error.
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
@@ -133,6 +134,7 @@ Random shapes were asked for with random shapes in both, and what was not the sa
 | An unknown `shape_relation` | fails with every document | is refused with the pipeline |
 | An answer of `enrich` that is still remembered from the same value with another `shape_relation` | is given again | is not |
 | `NOT ST_INTERSECTS(…)` in ES\|QL, rows without a shape | are there | are not, as with other functions |
+| Shapes compared with `==`, `!=` or `IN` in ES\|QL, `COUNT_DISTINCT` of them, and `ST_EXTENT_AGG` | are refused | work |
 | `circle` with the text `CIRCLE EMPTY` | never ends | an error |
 | `circle` | is off by up to 0.1 m | is exact |
 

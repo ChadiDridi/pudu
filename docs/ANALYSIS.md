@@ -124,8 +124,8 @@ Two things to look at when that happens:
 [diff_analyze.py](../bench/diff_analyze.py) cuts texts in 24,293 ways in Pudu and in Elasticsearch 8.17.4 and compares
 the words, places and errors. [diff_text.py](../bench/diff_text.py) asks an index with 24 kinds of text fields about
 15,000 queries, other ones for every seed, and compares which documents are found, their scores to six
-digits, and what is highlighted. Of the first, 468 are refused as said above and 136 differ. Of the second about 220
-do, half of them only in the words of an error. The reasons are in the scripts. Those that matter most:
+digits, and what is highlighted. Of the first, 468 are refused as said above and 136 differ. Of the second about 70
+do, half of them because Elasticsearch fails. The reasons are in the scripts. Those that matter most:
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |

@@ -52,7 +52,7 @@ pub struct Storage {
     pub writer_memory_mb: usize,
     /// How many indices may keep a writer open at once. Others reopen on demand.
     pub max_open_writers: usize,
-    /// Threads shared by all searches. 0 means one per CPU, at most 4.
+    /// How many threads may work on a search, all but one of them shared by all searches. 0 means one per CPU, at most 4.
     pub search_threads: usize,
     /// "request": a write is on disk before it is acknowledged.
     /// "async": synced every 5 seconds, a power cut can lose the last ones.

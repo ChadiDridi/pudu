@@ -2039,7 +2039,7 @@ pub fn said(idx: &Idx, q: &Value, hidden: bool) -> Result<String> {
 /// written. That is the same on every node of a cluster.
 pub fn written(p: &Place, q: &Value, max: usize) -> Result<Vec<DocAddress>> {
     let (q, failure) = query_for(&p.idx, &p.searcher, q)?;
-    let found = p.searcher.search(&q, &tantivy::collector::DocSetCollector)?;
+    let found = p.idx.crew.search(&p.searcher, &q, &tantivy::collector::DocSetCollector)?;
     failure.check()?;
     let mut l = found
         .into_iter()
@@ -2406,7 +2406,7 @@ fn look_at<'a>(
         if !req.globals.is_empty() {
             let plans = aggs::plan(&req.globals, &ctx, info)?;
             let all = Main { aggs: Arc::new(plans), ..Main::plain(*at) };
-            let f = s.search(&ctx.visible(ctx.whole(Box::new(AllQuery)))?, &all);
+            let f = idx.crew.search(s, &ctx.visible(ctx.whole(Box::new(AllQuery)))?, &all);
             halt::check()?;
             let mut f = f?;
             aggs::settle(&all.aggs, vec![&mut f.aggs], (*at, &[]))?;
@@ -2470,7 +2470,7 @@ fn look_at<'a>(
         }
         return Ok(());
     }
-    let f = s.search(&q, &main);
+    let f = idx.crew.search(s, &q, &main);
     halt::check()?;
     let mut f = f?;
     aggs::settle(&main.aggs, vec![&mut f.aggs], (*at, &main.ranks))?;
@@ -3509,7 +3509,7 @@ impl<'a> Shown<'a> {
                 track_scores: i.request.wants_scores(),
                 ..Main::plain(h.index)
             };
-            let mut f = self.searcher.search(&k.with(&value), &main)?;
+            let mut f = self.idx.crew.search(self.searcher, &k.with(&value), &main)?;
             f.sort(&i.request);
             (total, max) = (f.count, f.best.filter(|_| i.request.size > 0));
             f.hits.truncate(i.request.top());
@@ -3741,7 +3741,7 @@ pub fn all_hits(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<Hit>
             halt: halt::own(),
             track_scores: false,
         };
-        let f = p.searcher.search(&q, &c);
+        let f = p.idx.crew.search(&p.searcher, &q, &c);
         halt::check()?;
         hits.extend(f?.hits);
         few(hits.len(), limit)?;

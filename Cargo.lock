@@ -1139,6 +1139,7 @@ dependencies = [
  "mimalloc",
  "parking_lot",
  "postcard",
+ "rayon",
  "regex",
  "regex-syntax",
  "ring",

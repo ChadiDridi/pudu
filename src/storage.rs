@@ -20,7 +20,7 @@ use tantivy::schema::{
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer};
 use tantivy::{
-    DocAddress, DocSet, Executor, Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Searcher,
+    DocAddress, DocSet, Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, Searcher,
     TantivyDocument, Term, TERMINATED,
 };
 
@@ -30,7 +30,10 @@ use crate::analysis::Analysis;
 use crate::cluster::Cluster;
 use crate::columns::Col;
 use crate::config::{Config, Durability};
-use crate::mapping::{self, DynamicStrings, Flat, Mapping, Target, IGNORED, ROUTING, SEQ_NO, VERSION};
+use crate::crew::Crew;
+use crate::mapping::{
+    self, Current, DynamicStrings, Flat, Mapping, Target, IGNORED, ROUTING, SEQ_NO, VERSION,
+};
 use crate::remote::{Clusters, Remote};
 use crate::room::Room;
 use crate::search::SourceFilter;
@@ -415,7 +418,7 @@ pub struct Idx {
     pub fields: Fields,
     index: Index,
     reader: IndexReader,
-    pub mapping: Arc<RwLock<Mapping>>,
+    pub mapping: Arc<Current>,
     pub settings: Arc<RwLock<Value>>,
     write: Mutex<WriteState>,
     dirty: AtomicBool,
@@ -424,6 +427,8 @@ pub struct Idx {
     blocked: AtomicBool,
     /// Sequence numbers and versions, by segment.
     stamps: Mutex<HashMap<SegmentId, Arc<Stamps>>>,
+    /// Who searches it.
+    pub crew: Crew,
     cfg: Arc<Config>,
 }
 
@@ -497,11 +502,11 @@ pub(crate) fn private_dir(p: &Path) -> Result<()> {
 }
 
 impl Idx {
-    fn open(dir: PathBuf, name: &str, create: Option<New>, cfg: Arc<Config>, exec: Executor) -> Result<Idx> {
+    fn open(dir: PathBuf, name: &str, create: Option<New>, cfg: Arc<Config>, crew: Crew) -> Result<Idx> {
         let (schema, fields) = schema();
         let tdir = dir.join("index");
         let meta_path = dir.join("meta.json");
-        let (mut index, mapping, settings, uuid, created, version, part);
+        let (index, mapping, settings, uuid, created, version, part);
         if let Some(n) = create {
             // Built aside and renamed, so that a crash cannot leave half an index.
             let tmp = dir.with_file_name(format!("{TMP}{name}"));
@@ -539,7 +544,6 @@ impl Idx {
             index = Index::open_in_dir(&tdir)?;
         }
         index.tokenizers().register(TOKENIZER, if mapping.analyzed { unpack() } else { analyzer() });
-        index.set_executor(exec);
         // Log generation, next sequence number, last cluster entry. Version 0.1 had only the first.
         let payload = index.load_metas()?.payload.unwrap_or_default();
         let mut numbers = payload.split(':').map(|p| p.parse::<u64>().ok());
@@ -570,7 +574,7 @@ impl Idx {
             fields,
             index,
             reader,
-            mapping: Arc::new(RwLock::new(mapping)),
+            mapping: Arc::new(Current::new(mapping)),
             settings: Arc::new(RwLock::new(settings)),
             dirty: AtomicBool::new(replay),
             write: Mutex::new(WriteState {
@@ -591,6 +595,7 @@ impl Idx {
                 learned: None,
             }),
             last_commit: Mutex::new(Instant::now() - Duration::from_secs(3600)),
+            crew,
             cfg,
         })
     }
@@ -747,7 +752,7 @@ impl Idx {
             .map_err(|e| EsError::bad("document_parsing_exception", format!("failed to parse: {e}")))?;
         let mut flat = Flat::of(id, routing);
         // The mapping rarely changes, but finding out needs a full pass, so take the write lock.
-        // Nobody else writes to this index now, and readers only hold the lock briefly.
+        // Nobody else writes to this index now, and those who read it hold up nobody, see `Current`.
         let changed = {
             let mut m = self.mapping.write();
             let r = m.flatten(&parsed, &mut flat);
@@ -1231,9 +1236,12 @@ impl Idx {
         let (q, failure) = crate::search::query_for(self, &s, q)?;
         // Scripts and the objects of nested fields need more than what a deletion can do.
         let by_id = self.mapping.read().has_nested() || !simple(&*q);
-        let found =
-            if by_id { s.search(&q, &tantivy::collector::DocSetCollector)? } else { Default::default() };
-        let n = if by_id { found.len() } else { s.search(&q, &tantivy::collector::Count)? };
+        let found = if by_id {
+            self.crew.search(&s, &q, &tantivy::collector::DocSetCollector)?
+        } else {
+            Default::default()
+        };
+        let n = if by_id { found.len() } else { self.crew.search(&s, &q, &tantivy::collector::Count)? };
         failure.check()?;
         if n > 0 {
             let writer = w.writer.as_ref().unwrap();
@@ -1881,7 +1889,7 @@ pub struct Engine {
     state: RwLock<ClusterState>,
     /// What the state says about the groups of nodes, as it was last looked at.
     plan: Mutex<Option<Arc<Plan>>>,
-    exec: Executor,
+    crew: Crew,
     /// For the documents of answers.
     pub room: Arc<Room>,
     /// What enrich policies copied, as far as it was looked into here.
@@ -2024,20 +2032,15 @@ impl Engine {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()).min(4),
             n => n,
         };
-        let exec = if threads == 1 {
-            Executor::single_thread()
-        } else {
-            Executor::multi_thread(threads, "search-")?
-        };
-        Self::open_with(cfg, exec)
+        Self::open_with(cfg, Crew::new(threads)?)
     }
 
     /// Another one for data somewhere else, with the same threads.
     pub fn open_beside(&self, cfg: Config) -> Result<Engine> {
-        Self::open_with(cfg, self.exec.clone())
+        Self::open_with(cfg, self.crew.clone())
     }
 
-    fn open_with(cfg: Config, exec: Executor) -> Result<Engine> {
+    fn open_with(cfg: Config, crew: Crew) -> Result<Engine> {
         let root = cfg.data.join("indices");
         if !cfg.data.exists() {
             private_dir(&cfg.data).with_context(|| format!("cannot create {}", cfg.data.display()))?;
@@ -2061,7 +2064,7 @@ impl Engine {
         }
         let cfg = Arc::new(cfg);
         let mut state = Self::load_state(&cfg)?;
-        let indices = Self::load_indices(&cfg, &state, &exec)?;
+        let indices = Self::load_indices(&cfg, &state, &crew)?;
         if cfg.cluster.is_some() {
             // So that a crash in the very first entry can be told from what was there before it.
             let about = state.sections.entry("cluster".into()).or_default();
@@ -2085,7 +2088,7 @@ impl Engine {
             roll: Mutex::new(()),
             state: RwLock::new(state),
             plan: Default::default(),
-            exec,
+            crew,
             changed: Default::default(),
             access: Default::default(),
             doomed: Default::default(),
@@ -2116,7 +2119,7 @@ impl Engine {
     fn load_indices(
         cfg: &Arc<Config>,
         state: &ClusterState,
-        exec: &Executor,
+        crew: &Crew,
     ) -> Result<BTreeMap<String, Arc<Idx>>> {
         let known = state.sections["cluster"].get("indices");
         let mut indices = BTreeMap::new();
@@ -2128,7 +2131,7 @@ impl Engine {
                 std::fs::remove_dir_all(e.path())?; // left over from a crash
                 continue;
             }
-            let idx = Idx::open(e.path(), &name, None, cfg.clone(), exec.clone())
+            let idx = Idx::open(e.path(), &name, None, cfg.clone(), crew.clone())
                 .with_context(|| format!("cannot open index {name}"))?;
             indices.insert(name, Arc::new(idx));
         }
@@ -2251,7 +2254,7 @@ impl Engine {
         self.abandon();
         Self::adopt(&self.cfg.data, from)?;
         let state = Self::load_state(&self.cfg)?;
-        *self.indices.write() = Self::load_indices(&self.cfg, &state, &self.exec)?;
+        *self.indices.write() = Self::load_indices(&self.cfg, &state, &self.crew)?;
         *self.state.write() = state;
         self.access.fetch_add(1, Ordering::Release);
         self.changed.store(false, Ordering::Relaxed);
@@ -2742,7 +2745,7 @@ impl Engine {
 
     fn add(&self, name: &str, new: New) -> Result<Arc<Idx>> {
         let dir = self.cfg.data.join("indices").join(name);
-        let idx = Arc::new(Idx::open(dir, name, Some(new), self.cfg.clone(), self.exec.clone())?);
+        let idx = Arc::new(Idx::open(dir, name, Some(new), self.cfg.clone(), self.crew.clone())?);
         self.indices.write().insert(name.to_string(), idx.clone());
         self.changed.store(entry::index() > 0, Ordering::Relaxed);
         Ok(idx)

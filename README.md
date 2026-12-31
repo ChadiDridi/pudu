@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.17). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.19). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -87,12 +87,12 @@ totals, documents, order and every bucket with Elasticsearch 8.17:
 | | Requests | The same | Different |
 | --- | ---: | ---: | --- |
 | Searches, geo, nested, vectors, scripts ([diff.py](bench/diff.py), [diff_types.py](bench/diff_types.py)) | 956 | all | |
-| Words of texts: analyzers, scores and highlighting ([diff_analyze.py](bench/diff_analyze.py), [diff_text.py](bench/diff_text.py)) | 39,248 | 38,427 | 821, of which 468 are refused, [explained](docs/ANALYSIS.md#where-the-answers-differ) |
+| Words of texts: analyzers, scores and highlighting ([diff_analyze.py](bench/diff_analyze.py), [diff_text.py](bench/diff_text.py)) | 39,248 | 38,577 | 671, of which 468 are refused, [explained](docs/ANALYSIS.md#where-the-answers-differ) |
 | Options of searches, combined at random ([diff_options.py](bench/diff_options.py)) | 8,000 | 7,994 | 6, [explained](docs/SEARCH.md#where-the-answers-differ) |
 | Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,744 | 207, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
 | ES\|QL and SQL ([diff_table.py](bench/diff_table.py)) | 1,417 | 1,383 | 34, [explained](docs/SQL.md#what-works) |
-| Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,487 | 2,241, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
-| Templates, weights, versions, names of fields, routing, joins, stored queries, and scripts that change documents ([diff_requests.py](bench/diff_requests.py)) | 1,751 | 1,296 | 455, of which 209 only in what an error says, explained [here](docs/SEARCH.md#where-the-answers-differ), [there](docs/JOINS.md#where-the-answers-differ) and [there](docs/PERCOLATE.md#where-the-answers-differ) |
+| Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,660 | 2,068, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
+| Templates, weights, versions, names of fields, shapes, routing, joins, stored queries, and scripts that change documents ([diff_requests.py](bench/diff_requests.py)) | 2,230 | 1,685 | 545, of which 249 only in what an error says, explained for [searches](docs/SEARCH.md#where-the-answers-differ), [shapes](docs/SHAPES.md#where-the-answers-differ), [joins and scripts](docs/JOINS.md#where-the-answers-differ) and [stored queries](docs/PERCOLATE.md#where-the-answers-differ) |
 
 Percentiles of many values and large distinct counts are estimates in both and may differ by a few percent.
 

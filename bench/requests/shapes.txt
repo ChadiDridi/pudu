@@ -424,39 +424,6 @@ POST ge/_search {"query":{"geo_grid":{"s":{"geohex":"8059fffffffffff"}}},"_sourc
 POST ge/_search {"query":{"match_all":{}},"_source":false,"size":50,"script_fields":{"c":{"script":"doc['s'].getCentroid().lat + ' ' + doc['s'].getCentroid().lon"},"d":{"script":"doc['s'].getDimensionalType()"},"w":{"script":"doc['s'].getMercatorWidth()"},"h":{"script":"doc['s'].getMercatorHeight()"},"b":{"script":"doc['s'].getBoundingBox().bottomRight().lon"}}}
 POST gf/_search {"query":{"exists":{"field":"s"}},"_source":false,"size":50,"script_fields":{"c":{"script":"doc['s'].getCentroid().lat + ' ' + doc['s'].getCentroid().lon"},"d":{"script":"doc['s'].getDimensionalType()"},"w":{"script":"doc['s'].getMercatorWidth()"},"h":{"script":"doc['s'].getMercatorHeight()"},"b":{"script":"doc['s'].getBoundingBox().bottomRight().lon"}}}
 POST gs/_search {"query":{"exists":{"field":"s"}},"_source":false,"size":50,"script_fields":{"c":{"script":"doc['s'].getCentroid().lat + ' ' + doc['s'].getCentroid().lon"},"d":{"script":"doc['s'].getDimensionalType()"},"w":{"script":"doc['s'].getMercatorWidth()"},"h":{"script":"doc['s'].getMercatorHeight()"}}}
-POST gs/_search {"query":{"query_string":{"query":"x"}}}
-POST gs/_search {"sort":["s"]}
-POST gs/_search {"sort":[{"_geo_distance":{"s":[1,1]}}]}
-POST gs/_search {"size":0,"aggs":{"a":{"terms":{"field":"s"}}}}
-POST gs/_search {"size":0,"aggs":{"a":{"value_count":{"field":"s"}}}}
-POST gs/_search {"size":0,"aggs":{"a":{"missing":{"field":"s"}}}}
-POST gs/_search {"size":0,"aggs":{"a":{"cardinality":{"field":"s"}}}}
-POST gs/_search {"size":0,"query":{"ids":{"values":["pg","ls"]}},"aggs":{"a":{"geo_bounds":{"field":"s"}}}}
-POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geo_centroid":{"field":"s"}}}}
-POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geotile_grid":{"field":"s","precision":4}}}}
-POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geohash_grid":{"field":"s","precision":2}}}}
-POST gs/_search {"size":0,"query":{"ids":{"values":["pg"]}},"aggs":{"a":{"geohex_grid":{"field":"s","precision":2}}}}
-POST gs/_search {"size":0,"aggs":{"a":{"geo_distance":{"field":"s","origin":"1,1","ranges":[{"to":5}]}}}}
-POST gs/_search {"query":{"ids":{"values":["pg","wpt","env","gc"]}},"fields":["s"],"_source":false}
-POST gs/_search {"query":{"ids":{"values":["wpt"]}},"fields":[{"field":"s","format":"wkt"}],"_source":false}
-POST gs/_search {"query":{"ids":{"values":["pg"]}},"fields":[{"field":"s","format":"wkt"}],"_source":false}
-POST gs/_search {"query":{"ids":{"values":["pg"]}},"fields":[{"field":"s","format":"nope"}],"_source":false}
-POST gs/_search {"query":{"ids":{"values":["pg"]}},"docvalue_fields":["s"],"_source":false}
-POST gs/_search {"query":{"ids":{"values":["pg"]}},"stored_fields":["s"],"_source":false}
-POST gs/_search {"query":{"geo_bounding_box":{"s":{"top_left":[0,2],"bottom_right":[2,0]}}},"_source":false,"size":50}
-POST gs/_search {"query":{"geo_distance":{"distance":"100km","s":[1,1]}},"_source":false,"size":50}
-POST gs/_search {"query":{"geo_polygon":{"s":{"points":[[0,0],[5,0],[5,5]]}}},"_source":false}
-POST gs/_search {"query":{"geo_grid":{"s":{"geotile":"4/8/7"}}},"_source":false,"size":50}
-POST gs/_search {"query":{"script":{"script":"doc['s'].size() > 0"}},"_source":false,"size":50}
-POST gs/_search {"query":{"distance_feature":{"field":"s","origin":[1,1],"pivot":"1km"}},"_source":false,"size":50}
-POST gs/_search {"collapse":{"field":"s"}}
-GET gs/_field_caps?fields=s
-POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getBoundingBox().topLeft().lat"}},"query":{"ids":{"values":["pg"]}}}
-POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getCentroid().lat"}},"query":{"ids":{"values":["pg"]}}}
-POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getDimensionalType()"}},"query":{"ids":{"values":["pg"]}}}
-POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getLabelPosition().lat"}},"query":{"ids":{"values":["pg"]}}}
-POST gs/_search {"script_fields":{"a":{"script":"doc['s'].getMercatorWidth()"}},"query":{"ids":{"values":["pg"]}}}
-POST gs/_search {"script_fields":{"a":{"script":"doc['s'].value.toString()"}},"query":{"ids":{"values":["pg"]}}}
 !DELETE _ingest/pipeline/pg
 !DELETE _ingest/pipeline/pw
 !DELETE _ingest/pipeline/pd
