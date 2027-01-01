@@ -21,6 +21,7 @@ use crate::error::EsError;
 use crate::ingest::{write, Batch};
 use crate::mapping::Mapping;
 use crate::security::Who;
+use crate::storage::dated::PROVIDED;
 use crate::storage::restore::{assemble, Files, DIRECT};
 use crate::storage::words::{self, SETS};
 use crate::storage::{flat_settings, new_id, Op};
@@ -79,7 +80,7 @@ impl Ask {
             partial: flag(b, "partial", false)?,
             settings: settings
                 .into_iter()
-                .filter(|(k, _)| !k.is_empty() && !k.starts_with("pudu."))
+                .filter(|(k, _)| !k.is_empty() && !k.starts_with("pudu.") && k != PROVIDED)
                 .collect(),
             without: list(&b["ignore_index_settings"])?
                 .split(',')
@@ -156,6 +157,10 @@ fn plan<'a>(m: &'a Manifest, ask: &Ask, clustered: bool) -> Result<(Vec<(String,
         let own = |k: &str| k.starts_with("pudu.");
         s.retain(|k, _| own(k) || !ask.without.iter().any(|w| !w.is_empty() && crate::storage::glob(w, k)));
         s.extend(ask.settings.clone());
+        if *name != i.name {
+            // The next one after a rollover would be called like the old ones.
+            s.shift_remove(PROVIDED);
+        }
         json!({"name": name, "created": i.created, "settings": s, "mappings": i.mappings, "parts": i.parts.len()})
     });
     let mut what =

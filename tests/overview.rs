@@ -631,7 +631,7 @@ fn lists_of_names() {
         let like = json!({"index_patterns": ["d-2*"], "template": {"settings": {"refresh_interval": "8s"}}});
         t.ok("PUT", "/_index_template/d", like);
         t.ok("PUT", "/a", NO);
-        let name = |from: &str| format!("%3C{from}-%7B2020-02-03%7C%7C%2FM%7Byyyy.MM%7D%7D%3E");
+        let name = |from: &str| format!("%3C{from}-%7B2020.02%7C%7C%2FM%7Byyyy.MM%7D%7D%3E");
         for d in [name("d"), format!("a,{}", name("d"))] {
             let r = t.ok("PUT", &format!("/{}", name("d")), NO);
             assert_eq!((&r["index"], n("d-2020.02")), (&json!("d-2020.02"), 0));

@@ -143,7 +143,7 @@ KNOWN = [
     (r"flattened .*\"doc_values\": false.*", r'"raw"', "a field that is not there has no buckets"),
     (r"binary .*", r".*", "Elasticsearch counts, copies and shows lists of base64 texts in odd ways"),
     (r"(half_float|unsigned_long) .*\"store\".*", r'"stored_fields"', "stored values are shown like others"),
-    (r"(double|float|scaled_float|date|geo_point) .*\"raw\".*", r"fields\.f\.raw", "large numbers as texts are written the way they came"),
+    (r"(double|float|scaled_float|date|date_nanos|geo_point) .*\"raw\".*", r"fields\.f\.raw", "large numbers as texts are written the way they came"),
     (r"date .*\"date(_optional_time)?\".*", r"\"stats\"", "a sum of far away dates is not exact to the millisecond"),
     (r"date .*\"locale\": \"de\".*", r"failed to parse date field", "Elasticsearch does not look at dates in a question if no document has the field"),
     (r"index setting x", r"^create", "Pudu passes over settings it does not know"),
@@ -154,7 +154,6 @@ KNOWN = [
     (r"scaled_float .*", r"hits\[22\]\.fields\.f: only in Elasticsearch: \[0\.0\]", "Elasticsearch shows 0 for the text NaN"),
     (r"(text|search_as_you_type) .*\"index\": \"?false.*", r"200 and 400: .*Cannot search on", "Pudu says that a text without an index has no answer in more cases"),
     (r"index subobjects", r"ignored_field_values", "Elasticsearch shows an object that it took apart as an ignored value"),
-    (r"date_nanos .*", r"^ask \| ", "Pudu keeps milliseconds, and shows more digits only from the source"),
     (r"ip .*", r"Can only use (prefix|wildcard) queries", "Pudu compares addresses with patterns, Elasticsearch refuses to"),
     (r"(text|match_only_text|search_as_you_type|token_count) .*", r'^ask \| .*(hits|total|entries|fields\.f|buckets|value|avg|max|sum)', "words are not cut the way Elasticsearch does it yet"),
 ]

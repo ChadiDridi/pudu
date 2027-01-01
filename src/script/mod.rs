@@ -9,6 +9,7 @@ mod methods;
 pub mod painless;
 pub mod ruby;
 mod statics;
+pub mod times;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use crate::dates::Zone;
+use times::When;
 
 /// Steps one run may take.
 const FUEL: u64 = 5_000_000;
@@ -168,7 +169,7 @@ pub enum V {
     Map(Shared<Map>),
     /// `StringBuilder`.
     Buf(Rc<RefCell<String>>),
-    Time(i64, Zone),
+    Time(Rc<When>),
     Regex(Arc<regex::Regex>),
     /// The groups of a match; a group may be missing.
     Match(Rc<Vec<Option<String>>>, Arc<regex::Regex>),
@@ -303,6 +304,7 @@ impl V {
                     _ => Value::Null,
                 }
             }
+            V::Time(t) => t.json().into(),
             v => v.text().into(),
         }
     }
@@ -318,7 +320,7 @@ impl V {
             V::Float(f) => if *f > 0.0 { "Infinity" } else { "-Infinity" }.into(),
             V::Str(s) => s.to_string(),
             V::Buf(s) => s.borrow().clone(),
-            V::Time(ms, z) => z.format_ms(*ms),
+            V::Time(t) => t.text(),
             V::Regex(r) => r.to_string(),
             V::Match(g, _) => g.first().cloned().flatten().unwrap_or_default(),
             V::Obj(k, n) => statics::enum_name(k, *n).unwrap_or_else(|| (*k).into()),
@@ -372,7 +374,7 @@ impl V {
             V::List(_) => "list",
             V::Map(_) => "map",
             V::Buf(_) => "string builder",
-            V::Time(..) => "date",
+            V::Time(_) => "date",
             V::Regex(_) => "pattern",
             V::Match(..) => "match",
             V::Field(..) => "doc values",
@@ -429,7 +431,7 @@ impl V {
             (V::Bool(a), V::Bool(b)) => a == b,
             (V::Int(a), V::Int(b)) => a == b,
             (V::Str(a), V::Str(b)) => a == b,
-            (V::Time(a, _), V::Time(b, _)) => a == b,
+            (V::Time(a), V::Time(b)) => a.at == b.at,
             (V::Regex(a), V::Regex(b)) => a.as_str() == b.as_str(),
             (V::Class(a), V::Class(b)) => a == b,
             (V::Obj(a, i), V::Obj(b, j)) => a == b && i == j,
@@ -469,7 +471,7 @@ impl V {
             (V::Int(a), V::Int(b)) => Some(a.cmp(b)),
             (V::Str(a), V::Str(b)) => Some(a.cmp(b)),
             (V::Bool(a), V::Bool(b)) => Some(a.cmp(b)),
-            (V::Time(a, _), V::Time(b, _)) => Some(a.cmp(b)),
+            (V::Time(a), V::Time(b)) => Some(a.at.cmp(&b.at)),
             (V::List(_), V::List(_)) if V::too_much(depth, steps) => None,
             (V::List(a), V::List(b)) => {
                 let (a, b) = (a.borrow(), b.borrow());
@@ -1213,7 +1215,7 @@ impl Run<'_> {
                     Ty::Str => matches!(v, V::Str(_)),
                     Ty::List => matches!(v, V::List(_)),
                     Ty::Map => matches!(v, V::Map(_)),
-                    Ty::Time => matches!(v, V::Time(..)),
+                    Ty::Time => matches!(v, V::Time(_)),
                     Ty::Null => matches!(v, V::Null),
                     Ty::Any => true,
                 })
@@ -1430,10 +1432,10 @@ impl Run<'_> {
             (BitAnd, V::Bool(a), V::Bool(b)) => V::Bool(a & b),
             (BitOr, V::Bool(a), V::Bool(b)) => V::Bool(a | b),
             (BitXor, V::Bool(a), V::Bool(b)) => V::Bool(a ^ b),
-            (Sub, V::Time(a, _), V::Time(b, _)) => V::Float((a - b) as f64 / 1000.0),
-            (Add | Sub, V::Time(t, z), b) if self.ruby() && b.num().is_some() => {
+            (Sub, V::Time(a), V::Time(b)) => V::Float((a.at.ms - b.at.ms) as f64 / 1000.0),
+            (Add | Sub, V::Time(t), b) if self.ruby() && b.num().is_some() => {
                 let ms = (b.num().unwrap_or(0.0) * 1000.0).round() as i64;
-                V::Time(if op == Add { t + ms } else { t - ms }, *z)
+                When::stamp(if op == Add { t.at.ms + ms } else { t.at.ms - ms }, t.zone).into()
             }
             (Add, V::List(a), V::List(b)) => {
                 let l = [&a.borrow()[..], &b.borrow()[..]].concat();

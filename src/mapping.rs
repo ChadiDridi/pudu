@@ -18,7 +18,7 @@ use tantivy::schema::OwnedValue;
 use crate::analysis::pack::Texts;
 use crate::analysis::{Analysis, Analyzer, TextField, STARTS};
 use crate::complete::{self, Input};
-use crate::dates::Zone;
+use crate::dates::{Fine, Zone};
 use crate::docs::Runtime;
 use crate::entry;
 use crate::error::EsError;
@@ -124,12 +124,11 @@ impl Span {
         let number = |v: &Value| r.number(v, coerce).ok().flatten();
         let whole = |v: &Value, up| match (self, v) {
             (Span::Date, Value::Number(n)) if r.date.is_none() && !exactly => n.as_i64(),
-            (Span::Date, v @ (Value::String(_) | Value::Number(_))) if exactly => {
-                r.format().exact_math(&text(v), up)
+            (Span::Date, v @ (Value::String(_) | Value::Number(_))) => match exactly {
+                true => r.format().exact_math(&text(v), up),
+                false => r.format().math(&text(v), dates::now_ms(), up, Zone::UTC),
             }
-            (Span::Date, v @ (Value::String(_) | Value::Number(_))) => {
-                r.format().math(&text(v), dates::now_ms(), up, Zone::UTC)
-            }
+            .map(|t| t.ms),
             (Span::Date, _) => None,
             (_, v) => match number(v)? {
                 OwnedValue::I64(i) => Some(i),
@@ -371,8 +370,9 @@ const GIVEN: &str = "Cannot index data directly into a field with a [script] par
 
 /// What `reads` says for indices in which all parameters of fields count.
 /// Since 3 they have their own analyzers, and texts are in the index as those made them. Since 4 versions are
-/// not in the order of their texts, and since 5 the routing of a document says in which part it is.
-pub const READS: u64 = 5;
+/// not in the order of their texts, since 5 the routing of a document says in which part it is, and since 6 the
+/// nanoseconds of dates are in the index.
+pub const READS: u64 = 6;
 
 /// The type of a field that something asks for. Nodes of older versions may have to do the same.
 fn type_for(def: &Map<String, Value>, from: From) -> Result<FieldType> {
@@ -435,6 +435,8 @@ pub struct Mapping {
     pub versions: bool,
     /// Whether the routing of a document says in which part of the index it is. Before version 0.17 it was the id.
     pub routed: bool,
+    /// Whether all digits of `date_nanos` are in the index. Before version 0.27 it was those up to the milliseconds.
+    pub fine: bool,
     pub analysis: Arc<Analysis>,
     /// Whether texts are taken as numbers and decimals as whole ones, for fields that do not say so.
     pub coerce: bool,
@@ -521,6 +523,7 @@ impl Default for Mapping {
             analyzed: true,
             versions: true,
             routed: true,
+            fine: true,
             analysis: Analysis::none(),
             coerce: true,
             ignore_beyond: false,
@@ -545,6 +548,8 @@ pub enum Target {
     Long(String),
     Double(String),
     Date(String),
+    /// The same down to the nanoseconds, for those who ask for that. Others get a `Date`.
+    Nanos(String),
     Ip(String),
     Geo(String),
     /// Shapes: their points, with more in the columns that `shape::parts` and `shape::frame` name.
@@ -578,6 +583,7 @@ impl Target {
             | Target::Long(p)
             | Target::Double(p)
             | Target::Date(p)
+            | Target::Nanos(p)
             | Target::Ip(p)
             | Target::Geo(p)
             | Target::Shape(p)
@@ -600,6 +606,11 @@ fn is_message_like(path: &str) -> bool {
 /// Whether a text is not longer than `ignore_above`, which counts like Java.
 pub fn fits(s: &str, most: usize) -> bool {
     s.len() <= most || s.encode_utf16().count() <= most
+}
+
+/// The column with what the dates of a field have beyond their milliseconds.
+pub fn nanos(path: &str) -> String {
+    format!("{path}#nanos")
 }
 
 /// The first key that begins with a text.
@@ -671,6 +682,14 @@ impl Mapping {
             Some(FieldType::Percolator) => Target::Queries(p),
             Some(FieldType::Version) => Target::Version(p),
             Some(FieldType::Disabled) | None => Target::Unmapped,
+        }
+    }
+
+    /// The same for those who want to know the nanoseconds of a date, if the index has them.
+    pub fn exact(&self, t: Target) -> Target {
+        match t {
+            Target::Date(p) if self.fine && self.rules(&p).nanos => Target::Nanos(p),
+            t => t,
         }
     }
 
@@ -911,6 +930,7 @@ impl Mapping {
             analyzed: self.analyzed,
             versions: self.versions,
             routed: self.routed,
+            fine: self.fine,
             analysis: self.analysis.clone(),
             coerce: self.coerce,
             reject_malformed: self.reject_malformed,
@@ -2232,7 +2252,7 @@ fn add(to: &mut OwnedValue, v: OwnedValue) {
 
 /// What a value of a document is for one of the fields it went to.
 pub enum Seen {
-    Date(i64),
+    Date(Fine),
     Point(geo::Point),
     Shape(Box<Shape>),
     Value(Value),
@@ -2287,8 +2307,11 @@ impl Mapping {
             }
             FieldType::Constant(c) => c.as_ref().map_or(Seen::Nothing, |c| Seen::Value(json!(c))),
             FieldType::Date => {
-                let ms = if self.modern { r.date(v, self.reject_malformed) } else { old_date(v, r.seconds) };
-                ms.map_or(Seen::Ignored, Seen::Date)
+                let t = match self.modern {
+                    true => r.date(v, self.reject_malformed),
+                    false => old_date(v, r.seconds).map(Fine::from),
+                };
+                t.map_or(Seen::Ignored, Seen::Date)
             }
             FieldType::Boolean => or(fields::boolean(v).map(Value::Bool)),
             FieldType::Ip => or(fields::ip(v).ok().map(|ip| json!(ip.to_string()))),
@@ -3179,9 +3202,13 @@ impl Mapping {
                 None => Read::Bad(r.no_date(v)),
             },
             FieldType::Date => match r.date(v, self.strict()) {
-                Some(ms) => {
+                Some(t) => {
                     if kept {
-                        push(&mut out.number, path, OwnedValue::I64(ms));
+                        push(&mut out.number, path, OwnedValue::I64(t.ms));
+                    }
+                    // For each value, so that it is clear whose they are.
+                    if kept && r.nanos && self.fine {
+                        push(&mut out.number, &nanos(path), OwnedValue::I64(t.rest.into()));
                     }
                     Read::Fine
                 }

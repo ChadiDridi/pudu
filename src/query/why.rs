@@ -14,14 +14,14 @@ use tantivy::query::{
 use tantivy::{DocId, DocSet, Score, Searcher, SeekDangerResult, SegmentReader, Term};
 
 use super::percolate::Percolate;
-use super::{term_word, End, Found, MultiTerm, Told};
+use super::{term_word, Edges, End, Found, MultiTerm, Told};
 use crate::analysis::Similarity;
 use crate::fields;
 use crate::halt;
 use crate::lazy;
 use crate::mapping::CHILD;
 use crate::profile;
-use crate::scan::{Join, Level, Nested, Numbers, Rescore, Scan};
+use crate::scan::{Join, Level, Nested, Numbers, Picks, Rescore, Scan};
 use crate::score::covering::Covering;
 use crate::score::feature::{Feature, Function, Weighted};
 use crate::score::{
@@ -224,7 +224,10 @@ fn kind(q: &dyn Query) -> String {
         return kind(&*a.only);
     } else if let Some(r) = q.downcast_ref::<Rescore>() {
         let own = r.told.as_ref().and_then(|t| called(&t.around.0));
-        return own.unwrap_or_else(|| "FunctionScoreQuery".into());
+        return own.unwrap_or_else(|| match r.picks {
+            Picks::ByDoc => kind(&*r.inner),
+            _ => "FunctionScoreQuery".into(),
+        });
     } else if let Some(s) = q.downcast_ref::<Scan>() {
         return camel(s.name);
     } else if let Some(s) = q.downcast_ref::<Spans>() {
@@ -253,7 +256,7 @@ fn kind(q: &dyn Query) -> String {
         "PhraseQuery"
     } else if q.is::<PhrasePrefixQuery>() {
         "MultiPhrasePrefixQuery"
-    } else if q.is::<RangeQuery>() {
+    } else if q.is::<RangeQuery>() || q.is::<Edges>() {
         "PointRangeQuery"
     } else if q.is::<MultiTerm>() || q.is::<Told>() || q.is::<TermSetQuery>() {
         "MultiTermQueryConstantScoreBlendedWrapper"

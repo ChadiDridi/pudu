@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use super::{full, groups, index_of, key, statics, Block, Map, Op, Res, Run, Shared, Ty, V};
+use super::{full, groups, index_of, key, statics, times, Block, Map, Op, Res, Run, Shared, Ty, V};
 
 /// Everything [`Run::method`] knows, so that a misspelt name is found before a script runs.
 /// A test compares this with the code.
@@ -97,8 +97,8 @@ impl Run<'_> {
                     V::Null if self.ruby() => Ok("".into()),
                     V::Str(_) => Ok(r),
                     V::List(_) | V::Map(_) if self.ruby() => self.str(r.json().to_string()),
-                    V::Time(ms, z) if self.ruby() => {
-                        Ok(statics::strftime(*ms, *z, "%Y-%m-%d %H:%M:%S %z")?.into())
+                    V::Time(t) if self.ruby() => {
+                        Ok(times::strftime(t.at, t.zone, "%Y-%m-%d %H:%M:%S %z")?.into())
                     }
                     r => self.str(r.text()),
                 }
@@ -114,7 +114,7 @@ impl Run<'_> {
                     V::Float(_) => "Float",
                     V::List(_) => "Array",
                     V::Map(_) => "Hash",
-                    V::Time(..) => "LogStash::Timestamp",
+                    V::Time(_) => "LogStash::Timestamp",
                     V::Regex(_) => "Regexp",
                     _ => "String",
                 };
@@ -187,7 +187,10 @@ impl Run<'_> {
             _ => {}
         }
         let done = match &r {
-            V::Str(s) => self.text_method(&s.clone(), name, &args, b)?,
+            V::Str(s) => match times::of_formatter(s, name, &args)? {
+                Some(v) => Some(v),
+                None => self.text_method(&s.clone(), name, &args, b)?,
+            },
             V::Int(_) | V::Float(_) => self.number_method(&r, name, &args, b)?,
             V::List(l) => self.list_method(&l.clone(), name, &args, b)?,
             V::Field(n, l) => {
@@ -226,7 +229,7 @@ impl Run<'_> {
                 }
             }
             V::Map(m) => self.map_method(&m.clone(), name, &args, b)?,
-            V::Time(ms, z) => statics::time_method(*ms, *z, name, &args, self.ruby())?,
+            V::Time(t) => t.method(name, &args, self.ruby())?,
             V::Buf(s) => match (name, &args[..]) {
                 ("append", [v]) => {
                     let t = v.text();

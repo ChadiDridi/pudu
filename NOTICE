@@ -52,6 +52,8 @@ The suggestions also follow Lucene: its DirectSpellChecker, its distances betwee
 What explanations of scores say (src/query/why.rs) and how `terms_set` counts (src/score/covering.rs) follow Lucene too.
 So does how shapes on a map relate to each other (src/shape/relate.rs). Which way around the world a polygon goes
 (src/shape/cut.rs) follows ShapeBuilder and PolygonBuilder of Elasticsearch 7.10.
+Names with dates in them (src/storage/dated.rs) are read as by its IndexNameExpressionResolver, and math on dates
+(src/dates.rs) as by its JavaDateMathParser.
 Numbers are spread over slices (src/query/slice.rs) with the function mix64 of HPPC (https://github.com/carrotsearch/hppc,
 Copyright Carrot Search s.c., Apache License 2.0), which is the last step of MurmurHash3.
 

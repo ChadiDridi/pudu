@@ -49,6 +49,7 @@ which queries are refused. 1,383 agree. The other 34 are meant to be different:
 
 ## What is missing
 
+- Nanoseconds: a [`date_nanos`](MAPPINGS.md#dates) is a date with milliseconds here.
 - Drivers for JDBC and ODBC, and so programs that only connect with them. The REST API works.
 - Commands that came after 8.17, such as `INLINE STATS`, `CHANGE_POINT`, `FORK` and `SAMPLE`.
 - In SQL: the type `TIME`, functions on shapes, `_sql/translate`, `runtime_mappings` in a request

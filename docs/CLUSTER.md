@@ -222,7 +222,8 @@ for [`percolator`](PERCOLATE.md) fields and for names with dots below `nested`, 
 can be an error until all nodes have it, unless it is asked without statistics. With 0.23, [`profile`](SEARCH.md#where-does-the-time-go)
 says nothing about what older nodes search. [Sets of synonyms and words in files](ANALYSIS.md#synonyms-that-change) are refused
 until all nodes have 0.24. Before all of them have 0.25, [`_close`](INDICES.md) is refused, and older ones know no block but
-`index.blocks.write`.
+`index.blocks.write`. Until all of them have 0.27, [names with a date](INDICES.md#names-with-a-date) work as before, a new index keeps
+[milliseconds](MAPPINGS.md#dates) of `date_nanos`, and searches should not use [`numeric_type`](SEARCH.md#dates).
 
 Up to 0.16, a node that came back with an empty disk could write what it was asked in the first second as an old version
 would. An index that was made like that does not know everything that others do. Copy it with `_reindex` if, for example, it

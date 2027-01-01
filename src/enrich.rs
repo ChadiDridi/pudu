@@ -534,8 +534,8 @@ impl Reader {
             Span::Ip => ip_num(fields::ip(v)?),
             Span::Date => {
                 let now = crate::dates::now_ms();
-                let at =
-                    Moment { now, up: false, zone: crate::dates::Zone::UTC, format: None, exactly: true };
+                let zone = crate::dates::Zone::UTC;
+                let at = Moment { now, up: false, zone, format: None, exactly: true, counted: true };
                 // Numbers are read like texts, so that 2024 is a year.
                 whole(self.rules.time(&json!(text(v)), &at)?)
             }

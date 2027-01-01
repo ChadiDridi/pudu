@@ -228,6 +228,33 @@ models: calculate the weights elsewhere, and send them with the document and wit
 
 Weights are kept with 9 bits of precision, as in Elasticsearch, so scores are the same: `3.1415` counts as `3.140625`.
 
+## Dates
+
+```sh
+curl -XPOST 'localhost:9200/logs-*/_search' -H 'Content-Type: application/json' -d '{
+  "query": {"range": {"@timestamp": {"gte": "now-7d/d", "lt": "now/d", "time_zone": "Europe/Paris"}}},
+  "sort": [{"@timestamp": {"order": "desc", "numeric_type": "date_nanos", "format": "strict_date_optional_time_nanos"}}]}'
+```
+
+- With a `time_zone`, days, weeks, months and years begin when they do there, and a day can have 23 or 25 hours. Hours, minutes
+  and seconds are always as long as they are. So `||-1d` and `||-24h` are not the same when clocks change.
+- A time that was left out when clocks went forward is as much later as they were put forward. One that was there twice is the
+  first of them.
+- Numbers in `epoch_millis` or `epoch_second` are moved by the `time_zone` as well. Nobody expects that, but Elasticsearch does
+  the same. Leave it out, or write such moments as `2024-05-01T10:00:00Z`.
+- If a date leaves something out, `lte` and `gt` mean the end of it: `"lte": "2024-05-01"` is the whole day, to the last
+  nanosecond. After a `/`, the end is the last millisecond, so that `"lte": "now/d"` on a `date_nanos` leaves out the last
+  999,999 nanoseconds of the day, as in Elasticsearch. `"lt": "now+1d/d"` does not.
+
+**Sorting.** `numeric_type` says what the numbers of a field are taken as: `long`, `double`, `date` or `date_nanos`. It is for
+indices where the same field has different types. A cluster needs version 0.27 on all nodes for that. If a field is a `date` in some
+of the indices and a `date_nanos` in others, and nothing is said, Pudu takes all of them as `date_nanos`. In Elasticsearch, all
+dates of one kind come before all of the other then. What is after the year 2262 is at the same place as what has no date. With several values in a document, `mode` takes `min`, `max`, `avg`, `sum` or
+`median` of them.
+
+`search_after` takes the values of `sort` as they were shown, as numbers or as dates. Numbers of nanoseconds have more digits than
+JavaScript can count. With the `format` from above they are texts, which nobody can round.
+
 ## Searches made of templates
 
 A program can store its searches as [mustache](https://mustache.github.io) templates and only send what changes:
@@ -336,6 +363,21 @@ errors in both, with other words. The ones about [routing, joins and scripts](JO
 times. Places, collectors, aggregations, the phases of showing hits and the comparing of vectors are always the same. In 4,345,
 all kinds of queries that Elasticsearch shows are here as well. In nearly all others, the query is `combined_fields`: here its
 words are measured together and not one by one.
+
+## Changes in version 0.27
+
+- **[`date_nanos`](MAPPINGS.md#dates) counts nanoseconds**, and `sort` has a [`numeric_type`](#dates).
+- **Pages could leave out hits** if they were sorted by a field that is a `date` in some indices and a `date_nanos` in others, because
+  the numbers for `search_after` were milliseconds from some and nanoseconds from others. Now all are nanoseconds.
+- **Times in a `time_zone` were wrong by an hour or more around the change of clocks**, and some others with them: math on dates
+  like `||-1M` was done in UTC, where another day or month could already have begun. Numbers in `epoch_millis` were not moved by
+  the `time_zone`, and now are, as in Elasticsearch.
+- **Sorting by several values of an `unsigned_long`** with the `mode` `avg`, `sum` or `median` had useless numbers. Booleans can
+  be sorted with these modes too.
+- Values of the types `float` and `half_float` in `sort` are shown with the digits that they have: `0.1` instead of
+  `0.10000000149011612`. Both are understood in `search_after`.
+- Several dates in `docvalue_fields` are in their order, no matter how they were written.
+- Offsets of more than 18 hours, like `+99:00`, are an error, as in Java.
 
 ## Changes in version 0.26
 

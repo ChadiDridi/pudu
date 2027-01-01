@@ -10,7 +10,7 @@ use tantivy::schema::OwnedValue;
 
 use crate::analysis::{Analysis, Normalizer, TextField};
 use crate::complete::{self, Complete};
-use crate::dates::Zone;
+use crate::dates::{Fine, Zone};
 use crate::formats::{DateFormat, Names, USUAL, USUAL_NANOS};
 use crate::relations::{self, Relations};
 use crate::{geo, shape, weights};
@@ -257,6 +257,8 @@ pub struct Moment<'a> {
     pub format: Option<&'a DateFormat>,
     /// In no other way than Elasticsearch does.
     pub exactly: bool,
+    /// Whether also numbers since 1970 are times of the zone, which they are in queries.
+    pub counted: bool,
 }
 
 /// The closest number with 11 bits.
@@ -636,34 +638,73 @@ impl Rules {
 
     /// The time of a date in a document. If not `exactly` in one of the formats, some more that
     /// can only mean one thing is read as well.
-    pub fn date(&self, v: &Value, exactly: bool) -> Option<i64> {
+    pub fn date(&self, v: &Value, exactly: bool) -> Option<Fine> {
+        let t = self.any_date(v, exactly)?;
+        if self.nanos {
+            t.check().ok()
+        } else {
+            Some(t.ms.into())
+        }
+    }
+
+    fn any_date(&self, v: &Value, exactly: bool) -> Option<Fine> {
         let s = match v {
             Value::String(s) => Cow::Borrowed(s.as_str()),
             Value::Number(n) => Cow::Owned(n.to_string()),
             _ => return None,
         };
         let f = self.format();
-        if exactly { f.exactly(&s, false, Zone::UTC) } else { f.read(&s, false, Zone::UTC) }
-            .filter(|ms| !self.nanos || (0..=9_223_372_036_854).contains(ms))
+        if exactly {
+            f.exactly(&s, false, Zone::UTC)
+        } else {
+            f.read(&s, false, Zone::UTC)
+        }
     }
 
-    /// The time that a date in a request means.
+    /// The time that a date in a request means, down to the millisecond.
     pub fn time(&self, v: &Value, at: &Moment<'_>) -> Result<i64, String> {
+        self.asked(v, at).map(|t| t.ms)
+    }
+
+    /// The same as exactly as the field has it.
+    pub fn fine_time(&self, v: &Value, at: &Moment<'_>) -> Result<Fine, String> {
+        let t = self.asked(v, at)?;
+        if self.nanos {
+            t.check()
+        } else {
+            Ok(t.ms.into())
+        }
+    }
+
+    /// The same as exactly as it was written.
+    pub fn asked(&self, v: &Value, at: &Moment<'_>) -> Result<Fine, String> {
         let f = at.format.unwrap_or_else(|| self.format());
-        let ms = match v {
+        let t = match v {
             // Not a year, whatever the format of the field says.
-            Value::Number(n) if at.format.is_none() => n.as_i64(),
+            Value::Number(n) if at.format.is_none() => {
+                let there = |ms| if at.counted { at.zone.moment(ms, None) } else { ms };
+                n.as_i64().map(|ms| Fine { ms: there(ms), rest: if at.up { Fine::LAST } else { 0 } })
+            }
+            Value::String(_) | Value::Number(_) if at.counted => {
+                f.asked(&text(v), at.now, at.up, at.zone, at.exactly)
+            }
             Value::String(_) | Value::Number(_) if at.exactly => {
                 f.exactly_at(&text(v), at.now, at.up, at.zone)
             }
             Value::String(_) | Value::Number(_) => f.math(&text(v), at.now, at.up, at.zone),
             _ => None,
         };
-        ms.ok_or_else(|| format!("failed to parse date field [{}] with format [{}]", text(v), f.pattern()))
+        t.ok_or_else(|| format!("failed to parse date field [{}] with format [{}]", text(v), f.pattern()))
     }
 
+    /// Why a value is not a date of this field.
     pub fn no_date(&self, v: &Value) -> String {
-        format!("failed to parse date field [{}] with format [{}]", text(v), self.format().pattern())
+        match self.any_date(v, false).filter(|_| self.nanos).map(Fine::check) {
+            Some(Err(m)) => m,
+            _ => {
+                format!("failed to parse date field [{}] with format [{}]", text(v), self.format().pattern())
+            }
+        }
     }
 
     pub fn format(&self) -> &DateFormat {
@@ -1235,7 +1276,7 @@ mod tests {
         ok(json!({"type": "date", "format": "d MMMM yyyy", "locale": "de"}));
         let def = json!({"type": "date", "format": "d MMMM yyyy", "locale": "de-AT"});
         let r = Rules::new(def.as_object().unwrap());
-        assert_eq!(r.date(&json!("3 Mai 2024"), true), Some(1714694400000));
+        assert_eq!(r.date(&json!("3 Mai 2024"), true), Some(1714694400000.into()));
         assert_eq!(r.date(&json!("3 May 2024"), true), None);
         ok(json!({"type": "date", "format": "dd/MM/yyyy", "locale": "de_DE", "null_value": "01/01/2020"}));
         ok(json!({"type": "keyword", "ignore_above": "5", "index": "false", "meta": {"unit": "ms"}}));

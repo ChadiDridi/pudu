@@ -337,7 +337,7 @@ impl Call<'_> {
                     return e.read_files_for(t);
                 }
                 let Ok(Some(old)) = e.existing_target(t) else { return Ok(()) };
-                let next = new.first().map(|n| n.to_string()).or_else(|| e.next_name(&old.name).ok());
+                let next = new.first().map(|n| n.to_string()).or_else(|| e.next_name(&old).ok());
                 next.map_or(Ok(()), |n| e.read_files_for(&n))
             }
             ("POST", [i, "_open"]) => e.read_again(&self.indices(app, i)?),

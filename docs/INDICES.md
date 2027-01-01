@@ -4,6 +4,7 @@
 - [Change what cannot be changed](#change-what-cannot-be-changed): analyzers and similarities
 - [Block](#block-some-things-only) writes, reads or changes
 - [Several names](#other-names): aliases
+- [Names with a date](#names-with-a-date)
 - [Which indices a request means](#which-indices-a-request-means)
 - [Where the answers differ](#where-the-answers-differ) from Elasticsearch
 
@@ -106,8 +107,44 @@ does not exist, unless it has `?ignore_unavailable=false`.
 `DELETE /logs-1,logs-2` deletes both or none. Before version 0.26, it deleted those before the first one that was missing or
 blocked, and an index after a `-` was left out without a pattern too.
 
-A name can have a date in it, also where an index is made or deleted: `<logs-{now/d}>`, in a path `%3Clogs-%7Bnow%2Fd%7D%3E`, is
-`logs-2027.01.01` on that day.
+## Names with a date
+
+`<logs-{now/d}>` is `logs-2027.01.01` on that day, wherever there can be the name of an index or an alias. In a path, it has to
+be written as `%3Clogs-%7Bnow%2Fd%7D%3E`.
+
+| Name | On January 1 in 2027, at 23:30 UTC |
+| --- | --- |
+| `<logs-{now/d}>` | `logs-2027.01.01` |
+| `<logs-{now/M{yyyy.MM}}>` | `logs-2027.01` |
+| `<logs-{now-1d/d{yyyy-MM-dd}}>` | `logs-2026-12-31` |
+| `<logs-{now/w{yyyy.MM.dd}}>` | `logs-2026.12.28`, the Monday |
+| `<logs-{2026.05.20\|\|/M{yyyy.MM.dd}}>` | `logs-2026.05.01` |
+| `<logs-{now/d{yyyy.MM.dd\|Europe/Paris}}>` | `logs-2027.01.02` |
+| `<\{x\}-{now/y{yyyy}}>` | `{x}-2027` |
+
+The [format](AGGREGATIONS.md#how-values-are-written) is like that of a field, and a date in the name is read in it too. Behind a `|`
+is the time zone, in which the day begins and ends as well.
+
+An index that was made like this remembers the name, as `index.provided_name` in its settings. So `_rollover` fills in the date
+of the day when it makes the next one: after `logs-2027.01.01-000001` comes `logs-2027.01.02-000002`.
+
+```sh
+curl -XPUT 'localhost:9200/%3Cevents-%7Bnow%2Fd%7D-000001%3E' -H 'Content-Type: application/json' \
+  -d '{"aliases": {"events": {"is_write_index": true}}}'
+curl -XPOST 'localhost:9200/events/_rollover' -H 'Content-Type: application/json' -d '{"conditions": {"max_age": "1d"}}'
+```
+
+Before version 0.27:
+
+- The time zone was ignored, names of aliases could not have a date, and the next index after `_rollover` had the date of the
+  first one. An index that was made then does not know its name with the date. Roll it over once to
+  `POST events/_rollover/%3Cevents-%7Bnow%2Fd%7D-000002%3E`, and it goes on from there.
+- After `_rollover/<name with a date>`, the alias led to an index that does not exist, and writing to it failed with 404. An alias
+  like that gets the right index when the server starts, and in a cluster with the next change of any alias.
+- The number of a week was another one. `ww` counts as in Elasticsearch now, where the week with January 1 is the first and begins
+  on Sunday, and `YYYY` is its year. `xxxx` is not a year any more, but how far the time zone is from UTC. If names of yours have
+  weeks, look at them before the update. The date of the Monday, as above, is the same everywhere.
+- An index that could not get its aliases was there without them, and the answer was an error.
 
 ## Together with
 
@@ -115,7 +152,8 @@ A name can have a date in it, also where an index is made or deleted: `<logs-{no
   its name, and is open.
 - **[Security](SECURITY.md#roles):** Closing, opening and blocking need `manage`.
 - **[Several clusters](REMOTE.md):** A closed or blocked index of another cluster is like one that does not answer there.
-- **[Several nodes](CLUSTER.md#change-it):** All of them need version 0.25. Before that, `_close` is refused, and the older ones know no block
+- **[Several nodes](CLUSTER.md#change-it):** Names with a date work as before until all nodes have version 0.27. To close indices, all
+  of them need version 0.25. Before that, `_close` is refused, and the older ones know no block
   but `write`. Other blocks that somebody set in an older version, where they did nothing, count from then on.
 
 ## Where the answers differ
@@ -133,3 +171,10 @@ indices. The others are all of one of these kinds:
 
 Not compared there: a single document can be read through the name of a data stream with one index. `wait_for_active_shards` changes
 nothing, because `_close` and `_open` are answered when they are done.
+
+[bench/diff_names.py](../bench/diff_names.py) makes up names with dates, and uses them to create, delete, search, copy, roll over and
+give other names. Of 11,040 requests, 10,717 have the same answer. In the others:
+
+- A wrong name in a `_bulk` only fails what it belongs to, and not the whole request.
+- An unknown time zone is a mistake of the request (400), where Elasticsearch has an internal error (500).
+- If a date puts a `:` into a name, which no index can have, it does not mean another cluster.

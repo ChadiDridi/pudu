@@ -344,6 +344,7 @@ impl Call<'_> {
 
     /// An alias must not let its maker see more of an index than they do without it.
     pub(super) fn no_way_around(&self, alias: &str, index: &str) -> Result<()> {
+        let (alias, index) = (&*date_name(alias)?, &*date_name(index)?);
         let sees = |n: &str| self.who.on(n, index::READ);
         let fine = match (sees(alias), sees(index)) {
             (None, _) => true,

@@ -505,20 +505,28 @@ fn mappings_survive_a_restart() {
 
 /// A server with the files as they are now, which is what another one leaves that ends without warning.
 fn after_a_crash(t: &T) -> T {
-    fn copy(from: &std::path::Path, to: &std::path::Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
             let to = to.join(e.file_name());
-            if e.file_type().unwrap().is_dir() {
-                copy(&e.path(), &to);
+            if e.file_type()?.is_dir() {
+                copy(&e.path(), &to)?;
             } else {
-                std::fs::copy(e.path(), to).unwrap();
+                std::fs::copy(e.path(), to)?;
             }
         }
+        Ok(())
     }
-    let d = dir();
-    copy(&t.dir.join("data"), &d.join("data"));
-    T::with(config(&d), d)
+    // A file can be replaced while the others are copied. Then they do not belong together.
+    for _ in 0..20 {
+        let d = dir();
+        match copy(&t.dir.join("data"), &d.join("data")) {
+            Ok(()) => return T::with(config(&d), d),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+        }
+    }
+    panic!("the files never stay the same");
 }
 
 /// What documents added is known before one of them is read from the log.

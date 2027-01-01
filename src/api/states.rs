@@ -9,7 +9,7 @@ use super::{ok, App, Call, Reply};
 use crate::cluster::wire::Work;
 use crate::error::EsError;
 use crate::storage::blocks::{self, CHANGE, OPEN, READ, SEE};
-use crate::storage::{check_list, check_name, check_start, date_name, Engine, Idx, Scope};
+use crate::storage::{check_list, check_name, check_start, date_name, dated, Engine, Idx, Scope};
 
 /// What a request does with the indices that it names, see `storage::blocks`. And whether patterns stand for closed
 /// ones too.
@@ -56,21 +56,32 @@ pub(super) fn check_deletion(e: &Engine, n: &str) -> Result<()> {
 
 impl Call<'_> {
     /// The path if indices like `<logs-{now/d}>` are made or deleted: with their names of today. This is asked before
-    /// something gets into the log, as older nodes would look for an index that is called so.
-    pub(super) fn dated(&self) -> Result<Option<Vec<String>>> {
-        let [l] = &self.path[..] else { return Ok(None) };
-        if !l.contains('<') || !matches!(self.method.as_str(), "PUT" | "DELETE") || crate::entry::index() > 0
-        {
+    /// something gets into the log, as older nodes would look for an index that is called so. Nodes that are new know
+    /// what to make of a new one, and remember the name.
+    pub(super) fn dated(&self, app: &App) -> Result<Option<Vec<String>>> {
+        let (n, makes) = match (self.method.as_str(), &self.path[..]) {
+            ("DELETE", [_]) => (0, false),
+            ("PUT", [_]) => (0, true),
+            ("POST", [_, api, _]) if api == "_rollover" => (2, true),
+            _ => return Ok(None),
+        };
+        if !self.path[n].contains('<') || crate::entry::index() > 0 {
             return Ok(None);
         }
-        let names: Result<Vec<String>> = l.split(',').map(|n| Ok(date_name(n)?.into_owned())).collect();
+        let names: Result<Vec<String>> =
+            self.path[n].split(',').map(|n| Ok(date_name(n)?.into_owned())).collect();
         let names = names?;
         // What begins like this is not a name, but something else that can be asked for.
-        match self.method == axum::http::Method::PUT {
+        match makes {
             true => names.iter().try_for_each(|n| check_name(n))?,
             false => names.iter().try_for_each(|n| check_start(n))?,
         }
-        Ok(Some(vec![names.join(",")]))
+        if makes && app.engine.cluster().is_none_or(|c| c.level() >= dated::SINCE) {
+            return Ok(None);
+        }
+        let mut path = self.path.clone();
+        path[n] = names.join(",");
+        Ok(Some(path))
     }
 
     /// How this request means the indices that it names.

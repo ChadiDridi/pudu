@@ -319,14 +319,16 @@ fn method_list_is_complete() {
     let r = regex::Regex::new(r#"(?m)^\s*\(?((?:"[^"\n]*"\s*\|?\s*)+)(?:,[^\n]*)?(?:=>|\n|,)"#).unwrap();
     let name = regex::Regex::new(r#""([a-zA-Z_]{2,}\??)""#).unwrap();
     let mut code = BTreeSet::new();
-    let statics = include_str!("statics.rs");
-    let time = &statics[statics.find("fn time_method").unwrap()..statics.find("impl Run").unwrap()];
-    for src in [include_str!("methods.rs"), time] {
+    let times = include_str!("times.rs");
+    let end = times.find("/// The functions of Java's classes").unwrap();
+    for src in [include_str!("methods.rs"), &times[times.find("fn method").unwrap()..end]] {
         for c in r.captures_iter(src) {
             code.extend(name.captures_iter(&c[1]).map(|c| c[1].to_string()));
         }
     }
-    let missing: Vec<_> = code.iter().filter(|n| !methods::is_known(n) && *n != "JSON").collect();
+    // Parts of names and classes begin with a capital letter, and the last one is a function of a class.
+    code.retain(|n| !n.starts_with(char::is_uppercase) && n != "ofPattern");
+    let missing: Vec<_> = code.iter().filter(|n| !methods::is_known(n)).collect();
     assert!(missing.is_empty(), "add to methods.txt: {missing:?}");
     assert!(code.len() > 250);
 }

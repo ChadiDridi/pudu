@@ -20,7 +20,7 @@ the application it watches. A pudu is the smallest deer in the world.
   can be [imported from Kibana](docs/KIBANA.md), and Kibana itself can run on Pudu.
 
 > [!IMPORTANT]
-> Pudu is young (version 0.23). It covers the parts of the Elastic stack that most small setups use,
+> Pudu is young (version 0.27). It covers the parts of the Elastic stack that most small setups use,
 > not all of it: see [what is missing](#what-is-missing).
 
 ## Quick start
@@ -92,12 +92,14 @@ totals, documents, order and every bucket with Elasticsearch 8.17:
 | Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,744 | 207, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
 | The words of documents, `_termvectors` ([diff_vectors.py](bench/diff_vectors.py)) | 16,500 | all | what is left out is [listed](docs/ANALYSIS.md#where-the-answers-differ) |
 | Sets of synonyms that change, and the searches after each change ([diff_synonyms.py](bench/diff_synonyms.py)) | 18,000 | all | what differs is [listed](docs/ANALYSIS.md#where-the-answers-differ) |
+| Names of indices and aliases with a date in them ([diff_names.py](bench/diff_names.py)) | 11,040 | 10,717 | 323, [explained](docs/INDICES.md#where-the-answers-differ) |
 | Indices that are closed or blocked, and all ways to name them ([diff_closed.py](bench/diff_closed.py)) | 9,220 | 9,073 | 147, [explained](docs/INDICES.md#where-the-answers-differ) |
 | What there is and where: `_cluster/state`, `_cluster/stats`, `_segments`, `_recovery` ([diff_state.py](bench/diff_state.py)) | 1,931 | 1,910 | 21, [explained](docs/MONITORING.md#where-the-answers-differ) |
 | How good searches are, `_rank_eval` ([diff_rank.py](bench/diff_rank.py)) | 5,001 | all | what differs is [listed](docs/SEARCH.md#how-good-are-the-hits) |
 | Where the time of a search goes, `profile` without the times ([diff_profile.py](bench/diff_profile.py)) | 4,500 | 4,345 | 155, [explained](docs/SEARCH.md#where-the-answers-differ) |
+| Dates with nanoseconds in queries, sorting, pages and scripts ([diff_nanos.py](bench/diff_nanos.py)) | 15,300 | all | what differs is [listed](docs/SEARCH.md#dates) |
 | ES\|QL and SQL ([diff_table.py](bench/diff_table.py)) | 1,417 | 1,383 | 34, [explained](docs/SQL.md#what-works) |
-| Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,660 | 2,068, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
+| Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,771 | 1,957, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
 | Templates, weights, versions, names of fields, shapes, routing, joins, stored queries, and scripts that change documents ([diff_requests.py](bench/diff_requests.py)) | 2,230 | 1,685 | 545, of which 249 only in what an error says, explained for [searches](docs/SEARCH.md#where-the-answers-differ), [shapes](docs/SHAPES.md#where-the-answers-differ), [joins and scripts](docs/JOINS.md#where-the-answers-differ) and [stored queries](docs/PERCOLATE.md#where-the-answers-differ) |
 
 Percentiles of many values and large distinct counts are estimates in both and may differ by a few percent.
@@ -115,7 +117,7 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `significant_text`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `geohex_grid`, `ip_prefix`, `variable_width_histogram`, `categorize_text`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `children`, `parent`, `sampler`, `diversified_sampler`, `random_sampler`; [details](docs/AGGREGATIONS.md) |
 | Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `boxplot`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `geo_line`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
 | Pipeline aggregations | `derivative`, `cumulative_sum`, `serial_diff`, `moving_fn`, `normalize`, `bucket_script`, `bucket_selector`, `bucket_sort`, and `avg_`, `sum_`, `min_`, `max_`, `stats_`, `extended_stats_` and `percentiles_bucket` |
-| Indices | dynamic and explicit mappings, index and component templates, aliases with write indices and filters, [`_close`, `_open`, `_block`](docs/INDICES.md), data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, [`_cat`](docs/MONITORING.md), `_stats`, [`_segments`, `_recovery`, `_cluster/state`, `_cluster/stats`](docs/MONITORING.md#what-there-is-and-where) |
+| Indices | dynamic and explicit mappings, index and component templates, aliases with write indices and filters, [names with a date](docs/INDICES.md#names-with-a-date), [`_close`, `_open`, `_block`](docs/INDICES.md), data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, [`_cat`](docs/MONITORING.md), `_stats`, [`_segments`, `_recovery`, `_cluster/state`, `_cluster/stats`](docs/MONITORING.md#what-there-is-and-where) |
 | [Ingest pipelines](docs/PIPELINES.md#ingest-pipelines) | `append`, `bytes`, `circle`, `community_id`, `convert`, `csv`, `date`, `date_index_name`, `dissect`, `dot_expander`, `drop`, [`enrich`](docs/ENRICH.md), `fail`, `fingerprint`, `foreach`, `geo_grid`, `geoip`, `grok`, `gsub`, `html_strip`, `ip_location`, `join`, `json`, `kv`, `lowercase`, `network_direction`, `pipeline`, `redact`, `registered_domain`, `remove`, `rename`, `reroute`, `script`, `set`, `sort`, `split`, `terminate`, `trim`, `uppercase`, `uri_parts`, `urldecode`, `user_agent`; `if`, `on_failure`, templates, default and final pipelines, `_simulate` |
 | Scripts | [a subset of Painless](docs/SCRIPTS.md) in searches, aggregations, updates and ingest pipelines; stored scripts |
 | Logstash inputs | [`beats`, `elasticsearch`, `exec`, `file`, `generator`, `heartbeat`, `http`, `http_poller`, `jdbc` (PostgreSQL, MySQL, MariaDB), `kafka`, `redis`, `s3`, `stdin`, `syslog`, `tcp`, `udp`](docs/PIPELINES.md#inputs); codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
@@ -143,7 +145,7 @@ something else. The exception are settings of indices.
 - Processors: `attachment`, `inference`, `set_security_user`.
 - Text analysis: `hunspell`, plugins such as `icu`, `kuromoji` and `phonetic`, and
   [a few filters](docs/ANALYSIS.md#what-there-is-not).
-- `date_nanos` keeps milliseconds.
+- Nanoseconds in ES|QL and SQL, where a `date_nanos` has milliseconds.
 - Aggregations: `frequent_item_sets`, `time_series`, and a few options, see
   [there](docs/AGGREGATIONS.md#what-is-missing).
 

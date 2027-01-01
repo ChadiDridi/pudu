@@ -285,8 +285,12 @@ impl Engine {
     /// Changes the settings of some indices, or of none of them. With `reopen`, also what cannot change as long as
     /// they are open. With `keep`, what they have already stays like that.
     pub fn put_settings(&self, l: &[Arc<Idx>], new: &Value, reopen: bool, keep: bool) -> Result<()> {
-        let new = flat_settings(new);
+        let mut new = flat_settings(new);
         let empty = new.as_object().is_none_or(Map::is_empty);
+        // What `GET /i/_settings` shows can be sent back, but this cannot change.
+        if let Some(o) = new.as_object_mut().filter(|_| entry::level() >= dated::SINCE) {
+            o.shift_remove(dated::PROVIDED);
+        }
         if !are_known() {
             return l.iter().try_for_each(|i| i.put_settings(&new));
         }
@@ -306,7 +310,10 @@ impl Engine {
             let mut want = Map::new();
             for (k, v) in new.as_object().into_iter().flatten() {
                 if v.is_null() && k.contains('*') {
-                    let gone = now.keys().filter(|n| glob(k, n) && !n.starts_with("pudu."));
+                    let stays = |n: &str| {
+                        n.starts_with("pudu.") || n == dated::PROVIDED && entry::level() >= dated::SINCE
+                    };
+                    let gone = now.keys().filter(|n| glob(k, n) && !stays(n));
                     want.extend(gone.map(|k| (k.clone(), Value::Null)));
                 } else if !(keep && now.contains_key(k)) && now.get(k).unwrap_or(&Value::Null) != v {
                     want.insert(k.clone(), v.clone());

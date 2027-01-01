@@ -2,9 +2,56 @@
 
 use chrono::format::{Parsed, StrftimeItems};
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 
 pub fn now_ms() -> i64 {
     crate::entry::now().unwrap_or_else(|| Utc::now().timestamp_millis())
+}
+
+/// A time down to the nanosecond: milliseconds since 1970, and up to 999,999 nanoseconds more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Fine {
+    pub ms: i64,
+    pub rest: u32,
+}
+
+/// Nanoseconds in a millisecond.
+pub const NANOS: i64 = 1_000_000;
+
+impl Fine {
+    /// The last moment of a millisecond.
+    pub const LAST: u32 = NANOS as u32 - 1;
+
+    /// Nanoseconds since 1970, which there are up to the year 2262.
+    pub fn of(ns: i64) -> Fine {
+        Fine { ms: ns.div_euclid(NANOS), rest: ns.rem_euclid(NANOS) as u32 }
+    }
+
+    /// What is too far away for that is as far as there are numbers.
+    pub fn ns(self) -> i64 {
+        let all = i128::from(self.ms) * i128::from(NANOS) + i128::from(self.rest);
+        all.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+    }
+
+    /// Whether `date_nanos` has room for it, and why not.
+    pub fn check(self) -> Result<Fine, String> {
+        let most = Fine::of(i64::MAX);
+        if (Fine::default()..=most).contains(&self) {
+            return Ok(self);
+        }
+        let what = match self > most {
+            true => format!("after {}", Zone::UTC.format_fine(most).trim_end_matches('Z')),
+            false => "before the epoch in 1970".into(),
+        };
+        let date = Zone::UTC.format_short(self);
+        Err(format!("date[{date}] is {what} and cannot be stored in nanosecond resolution"))
+    }
+}
+
+impl From<i64> for Fine {
+    fn from(ms: i64) -> Fine {
+        Fine { ms, rest: 0 }
+    }
 }
 
 /// A time zone: a fixed offset, or a named one with its daylight saving rules.
@@ -37,6 +84,26 @@ impl Zone {
                 use chrono::Offset;
                 i64::from(z.offset_from_utc_datetime(&to_utc(utc).naive_utc()).fix().local_minus_utc()) * 1000
             }
+        }
+    }
+
+    /// The UTC time of a local one as Java has it, which is not where buckets of time end: in the gap when clocks go
+    /// forward, it is as much later as they are then. Of two that fit, it is that with the offset `near`, or the first.
+    pub fn moment(&self, local: i64, near: Option<i64>) -> i64 {
+        let first = self.from_local(local);
+        let Zone::Named(z) = self else { return first };
+        match z.offset_from_local_datetime(&to_utc(local).naive_utc()) {
+            chrono::LocalResult::Single(_) => first,
+            chrono::LocalResult::Ambiguous(_, last) => {
+                use chrono::Offset;
+                let last = i64::from(last.fix().local_minus_utc()) * 1000;
+                if near == Some(last) {
+                    local.saturating_sub(last)
+                } else {
+                    first
+                }
+            }
+            chrono::LocalResult::None => local.saturating_sub(self.offset(first.saturating_sub(1))),
         }
     }
 
@@ -85,6 +152,29 @@ impl Zone {
         let s = format_ms(self.to_local(utc));
         format!("{}{}", s.trim_end_matches('Z'), self.suffix(utc))
     }
+
+    /// The same with as many digits after the milliseconds as it takes.
+    pub fn format_fine(&self, t: Fine) -> String {
+        if t.rest == 0 {
+            return self.format_ms(t.ms);
+        }
+        let s = format_ms(self.to_local(t.ms));
+        let more = format!("{:06}", t.rest);
+        format!("{}{}{}", s.trim_end_matches('Z'), more.trim_end_matches('0'), self.suffix(t.ms))
+    }
+
+    /// The way Java writes it, with three, six or nine digits or none at all.
+    pub fn format_short(&self, t: Fine) -> String {
+        let s = format_ms(self.to_local(t.ms));
+        let (day, ms) = s.trim_end_matches('Z').rsplit_once('.').unwrap_or((&s, "000"));
+        let digits = match (t.rest, ms) {
+            (0, "000") => String::new(),
+            (0, ms) => format!(".{ms}"),
+            (n, ms) if n % 1000 == 0 => format!(".{ms}{:03}", n / 1000),
+            (n, ms) => format!(".{ms}{n:06}"),
+        };
+        format!("{day}{digits}{}", self.suffix(t.ms))
+    }
 }
 
 pub fn to_utc(ms: i64) -> DateTime<Utc> {
@@ -130,12 +220,11 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     None
 }
 
-/// The digits of a second that come after the milliseconds.
-pub fn below_ms(s: &str) -> Option<String> {
-    let at = s.rfind(['.', ','])?;
-    let digits: String = s[at + 1..].chars().take_while(char::is_ascii_digit).skip(3).collect();
-    let digits = digits.trim_end_matches('0');
-    (!digits.is_empty()).then(|| digits.to_string())
+/// The nanoseconds after the milliseconds of a date.
+fn below_ms(s: &str) -> u32 {
+    let digits = s.rfind(['.', ',']).map_or("", |at| &s[at + 1..]);
+    let digits = digits.bytes().take_while(u8::is_ascii_digit).skip(3);
+    digits.chain(std::iter::repeat(b'0')).take(6).fold(0, |n, d| n * 10 + u32::from(d - b'0'))
 }
 
 /// The offset at the end of an ISO-8601 date.
@@ -231,34 +320,37 @@ pub fn parse_math(s: &str, now: i64, round_up: bool) -> Option<i64> {
 /// Like [`parse_math`], with days that start at midnight in `zone`. Dates that carry no
 /// offset of their own are in that zone too.
 pub fn parse_math_in(s: &str, now: i64, round_up: bool, zone: Zone) -> Option<i64> {
-    math(s, now, round_up, zone, &|d, up| read_iso(d, up, zone).or_else(|| d.parse().ok()))
+    let base = |d: &str, up| read_iso(d, up, zone).or_else(|| d.parse::<i64>().ok().map(Fine::from));
+    math(s, now, round_up, zone, &base).map(|t| t.ms)
 }
 
 /// A date of ISO 8601, in `zone` if it has no offset. With `up`, the time it leaves out is the last
 /// there is: a bare day used as an inclusive upper bound covers the whole day.
-pub fn read_iso(d: &str, up: bool, zone: Zone) -> Option<i64> {
+pub fn read_iso(d: &str, up: bool, zone: Zone) -> Option<Fine> {
     let own = d.ends_with('Z') || d.get(10..).is_some_and(|t| t.contains(['+', '-']));
     let ms = parse_iso(d).or_else(|| short(d))?;
-    let ms = match precision(d).filter(|_| up) {
-        Some(u) => add(to_utc(ms), 1, u)?.timestamp_millis() - 1,
-        None => ms,
+    let (ms, rest) = match precision(d).filter(|_| up) {
+        Some(u) => (add(to_utc(ms), 1, u)?.timestamp_millis() - 1, Fine::LAST),
+        None => (ms, below_ms(d)),
     };
-    Some(if own { ms } else { zone.from_local(ms) })
+    Some(Fine { ms: if own { ms } else { zone.moment(ms, None) }, rest })
 }
 
-/// Date math on dates that `base` can read, which rounds up as well if it is told to.
+/// Date math on dates that `base` can read, which rounds up as well if it is told to. Hours are as long as they are
+/// everywhere, but days and what is longer begin and end where clocks say so.
 pub fn math(
     s: &str,
     now: i64,
     round_up: bool,
     zone: Zone,
-    base: &dyn Fn(&str, bool) -> Option<i64>,
-) -> Option<i64> {
+    base: &dyn Fn(&str, bool) -> Option<Fine>,
+) -> Option<Fine> {
     let s = s.trim();
-    let (mut t, ops) = if let Some(rest) = s.strip_prefix("now") {
-        (to_utc(now), rest)
+    let (mut t, mut rest, ops) = if let Some(ops) = s.strip_prefix("now") {
+        (to_utc(now), 0, ops)
     } else if let Some((date, ops)) = s.split_once("||") {
-        (to_utc(base(date, false)?), ops)
+        let t = base(date, false)?;
+        (to_utc(t.ms), t.rest, ops)
     } else {
         return base(s, round_up);
     };
@@ -270,9 +362,15 @@ pub fn math(
         if op == b'/' {
             let unit = *b.get(i)? as char;
             i += 1;
+            let offset = zone.offset(t.timestamp_millis());
             let local = floor(to_utc(zone.to_local(t.timestamp_millis())), unit)?;
-            let edge = if round_up { add(local, 1, unit)? } else { local };
-            t = to_utc(zone.from_local(edge.timestamp_millis()) - i64::from(round_up));
+            let edge = if round_up { add(local, 1, unit)? } else { local }.timestamp_millis();
+            let edge = match unit {
+                's' | 'm' | 'h' | 'H' => edge.checked_sub(offset)?,
+                _ => zone.moment(edge, Some(offset)),
+            };
+            // Up to the last millisecond, and nothing after that, as in Elasticsearch.
+            (t, rest) = (to_utc(edge - i64::from(round_up)), 0);
             continue;
         }
         let sign = match op {
@@ -287,9 +385,38 @@ pub fn math(
         let n: i64 = if start == i { 1 } else { ops[start..i].parse().ok()? };
         let unit = *b.get(i)? as char;
         i += 1;
-        t = add(t, sign * n, unit)?;
+        t = match unit {
+            's' | 'm' | 'h' | 'H' => add(t, sign * n, unit)?,
+            _ => {
+                let ms = t.timestamp_millis();
+                let local = add(to_utc(zone.to_local(ms)), sign * n, unit)?;
+                to_utc(zone.moment(local.timestamp_millis(), Some(zone.offset(ms))))
+            }
+        };
     }
-    Some(t.timestamp_millis())
+    Some(Fine { ms: t.timestamp_millis(), rest })
+}
+
+/// What is wrong with the part of date math that is behind the date.
+pub fn wrong_math(ops: &str) -> Option<String> {
+    let mut rest = ops.chars().peekable();
+    while let Some(op) = rest.next() {
+        if !matches!(op, '/' | '+' | '-') {
+            return Some(format!("operator not supported for date math [{ops}]"));
+        }
+        let mut n = String::new();
+        while let Some(c) = rest.next_if(char::is_ascii_digit) {
+            n.push(c);
+        }
+        let Some(unit) = rest.next() else { return Some(format!("truncated date math [{ops}]")) };
+        if op == '/' && !n.is_empty() && n.trim_start_matches('0') != "1" {
+            return Some(format!("rounding `/` can only be used on single unit types [{ops}]"));
+        }
+        if !matches!(unit, 's' | 'm' | 'h' | 'H' | 'd' | 'w' | 'M' | 'y') {
+            return Some(format!("unit [{unit}] not supported for date math [{ops}]"));
+        }
+    }
+    None
 }
 
 pub fn add(t: DateTime<Utc>, n: i64, unit: char) -> Option<DateTime<Utc>> {
@@ -351,6 +478,16 @@ pub fn parse_duration(s: &str) -> Option<i64> {
     n.checked_mul(mult)
 }
 
+/// The same as nanoseconds, of which there can be fewer than in a millisecond.
+pub fn parse_nanos(s: &str) -> Option<i64> {
+    let (n, of) = s.trim().split_at_checked(s.trim().find(|c: char| !c.is_ascii_digit())?)?;
+    match of {
+        "nanos" => n.parse().ok(),
+        "micros" => n.parse::<i64>().ok()?.checked_mul(1000),
+        _ => parse_duration(s)?.checked_mul(NANOS),
+    }
+}
+
 /// `+01:00`, `-0530`, `Z`, `UTC` to an offset in milliseconds.
 pub fn parse_offset(s: &str) -> Option<i64> {
     if matches!(s, "Z" | "UTC" | "GMT" | "Etc/UTC") {
@@ -362,12 +499,15 @@ pub fn parse_offset(s: &str) -> Option<i64> {
         _ => return None,
     };
     let digits: String = s[1..].chars().filter(|c| *c != ':').collect();
-    if digits.len() != 4 && digits.len() != 2 {
+    if !matches!(digits.len(), 2 | 4) || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let h: i64 = digits[..2].parse().ok()?;
     let m: i64 = if digits.len() == 4 { digits[2..].parse().ok()? } else { 0 };
-    Some(sign * (h * 60 + m) * 60_000)
+    // No place on earth is further away, and Java knows none either. Nodes that did not know that may have to do
+    // the same as this one.
+    let known = m < 60 && h * 60 + m <= 18 * 60;
+    (known || crate::entry::level() < crate::storage::dated::SINCE).then_some(sign * (h * 60 + m) * 60_000)
 }
 
 /// Translates a Joda/Java date pattern (`yyyy-MM-dd HH:mm:ss`) to a chrono format string.
@@ -603,5 +743,80 @@ mod tests {
         assert_eq!(parse_math_in("2024-07-01", now, false, z), Some(t("2024-06-30T22:00:00Z")));
         assert_eq!(parse_math_in("2024-07-01T00:00:00Z", now, false, z), Some(t("2024-07-01T00:00:00Z")));
         assert_eq!(Zone::parse("Nowhere/Else"), None);
+    }
+
+    #[test]
+    fn nanoseconds() {
+        assert_eq!(Fine::of(-1), Fine { ms: -1, rest: 999_999 });
+        for ns in [0, 1, -1, 999_999, NANOS, -NANOS, i64::MAX, i64::MIN] {
+            assert_eq!(Fine::of(ns).ns(), ns);
+        }
+        assert_eq!(Fine { ms: i64::MAX, rest: 5 }.ns(), i64::MAX);
+        assert_eq!(Fine { ms: i64::MIN, rest: 5 }.ns(), i64::MIN);
+        assert!(Fine::of(i64::MAX).check().is_ok() && Fine::default().check().is_ok());
+        let most = Fine::of(i64::MAX);
+        for (wrong, why) in [
+            (Fine { rest: most.rest + 1, ..most }, "is after 2262-04-11T23:47:16.854775807 and"),
+            (Fine::of(-1), "is before the epoch in 1970 and"),
+        ] {
+            assert!(wrong.check().is_err_and(|e| e.contains(why)));
+        }
+        for (s, want) in [
+            ("7nanos", Some(7)),
+            ("7micros", Some(7000)),
+            ("7ms", Some(7 * NANOS)),
+            ("2d", Some(172_800_000 * NANOS)),
+            ("200000d", None),
+            ("7", None),
+            ("7 parsecs", None),
+        ] {
+            assert_eq!(parse_nanos(s), want, "{s}");
+        }
+    }
+
+    #[test]
+    fn clocks_that_change() {
+        let t = |s: &str| parse_iso(s).unwrap();
+        let z = Zone::parse("Europe/Paris").unwrap();
+        // Half an hour into the hour that was left out is half an hour after it.
+        assert_eq!(z.moment(t("2024-03-31T02:30:00Z"), None), t("2024-03-31T01:30:00Z"));
+        assert_eq!(z.moment(t("2024-03-31T03:30:00Z"), None), t("2024-03-31T01:30:00Z"));
+        for (near, want) in [(None, "00"), (Some(7_200_000), "00"), (Some(3_600_000), "01"), (Some(0), "00")]
+        {
+            assert_eq!(z.moment(t("2024-10-27T02:30:00Z"), near), t(&format!("2024-10-27T{want}:30:00Z")));
+        }
+        // There are places where it is only half an hour, and one that left out a whole day.
+        let howe = Zone::parse("Australia/Lord_Howe").unwrap();
+        assert_eq!(howe.moment(t("2024-10-06T02:10:00Z"), None), t("2024-10-05T15:40:00Z"));
+        let apia = Zone::parse("Pacific/Apia").unwrap();
+        assert_eq!(apia.moment(t("2011-12-30T12:00:00Z"), None), t("2011-12-30T22:00:00Z"));
+        for (s, up, want) in [
+            ("2024-03-31T00:30:00Z||/d", false, "2024-03-30T23:00:00Z"),
+            ("2024-03-31T00:30:00Z||/d", true, "2024-03-31T21:59:59.999Z"),
+            ("2024-03-30T02:30:00||+1d", false, "2024-03-31T01:30:00Z"),
+            ("2024-03-30T02:30:00||+24h", false, "2024-03-31T01:30:00Z"),
+            ("2024-03-30T04:30:00||+24h", false, "2024-03-31T03:30:00Z"),
+            ("2024-03-30T04:30:00||+1d", false, "2024-03-31T02:30:00Z"),
+            ("2024-10-27T01:30:00Z||/h", false, "2024-10-27T01:00:00Z"),
+            ("2024-10-27T01:30:00Z||/h", true, "2024-10-27T01:59:59.999Z"),
+            ("2024-10-28T02:30:00||-1d", false, "2024-10-27T01:30:00Z"),
+        ] {
+            assert_eq!(parse_math_in(s, 0, up, z), Some(t(want)), "{s} {up}");
+        }
+    }
+
+    /// Nodes that do the same change have to read it the same way.
+    #[test]
+    fn offsets_far_away() {
+        for (s, now, before) in [
+            ("+18:00", Some(64_800_000), Some(64_800_000)),
+            ("-18:01", None, Some(-64_860_000)),
+            ("+01:75", None, Some(8_100_000)),
+            ("+99", None, Some(356_400_000)),
+        ] {
+            assert_eq!(parse_offset(s), now, "{s}");
+            let old = crate::storage::dated::SINCE - 1;
+            assert_eq!(crate::entry::run(1, 0, old, || parse_offset(s)).ok().flatten(), before, "{s}");
+        }
     }
 }

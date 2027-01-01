@@ -141,6 +141,8 @@ pub enum Of {
     Unsigned,
     Real,
     Date,
+    /// Dates as nanoseconds.
+    Nanos,
     Bool,
     Ip,
     Version,
@@ -165,6 +167,7 @@ fn kind(ctx: &Ctx<'_>, t: &Target, other: Type) -> Of {
         Target::Long(_) => Of::Whole,
         Target::Double(_) => Of::Real,
         Target::Date(_) => Of::Date,
+        Target::Nanos(_) => Of::Nanos,
         Target::Bool(_) => Of::Bool,
         Target::Ip(_) => Of::Ip,
         Target::Version(_) => Of::Version,
@@ -228,17 +231,23 @@ impl<'a> Asked<'a> {
     }
 
     pub fn time(&self, v: &Value) -> Read<i64> {
-        let at =
-            Moment { now: self.now, up: false, zone: self.zone, format: self.format, exactly: self.exactly };
-        self.rules.time(v, &at)
+        self.rules.time(v, &self.moment())
     }
 
-    /// A date that has to mean the same tomorrow.
+    fn moment(&self) -> Moment<'a> {
+        let (now, zone, format, exactly) = (self.now, self.zone, self.format, self.exactly);
+        Moment { now, up: false, zone, format, exactly, counted: false }
+    }
+
+    /// A date that has to mean the same tomorrow, as the number that the column has.
     fn fixed(&self, s: &str) -> Read<i64> {
         if s.starts_with("now") {
             return Err("could not read the current timestamp".into());
         }
-        self.time(&json!(s))
+        if self.of != Of::Nanos {
+            return self.time(&json!(s));
+        }
+        Ok(self.rules.asked(&json!(s), &self.moment())?.check()?.ns())
     }
 
     /// The number that a text stands for.
@@ -268,7 +277,7 @@ impl<'a> Asked<'a> {
     /// The whole number that a text stands for, without what comes after its point.
     fn whole(&self, s: &str) -> Read<Key> {
         match (self.of, s.parse()) {
-            (Of::Date, _) => self.fixed(s).map(Key::I),
+            (Of::Date | Of::Nanos, _) => self.fixed(s).map(Key::I),
             (Of::Unsigned, _) => s.parse().map(Key::unsigned).map_err(|_| no_number(s)),
             (_, Ok(n)) => Ok(Key::I(n)),
             _ => java_double(s).map(|f| Key::I(f.floor() as i64)).ok_or_else(|| no_number(s)),
@@ -313,7 +322,7 @@ impl<'a> Asked<'a> {
             Of::Version => Key::Version(Version(s)),
             Of::Bool => Key::Bool(truth(&s)?),
             Of::Real => Key::real(java_double(&s).ok_or_else(|| no_number(&s))?),
-            Of::Whole | Of::Unsigned | Of::Date => self.whole(&s)?,
+            Of::Whole | Of::Unsigned | Of::Date | Of::Nanos => self.whole(&s)?,
         })
     }
 
@@ -401,7 +410,7 @@ impl<'a> Asked<'a> {
             (Of::Real, v) => self.rounded(v),
             (Of::Bool, Value::Number(n)) => Ok(Key::I(n.as_i64().unwrap_or(0))),
             (Of::Bool, v) => truth(&text(v)).map(|b| Key::I(b.into())),
-            (Of::Whole | Of::Date, Value::Number(n)) => {
+            (Of::Whole | Of::Date | Of::Nanos, Value::Number(n)) => {
                 Ok(Key::I(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64)))
             }
             (_, v) => self.listed(v),

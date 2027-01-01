@@ -1,10 +1,9 @@
 //! Functions of classes (`Math.max`, `Time.at`), dates and formats.
 
-use base64::Engine as _;
-use chrono::{DateTime, Datelike, Timelike, Utc};
-
+use super::times::{self, When};
 use super::{index_of, Block, Map, Op, Res, Run, Ty, V};
 use crate::dates::{self, Zone};
+use base64::Engine as _;
 
 /// Classes a script may name.
 const CLASSES: &[&str] = &[
@@ -28,6 +27,8 @@ const CLASSES: &[&str] = &[
     "Optional",
     "Instant",
     "ZonedDateTime",
+    "LocalDate",
+    "LocalTime",
     "LocalDateTime",
     "ZoneId",
     "ZoneOffset",
@@ -109,7 +110,7 @@ pub fn is_a(v: &V, class: &str) -> bool {
         "FalseClass" => matches!(v, V::Bool(false)),
         "Boolean" => matches!(v, V::Bool(_)),
         "Time" | "Date" | "DateTime" | "LogStash::Timestamp" | "ZonedDateTime" | "Instant" => {
-            matches!(v, V::Time(..))
+            matches!(v, V::Time(_))
         }
         "Regexp" | "Pattern" => matches!(v, V::Regex(_)),
         "Object" => true,
@@ -130,20 +131,6 @@ pub fn base64_decode(s: &str) -> Res<String> {
 pub fn sha256(s: &str) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(s).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub fn strftime(ms: i64, z: Zone, f: &str) -> Res<String> {
-    use std::fmt::Write;
-    let local = dates::to_utc(z.to_local(ms));
-    let suffix = z.suffix(ms);
-    let offset = if suffix == "Z" { "+0000".to_string() } else { suffix.replace(':', "") };
-    let f = f.replace("%z", &offset).replace("%Z", if suffix == "Z" { "UTC" } else { &offset });
-    let f = f
-        .replace("%s", &(ms.div_euclid(1000)).to_string())
-        .replace("%L", &format!("{:03}", ms.rem_euclid(1000)));
-    let mut out = String::new();
-    write!(out, "{}", local.format(&f)).map_err(|_| "bad date format".to_string())?;
-    Ok(out)
 }
 
 /// `printf` with the usual conversions.
@@ -282,119 +269,6 @@ pub(super) fn enum_method(kind: &'static str, n: u32, name: &str, args: &[V]) ->
     }))
 }
 
-fn unit(name: &str) -> Option<i64> {
-    Some(match name.to_ascii_lowercase().trim_end_matches('s') {
-        "milli" => 1,
-        "second" => 1000,
-        "minute" => 60_000,
-        "hour" => 3_600_000,
-        "halfday" => 43_200_000,
-        "day" => 86_400_000,
-        "week" => 604_800_000,
-        _ => return None,
-    })
-}
-
-fn months(t: DateTime<Utc>, n: i64) -> Option<DateTime<Utc>> {
-    let m = chrono::Months::new(n.unsigned_abs().min(120_000) as u32);
-    if n < 0 {
-        t.checked_sub_months(m)
-    } else {
-        t.checked_add_months(m)
-    }
-}
-
-pub(super) fn time_method(ms: i64, z: Zone, name: &str, args: &[V], ruby: bool) -> Res<Option<V>> {
-    let t = dates::to_utc(z.to_local(ms));
-    let i = |n: i64| Ok(Some(V::Int(n)));
-    let num = |v: Option<&V>| match v {
-        Some(V::Int(i)) => Ok(*i),
-        Some(V::Float(f)) => Ok(*f as i64),
-        _ => Err("expected a number".to_string()),
-    };
-    match (name, args) {
-        ("toEpochMilli" | "getMillis" | "millis" | "toMillis" | "getTime", []) => i(ms),
-        ("to_i" | "toEpochSecond" | "getEpochSecond", []) => i(ms.div_euclid(1000)),
-        ("to_f" | "to_r", []) => Ok(Some(V::Float(ms as f64 / 1000.0))),
-        ("getYear" | "year", []) => i(t.year().into()),
-        ("getMonthValue" | "getMonthOfYear" | "monthValue" | "monthOfYear" | "mon", []) => {
-            i(t.month().into())
-        }
-        ("month", []) if ruby => i(t.month().into()),
-        ("month", []) => Ok(Some(V::Obj("Month", t.month()))),
-        ("getDayOfMonth" | "dayOfMonth" | "day" | "mday", []) => i(t.day().into()),
-        ("getHour" | "getHourOfDay" | "hour" | "hourOfDay", []) => i(t.hour().into()),
-        ("getMinute" | "getMinuteOfHour" | "minute" | "minuteOfHour" | "min", []) => i(t.minute().into()),
-        ("getSecond" | "getSecondOfMinute" | "second" | "secondOfMinute" | "sec", []) => i(t.second().into()),
-        ("getMillisOfSecond" | "millisOfSecond", []) => i(ms.rem_euclid(1000)),
-        ("getNano" | "nano" | "nsec", []) => i(ms.rem_euclid(1000) * 1_000_000),
-        ("usec", []) => i(ms.rem_euclid(1000) * 1000),
-        ("getDayOfWeek" | "dayOfWeek" | "getDayOfWeekEnum" | "dayOfWeekEnum", []) => {
-            Ok(Some(V::Obj("DayOfWeek", t.weekday().number_from_monday())))
-        }
-        ("getMonth", []) => Ok(Some(V::Obj("Month", t.month()))),
-        ("wday", []) => i(t.weekday().num_days_from_sunday().into()),
-        ("getDayOfYear" | "dayOfYear" | "yday", []) => i(t.ordinal().into()),
-        ("getHours" | "getMinutes" | "getSeconds", []) => Err("this method of dates is not supported".into()),
-        (
-            "toInstant" | "toLocalDateTime" | "toLocalDate" | "time" | "to_time" | "to_datetime" | "to_date"
-            | "utc" | "gmtime" | "getutc",
-            _,
-        ) => Ok(Some(V::Time(ms, if name.starts_with(['u', 'g']) { Zone::UTC } else { z }))),
-        ("localtime" | "getlocal" | "atZone" | "withZoneSameInstant" | "atOffset", l) => {
-            let z = match l.first() {
-                Some(V::Str(s)) => Zone::parse(s).ok_or_else(|| format!("unknown zone {s}"))?,
-                Some(V::Time(_, z)) => *z,
-                _ => Zone::UTC,
-            };
-            Ok(Some(V::Time(ms, z)))
-        }
-        ("strftime", [V::Str(f)]) => Ok(Some(strftime(ms, z, f)?.into())),
-        ("iso8601" | "xmlschema", _) => {
-            let digits = args.first().map_or(Ok(0), |v| num(Some(v)))?;
-            let f = if digits > 0 { "%Y-%m-%dT%H:%M:%S.%L" } else { "%Y-%m-%dT%H:%M:%S" };
-            Ok(Some((strftime(ms, z, f)? + &z.suffix(ms)).into()))
-        }
-        ("format", [f]) => match f {
-            V::Str(f) => Ok(Some(strftime(ms, z, f)?.into())),
-            _ => Ok(Some(z.format_ms(ms).into())),
-        },
-        ("isBefore", [V::Time(o, _)]) => Ok(Some(V::Bool(ms < *o))),
-        ("isAfter", [V::Time(o, _)]) => Ok(Some(V::Bool(ms > *o))),
-        ("isEqual", [V::Time(o, _)]) => Ok(Some(V::Bool(ms == *o))),
-        ("truncatedTo", [V::Str(u)]) => {
-            let u = unit(u).ok_or("unknown unit")?;
-            let local = z.to_local(ms);
-            Ok(Some(V::Time(z.from_local(local - local.rem_euclid(u)), z)))
-        }
-        ("plus" | "minus", [n, V::Str(u)]) => {
-            let n = num(Some(n))? * unit(u).ok_or("unknown unit")?;
-            Ok(Some(V::Time(if name == "plus" { ms + n } else { ms - n }, z)))
-        }
-        (n, [v]) if n.starts_with("plus") || n.starts_with("minus") => {
-            let (u, sign) = n.strip_prefix("plus").map_or_else(|| (&n[5..], -1), |u| (u, 1));
-            let k = num(Some(v))?.saturating_mul(sign);
-            Ok(match (u, unit(u)) {
-                (_, Some(u)) if u >= 86_400_000 => {
-                    // Days are calendar days, whatever the clocks do.
-                    Some(V::Time(z.from_local(z.to_local(ms) + k.saturating_mul(u)), z))
-                }
-                (_, Some(u)) => Some(V::Time(ms.saturating_add(k.saturating_mul(u)), z)),
-                ("Months" | "Years", _) => {
-                    let k = if u == "Years" { k.saturating_mul(12) } else { k };
-                    let t = months(t, k).ok_or("date out of range")?;
-                    Some(V::Time(z.from_local(t.timestamp_millis()), z))
-                }
-                _ => None,
-            })
-        }
-        _ => {
-            let _ = ruby;
-            Ok(None)
-        }
-    }
-}
-
 impl Run<'_> {
     pub(super) fn class_method(&mut self, c: &str, name: &str, args: Vec<V>, b: Option<&Block>) -> Res {
         let ruby = self.ruby();
@@ -411,9 +285,12 @@ impl Run<'_> {
         };
         let time = |s: &str, z: Zone| -> Res {
             dates::parse_date_in(s, z)
-                .map(|ms| V::Time(ms, z))
+                .map(|ms| When::stamp(ms, z).into())
                 .ok_or_else(|| format!("cannot parse date {s:?}").into())
         };
+        if let Some(v) = times::of_class(c, name, &args)? {
+            return Ok(v);
+        }
         Ok(match (c, name) {
             ("Math", _) => match name {
                 "PI" => V::Float(std::f64::consts::PI),
@@ -645,55 +522,20 @@ impl Run<'_> {
                 let i = args.first().and_then(V::num).unwrap_or(0.0) as usize;
                 self.groups.get(i).cloned().flatten().map_or(V::Null, V::from)
             }
-            ("Instant", "ofEpochMilli") => V::Time(f(0)? as i64, Zone::UTC),
-            ("Instant", "ofEpochSecond") => V::Time((f(0)? * 1000.0) as i64, Zone::UTC),
-            ("Instant" | "ZonedDateTime" | "LocalDateTime", "parse") => time(&text(0)?, Zone::UTC)?,
-            ("Instant" | "ZonedDateTime" | "Time" | "DateTime" | "LogStash::Timestamp", "now") => {
-                V::Time(dates::now_ms(), Zone::UTC)
-            }
-            ("ZonedDateTime" | "LocalDateTime", "ofInstant") => {
-                return self.method(args[0].clone(), "atZone", args[1..].to_vec(), None)
-            }
-            ("ZonedDateTime" | "LocalDateTime", "of")
-            | ("Time", "new" | "utc" | "gm" | "mktime" | "local") => {
+            ("Time", "new" | "utc" | "gm" | "mktime" | "local") => {
                 if args.is_empty() {
-                    return Ok(V::Time(dates::now_ms(), Zone::UTC));
+                    return Ok(When::stamp(dates::now_ms(), Zone::UTC).into());
                 }
                 let n = |i: usize, d: f64| args.get(i).and_then(V::num).unwrap_or(d) as u32;
                 let d = chrono::NaiveDate::from_ymd_opt(f(0)? as i32, n(1, 1.0), n(2, 1.0));
                 let d = d.and_then(|d| d.and_hms_opt(n(3, 0.0), n(4, 0.0), n(5, 0.0))).ok_or("not a date")?;
                 let z = args.last().and_then(|v| if let V::Str(s) = v { Zone::parse(s) } else { None });
                 let z = z.unwrap_or_default();
-                V::Time(z.from_local(d.and_utc().timestamp_millis()), z)
+                When::stamp(z.from_local(d.and_utc().timestamp_millis()), z).into()
             }
-            ("ZoneId" | "ZoneOffset", "of" | "ofHours") => match args.first() {
-                Some(V::Int(h)) => V::from(format!("{:+03}:00", h)),
-                _ => {
-                    let s = text(0)?;
-                    Zone::parse(&s).ok_or_else(|| format!("unknown zone {s}"))?;
-                    s.into()
-                }
-            },
-            ("ZoneOffset", "UTC") => "Z".into(),
-            ("DateTimeFormatter", "ofPattern") => dates::joda_to_chrono(&text(0)?).into(),
-            ("DateTimeFormatter", n) if n.starts_with("ISO_") => match n {
-                "ISO_LOCAL_DATE" | "ISO_DATE" => "%Y-%m-%d".into(),
-                "ISO_LOCAL_TIME" => "%H:%M:%S.%L".into(),
-                "ISO_LOCAL_DATE_TIME" => "%Y-%m-%dT%H:%M:%S.%L".into(),
-                _ => V::Null,
-            },
-            ("ChronoUnit", _) => {
-                let Some((u, n)) = name.split_once('.') else { return Ok(name.into()) };
-                match (unit(u), n, &args[..]) {
-                    (Some(u), "between", [V::Time(a, _), V::Time(z, _)]) => V::Int((z - a) / u),
-                    _ => return Err(unknown()),
-                }
+            ("Time" | "DateTime" | "LogStash::Timestamp", "now") => {
+                When::stamp(dates::now_ms(), Zone::UTC).into()
             }
-            ("Duration", "between") => match &args[..] {
-                // Milliseconds; `toMinutes()` and the like are not there.
-                [V::Time(a, _), V::Time(z, _)] => V::Time(z - a, Zone::UTC),
-                _ => return Err(unknown()),
-            },
             ("System", "currentTimeMillis") => V::Int(dates::now_ms()),
             ("System", "nanoTime") => V::Int(dates::now_ms() * 1_000_000),
             ("UUID", "randomUUID") | ("SecureRandom", "uuid") => {
@@ -722,17 +564,17 @@ impl Run<'_> {
                 Some(t @ V::Time(..)) => t.clone(),
                 _ => {
                     let extra = args.get(1).and_then(V::num).unwrap_or(0.0) / 1000.0;
-                    V::Time((f(0)? * 1000.0 + extra).round() as i64, Zone::UTC)
+                    When::stamp((f(0)? * 1000.0 + extra).round() as i64, Zone::UTC).into()
                 }
             },
             ("LogStash::Timestamp", "new" | "coerce" | "parse_iso8601") => match args.first() {
-                None => V::Time(dates::now_ms(), Zone::UTC),
+                None => When::stamp(dates::now_ms(), Zone::UTC).into(),
                 Some(t @ V::Time(..)) => t.clone(),
                 Some(_) => time(&text(0)?, Zone::UTC)?,
             },
             ("Date", "new") => match args.first() {
-                None => V::Time(dates::now_ms(), Zone::UTC),
-                Some(V::Int(ms)) => V::Time(*ms, Zone::UTC),
+                None => When::stamp(dates::now_ms(), Zone::UTC).into(),
+                Some(V::Int(ms)) => When::stamp(*ms, Zone::UTC).into(),
                 _ => return Err(unknown()),
             },
             ("Time" | "Date" | "DateTime", "parse" | "iso8601") => {
@@ -747,7 +589,8 @@ impl Run<'_> {
                     "%s" => s.parse::<f64>().ok().map(|v| (v * 1000.0) as i64),
                     f => dates::parse_with(&s, f, Zone::UTC),
                 };
-                V::Time(ms.ok_or_else(|| format!("cannot parse date {s:?} as {f:?}"))?, Zone::UTC)
+                let ms = ms.ok_or_else(|| format!("cannot parse date {s:?} as {f:?}"))?;
+                When::stamp(ms, Zone::UTC).into()
             }
             ("JSON" | "LogStash::Json", "parse" | "load") => {
                 let s = text(0)?;

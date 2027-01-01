@@ -2,7 +2,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::dates::{self, Zone};
+use crate::dates::Zone;
 use crate::error::EsError;
 use crate::formats::Format;
 use crate::mapping::{FieldType, Mapping, Seen, Span};
@@ -117,9 +117,9 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
                 | FieldType::Disabled
         )
     );
-    let date = |w: &Wanted, name: &str, ms| match &w.format {
-        Some(Format { date: Ok(f), .. }) => f.write(ms, Zone::UTC),
-        _ => m.rules(name).format().write(ms, Zone::UTC),
+    let date = |w: &Wanted, name: &str, t| match &w.format {
+        Some(Format { date: Ok(f), .. }) => f.write_fine(t, Zone::UTC),
+        _ => m.rules(name).format().write_fine(t, Zone::UTC),
     };
     match v {
         Value::Object(o) if !whole => {
@@ -181,7 +181,7 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
                         };
                         let ends = v.as_object().into_iter().flatten();
                         ends.map(|(k, v)| {
-                            (k.clone(), end(v).map_or(v.clone(), |ms| json!(date(w, &name, ms))))
+                            (k.clone(), end(v).map_or(v.clone(), |t| json!(date(w, &name, t.ms.into()))))
                         })
                         .collect::<Map<_, _>>()
                         .into()
@@ -211,14 +211,7 @@ fn collect(m: &Mapping, v: &Value, path: &str, wanted: &[&Wanted], out: &mut Vec
                         }
                         Seen::Nothing => continue,
                         Seen::Value(v) => v,
-                        Seen::Date(ms) => {
-                            let ns = v.as_str().filter(|_| m.rules(&name).nanos && w.format.is_none());
-                            let s = date(w, &name, ms);
-                            match ns.and_then(dates::below_ms) {
-                                Some(more) => json!(s.replacen('Z', &format!("{more}Z"), 1)),
-                                None => json!(s),
-                            }
-                        }
+                        Seen::Date(t) => json!(date(w, &name, t)),
                         Seen::Point((lat, lon)) if w.from == Whence::Stored => {
                             json!(format!("{lat:?}, {lon:?}"))
                         }

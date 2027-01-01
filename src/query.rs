@@ -18,7 +18,7 @@ use tantivy::schema::{Field, IndexRecordOption, OwnedValue};
 use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader, Term};
 
 use crate::columns::Col;
-use crate::dates::{self, Zone};
+use crate::dates::{self, Fine, Zone};
 use crate::docs::{self, Calc, Decay, DocHost, Env, Failure, Program, Runtime, Type};
 use crate::entry;
 use crate::error::{token, EsError};
@@ -38,9 +38,11 @@ use crate::vector;
 use crate::version::Version;
 use crate::weights::Weights;
 use crate::{geo, shape};
+use edges::Edges;
 use why::Why;
 
 mod ask;
+mod edges;
 mod intervals;
 pub mod kin;
 pub mod marks;
@@ -1278,13 +1280,19 @@ impl<'a> Ctx<'a> {
             "distance_feature" => {
                 only(name, b.as_object(), &["field", "origin", "pivot"])?;
                 let f = text(&b["field"]);
-                let col = self.resolve(&f);
+                let col = self.mapping.exact(self.resolve(&f));
                 let bad =
                     || perr(format!("[distance_feature] cannot use [origin] or [pivot] on field [{f}]"));
                 let (dist, pivot): (Distance, f64) = match &col {
                     Target::Date(_) => {
                         let o = self.date(&col, &json!(text(&b["origin"])), true, None, Zone::UTC)?;
                         let Some(p) = dates::parse_duration(&text(&b["pivot"])) else { return bad() };
+                        (Arc::new(move |c, v| (c.as_i64(v) - o).abs() as f64), p as f64)
+                    }
+                    Target::Nanos(_) => {
+                        let at = self.moment(true, None, Zone::UTC);
+                        let o = self.rules(&col).fine_time(&json!(text(&b["origin"])), &at).or_else(perr)?.ns();
+                        let Some(p) = dates::parse_nanos(&text(&b["pivot"])) else { return bad() };
                         (Arc::new(move |c, v| (c.as_i64(v) - o).abs() as f64), p as f64)
                     }
                     Target::Geo(_) => {
@@ -2205,6 +2213,7 @@ impl<'a> Ctx<'a> {
             | Target::Long(p)
             | Target::Double(p)
             | Target::Date(p)
+            | Target::Nanos(p)
             | Target::Ip(p)
             | Target::Geo(p)
             | Target::Shape(p)
@@ -2253,8 +2262,28 @@ impl<'a> Ctx<'a> {
 
     /// The time that a date in a query means.
     fn date(&self, t: &Target, v: &Value, up: bool, format: Option<&DateFormat>, zone: Zone) -> Result<i64> {
-        let at = Moment { now: self.now, up, zone, format, exactly: self.mapping.reject_malformed };
-        self.rules(t).time(v, &at).or_else(perr)
+        self.rules(t).time(v, &self.moment(up, format, zone)).or_else(perr)
+    }
+
+    fn moment<'t>(&self, up: bool, format: Option<&'t DateFormat>, zone: Zone) -> Moment<'t> {
+        let exactly = self.mapping.reject_malformed;
+        Moment { now: self.now, up, zone, format, exactly, counted: true }
+    }
+
+    /// The dates of a field from one to another, both included. The milliseconds find them, and only those in the
+    /// first and in the last one have to be looked at more closely.
+    fn moments(&self, f: &str, path: String, from: Option<Fine>, to: Option<Fine>, fixed: bool) -> Q {
+        let end = |t: Option<Fine>, of: fn(Fine) -> i64| {
+            let term = |t| Bound::Included(num_term(self.fields.number, &path, &Num::I(of(t))));
+            t.map_or(Bound::Unbounded, term)
+        };
+        let text = || why::range(f, &end(from, Fine::ns), &end(to, Fine::ns));
+        let inner = self.between(end(from, |t| t.ms), end(to, |t| t.ms), fixed);
+        if from.is_none_or(|t| t.rest == 0) && to.is_none_or(|t| t.rest == Fine::LAST) {
+            return self.said(inner, text);
+        }
+        let q = Edges { inner, path: path.clone(), from, to };
+        self.said(Box::new(q), text)
     }
 
     fn number(&self, path: &str, v: &OwnedValue) -> Term {
@@ -2328,7 +2357,7 @@ impl<'a> Ctx<'a> {
                     None => none(),
                 }
             }
-            Target::Date(_) => return self.range(f, same(), same(), None, Zone::UTC),
+            Target::Date(_) | Target::Nanos(_) => return self.range(f, same(), same(), None, Zone::UTC),
             Target::Ip(p) => {
                 if let Some((net, bits)) = s.split_once('/') {
                     let net = fields::ip(&json!(net)).or_else(failed)?;
@@ -2503,7 +2532,27 @@ impl<'a> Ctx<'a> {
                 return perr("Field [_index] does not support [range] queries")
             }
             Target::Index(v) => return Ok(if within(lo, hi, false)(v) { all() } else { none() }),
-            Target::Date(p) => {
+            Target::Date(p) | Target::Nanos(p) => {
+                if let Target::Nanos(p) = self.mapping.exact(of.clone()) {
+                    // What is after the last one there is, or before the first.
+                    let mut beyond = false;
+                    let mut end = |b: End, upper: bool| -> Result<Option<Fine>> {
+                        let Some((v, incl)) = b else { return Ok(None) };
+                        let at = self.moment(upper == incl, format, tz);
+                        let t = self.rules(&of).fine_time(&v, &at).or_else(perr)?;
+                        if incl {
+                            return Ok(Some(t));
+                        }
+                        let next = t.ns().checked_add(if upper { -1 } else { 1 });
+                        beyond |= next.is_none();
+                        Ok(next.map(Fine::of))
+                    };
+                    let (from, to) = (end(lo, false)?, end(hi, true)?);
+                    if beyond {
+                        return Ok(none());
+                    }
+                    return Ok(self.moments(f, p, from, to, fixed));
+                }
                 let i =
                     |b: Option<(i64, bool)>| b.map(|(ms, incl)| (num_term(fs.number, p, &Num::I(ms)), incl));
                 (bound(i(time(lo, false)?)), bound(i(time(hi, true)?)))
@@ -2803,6 +2852,7 @@ impl<'a> Ctx<'a> {
             Target::Long(p)
             | Target::Double(p)
             | Target::Date(p)
+            | Target::Nanos(p)
             | Target::Geo(p)
             | Target::Shape(p)
             | Target::Vector(p, _) => Box::new(ExistsQuery::new(format!("n.{p}"), false)),

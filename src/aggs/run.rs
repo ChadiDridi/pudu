@@ -2031,7 +2031,7 @@ impl Node {
                         let l = docs::values(c, t, d);
                         let nums: Vec<f64> = l.iter().filter_map(V::num).collect();
                         match l.first() {
-                            Some(V::Time(ms, _)) => json!(ms),
+                            Some(V::Time(t)) => json!(t.at.ms),
                             Some(V::Int(_) | V::Float(_)) if l.len() > 1 => {
                                 json!(nums.iter().sum::<f64>() / nums.len() as f64)
                             }

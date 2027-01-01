@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map as Json, Value};
 
-use super::{Host, Map, Script, V};
+use super::{times::When, Host, Map, Script, V};
 use crate::dates;
 use crate::event::{Event, Path, Template};
 use crate::ingest::doc::{check_about, class, Doc, ABOUT};
@@ -35,7 +35,7 @@ fn value(e: &Event, p: &str) -> V {
         None => V::Null,
         Some(v) if p == "@timestamp" => {
             let ms = v.as_str().map_or_else(|| v.as_i64(), dates::parse_date);
-            ms.map_or(V::from(v), |ms| V::Time(ms, dates::Zone::UTC))
+            ms.map_or(V::from(v), |ms| When::stamp(ms, dates::Zone::UTC).into())
         }
         Some(v) => v.into(),
     }
@@ -43,7 +43,7 @@ fn value(e: &Event, p: &str) -> V {
 
 fn json(v: &V) -> Value {
     match v {
-        V::Time(ms, _) => dates::format_ms(*ms).into(),
+        V::Time(t) => dates::format_ms(t.at.ms).into(),
         v => v.json(),
     }
 }
@@ -154,7 +154,7 @@ impl Host for EventHost<'_> {
                 V::Null
             }
             "cancelled?" => V::Bool(*cancelled),
-            "timestamp" => V::Time(e.timestamp(), dates::Zone::UTC),
+            "timestamp" => When::stamp(e.timestamp(), dates::Zone::UTC).into(),
             "timestamp=" => {
                 e.set(&Path::new("@timestamp"), json(args.first().unwrap_or(&V::Null)));
                 V::Null

@@ -43,11 +43,14 @@ use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
 use crate::{dates, enrich, entry, error::EsError, security};
 pub use blocks::Scope;
+pub use dated::{check_start, date_name};
+use dated::{following, is_dated, PROVIDED, SINCE};
 pub use routes::Routes;
 use row::Row;
 
 pub mod abroad;
 pub mod blocks;
+pub mod dated;
 pub mod loose;
 pub mod restore;
 mod routes;
@@ -389,8 +392,10 @@ const PARTS: &str = "pudu.parts";
 /// The setting that says how fields are read, see `mapping::READS`. Indices of version 0.8 and older
 /// do not have it, and go on as they were.
 const READS: &str = "pudu.reads";
+/// The alias that an index was made for by a rollover.
+const ROLLS: &str = "pudu.rolls";
 /// Settings that nobody can change from outside.
-const OWN: [&str; 4] = [PARTS, READS, WORDS, blocks::CLOSED];
+const OWN: [&str; 5] = [PARTS, READS, WORDS, blocks::CLOSED, ROLLS];
 
 /// What is known about an index when it is created.
 struct New {
@@ -1954,6 +1959,7 @@ pub fn mapping_for(cfg: &Config, name: &str, settings: &Value) -> Result<Mapping
     m.ignore_beyond = is("mapping.total_fields.ignore_dynamic_beyond_limit", "true");
     let reads = settings.get(READS).and_then(Value::as_u64).unwrap_or(1);
     (m.modern, m.analyzed, m.versions, m.routed) = (reads >= 2, reads >= 3, reads >= 4, reads >= 5);
+    m.fine = reads >= 6;
     match setting(settings, "query.default_field") {
         None | Some(Value::Null) => {}
         Some(Value::Array(l)) => m.usual = l.iter().map(text).collect(),
@@ -2085,8 +2091,17 @@ const TMP: &str = ".tmp-";
 const DEL: &str = ".del-";
 
 pub fn check_name(name: &str) -> Result<()> {
+    let Some(why) = fault(name, false) else { return Ok(()) };
+    let e = EsError::bad("invalid_index_name_exception", format!("Invalid index name [{name}], {why}"));
+    let mut more = Map::new();
+    more.insert("index".into(), json!(name));
+    Err(e.with(more).into())
+}
+
+/// Why nothing can have a name. Those of aliases are not those of directories, and can have capital letters.
+fn fault(name: &str, alias: bool) -> Option<&'static str> {
     const NOT: &str = "\"<*?>|,/\\ ";
-    let why = match name {
+    Some(match name {
         "" => "must not be empty",
         "." | ".." => "must not be '.' or '..'",
         n if n.contains('#') => "must not contain '#'",
@@ -2096,25 +2111,12 @@ pub fn check_name(name: &str) -> Result<()> {
             "must not contain the following characters ['\"','<','*','?','>','|',',','/','\\',' ']"
         }
         n if n.contains(char::is_control) => "must not contain control characters",
-        n if n.contains(char::is_uppercase) => "must be lowercase",
-        n if n.len() > 200 => "index name is too long, more than 200 bytes",
+        n if n.contains(char::is_uppercase) && !alias => "must be lowercase",
+        n if n.len() > 200 && !alias => "index name is too long, more than 200 bytes",
+        n if n.len() > 255 => "is too long, more than 255 bytes",
         n if n.starts_with(TMP) || n.starts_with(DEL) => "is reserved",
-        _ => return Ok(()),
-    };
-    let e = EsError::bad("invalid_index_name_exception", format!("Invalid index name [{name}], {why}"));
-    let mut more = Map::new();
-    more.insert("index".into(), json!(name));
-    Err(e.with(more).into())
-}
-
-/// No index has a name like this, and nobody should get fewer of them without hearing that.
-pub fn check_start(name: &str) -> Result<(), EsError> {
-    if !name.starts_with('_') {
-        return Ok(());
-    }
-    let m = format!("Invalid index name [{name}], must not start with '_'.");
-    let more = Map::from_iter([("index".to_string(), json!(name))]);
-    Err(EsError::bad("invalid_index_name_exception", m).with(more))
+        _ => return None,
+    })
 }
 
 /// The names and patterns of a list like `a*,-ab`, and whether each is to be left out of what those before it stand
@@ -2171,32 +2173,9 @@ fn matches_template(t: &Value, name: &str) -> bool {
     }
 }
 
-/// Index names with a date in them: `<logs-{now/d}>`, `<logs-{now/M{yyyy.MM}}>`.
-pub(crate) fn date_name(s: &str) -> Result<std::borrow::Cow<'_, str>> {
-    let Some(inner) = s.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
-        return Ok(s.into());
-    };
-    let bad = || EsError::bad("invalid_index_name_exception", format!("bad date math in [{s}]"));
-    let mut out = String::new();
-    let mut rest = inner;
-    while let Some(i) = rest.find('{') {
-        out.push_str(&rest[..i]);
-        let mut depth = 0;
-        let end = rest[i..].find(|c| {
-            depth += i32::from(c == '{') - i32::from(c == '}');
-            depth == 0
-        });
-        let body = &rest[i + 1..i + end.ok_or_else(bad)?];
-        let (math, format) = match body.split_once('{') {
-            Some((m, f)) => (m, f.trim_end_matches('}').split('|').next().unwrap_or("")),
-            None => (body, "yyyy.MM.dd"),
-        };
-        let t = dates::parse_math(math, dates::now_ms(), false).ok_or_else(bad)?;
-        out.push_str(&dates::to_utc(t).format(&dates::joda_to_chrono(format)).to_string());
-        rest = &rest[i + end.unwrap_or(0) + 1..];
-    }
-    out.push_str(rest);
-    Ok(out.into())
+/// All aliases as they are kept.
+fn alias_section(all: BTreeMap<String, Map<String, Value>>) -> BTreeMap<String, Value> {
+    all.into_iter().map(|(a, t)| (a, Value::Object(t))).collect()
 }
 
 /// One step of an `_aliases` request.
@@ -2282,6 +2261,12 @@ impl Engine {
         if e.cfg.cluster.is_none() {
             // A crash may have come between a set of synonyms and the indices that need it.
             e.renew_all()?;
+            if e.aliases().values().any(|t| t.keys().any(|i| is_dated(i))) {
+                let all = e.aliases_now();
+                let mut s = e.state.write();
+                s.sections.insert("aliases".into(), alias_section(all));
+                e.save_state(&s)?;
+            }
         }
         Ok(e)
     }
@@ -2616,6 +2601,7 @@ impl Engine {
                 check_start(part)?;
             }
             if let Some(ex) = part.strip_prefix('-').filter(|_| patterns) {
+                let ex = &*date_name(ex)?;
                 let behind = self.shown_streams(ex, true);
                 out.retain(|n, _| !glob(ex, n) && !behind.contains(n));
                 continue;
@@ -2722,8 +2708,8 @@ impl Engine {
     }
 
     /// The index to write to, created from the matching template if needed.
-    pub fn write_target(&self, name: &str) -> Result<Arc<Idx>> {
-        let name = &*date_name(name)?;
+    pub fn write_target(&self, given: &str) -> Result<Arc<Idx>> {
+        let name = &*date_name(given)?;
         if let Some(i) = self.existing_target(name)? {
             return Ok(i);
         }
@@ -2733,7 +2719,7 @@ impl Engine {
         let made = if self.template_for(name).is_some_and(|t| t["data_stream"].is_object()) {
             self.create_stream(name).map(|_| ())
         } else {
-            self.create(name, &json!({})).map(|_| ())
+            self.create(if entry::level() >= SINCE { given } else { name }, &json!({})).map(|_| ())
         };
         match made {
             // Somebody else was faster.
@@ -2815,7 +2801,7 @@ impl Engine {
         let day = dates::to_utc(dates::now_ms()).format("%Y.%m.%d");
         let index = format!(".ds-{name}-{day}-{generation:06}");
         let time = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}}}});
-        let i = self.create_from(&index, &time, name, true)?;
+        let i = self.create_from(&index, &time, name, json!({"hidden": true}))?;
         let add = |d: &mut Value| {
             d["generation"] = json!(generation);
             if let Some(l) = d["indices"].as_array_mut() {
@@ -2832,17 +2818,29 @@ impl Engine {
         Ok(i)
     }
 
-    /// The name the index after `old` gets: `logs-000001` is followed by `logs-000002`.
-    pub fn next_name(&self, old: &str) -> Result<String> {
-        match old.rsplit_once('-') {
-            Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
-                Ok(format!("{base}-{:06}", n.parse::<u64>().unwrap_or(0) + 1))
-            }
-            _ => {
-                let m = format!("index name [{old}] does not match pattern '^.*-\\d+$'");
-                Err(EsError::bad("illegal_argument_exception", m).into())
-            }
+    /// The name that the index after `old` gets, which may have a date in it. `logs-000001` is followed by
+    /// `logs-000002`.
+    pub fn next_name(&self, old: &Idx) -> Result<String> {
+        let given = setting(&old.settings.read(), PROVIDED).and_then(Value::as_str).map(str::to_string);
+        following(
+            &given.filter(|n| entry::level() >= SINCE && is_dated(n)).unwrap_or_else(|| old.name.clone()),
+        )
+    }
+
+    /// The machine may have stopped in the middle of a rollover. Then the next index is there, but nobody knows it, and
+    /// it would be in the way of all that follow. A cluster does all of it or nothing.
+    fn forget_rollover(&self, alias: &str, next: &str) -> Result<()> {
+        let Some(i) = self.index(next).filter(|_| entry::index() == 0) else { return Ok(()) };
+        let made = setting(&i.settings.read(), ROLLS) == Some(&json!(alias));
+        if !made || self.aliases().get(alias).is_some_and(|t| t.contains_key(next)) {
+            return Ok(());
         }
+        i.refresh()?;
+        if i.snapshot().num_docs() > 0 {
+            return Ok(());
+        }
+        eprintln!("warning: a rollover of {alias} was not finished, {next} is made again");
+        self.delete(next)
     }
 
     /// Makes an alias or data stream write to a new index. Returns the old and the new one.
@@ -2859,8 +2857,14 @@ impl Engine {
             let m = format!("rollover target [{target}] is not an alias or data stream");
             return Err(EsError::bad("illegal_argument_exception", m).into());
         }
-        let name = new.map_or_else(|| self.next_name(&old.name), |n| Ok(n.to_string()))?;
-        self.create(&name, body)?;
+        let next = new.map_or_else(|| self.next_name(&old), |n| Ok(n.to_string()))?;
+        let name = if entry::level() >= SINCE {
+            self.forget_rollover(target, &date_name(&next)?)?;
+            self.create_from(&next, body, &next, json!({ROLLS: target}))?.name.clone()
+        } else {
+            self.create(&next, body)?;
+            next
+        };
         let named = self.naming.lock();
         let mut t = self.aliases().remove(target).unwrap_or_default();
         let keeps = t.get(&old.name).is_some_and(|o| o.get("is_write_index").is_some());
@@ -2894,12 +2898,13 @@ impl Engine {
     }
 
     pub fn create(&self, name: &str, body: &Value) -> Result<Arc<Idx>> {
-        self.create_from(name, body, name, false)
+        self.create_from(name, body, name, json!({}))
     }
 
-    /// Creates an index with the templates for `like`.
-    fn create_from(&self, name: &str, body: &Value, like: &str, hidden: bool) -> Result<Arc<Idx>> {
-        let name = &*date_name(name)?;
+    /// Creates an index with the templates for `like`, and with some settings that nobody can choose.
+    fn create_from(&self, given: &str, body: &Value, like: &str, own: Value) -> Result<Arc<Idx>> {
+        let name = &*date_name(given)?;
+        let like = if like == given && entry::level() >= SINCE { name } else { like };
         check_name(name)?;
         let _g = self.admin.lock();
         if let Some(i) = self.index(name) {
@@ -2920,11 +2925,15 @@ impl Engine {
                 deep_merge(&mut settings, &flat_settings(s));
             }
         }
-        if hidden {
-            settings["hidden"] = json!(true);
-        }
         if let Some(o) = settings.as_object_mut() {
             OWN.iter().for_each(|k| drop(o.shift_remove(*k)));
+            if entry::level() >= SINCE {
+                o.shift_remove(PROVIDED);
+                if is_dated(given) {
+                    o.insert(PROVIDED.into(), json!(given));
+                }
+            }
+            o.extend(own.as_object().cloned().unwrap_or_default());
             if entry::reads() > 1 {
                 o.insert(READS.into(), json!(entry::reads()));
             }
@@ -2995,7 +3004,13 @@ impl Engine {
                 actions.push(AliasAction::Add(alias.clone(), name.to_string(), o.clone()));
             }
         }
-        self.alias_all(&actions)?;
+        if let Err(e) = self.alias_all(&actions) {
+            // It is not what somebody asked for, and its name would be in the way of the next one.
+            if entry::level() >= SINCE {
+                self.remove(name)?;
+            }
+            return Err(e);
+        }
         Ok(idx)
     }
 
@@ -3148,6 +3163,11 @@ impl Engine {
     pub fn delete(&self, name: &str) -> Result<()> {
         guard(&self.cfg)?;
         let _g = self.admin.lock();
+        self.remove(name)
+    }
+
+    /// The same for who holds `admin`.
+    fn remove(&self, name: &str) -> Result<()> {
         if self.index(name).is_none() {
             return Err(EsError::index_not_found(name).into());
         }
@@ -3163,7 +3183,7 @@ impl Engine {
         // is gone.
         let named = self.naming.lock();
         let mut actions = Vec::new();
-        for (a, t) in self.aliases() {
+        for (a, t) in self.aliases_now() {
             if t.contains_key(name) {
                 actions.push(AliasAction::Remove(a, name.to_string()));
             }
@@ -3199,6 +3219,15 @@ impl Engine {
         Ok(())
     }
 
+    /// The aliases for who changes them, with those repaired that lead nowhere.
+    fn aliases_now(&self) -> BTreeMap<String, Map<String, Value>> {
+        let mut all = self.aliases();
+        if entry::level() >= SINCE {
+            dated::fill_in(&mut all, &self.all());
+        }
+        all
+    }
+
     /// Changes aliases: all of them, or none if one is wrong.
     pub fn alias_all(&self, actions: &[AliasAction]) -> Result<()> {
         let _n = self.naming.lock();
@@ -3210,7 +3239,7 @@ impl Engine {
         if actions.is_empty() {
             return Ok(());
         }
-        let mut all = self.aliases();
+        let mut all = self.aliases_now();
         for a in actions {
             match a {
                 AliasAction::Add(alias, index, o) => {
@@ -3218,13 +3247,9 @@ impl Engine {
                         // Somebody was faster to delete it.
                         return Err(EsError::index_not_found(index).into());
                     }
-                    check_name(alias)?;
-                    if self.index(alias).is_some() || self.stream(alias).is_some() {
-                        let msg = format!(
-                            "an index or data stream exists with the same name as the alias [{alias}]"
-                        );
-                        return Err(EsError::bad("invalid_alias_name_exception", msg).into());
-                    }
+                    let alias =
+                        &if entry::level() < SINCE { alias.clone() } else { date_name(alias)?.into() };
+                    self.check_alias(alias, index)?;
                     let mut opts = Map::new();
                     for (k, v) in o.as_object().into_iter().flatten() {
                         match k.as_str() {
@@ -3284,8 +3309,27 @@ impl Engine {
         all.retain(|_, t| !t.is_empty());
         guard(&self.cfg)?;
         let mut s = self.state.write();
-        s.sections.insert("aliases".into(), all.into_iter().map(|(a, t)| (a, Value::Object(t))).collect());
+        s.sections.insert("aliases".into(), alias_section(all));
         self.save_state(&s)
+    }
+
+    /// Whether an index can have an alias with this name.
+    fn check_alias(&self, alias: &str, index: &str) -> Result<()> {
+        let bad = |why: &str| {
+            let m = format!("Invalid alias name [{alias}]: {why}");
+            Err(EsError::bad("invalid_alias_name_exception", m).into())
+        };
+        if let Some(why) = fault(alias, entry::level() >= SINCE) {
+            return bad(why);
+        }
+        if alias == index {
+            let m = format!("alias name [{alias}] self-conflicts with index name");
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
+        if self.index(alias).is_some() || self.stream(alias).is_some() {
+            return bad("an index or data stream exists with the same name as the alias");
+        }
+        Ok(())
     }
 
     /// Puts the logs of all indices on disk.

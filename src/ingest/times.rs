@@ -6,7 +6,7 @@ use super::doc::{Doc, Field, Path};
 use super::fail::Fail;
 use super::opts::Opts;
 use super::run::{Does, Flow};
-use crate::dates::Zone;
+use crate::dates::{Fine, Zone, NANOS};
 use crate::fields::java_double;
 use crate::formats::{DateFormat, Names};
 use crate::mustache::{java, Template};
@@ -33,15 +33,16 @@ impl Way {
         })
     }
 
-    fn read(&self, s: &str, zone: Zone, names: Names) -> Option<i64> {
+    fn read(&self, s: &str, zone: Zone, names: Names) -> Option<Fine> {
         match self {
             Way::Iso(f) => f.exactly(s, false, zone),
-            Way::Seconds => java_double(s).filter(|f| f.is_finite()).map(|f| (f * 1000.0) as i64),
-            Way::Millis => s.parse().ok(),
+            Way::Seconds => java_double(s).filter(|f| f.is_finite()).map(|f| ((f * 1000.0) as i64).into()),
+            Way::Millis => s.parse::<i64>().ok().map(Fine::from),
             Way::Tai => {
                 let s = s.strip_prefix('@').unwrap_or(s);
                 let part = |a, b| i64::from_str_radix(s.get(a..b)?, 16).ok();
-                Some(part(1, 16)? * 1000 - 10_000 + part(16, 24)? / 1_000_000)
+                let n = part(16, 24)?;
+                Some(Fine { ms: part(1, 16)? * 1000 - 10_000 + n / NANOS, rest: (n % NANOS) as u32 })
             }
             // The current year, if there is none.
             Way::Pattern(f) => f.in_words(s, zone, names),
@@ -88,10 +89,10 @@ fn names(s: &str) -> Result<Names, Fail> {
     Ok(Names::find(s).unwrap_or(Names::none()))
 }
 
-fn read(ways: &[Way], v: &Value, zone: Zone, names: Names) -> Result<i64, Fail> {
+fn read(ways: &[Way], v: &Value, zone: Zone, names: Names) -> Result<Fine, Fail> {
     let s = java(v);
-    let ms = if v.is_null() { None } else { ways.iter().find_map(|w| w.read(&s, zone, names)) };
-    ms.ok_or_else(|| Fail::arg(format!("unable to parse date [{s}]")))
+    let t = if v.is_null() { None } else { ways.iter().find_map(|w| w.read(&s, zone, names)) };
+    t.ok_or_else(|| Fail::arg(format!("unable to parse date [{s}]")))
 }
 
 pub fn date(o: &mut Opts) -> Made {
@@ -119,11 +120,11 @@ pub fn date(o: &mut Opts) -> Made {
         let p = field.at(d)?;
         let v = d.get(&p)?;
         let (zone, words) = (zone_of.get(d, zone)?, words.get(d, names)?);
-        let ms = read(&ways, &v, zone, words)?;
+        let t = read(&ways, &v, zone, words)?;
         let s = match &out {
-            None => crate::formats::iso_in(ms, zone),
+            None => crate::formats::iso_in(t.ms, zone),
             // Elasticsearch writes without the names of any language.
-            Some(f) => f.write_with(ms, zone, Names::none()),
+            Some(f) => f.write_with(t, zone, Names::none()),
         };
         drop(v);
         let to = target.at(d)?;
@@ -154,11 +155,11 @@ pub fn index_name(o: &mut Opts) -> Made {
     let zone_name = zone_text.unwrap_or_else(|| "UTC".into());
     let known = form.fixed().and_then(|s| DateFormat::parse(s).ok());
     Ok(Box::new(move |d, _| {
-        let ms = read(&ways, &*d.get(&*field.at(d)?)?, zone_of, words)?;
+        let t = read(&ways, &*d.get(&*field.at(d)?)?, zone_of, words)?;
         let (before, form, round) = (d.render(&before)?, d.render(&form)?, d.render(&round)?);
         let day = match &known {
-            Some(f) => f.write_with(ms, zone_of, Names::none()),
-            None => DateFormat::parse(&form).map_err(Fail::arg)?.write_with(ms, zone_of, Names::none()),
+            Some(f) => f.write_with(t, zone_of, Names::none()),
+            None => DateFormat::parse(&form).map_err(Fail::arg)?.write_with(t, zone_of, Names::none()),
         };
         let name = format!("<{before}{{{day}||/{round}{{{form}|{zone_name}}}}}>");
         d.set(&Path::new("_index")?, name.into())?;

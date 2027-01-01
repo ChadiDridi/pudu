@@ -25,9 +25,10 @@ thread_local! {
 /// type `long`, since 8 there are `rank_feature`, `rank_features` and `sparse_vector`, and versions are in
 /// their own order, since 9 documents keep their routing, and there is the field type `join`, since 10
 /// there is `percolator`, since 11 `geo_shape`, since 12 roles can hide fields, since 13 synonyms can change, see
-/// `storage::words`, and since 14 indices can be closed, see `storage::blocks`. 6 was only about searches, see
+/// `storage::words`, since 14 indices can be closed, see `storage::blocks`, and since 15 names can have dates in more
+/// places, see `storage::dated`, and there are nanoseconds in the index. 6 was only about searches, see
 /// `cluster::levels`.
-pub const LEVEL: u64 = 14;
+pub const LEVEL: u64 = 15;
 
 /// Runs `f` as the application of log entry `index`, written at `now` for nodes that understand
 /// `level`. An error means that this node could not do what the others did.
@@ -62,6 +63,7 @@ pub fn reads() -> u64 {
         n @ 0..3 => n,
         3..8 => 3,
         8 => 4,
+        9..15 => 5,
         _ => crate::mapping::READS,
     }
 }
@@ -155,6 +157,15 @@ pub fn check(e: &anyhow::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An index is the same on all nodes, and the old ones cannot make the newest kind.
+    #[test]
+    fn what_indices_are_like() {
+        for (level, like) in [(3, 3), (8, 4), (9, 5), (14, 5), (15, 6), (LEVEL, crate::mapping::READS)] {
+            assert_eq!(run(1, 0, level, reads).unwrap(), like, "{level}");
+        }
+        assert_eq!(reads(), crate::mapping::READS);
+    }
 
     #[test]
     fn the_same_on_every_node() {

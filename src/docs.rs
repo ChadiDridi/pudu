@@ -16,13 +16,13 @@ use tantivy::store::StoreReader;
 use tantivy::{DocId, SegmentReader};
 
 use crate::columns::Col;
-use crate::dates::{self, Zone};
+use crate::dates::{self, Fine, Zone};
 use crate::error::EsError;
 use crate::fields::Rules;
 use crate::mapping::{Mapping, Target};
 use crate::query::shapes::Drawings;
 use crate::scan::Numbers;
-use crate::script::{self, event::given, Host, Script, V};
+use crate::script::{self, event::given, times::When, Host, Script, V};
 use crate::storage::row::Row;
 use crate::storage::Fields;
 use crate::{geo, vector};
@@ -477,6 +477,7 @@ impl DocHost {
                     }
                     _ => {}
                 }
+                let t = self.env.mapping.exact(t);
                 let col = Col::open(&self.reader, &t).map_err(|e| e.to_string())?;
                 let c = Rc::new((t, col));
                 self.cols.borrow_mut().insert(name.into(), c.clone());
@@ -680,13 +681,13 @@ impl Host for DocHost {
                 let (d, scale, offset) = if f.starts_with("decayNumeric") {
                     (n(4)? - n(0)?, n(1)?, n(2)?)
                 } else if f.starts_with("decayDate") {
-                    let V::Time(at, _) = v else { return Err(bad()) };
+                    let V::Time(t) = v else { return Err(bad()) };
                     let from = dates::parse_math(&origin.text(), self.env.now, false).ok_or_else(bad)?;
                     let span = |v: &V| match v.num() {
                         Some(0.0) => Some(0.0),
                         _ => dates::parse_duration(&v.text()).map(|n| n as f64),
                     };
-                    ((at - from) as f64, span(scale).ok_or_else(bad)?, span(offset).ok_or_else(bad)?)
+                    ((t.at.ms - from) as f64, span(scale).ok_or_else(bad)?, span(offset).ok_or_else(bad)?)
                 } else {
                     let p = |v: &V| geo::point(&v.json()).ok_or_else(bad);
                     let len = |v: &V| geo::length(&v.json()).ok_or_else(bad);
@@ -709,7 +710,8 @@ pub fn values(col: &Col, t: &Target, d: DocId) -> Vec<V> {
     let mut raw = Vec::new();
     col.each_number(&[d], |_, r| raw.push(r));
     let show = |r: u64| match (t, ty) {
-        (Target::Date(_), _) | (_, Some(Type::Date)) => V::Time(col.as_i64(r), Zone::UTC),
+        (Target::Date(_), _) | (_, Some(Type::Date)) => When::of_field(col.as_i64(r).into()).into(),
+        (Target::Nanos(_), _) => When::of_field(Fine::of(col.as_i64(r))).into(),
         (Target::Geo(_), _) | (_, Some(Type::Geo)) => {
             let (lat, lon) = geo::unpack(r as i64);
             V::map([("lat".to_string(), V::Float(lat)), ("lon".to_string(), V::Float(lon))].into())
@@ -820,7 +822,7 @@ impl Calc {
             let exactly = self.host.env.mapping.reject_malformed;
             for v in &found {
                 match self.ty {
-                    Type::Date => out.extend(self.rules.date(v, exactly).map(|ms| ms as u64)),
+                    Type::Date => out.extend(self.rules.date(v, exactly).map(|t| t.ms as u64)),
                     _ => out.extend(self.raw(&V::from(v))),
                 }
             }
@@ -854,18 +856,18 @@ impl Calc {
                 v => u64::from(v.text() == "true"),
             },
             Type::Double => match v {
-                V::Time(ms, _) => (*ms as f64).to_bits(),
+                V::Time(t) => (t.at.ms as f64).to_bits(),
                 V::Bool(b) => f64::from(u8::from(*b)).to_bits(),
                 _ => num()?.to_bits(),
             },
             Type::Long => match v {
                 V::Int(i) => *i as u64,
-                V::Time(ms, _) => *ms as u64,
+                V::Time(t) => t.at.ms as u64,
                 _ => num()? as i64 as u64,
             },
             Type::Date => match v {
                 V::Int(i) => *i as u64,
-                V::Time(ms, _) => *ms as u64,
+                V::Time(t) => t.at.ms as u64,
                 V::Float(f) => *f as i64 as u64,
                 v => dates::parse_date(&v.text())? as u64,
             },

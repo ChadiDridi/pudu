@@ -163,10 +163,15 @@ fn ty(n: &str) -> Option<Ty> {
         "List" | "ArrayList" | "Collection" | "Set" | "HashSet" | "Iterable" => Ty::List,
         "Map" | "HashMap" | "TreeMap" | "LinkedHashMap" => Ty::Map,
         "Number" => Ty::Number,
-        "ZonedDateTime" | "Instant" | "JodaCompatibleZonedDateTime" => Ty::Time,
+        "ZonedDateTime"
+        | "Instant"
+        | "JodaCompatibleZonedDateTime"
+        | "LocalDateTime"
+        | "LocalDate"
+        | "LocalTime"
+        | "Duration" => Ty::Time,
         "def" | "Object" | "Entry" | "Iterator" | "Matcher" | "Pattern" | "StringBuilder" | "Optional"
-        | "ZoneId" | "DateTimeFormatter" | "GeoPoint" | "Duration" | "LocalDateTime" | "LocalDate"
-        | "DayOfWeek" | "Month" => Ty::Any,
+        | "ZoneId" | "DateTimeFormatter" | "GeoPoint" | "DayOfWeek" | "Month" => Ty::Any,
         _ => return None,
     })
 }

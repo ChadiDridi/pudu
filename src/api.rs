@@ -32,8 +32,8 @@ use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
 use crate::shards;
 use crate::storage::{
-    blocks, glob, has_name, is_pattern, parts, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved,
-    Routes, Scope,
+    blocks, date_name, dated, glob, has_name, is_pattern, parts, AliasAction, Check, Done, Engine, Idx, Op,
+    Outcome, Resolved, Routes, Scope,
 };
 use crate::{ingest, lifecycle, pipeline};
 
@@ -679,7 +679,7 @@ impl<'a> Call<'a> {
     }
 
     fn route(&self, app: &App) -> Result<Reply> {
-        match self.dated()? {
+        match self.dated(app)? {
             Some(path) => self.with_path(path).send(app),
             None => self.send(app),
         }
@@ -1078,9 +1078,8 @@ impl<'a> Call<'a> {
             ("POST", ["_reindex"]) => self.reindex(app),
 
             ("PUT", [i]) if !i.starts_with('_') => {
-                let b = self.json()?;
-                e.create(i, &b)?;
-                ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": i}))
+                let i = e.create(i, &self.json()?)?;
+                ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": i.name}))
             }
             ("DELETE", [i]) if !i.starts_with('_') || *i == "_all" => {
                 // Like `action.destructive_requires_name` in Elasticsearch 8.
@@ -1344,6 +1343,18 @@ impl<'a> Call<'a> {
         raw(200, self.run_search(app, index, &b)?.0)
     }
 
+    /// A search as the indices need it that it is for.
+    fn fitted<'b>(
+        &self,
+        app: &App,
+        b: &'b Value,
+        snap: &Snapshot,
+        clusters: Option<&Clusters>,
+    ) -> Result<Cow<'b, Value>> {
+        let b = self.weighed(app, b, snap, clusters)?;
+        Ok(search::in_one_unit(&b, snap).map_or(b, Cow::Owned))
+    }
+
     /// The names in `indices_boost` can be patterns and aliases. For each index that is searched, the first one that
     /// stands for it counts.
     fn weighed<'b>(
@@ -1418,7 +1429,7 @@ impl<'a> Call<'a> {
                 (c.state.snap.clone(), c.state.sights.clone(), c.state.clusters.clone())
             };
             Request::parse(b)?;
-            let b = &*self.weighed(app, b, &snap, clusters.as_ref())?;
+            let b = &*self.fitted(app, b, &snap, clusters.as_ref())?;
             let b = &*self.limited(b, &snap, sights.as_ref());
             let mut r = search::run(&snap, &Request::parse(b)?, b)?;
             self.partial(&r.shards, clusters.as_ref())?;
@@ -1433,9 +1444,9 @@ impl<'a> Call<'a> {
         let mut req = Request::parse(b)?;
         let Resolved { list, sights, clusters, routes } = self.look(app, index)?;
         let snap = search::snapshot(&app.engine, list, &routes)?;
-        let weighed = self.weighed(app, b, &snap, clusters.as_ref())?;
-        let b = &*self.limited(&weighed, &snap, sights.as_ref());
-        if sights.is_some() || matches!(weighed, Cow::Owned(_)) {
+        let fitted = self.fitted(app, b, &snap, clusters.as_ref())?;
+        let b = &*self.limited(&fitted, &snap, sights.as_ref());
+        if sights.is_some() || matches!(fitted, Cow::Owned(_)) {
             req = Request::parse(b)?;
         }
         let mut r = search::run(&snap, &req, b)?;
@@ -1527,7 +1538,7 @@ impl<'a> Call<'a> {
         Request::parse(b)?;
         let Resolved { list, sights, clusters, routes } = self.look(app, index)?;
         let mut snap = search::snapshot(&app.engine, list, &routes)?;
-        let b = self.weighed(app, b, &snap, clusters.as_ref())?;
+        let b = self.fitted(app, b, &snap, clusters.as_ref())?;
         let b = self.limited(&b, &snap, sights.as_ref());
         snap.keep(ttl)?;
         let snap = Arc::new(snap);
@@ -1753,9 +1764,9 @@ impl<'a> Call<'a> {
         } else {
             let next = match new {
                 Some(n) => n.to_string(),
-                None => e.next_name(&idx.name)?,
+                None => e.next_name(&idx)?,
             };
-            (idx.name.clone(), next)
+            (idx.name.clone(), date_name(&next)?.into_owned())
         };
         let met: Map<String, Value> = met.into_iter().map(|c| (c.text, json!(c.met))).collect();
         ok(json!({
@@ -2225,7 +2236,9 @@ fn alias_changes(e: &Engine, b: &Value) -> Result<Vec<AliasChange>> {
         for x in c.indices.iter().filter(|_| k != "remove_index") {
             for a in &c.aliases {
                 if k == "add" {
-                    c.pairs.push((x.clone(), a.clone()));
+                    let a =
+                        if crate::entry::level() < dated::SINCE { a.clone() } else { date_name(a)?.into() };
+                    c.pairs.push((x.clone(), a));
                     continue;
                 }
                 let fits = |n: &str| glob(a, n) || known && a == "_all";

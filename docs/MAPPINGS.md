@@ -58,7 +58,12 @@ its own, how requests are read and answers are written: in queries, sorting, agg
 
 - A number without quotes in a query is milliseconds, whatever the format says. With quotes, it is read in the
   format. Elasticsearch does the same.
-- `date_nanos` keeps milliseconds. The other digits are only in the document and what is shown of it.
+- `date_nanos` counts nanoseconds in queries, `sort`, `search_after`, `fields` and scripts. Aggregations count milliseconds, as
+  in Elasticsearch, and so do ES|QL and SQL, which is different there. It can hold what is from 1970 to
+  2262-04-11T23:47:16.854775807. An index from before version 0.27 stays at milliseconds, until it is copied with `_reindex`:
+  the documents have all digits.
+- A `date` has milliseconds, and what comes after them is cut off.
+- [Here](SEARCH.md#dates) is what a `time_zone` does, and how to sort `date` and `date_nanos` together.
 - `locale` says in which language names of days and months are. There are 58, others are an error.
 - In SQL and ES|QL, a date is written as ISO 8601 (`'2026-05-01'`), also if the field has another format.
 
@@ -132,12 +137,13 @@ curl -XPOST localhost:9200/_reindex -H 'Content-Type: application/json' \
 [diff_mapping.py](../bench/diff_mapping.py) makes 751 mappings in Pudu and in Elasticsearch 8.17.4, sends both the
 same documents, 68,938 requests in all, and compares which are refused, what the mapping looks like after, and what
 searches find. [diff_values.py](../bench/diff_values.py) asks fields of every type in every way for values that fit
-and others that do not, which are 35,790 requests. Of the first 1,198 differ, of the second 870. Each has its reason
-in the scripts. Those that matter most:
+and others that do not, which are 35,790 requests. Of the first 1,143 differ, of the second 814. Each has its reason
+in the scripts. [diff_nanos.py](../bench/diff_nanos.py) makes up documents and searches about `date_nanos`, and there is none that
+differs without a reason. Those that matter most:
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
-| `date_nanos` | nanoseconds | milliseconds |
+| `date_nanos` in ES\|QL and SQL | nanoseconds | milliseconds |
 | `version` with `missing` in a `sort` | the value for `missing` is not taken as a version | it is |
 | `string_stats` of a `version` | closes the connection | an error |
 | `unsigned_long` | values are shifted or doubled in sorting and some aggregations | the numbers themselves |

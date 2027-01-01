@@ -7,7 +7,8 @@ search, slow for scoring many millions of documents.
 What works: `def` and typed variables, `if`, `for`, `for ... in`, `while`, `do`, `try`/`catch`,
 `throw`, functions, lambdas and method references, `?:`, `?.`, `?[]`, list and map literals,
 regular expressions, `String`, `List`, `Map`, `Math`,
-`StringBuilder`, `Collections`, streams, and the usual parts of `java.time`.
+`StringBuilder`, `Collections`, streams, and `java.time`: `ZonedDateTime`, `LocalDateTime`, `LocalDate`, `LocalTime`, `Instant`,
+`Duration`, `ZoneId`, `ChronoUnit` and `DateTimeFormatter`, with nanoseconds.
 
 What does not: your own classes, arrays with more than one dimension, digests (`md5()`, `sha1()`),
 `Debug.explain`, and languages other than Painless. Integers have 64 bits while they are calculated

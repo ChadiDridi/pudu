@@ -8,9 +8,10 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::{BitSet, DocId, DocSet, SegmentReader, TantivyError, Term, TERMINATED};
 
 use crate::asked::Key;
+use crate::dates::{Fine, NANOS};
 use crate::docs::{Calc, Late, Type};
 use crate::fields::Often;
-use crate::mapping::{Span, Target, VERSION};
+use crate::mapping::{nanos, Span, Target, VERSION};
 use crate::query::{ip_num, ip_text};
 use crate::sketch::{hash_bytes, mix};
 use crate::storage::Fields;
@@ -30,6 +31,8 @@ pub enum Col {
     Or(Box<Col>, u64),
     /// Another column as decimal numbers.
     Real(Box<Col>),
+    /// Another column as the whole numbers that a function makes of its values.
+    Whole(Box<Col>, fn(&Col, u64) -> i64),
     /// Addresses in their own order, which is not that of their texts: the place in the list for
     /// each value of a column.
     Ips(Column<u64>, Vec<u32>, Vec<u128>),
@@ -61,6 +64,104 @@ impl ColumnValues<i64> for Changes {
 
     fn num_vals(&self) -> u32 {
         self.1
+    }
+}
+
+/// What a sort can ask to take the numbers of a field as.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Numeric {
+    Long,
+    Double,
+    Date,
+    Nanos,
+}
+
+/// Dates down to the nanosecond, in two columns that have their values in the same places.
+pub struct Exact {
+    pub ms: Column<i64>,
+    /// An index from before version 0.27 has none.
+    pub rest: Option<Column<i64>>,
+}
+
+impl Exact {
+    pub fn open(r: &SegmentReader, path: &str) -> tantivy::Result<Option<Exact>> {
+        let open = |p: String| {
+            Ok::<_, TantivyError>(match Col::open(r, &Target::Long(p))? {
+                Col::I(c) => Some(c),
+                _ => None,
+            })
+        };
+        let Some(ms) = open(path.into())? else { return Ok(None) };
+        let same = |c: &Column<i64>| c.values.num_vals() == ms.values.num_vals();
+        let rest = open(nanos(path))?.filter(same);
+        Ok(Some(Exact { ms, rest }))
+    }
+
+    fn column(self) -> Col {
+        let index = self.ms.index.clone();
+        Col::I(Column { index, values: Arc::new(Joined(self.ms.values, self.rest.map(|c| c.values))) })
+    }
+
+    /// Whether one of the times of a document is as wanted. Its nanoseconds are only read if somebody asks for them.
+    pub fn any(&self, d: DocId, f: impl Fn(i64, &dyn Fn() -> u32) -> bool) -> bool {
+        let look = |n: u32| {
+            let rest = || self.rest.as_ref().map_or(0, |c| c.values.get_val(n) as u32);
+            f(self.ms.values.get_val(n), &rest)
+        };
+        match self.ms.index {
+            ColumnIndex::Full => look(d),
+            _ => self.ms.index.value_row_ids(d).any(look),
+        }
+    }
+
+    /// The times of a document.
+    pub fn of(&self, d: DocId) -> impl Iterator<Item = Fine> + '_ {
+        self.ms.index.value_row_ids(d).map(|n| Fine {
+            ms: self.ms.values.get_val(n),
+            rest: self.rest.as_ref().map_or(0, |c| c.values.get_val(n) as u32),
+        })
+    }
+}
+
+/// Both as numbers of nanoseconds.
+struct Joined(Arc<dyn ColumnValues<i64>>, Option<Arc<dyn ColumnValues<i64>>>);
+
+impl Joined {
+    fn of(ms: i64, rest: i64) -> i64 {
+        ms.saturating_mul(NANOS).saturating_add(rest)
+    }
+}
+
+impl ColumnValues<i64> for Joined {
+    fn get_val(&self, n: u32) -> i64 {
+        Joined::of(self.0.get_val(n), self.1.as_ref().map_or(0, |c| c.get_val(n)))
+    }
+
+    /// Many at once take less time.
+    fn get_vals_opt(&self, at: &[u32], out: &mut [Option<i64>]) {
+        let (mut ms, mut rest) = ([0; BLOCK], [0; BLOCK]);
+        for (at, out) in at.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
+            let (ms, rest) = (&mut ms[..at.len()], &mut rest[..at.len()]);
+            self.0.get_vals(at, ms);
+            if let Some(c) = &self.1 {
+                c.get_vals(at, rest);
+            }
+            for (out, (ms, rest)) in out.iter_mut().zip(ms.iter().zip(rest)) {
+                *out = Some(Joined::of(*ms, *rest));
+            }
+        }
+    }
+
+    fn min_value(&self) -> i64 {
+        Joined::of(self.0.min_value(), 0)
+    }
+
+    fn max_value(&self) -> i64 {
+        Joined::of(self.0.max_value(), Fine::LAST.into())
+    }
+
+    fn num_vals(&self) -> u32 {
+        self.0.num_vals()
     }
 }
 
@@ -198,6 +299,7 @@ impl Col {
             Target::Long(p) | Target::Double(p) | Target::Date(p) | Target::Geo(p) | Target::Vector(p, _) => {
                 format!("n.{p}")
             }
+            Target::Nanos(p) => return Ok(Exact::open(r, p)?.map_or(Col::Empty, Exact::column)),
             Target::Runtime(b) => return Ok(Col::Calc(Box::new(Calc::open(b, r)?))),
             Target::Words(p, often) => return Ok(Col::Words(Box::new(Words::open(r, p, *often)?))),
             Target::Index(name) => {
@@ -279,6 +381,19 @@ impl Col {
         }
     }
 
+    /// The column as the numbers that a sort asks for. Large ones without a sign stay what they are.
+    pub fn cast(self, to: Numeric) -> Col {
+        match (to, self) {
+            (_, Col::Empty) => Col::Empty,
+            (Numeric::Double, c) if c.is_float() => c,
+            (Numeric::Double, c) => Col::Real(Box::new(c)),
+            (Numeric::Long | Numeric::Date, c) if c.is_float() => Col::Whole(Box::new(c), Col::as_i64),
+            (Numeric::Long | Numeric::Date, c) if c.is_bool() => Col::Whole(Box::new(c), Col::as_i64),
+            (Numeric::Long | Numeric::Date, c) => c,
+            (Numeric::Nanos, c) => Col::Whole(Box::new(c), |c, raw| c.as_i64(raw).saturating_mul(NANOS)),
+        }
+    }
+
     /// The column with a value for documents without one.
     pub fn or(self, k: &Key, t: &Target) -> Col {
         let c = self.with(k);
@@ -299,7 +414,7 @@ impl Col {
         let c = match self {
             Col::Empty | Col::Sorted(..) | Col::Pairs(..) => return false,
             Col::Calc(_) | Col::Words(_) => return true,
-            Col::Or(c, _) | Col::Real(c) => return c.is_multi(),
+            Col::Or(c, _) | Col::Real(c) | Col::Whole(c, _) => return c.is_multi(),
             Col::I(c) => c.get_cardinality(),
             Col::U(c) | Col::S(c, _) | Col::Ips(c, ..) | Col::Versions(c, ..) => c.get_cardinality(),
             Col::F(c) => c.get_cardinality(),
@@ -342,6 +457,10 @@ impl Col {
             Col::Real(c) => {
                 let mut real = |i, v| f(i, c.as_f64(v).to_bits());
                 c.values(docs, distinct, &mut real as &mut dyn FnMut(usize, u64));
+            }
+            Col::Whole(c, of) => {
+                let mut whole = |i, v| f(i, of(c, v) as u64);
+                c.values(docs, distinct, &mut whole as &mut dyn FnMut(usize, u64));
             }
             Col::Pairs(from, to) => {
                 let mut all: Vec<(usize, u64)> = Vec::new();
@@ -434,7 +553,7 @@ impl Col {
 
     pub fn is_int(&self) -> bool {
         match self {
-            Col::I(_) => true,
+            Col::I(_) | Col::Whole(..) => true,
             Col::Calc(c) => matches!(c.ty(), Type::Long | Type::Date | Type::Geo),
             Col::Or(c, _) => c.is_int(),
             _ => false,
@@ -455,7 +574,7 @@ impl Col {
             Col::Calc(_) | Col::Or(..) | Col::Real(_) if self.is_float() => f64::from_bits(raw),
             Col::Calc(_) => raw as i64 as f64,
             Col::Or(c, _) => c.as_f64(raw),
-            Col::I(_) => raw as i64 as f64,
+            Col::I(_) | Col::Whole(..) => raw as i64 as f64,
             Col::F(_) => f64::from_bits(raw),
             _ => raw as f64,
         }

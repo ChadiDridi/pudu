@@ -21,11 +21,11 @@ use tantivy::{DocAddress, DocId, Score, Searcher, SeekDangerResult, SegmentOrdin
 
 use crate::aggs::{self, Key, Partial, Plan, Run};
 use crate::asked::{self, Asked, Of};
-use crate::columns::{self, Col};
-use crate::dates::{self, Zone};
+use crate::columns::{self, Col, Numeric};
+use crate::dates::{self, Fine, Zone};
 use crate::docs::{self, Bound, DocHost, Failure, Program, Runtime, Type};
 use crate::error::{token, EsError};
-use crate::fields;
+use crate::fields::{self, Num};
 use crate::formats::Format;
 use crate::geo;
 use crate::halt::{self, Halt};
@@ -275,6 +275,10 @@ struct Sort {
     unmapped: Type,
     /// Of several values, what counts. Otherwise it is the one that sorts first.
     mode: Option<Mode>,
+    /// What the numbers of the field are taken as, if not as what they are.
+    numeric: Option<Numeric>,
+    /// What those of an index without the field would be, where `unmapped` does not say it all.
+    like: Option<Of>,
     format: Option<Format>,
     nested: Option<Value>,
     script: Option<(Program, Type)>,
@@ -291,6 +295,8 @@ impl Sort {
             missing: None,
             unmapped: Type::Text,
             mode: None,
+            numeric: None,
+            like: None,
             format: None,
             nested: None,
             script: None,
@@ -326,6 +332,24 @@ impl Mode {
             _ => sum() / n as f64,
         }
     }
+
+    /// The same for whole numbers, which are only rounded where that is needed, and then upwards.
+    fn of_whole(self, l: &mut [i128]) -> i128 {
+        let round = |f: f64| (f + 0.5).floor() as i128;
+        let (n, sum) = (l.len(), l.iter().sum::<i128>());
+        match self {
+            Mode::Sum => sum,
+            Mode::Median => {
+                l.sort_unstable();
+                match n % 2 {
+                    1 => l[n / 2],
+                    _ => round((l[n / 2 - 1] as f64 + l[n / 2] as f64) / 2.0),
+                }
+            }
+            _ if n == 1 => sum,
+            _ => round(sum as f64 / n as f64),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -339,6 +363,8 @@ pub enum SortVal {
     /// Addresses, which are not in the order of their texts.
     Ip(u128),
     Version(Version),
+    /// A date down to the nanosecond. Nodes of before version 0.27 do not know these, and have no indices with them.
+    T(Fine),
 }
 
 impl From<Key> for SortVal {
@@ -356,10 +382,27 @@ impl From<Key> for SortVal {
     }
 }
 
-/// Nanoseconds in a millisecond. Fields of `date_nanos` are sorted by milliseconds, but shown as Elasticsearch does.
-const NANOS: i64 = 1_000_000;
-
 impl SortPlan {
+    /// A value in the form that the column has.
+    /// In an index from before version 0.27, those of a `date_nanos` are milliseconds, but others see nanoseconds.
+    fn form(&self, ctx: &Ctx<'_>, k: Key, number: bool) -> SortVal {
+        match k {
+            Key::I(ns) if self.of == Of::Nanos => SortVal::T(Fine::of(ns)),
+            Key::I(ns) if number && ns != i64::MAX && self.coarse(ctx) => SortVal::I(Fine::of(ns).ms),
+            k => k.into(),
+        }
+    }
+
+    fn asked<'a>(&'a self, ctx: &'a Ctx<'_>) -> Asked<'a> {
+        let mut asked = Asked::new(ctx, &self.target, self.sort.unmapped, self.sort.format.as_ref());
+        asked.of = self.of;
+        asked
+    }
+
+    fn coarse(&self, ctx: &Ctx<'_>) -> bool {
+        self.of == Of::Date && self.sort.numeric.is_none() && ctx.rules(&self.target).nanos
+    }
+
     /// Where the next page begins, in the form that the column has.
     fn next(&self, ctx: &Ctx<'_>, v: &Value) -> Result<SortVal> {
         let bad = |m: String| {
@@ -379,12 +422,14 @@ impl SortPlan {
             SortBy::Distance(..) => SortVal::F(number()?),
             SortBy::Doc => SortVal::I(v.as_i64().map_or_else(|| number().map(|f| f as i64), Ok)?),
             SortBy::Field(_) | SortBy::Script(_) => {
-                let asked = Asked::new(ctx, &self.target, self.sort.unmapped, self.sort.format.as_ref());
-                match asked.next(v).map_err(bad)?.into() {
+                let asked = self.asked(ctx);
+                let k = asked.next(v).or_else(|m| match &self.target {
+                    // Sorted as decimal numbers, but shown as dates.
+                    Target::Date(_) if self.of == Of::Real => asked.time(v).map(|ms| Key::real(ms as f64)),
+                    _ => Err(m),
+                });
+                match self.form(ctx, k.map_err(bad)?, v.is_number()) {
                     SortVal::S(s) if self.sort.versions => SortVal::Version(Version(s)),
-                    SortVal::I(ns) if v.is_number() && ns != i64::MAX && ctx.rules(&self.target).nanos => {
-                        SortVal::I(ns.div_euclid(NANOS))
-                    }
                     v => v,
                 }
             }
@@ -408,6 +453,10 @@ impl SortVal {
             (S(a), S(b)) => a.cmp(b),
             (Ip(a), Ip(b)) => a.cmp(b),
             (Version(a), Version(b)) => a.cmp(b),
+            (T(a), T(b)) => a.cmp(b),
+            // Another index has milliseconds there.
+            (T(a), I(b)) => a.cmp(&Fine::from(*b)),
+            (I(a), T(b)) => Fine::from(*a).cmp(b),
             (S(_), _) => Ordering::Greater,
             (_, S(_)) => Ordering::Less,
             _ => Ordering::Equal,
@@ -424,6 +473,7 @@ impl SortVal {
             SortVal::F(f) if f.is_infinite() => json!(if *f > 0.0 { "Infinity" } else { "-Infinity" }),
             SortVal::F(f) => json!(f),
             SortVal::S(s) => json!(s),
+            SortVal::T(t) => json!(t.ns()),
         }
     }
 }
@@ -927,6 +977,10 @@ impl Request {
                 asked::Look::Bool => json!((*n != 0).to_string()),
                 asked::Look::Plain => v.json(),
             },
+            (SortVal::T(t), SortBy::Field(f)) => match look(f) {
+                asked::Look::Date(f) => json!(f.write_fine(*t, Zone::UTC)),
+                _ => v.json(),
+            },
             (SortVal::F(f), SortBy::Score) => json!(fields::short(*f)),
             _ => v.json(),
         });
@@ -934,18 +988,69 @@ impl Request {
     }
 
     /// The values a hit was sorted by.
-    /// `nanos` says which of them are of a field that counts those.
-    fn shown_sort(&self, h: &Hit, nanos: &[bool]) -> Value {
+    /// `units` says what each of them is.
+    fn shown_sort(&self, h: &Hit, units: &[Unit]) -> Value {
         let vals = h.sort.iter().zip(&self.sort).enumerate().map(|(n, (v, s))| match (v, &s.format) {
             (SortVal::I(ms), Some(Format { date: Ok(f), .. })) if matches!(s.by, SortBy::Field(_)) => {
                 json!(f.write(*ms, Zone::UTC))
             }
-            (SortVal::I(ms), _) if nanos.get(n) == Some(&true) => json!(ms.saturating_mul(NANOS)),
+            (SortVal::T(t), Some(Format { date: Ok(f), .. })) => json!(f.write_fine(*t, Zone::UTC)),
+            (SortVal::F(ms), Some(Format { date: Ok(f), .. })) if s.numeric.is_some() => {
+                json!(f.write(*ms as i64, Zone::UTC))
+            }
+            (SortVal::I(ms), _) if units.get(n) == Some(&Unit::Coarse) => json!(Fine::from(*ms).ns()),
+            (SortVal::F(f), _) if f.is_finite() && units.get(n) == Some(&Unit::Short) => {
+                json!(fields::short(*f))
+            }
             (SortVal::F(f), _) if s.by == SortBy::Score => json!(fields::short(*f)),
             _ => v.json(),
         });
         vals.collect()
     }
+}
+
+/// What the values are that hits were sorted by, where that is not what others see.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    /// Nothing but what they look like.
+    Own,
+    /// Milliseconds, for a field that counts nanoseconds.
+    Coarse,
+    /// Numbers of single precision, which have fewer digits.
+    Short,
+}
+
+impl Unit {
+    fn of(ctx: &Ctx<'_>, s: &Sort) -> Unit {
+        let (SortBy::Field(f), None) = (&s.by, s.numeric) else { return Unit::Own };
+        let t = ctx.resolve(f);
+        match ctx.rules(&t) {
+            r if r.nanos => Unit::Coarse,
+            r if matches!(r.num, Some(Num::Float | Num::Half)) => Unit::Short,
+            _ => Unit::Own,
+        }
+    }
+}
+
+fn numeric(by: &SortBy, v: &Value) -> Result<Numeric> {
+    if *by == SortBy::Score {
+        return perr("[_score] unknown field [numeric_type]");
+    }
+    let name = v.as_str().map(str::to_lowercase);
+    Ok(match name.as_deref() {
+        Some("long") => Numeric::Long,
+        Some("double") => Numeric::Double,
+        Some("date") => Numeric::Date,
+        Some("date_nanos") => Numeric::Nanos,
+        Some(n) => {
+            return perr(format!(
+                "[field_sort] failed to parse field [numeric_type]: invalid value for [numeric_type], must be [long, double, date, date_nanos], got {n}"
+            ))
+        }
+        None => {
+            return perr(format!("[field_sort] numeric_type doesn't support values of type: {}", token(v)))
+        }
+    })
 }
 
 fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
@@ -1034,6 +1139,9 @@ fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
                         Some("median") => Some(Mode::Median),
                         Some(m) => return perr(format!("Unknown SortMode [{m}]")),
                     };
+                    if let Some(n) = d.get("numeric_type") {
+                        s.numeric = Some(numeric(&s.by, n)?);
+                    }
                     s.format = get("format").map(Format::parse);
                     s.unmapped = match get("unmapped_type") {
                         Some("date" | "date_nanos") => Type::Date,
@@ -1041,6 +1149,11 @@ fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
                         Some("double" | "float" | "half_float" | "scaled_float") => Type::Double,
                         Some("long" | "integer" | "short" | "byte" | "unsigned_long") => Type::Long,
                         _ => Type::Text,
+                    };
+                    s.like = match get("unmapped_type") {
+                        Some("date_nanos") => Some(Of::Nanos),
+                        Some("unsigned_long") => Some(Of::Unsigned),
+                        _ => None,
                     };
                     s.nested = d.get("nested").cloned();
                     out.push(s);
@@ -1053,6 +1166,60 @@ fn parse_sort(v: Option<&Value>) -> Result<Vec<Sort>> {
         return perr(format!("at most {MAX_SORT} sort fields are supported"));
     }
     Ok(out)
+}
+
+/// A search that is sorted by a field that is a `date` in some of the indices and a `date_nanos` in others. All of its
+/// values have to be nanoseconds then, or nobody could tell what a number in `search_after` is.
+pub fn in_one_unit(b: &Value, snap: &Snapshot) -> Option<Value> {
+    let both = |f: &str| {
+        if b.get("runtime_mappings").is_some_and(|r| r.get(f).is_some()) {
+            return false;
+        }
+        let (mut coarse, mut fine) = (false, false);
+        for p in &snap.here {
+            let m = p.idx.mapping.read();
+            match m.type_name(m.real(f)) {
+                _ if m.runtime.contains_key(f) => return false,
+                "date" => coarse = true,
+                "date_nanos" => fine = true,
+                // Where it is something else, there are no dates to sort by, or it does not exist.
+                _ if matches!(m.resolve(f), Target::Unmapped) => {}
+                _ => return false,
+            }
+        }
+        coarse && fine
+    };
+    // One of the entries in `sort`, if something has to change there.
+    let changed = |s: &Value| {
+        let mut l: Vec<(&str, Value)> = match s {
+            Value::String(s) => match s.split_once(':') {
+                Some((f, o)) => vec![(f, json!({ "order": o }))],
+                None => vec![(s, json!({}))],
+            },
+            Value::Object(o) => o.iter().map(|(f, o)| (f.as_str(), o.clone())).collect(),
+            _ => return None,
+        };
+        let mut any = false;
+        for (f, o) in &mut l {
+            if let Value::String(order) = o {
+                *o = json!({ "order": order });
+            }
+            if o.is_object() && o.get("numeric_type").is_none() && both(f) {
+                o["numeric_type"] = json!("date_nanos");
+                any = true;
+            }
+        }
+        any.then(|| l.into_iter().map(|(f, o)| (f.to_string(), o)).collect::<Map<_, _>>().into())
+    };
+    let sort = b.get("sort")?;
+    let l: Vec<&Value> = sort.as_array().map_or_else(|| vec![sort], |l| l.iter().collect());
+    let new: Vec<Option<Value>> = l.iter().map(|s| changed(s)).collect();
+    if new.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut b = b.clone();
+    b["sort"] = new.into_iter().zip(l).map(|(new, s)| new.unwrap_or_else(|| s.clone())).collect();
+    Some(b)
 }
 
 /// Values are mapped to integers whose order is the requested one, best first.
@@ -1084,6 +1251,8 @@ pub struct SortColumn {
     /// The value that this stands for, if there is one.
     given: Option<SortVal>,
     versions: bool,
+    /// Whether the numbers are nanoseconds since 1970.
+    fine: bool,
     mode: Option<Mode>,
     /// Added to the document number for [`SortBy::Doc`].
     base: i64,
@@ -1111,11 +1280,14 @@ impl SortColumn {
     }
 
     /// The same for a number made of several values.
-    fn rank_number(&self, v: f64) -> u64 {
+    fn rank_together(&self, m: Mode, l: &[u64]) -> u64 {
+        let whole = |of: fn(u64) -> i128| m.of_whole(&mut l.iter().map(|raw| of(*raw)).collect::<Vec<_>>());
         self.turned(match &self.by {
-            SortBy::Distance(..) => rank_f(v),
-            _ if self.col.is_int() => rank_i(v.round() as i64),
-            _ => rank_f(v),
+            SortBy::Field(_) | SortBy::Script(_) if self.col.is_int() => {
+                rank_i(whole(|raw| (raw as i64).into()).clamp(i64::MIN.into(), i64::MAX.into()) as i64)
+            }
+            SortBy::Field(_) if self.col.is_unsigned() => whole(u64::into).clamp(0, u64::MAX.into()) as u64,
+            _ => rank_f(m.of(&mut l.iter().map(|raw| self.number(*raw)).collect::<Vec<_>>())),
         })
     }
 
@@ -1178,6 +1350,8 @@ impl SortColumn {
                 Ok(i) => i as u64 * 2 + 1,
                 Err(i) => i as u64 * 2,
             },
+            (SortVal::I(ms), _, c) if c.is_int() && self.fine => rank_i(Fine::from(*ms).ns()),
+            (SortVal::T(t), _, c) if c.is_int() => rank_i(if self.fine { t.ns() } else { t.ms }),
             (SortVal::I(i), _, c) if c.is_int() => rank_i(*i),
             (SortVal::U(_), _, c) if c.is_int() => rank_i(i64::MAX),
             (_, _, c) if c.is_float() => rank_f(f(v)),
@@ -1216,6 +1390,7 @@ impl SortColumn {
             (SortBy::Score | SortBy::Distance(..), _) => SortVal::F(tantivy::u64_to_f64(r)),
             (SortBy::Doc, _) => SortVal::I(tantivy::u64_to_i64(r)),
             (_, c) if c.is_float() => SortVal::F(tantivy::u64_to_f64(r)),
+            (_, c) if c.is_int() && self.fine => SortVal::T(Fine::of(tantivy::u64_to_i64(r))),
             (_, c) if c.is_int() => SortVal::I(tantivy::u64_to_i64(r)),
             (_, Col::Ips(_, _, l)) => SortVal::Ip(l.get(r as usize / 2).copied().unwrap_or(0)),
             (_, Col::Versions(_, _, l)) => {
@@ -1252,6 +1427,9 @@ struct Main {
 pub struct SortPlan {
     sort: Sort,
     target: Target,
+    /// What the values are compared as, and what the column has to become for that.
+    of: Of,
+    cast: Option<Numeric>,
     /// What stands for no value. `None` for texts, which are first or last then.
     empty: Option<SortVal>,
     /// Which objects of a `nested` field the values come from.
@@ -1377,6 +1555,9 @@ pub fn open_sort(plans: &[SortPlan], at: At, r: &SegmentReader) -> tantivy::Resu
     for p in plans {
         let s = &p.sort;
         let mut col = Col::open(r, &p.target)?;
+        if let Some(n) = p.cast {
+            col = col.cast(n);
+        }
         if let Target::Ip(_) = p.target {
             col = col.by_address()?;
         }
@@ -1404,6 +1585,7 @@ pub fn open_sort(plans: &[SortPlan], at: At, r: &SegmentReader) -> tantivy::Resu
             missing: if s.missing_first { 0 } else { LAST },
             given: p.empty.clone(),
             versions: s.versions,
+            fine: p.of == Of::Nanos,
             mode: s.mode,
             base: doc_base(at.index, at.rank),
             numbers: Numbers::open(r, p.names, &p.hidden)?,
@@ -1438,19 +1620,19 @@ pub fn rank(sort: &[SortColumn], docs: &[DocId], scores: &[Score], keys: &mut Ve
                 keys.iter_mut().for_each(|k| k[n] = c.missing);
                 let mut set = [false; 64];
                 if let Some(m) = c.mode.filter(|m| !matches!(m, Mode::Min | Mode::Max)) {
-                    let mut all: Vec<Vec<f64>> = vec![vec![]; docs.len()];
+                    let mut all: Vec<Vec<u64>> = vec![vec![]; docs.len()];
                     match &c.nested {
-                        None => c.col.each_number(docs, |i, raw| all[i].push(c.number(raw))),
+                        None => c.col.each_number(docs, |i, raw| all[i].push(raw)),
                         Some((objects, whole)) => {
                             for (i, d) in docs.iter().enumerate() {
                                 for o in (whole.start(*d)..*d).filter(|o| objects.contains(*o)) {
-                                    c.col.each_number(&[o], |_, raw| all[i].push(c.number(raw)));
+                                    c.col.each_number(&[o], |_, raw| all[i].push(raw));
                                 }
                             }
                         }
                     }
-                    for (k, l) in keys.iter_mut().zip(&mut all).filter(|(_, l)| !l.is_empty()) {
-                        k[n] = c.rank_number(m.of(l));
+                    for (k, l) in keys.iter_mut().zip(&all).filter(|(_, l)| !l.is_empty()) {
+                        k[n] = c.rank_together(m, l);
                     }
                     continue;
                 }
@@ -2261,8 +2443,8 @@ struct Shown<'a> {
     env: Option<Arc<docs::Env>>,
     /// What `docvalue_fields` asks for.
     columns: Vec<(String, Target, Option<Format>)>,
-    /// For each field that is sorted by, whether it is a `date_nanos`.
-    nanos: Vec<bool>,
+    /// For each field that is sorted by.
+    units: Vec<Unit>,
     open: RefCell<BTreeMap<u32, Opened>>,
     names: Named,
     /// Each `percolate` of the request.
@@ -2344,10 +2526,9 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
                 Target::Keyword(_)
                 | Target::Version(_)
                 | Target::Ip(_)
-                | Target::Bool(_)
                 | Target::Index(_)
                 | Target::Words(..) => true,
-                Target::Runtime(b) => matches!(b.ty, Type::Text | Type::Bool),
+                Target::Runtime(b) => b.ty == Type::Text,
                 _ => false,
             };
             if text && s.mode.is_some_and(|m| !matches!(m, Mode::Min | Mode::Max)) {
@@ -2357,32 +2538,38 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         }
         _ => {}
     }
-    let asked = Asked::new(ctx, &target, s.unmapped, s.format.as_ref());
+    let (target, of, cast) = taken_as(ctx, s, target)?;
+    let path = ctx.path.clone();
+    let hidden = if s.by == SortBy::Doc { ctx.mapping.hidden_objects() } else { vec![] };
+    let mut plan =
+        SortPlan { sort: s.clone(), target, of, cast, empty: None, nested: None, names, path, hidden };
     // Without a value, a number is the least or the greatest that there is.
     let least = s.missing_first != s.desc;
-    let empty = match (&s.by, &s.missing) {
+    plan.empty = match (&s.by, &s.missing) {
         (SortBy::Score | SortBy::Doc | SortBy::Script(_), _) => None,
         (SortBy::Distance(..), _) => Some(SortVal::F(f64::INFINITY)),
         (_, Some(v)) => {
-            let k = asked.sorted_as(v).map_err(|m| EsError::bad("illegal_argument_exception", m))?;
-            Some(match k {
-                Key::I(ns) if ctx.rules(&target).nanos => SortVal::I(ns.div_euclid(NANOS)),
-                k => k.into(),
-            })
+            let k = plan.asked(ctx).sorted_as(v);
+            Some(plan.form(ctx, k.map_err(|m| EsError::bad("illegal_argument_exception", m))?, true))
         }
-        _ => match asked.of {
+        _ => match of {
             Of::Real if least => Some(SortVal::F(f64::NEG_INFINITY)),
             Of::Real => Some(SortVal::F(f64::INFINITY)),
             Of::Unsigned if !least => Some(SortVal::U(u64::MAX)),
             Of::Unsigned => Some(SortVal::I(0)),
-            Of::Date if least && ctx.rules(&target).nanos => Some(SortVal::I(0)),
+            Of::Nanos => Some(SortVal::T(match s.numeric {
+                _ if !least => Fine::of(i64::MAX),
+                Some(Numeric::Long) => Fine::of(i64::MIN),
+                _ => Fine::default(),
+            })),
+            Of::Date if least && plan.coarse(ctx) => Some(SortVal::I(0)),
             Of::Whole | Of::Date | Of::Bool => Some(SortVal::I(if least { i64::MIN } else { i64::MAX })),
             Of::Text | Of::Ip | Of::Version | Of::Geo => None,
         },
     };
     // Values inside of nested objects are found with or without being told where they are.
     let around = field.and_then(|f| ctx.mapping.nested_around(f).pop());
-    let nested = match (&s.nested, around) {
+    plan.nested = match (&s.nested, around) {
         (Some(n), at) => {
             let Some(path) = n["path"].as_str().map(str::to_string).or(at) else {
                 return perr("[nested] sorting requires a [path]");
@@ -2398,8 +2585,51 @@ fn plan_sort(ctx: &Ctx<'_>, s: &Sort, names: tantivy::schema::Field) -> Result<S
         }
         _ => None,
     };
-    let hidden = if s.by == SortBy::Doc { ctx.mapping.hidden_objects() } else { vec![] };
-    Ok(SortPlan { sort: s.clone(), target, empty, nested, names, path: ctx.path.clone(), hidden })
+    Ok(plan)
+}
+
+/// Where the numbers come from that a field is sorted by, what they are compared as, and what has to be made of the
+/// column for that.
+fn taken_as(ctx: &Ctx<'_>, s: &Sort, t: Target) -> Result<(Target, Of, Option<Numeric>)> {
+    let of = |t: &Target| Asked::new(ctx, t, s.unmapped, None).of;
+    let (own, fine) = (of(&t), ctx.rules(&t).nanos);
+    // There is something between yes and no if several are put together.
+    let counted = own == Of::Bool && s.mode.is_some_and(|m| !matches!(m, Mode::Min | Mode::Max));
+    let numeric = s.numeric.or(counted.then_some(Numeric::Long));
+    let (SortBy::Field(name), Some(n)) = (&s.by, numeric) else {
+        let t = ctx.mapping.exact(t);
+        let of = s.like.filter(|_| matches!(t, Target::Unmapped)).unwrap_or_else(|| of(&t));
+        return Ok((t, of, None));
+    };
+    let bad = |m: String| Err(EsError::bad("illegal_argument_exception", m).into());
+    let called = || ctx.mapping.type_name(ctx.mapping.real(name));
+    Ok(match (n, own, t) {
+        (_, Of::Text, Target::Unmapped) => (Target::Unmapped, own, None),
+        // There is nothing to take as something else, but it has to fit what others have.
+        (_, _, Target::Unmapped) => {
+            let of = match n {
+                Numeric::Long => Of::Whole,
+                Numeric::Double => Of::Real,
+                Numeric::Date => Of::Date,
+                Numeric::Nanos => Of::Nanos,
+            };
+            (Target::Unmapped, of, None)
+        }
+        (_, Of::Text | Of::Ip | Of::Version | Of::Geo, _) => {
+            return bad(format!(
+                "[numeric_type] option cannot be set on a non-numeric field, got {}",
+                called()
+            ))
+        }
+        (Numeric::Long | Numeric::Nanos, _, Target::Date(p)) if fine => (Target::Nanos(p), Of::Nanos, None),
+        (Numeric::Double, _, t) => (t, Of::Real, Some(n)),
+        (Numeric::Nanos, Of::Date, t) => (t, Of::Nanos, Some(n)),
+        (Numeric::Nanos, _, _) => {
+            return bad(format!("[numeric_type] can only be [date_nanos] for dates, but [{name}] has none"))
+        }
+        (_, Of::Real | Of::Bool, t) => (t, Of::Whole, Some(n)),
+        (_, own, t) => (t, own, None),
+    })
 }
 
 /// Finds the vectors closest to those asked for, for each time that something was asked for.
@@ -3222,7 +3452,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
     }
     lap.done(Phase::InnerHits, !on.inner.is_empty());
     if req.explicit_sort && !h.is_suggested() {
-        let _ = write!(o, ",\"sort\":{}", req.shown_sort(h, &on.nanos));
+        let _ = write!(o, ",\"sort\":{}", req.shown_sort(h, &on.units));
     }
     if let Some(l) = on.names.show.show(on.names_of(h)) {
         let _ = write!(o, ",\"matched_queries\":{l}");
@@ -3412,11 +3642,7 @@ impl<'a> Shown<'a> {
             computed: computed.into_iter().collect(),
             scripts: req.script_fields.clone(),
             env: (!req.script_fields.is_empty()).then(|| ctx.env()),
-            nanos: req
-                .sort
-                .iter()
-                .map(|s| matches!(&s.by, SortBy::Field(f) if ctx.rules(&ctx.resolve(f)).nanos))
-                .collect(),
+            units: req.sort.iter().map(|s| Unit::of(ctx, s)).collect(),
             open: RefCell::default(),
             names: Named::new(names),
             percolates: vec![],
@@ -3513,7 +3739,7 @@ impl<'a> Shown<'a> {
             if Level::open(r, self.idx.fields.names, Some(&path))?.contains(d) {
                 let mut o = self.object_hit(req, h, &path, (root, &id, &source_of(&src)?))?;
                 if !h.is_suggested() {
-                    o["sort"] = req.shown_sort(h, &self.nanos);
+                    o["sort"] = req.shown_sort(h, &self.units);
                 }
                 return Ok(Some(o));
             }
@@ -3832,7 +4058,7 @@ impl<'a> Shown<'a> {
                 let h = Hit { index: h.index, rank: h.rank, addr, score, sort, group: None, extra: vec![] };
                 let mut v = i.shown.object_hit(&i.request, &h, path, whole)?;
                 if i.request.explicit_sort {
-                    v["sort"] = i.request.shown_sort(&h, &i.shown.nanos);
+                    v["sort"] = i.request.shown_sort(&h, &i.shown.units);
                 }
                 hits.push(v);
             }
@@ -3875,7 +4101,7 @@ fn columns_of(ctx: &Ctx<'_>, wanted: &[Wanted]) -> Result<Vec<(String, Target, O
                 _ => {}
             }
             m.sorts(&name).map_err(|e| EsError::bad("illegal_argument_exception", e))?;
-            out.push((name, t, w.format.clone()));
+            out.push((name, m.exact(t), w.format.clone()));
         }
     }
     Ok(out)
@@ -3883,11 +4109,22 @@ fn columns_of(ctx: &Ctx<'_>, wanted: &[Wanted]) -> Result<Vec<(String, Target, O
 
 /// The values a document has in a column, in order.
 fn shown_column(c: &Col, t: &Target, m: &Mapping, format: Option<&Format>, d: DocId) -> Vec<Value> {
+    let mut all = Vec::new();
+    c.each_number(&[d], |_, raw| all.push(raw));
+    // Texts are found in the order of the dictionary, and numbers in that of the document.
+    if c.is_int() && !matches!(t, Target::Geo(_)) {
+        all.sort_unstable_by_key(|raw| *raw as i64);
+    }
     let mut out = Vec::new();
-    c.each_number(&[d], |_, raw| {
+    for raw in all {
         out.push(match (t, format) {
             (Target::Date(_), Some(Format { date: Ok(f), .. })) => json!(f.write(raw as i64, Zone::UTC)),
             (Target::Date(p), _) => json!(m.rules(p).format().write(raw as i64, Zone::UTC)),
+            (Target::Nanos(p), format) => {
+                let own = || m.rules(p).format();
+                let f = format.and_then(|f| f.date.as_ref().ok()).unwrap_or_else(own);
+                json!(f.write_fine(Fine::of(raw as i64), Zone::UTC))
+            }
             (Target::Long(_) | Target::Double(_), Some(Format { number: Ok(f), .. })) => {
                 json!(f.write(c.as_f64(raw)))
             }
@@ -3902,9 +4139,8 @@ fn shown_column(c: &Col, t: &Target, m: &Mapping, format: Option<&Format>, d: Do
             _ if c.is_int() => json!(raw as i64),
             _ => json!(raw),
         });
-    });
-    // Texts are found in the order of the dictionary, and numbers in that of the document.
-    if !c.is_text() {
+    }
+    if !c.is_text() && !c.is_int() {
         out.sort_by(|a, b| match (a.as_f64(), b.as_f64()) {
             (Some(a), Some(b)) => a.total_cmp(&b),
             _ => Ordering::Equal,
