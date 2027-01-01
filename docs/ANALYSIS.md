@@ -218,7 +218,7 @@ in Elasticsearch, unless the analyzer says something else. A word of more than 3
 (`index.analyze.max_token_count`). A list of synonyms is made into words once, when an index is opened or the list changes,
 and kept in memory. Indices with the same analysis settings and lists share this: 10,000 rules of three entries take about 20 MB,
 however many indices use them, and a change reaches 100 such indices in 0.2 seconds. In a rule, each entry stands for
-each other one, so a single rule can have about 3,000 of them, and all rules together 20 million pairs of words.
+each other one, so a single rule can have about 3,000 of them, and all rules together 10 million pairs.
 
 ## Indices from before 0.10
 
