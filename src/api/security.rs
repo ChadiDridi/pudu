@@ -46,7 +46,9 @@ fn need(m: &str, p: &[&str]) -> Need {
     let named = p.first().is_some_and(|x| !x.starts_with('_') || *x == "_all");
     let rest = if named { &p[1..] } else { p };
     match rest {
-        ["_search" | "_msearch" | "_count" | "_mget" | "_async_search"] if asks => return Indices(&[READ]),
+        ["_search" | "_msearch" | "_count" | "_mget" | "_async_search" | "_rank_eval"] if asks => {
+            return Indices(&[READ])
+        }
         ["_mtermvectors"] if asks => return Indices(&[READ]),
         ["_validate", "query"] | ["_search" | "_msearch", "template"] if asks => return Indices(&[READ]),
         ["_field_caps"] if asks => return Indices(&[READ | VIEW]),
@@ -54,7 +56,7 @@ fn need(m: &str, p: &[&str]) -> Need {
         ["_bulk"] if puts => return Body,
         ["_refresh" | "_flush"] if asks => return Indices(&[MAINTAIN]),
         ["_forcemerge"] if m == "POST" => return Indices(&[MAINTAIN]),
-        ["_stats", ..] if m == "GET" => return Indices(&[MONITOR]),
+        ["_stats", ..] | ["_segments"] | ["_recovery"] if m == "GET" => return Indices(&[MONITOR]),
         ["_mapping" | "_mappings"] | ["_mapping" | "_mappings", "field", _] if m == "GET" => {
             return Indices(&[VIEW])
         }

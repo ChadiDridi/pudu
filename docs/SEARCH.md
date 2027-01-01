@@ -247,6 +247,34 @@ none of them can become a part of the query, unless it is written with three bra
 `size` and `q` do nothing, as in Elasticsearch: the template says what is searched. The limits of roles apply to what comes
 out, so a template shows nobody more than a search.
 
+## How good are the hits?
+
+Somebody has looked at the documents for some questions and rated them: 0 is useless, and more is better. `_rank_eval` says how
+good the hits of a search are compared with that, as one number. So a change of a query can be measured before others see it:
+
+```sh
+curl localhost:9200/shop/_rank_eval -H 'Content-Type: application/json' -d '{
+  "requests": [{"id": "red shoes", "request": {"query": {"match": {"name": "red shoes"}}},
+    "ratings": [{"_index": "shop", "_id": "1", "rating": 3}, {"_index": "shop", "_id": "7", "rating": 0}]}],
+  "metric": {"dcg": {"k": 10, "normalize": true}}}'
+```
+
+| `metric` | of the first `k` hits (10) |
+| --- | --- |
+| `precision` | the share that is good. `relevant_rating_threshold` says from which rating on (1), and with `ignore_unlabeled` those without a rating do not count |
+| `recall` | the share of all good documents that is there |
+| `mean_reciprocal_rank` | 1 if the first hit is good, 1/2 if it is the second one, 1/3, and so on |
+| `dcg` | the sum of all ratings, where a later place counts less. With `normalize`, 1 is the best order of these documents. `unknown_doc_rating` is for those without a rating |
+| `expected_reciprocal_rank` | how soon somebody finds what they look for. Needs the best possible rating as `maximum_relevance` |
+
+`metric_score` is the average of all `requests`, and `details` has the number, the hits and the `unrated_docs` of each. A search that
+fails is in `failures`, and does not count. With `templates` and `template_id`, several questions can share
+[a template](#searches-made-of-templates). Aggregations, `suggest`, `highlight`, `explain` and `profile` are refused, as in Elasticsearch.
+Everybody is told about the documents that they may see, whatever the ratings say.
+
+[diff_rank.py](../bench/diff_rank.py) sent 5,001 random and wrong requests to both, and all answers were the same. It leaves out two kinds: what is
+wrong inside of a query can have other words here, and `"stored_fields": "_none_"` works, while Elasticsearch never answers it.
+
 ## How much at once
 
 An answer has at most 10,000 hits (`index.max_result_window`), which can still be a lot if documents are large. All
@@ -308,6 +336,13 @@ errors in both, with other words. The ones about [routing, joins and scripts](JO
 times. Places, collectors, aggregations, the phases of showing hits and the comparing of vectors are always the same. In 4,345,
 all kinds of queries that Elasticsearch shows are here as well. In nearly all others, the query is `combined_fields`: here its
 words are measured together and not one by one.
+
+## Changes in version 0.26
+
+- [`_rank_eval`](#how-good-are-the-hits) measures how good the hits of searches are.
+- **`logs-1,-logs-2` is an error**, and `logs-1,-logs-1` too, as in Elasticsearch: [only what follows a pattern](INDICES.md#which-indices-a-request-means)
+  can be left out. Before, it was fewer indices than asked for, or none, without a word. Names that begin with `_` are an error
+  even with `ignore_unavailable`.
 
 ## Changes in version 0.23
 

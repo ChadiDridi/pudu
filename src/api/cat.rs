@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde_json::{json, Map, Value};
 
 use super::facts::{self, count, health, Facts};
+use super::overview::Recovery;
 use super::security::limited;
 use super::{not_found, ok, App, Call, Reply, ES_VERSION};
 use crate::dates::{format_ms, now_ms};
@@ -466,7 +467,7 @@ pub(super) fn human(b: u64) -> String {
     short(b as f64 / (1u64 << (10 * at)) as f64, units[at])
 }
 
-fn human_time(ms: f64) -> String {
+pub(super) fn human_time(ms: f64) -> String {
     let units = [(86_400_000.0, "d"), (3_600_000.0, "h"), (60_000.0, "m"), (1000.0, "s"), (1.0, "ms")];
     match units.iter().find(|u| ms >= u.0) {
         Some((n, u)) => short(ms / n, u),
@@ -528,15 +529,15 @@ fn clock(ms: Option<i64>) -> [Cell; 2] {
 }
 
 /// One copy of a part of an index.
-struct Copy {
-    index: String,
-    part: usize,
-    first: bool,
-    state: &'static str,
-    docs: Option<u64>,
-    bytes: Option<u64>,
-    segments: Option<usize>,
-    node: Option<String>,
+pub(super) struct Copy {
+    pub index: String,
+    pub part: usize,
+    pub first: bool,
+    pub state: &'static str,
+    pub docs: Option<u64>,
+    pub bytes: Option<u64>,
+    pub segments: Option<usize>,
+    pub node: Option<String>,
     group: Option<u64>,
 }
 
@@ -718,10 +719,8 @@ impl Call<'_> {
                     .collect()
             }
             "recovery" => {
-                let at = Places::new(app);
-                let l = self.copies(app, &self.indices(app, expr)?)?;
-                let ended = |c: &&Copy| c.state == "INITIALIZING";
-                l.iter().filter(ended).map(|c| recovery(c, &l, &at)).collect()
+                let (l, at) = (self.indices(app, expr)?, Places::new(app));
+                self.recoveries(app, &l)?.iter().map(|r| recovery(r, &at)).collect()
             }
             "segments" => self.cat_segments(app, expr)?,
             "count" => {
@@ -860,7 +859,7 @@ impl Call<'_> {
     }
 
     /// Each copy of each part of some indices.
-    fn copies(&self, app: &App, l: &[Arc<Idx>]) -> Result<Vec<Copy>> {
+    pub(super) fn copies(&self, app: &App, l: &[Arc<Idx>]) -> Result<Vec<Copy>> {
         let e = &app.engine;
         let (divided, whole): (Vec<_>, Vec<_>) = l.iter().cloned().partition(|i| i.groups().is_some());
         let mut out = Vec::new();
@@ -1104,14 +1103,18 @@ impl Call<'_> {
 }
 
 /// Where the nodes are.
-struct Places(Vec<Facts>);
+pub(super) struct Places(Vec<Facts>);
 
 impl Places {
-    fn new(app: &App) -> Places {
+    pub fn new(app: &App) -> Places {
         Places(facts::known(app))
     }
 
-    fn get(&self, node: Option<&str>) -> Option<&Facts> {
+    pub fn all(&self) -> &[Facts] {
+        &self.0
+    }
+
+    pub fn get(&self, node: Option<&str>) -> Option<&Facts> {
         self.0.iter().find(|f| Some(f.name.as_str()) == node)
     }
 
@@ -1165,22 +1168,43 @@ impl Call<'_> {
     }
 }
 
-/// A copy that is not up to date gets what it misses from the primary.
-fn recovery(c: &Copy, all: &[Copy], at: &Places) -> Vec<Cell> {
-    let from = all.iter().find(|o| o.first && o.index == c.index && o.part == c.part);
-    let from = from.and_then(|f| f.node.as_deref());
-    let mut r = vec![Cell::No; 26];
-    r[0] = c.index.as_str().into();
-    r[1] = c.part.to_string().into();
-    r[7] = "peer".into();
-    r[8] = "translog".into();
-    r[9] = at.ip(from);
-    r[10] = from.into();
-    r[11] = at.ip(c.node.as_deref());
-    r[12] = c.node.as_deref().into();
-    r[13] = "n/a".into();
-    r[14] = "n/a".into();
-    r
+fn recovery(r: &Recovery, at: &Places) -> Vec<Cell> {
+    let (from, to) = (r.from.as_deref(), r.to.as_deref());
+    let or = |c: Cell| if matches!(c, Cell::No) { "n/a".into() } else { c };
+    let date = |ms: i64| -> [Cell; 2] { [format_ms(ms).into(), ms.to_string().into()] };
+    let [start, start_ms] = date(r.start);
+    let [stop, stop_ms] = if r.is_done() { date(r.start + r.took as i64) } else { [Cell::No, Cell::No] };
+    let share = |n: u64| Cell::from(if n > 0 { "100.0%" } else { "0.0%" });
+    let writes = |n: i64| Cell::from(r.writes.map_or(n, |n| n as i64).to_string());
+    vec![
+        r.index.as_str().into(),
+        r.part.to_string().into(),
+        start,
+        start_ms,
+        stop,
+        stop_ms,
+        Cell::Time(r.time() as f64),
+        r.kind.to_lowercase().into(),
+        r.stage.to_lowercase().into(),
+        or(at.ip(from)),
+        or(from.into()),
+        at.ip(to),
+        to.into(),
+        "n/a".into(),
+        "n/a".into(),
+        // Nobody counts what comes from other nodes. Mostly, these are writes and not files.
+        0usize.into(),
+        0usize.into(),
+        share(r.files as u64),
+        r.files.into(),
+        bytes(Some(0)),
+        bytes(Some(0)),
+        share(r.bytes),
+        bytes(Some(r.bytes)),
+        writes(-1),
+        writes(0),
+        if r.writes.is_some() { "100.0%" } else { "-1.0%" }.into(),
+    ]
 }
 
 fn templates(app: &App, whole: bool, pattern: &str) -> Vec<Vec<Cell>> {

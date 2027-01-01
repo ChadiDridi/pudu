@@ -230,9 +230,9 @@ impl Call<'_> {
             return matches!(api, "_refresh" | "_flush" | "_reload_search_analyzers");
         }
         let alone = match api {
-            "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
-            | "_async_search" | "_query" | "_sql" | "_explain" | "_validate" | "_terms_enum" | "_render"
-            | "_search_shards" | "_termvectors" | "_mtermvectors" | "_cache" => true,
+            "_search" | "_msearch" | "_rank_eval" | "_count" | "_mget" | "_field_caps" | "_analyze"
+            | "_pit" | "_async_search" | "_query" | "_sql" | "_explain" | "_validate" | "_terms_enum"
+            | "_render" | "_search_shards" | "_termvectors" | "_mtermvectors" | "_cache" => true,
             "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
             "_monitoring" | "_tasks" | "_security" => true,
             "_cluster" => p != ["_cluster", "settings"],

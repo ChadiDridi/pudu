@@ -49,6 +49,11 @@ pub(super) fn turn() -> u64 {
     TURN.fetch_add(1, Relaxed)
 }
 
+/// How many there were.
+pub(super) fn turns() -> u64 {
+    TURN.load(Relaxed)
+}
+
 impl Guises {
     /// One that is known, or that can be made.
     fn get<E>(
@@ -139,6 +144,7 @@ impl Idx {
             }),
             dirty: AtomicBool::new(false),
             last_commit: Mutex::new(Instant::now()),
+            begun: Default::default(),
             blocked: AtomicU8::new(blocks::WRITES),
             stamps: Default::default(),
             crew,

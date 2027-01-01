@@ -32,7 +32,8 @@ use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
 use crate::shards;
 use crate::storage::{
-    blocks, glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved, Routes, Scope,
+    blocks, glob, has_name, is_pattern, parts, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved,
+    Routes, Scope,
 };
 use crate::{ingest, lifecycle, pipeline};
 
@@ -49,6 +50,8 @@ mod explain;
 mod facts;
 mod lookup;
 mod many;
+mod overview;
+mod rank;
 mod remote;
 mod scripts;
 mod security;
@@ -473,6 +476,7 @@ fn only_reads(path: &str) -> bool {
                 p,
                 "_search"
                     | "_msearch"
+                    | "_rank_eval"
                     | "_async_search"
                     | "_knn_search"
                     | "_count"
@@ -675,6 +679,19 @@ impl<'a> Call<'a> {
     }
 
     fn route(&self, app: &App) -> Result<Reply> {
+        match self.dated()? {
+            Some(path) => self.with_path(path).send(app),
+            None => self.send(app),
+        }
+    }
+
+    /// The same request for something else.
+    fn with_path(&self, path: Vec<String>) -> Call<'_> {
+        let (method, params) = (self.method.clone(), self.params.clone());
+        Call { method, path, params, body: std::borrow::Cow::Borrowed(&*self.body), who: self.who.clone() }
+    }
+
+    fn send(&self, app: &App) -> Result<Reply> {
         let p: Vec<&str> = self.path.iter().map(String::as_str).collect();
         // HEAD is answered like GET, the body is dropped later.
         let m = if self.method == Method::HEAD { "GET" } else { self.method.as_str() };
@@ -692,9 +709,7 @@ impl<'a> Call<'a> {
                 path.truncate(3);
                 path.resize(path.len().max(2), String::new());
                 path[1] = names;
-                let (method, params) = (self.method.clone(), self.params.clone());
-                let body = std::borrow::Cow::Borrowed(&*self.body);
-                let c = Call { method, path, params, body, who: self.who.clone() };
+                let c = self.with_path(path);
                 let p: Vec<&str> = c.path.iter().map(String::as_str).collect();
                 return c.carry_out(app, m, &p);
             }
@@ -791,6 +806,8 @@ impl<'a> Call<'a> {
                 old.iter().for_each(|c| c.state.snap.close());
                 ok(json!({"succeeded": true, "num_freed": old.iter().len()}))
             }
+            ("GET" | "POST", ["_rank_eval"]) => self.rank_eval(app, "*"),
+            ("GET" | "POST", [i, "_rank_eval"]) => self.rank_eval(app, i),
             ("GET" | "POST", ["_count"]) => self.count(app, "*"),
             ("GET" | "POST", [i, "_count"]) => self.count(app, i),
             ("GET" | "POST", [i, "_explain", id]) => self.explain(app, i, id),
@@ -880,6 +897,7 @@ impl<'a> Call<'a> {
             ("POST", ["_pudu", "remote", id]) => self.guest(app, Some(id)),
             ("GET", ["_pudu", "node"]) => ok(facts::about(app, self.param("sizes").is_some())),
             ("GET", ["_pudu", "node", "segments", l]) => ok(facts::segments_here(e, &self.indices(app, l)?)),
+            ("GET", ["_pudu", "node", "begun", l]) => ok(facts::begun_here(e, &self.indices(app, l)?)),
             ("POST", ["_pudu", "lifecycle"]) => {
                 app.run_lifecycle();
                 acknowledged()
@@ -922,6 +940,10 @@ impl<'a> Call<'a> {
             ("POST", [i, "_forcemerge"]) => self.force_merge(app, i),
             ("GET", ["_stats", ..]) => self.stats(app, ""),
             ("GET", [i, "_stats", ..]) => self.stats(app, i),
+            ("GET", ["_segments"]) => self.segments(app, ""),
+            ("GET", [i, "_segments"]) => self.segments(app, i),
+            ("GET", ["_recovery"]) => self.recovery(app, ""),
+            ("GET", [i, "_recovery"]) => self.recovery(app, i),
 
             ("GET", ["_mapping" | "_mappings"]) => self.mappings(app, ""),
             ("GET", [i, "_mapping" | "_mappings"]) => self.mappings(app, i),
@@ -1067,15 +1089,7 @@ impl<'a> Call<'a> {
                     return Err(EsError::bad("illegal_argument_exception", m).into());
                 }
                 for n in i.split(',') {
-                    if e.stream(n).is_some() {
-                        let m = format!("The provided expression [{n}] matches a data stream, use the delete data stream API instead.");
-                        return Err(EsError::bad("illegal_argument_exception", m).into());
-                    }
-                    if e.aliases().contains_key(n) {
-                        let m = format!("The provided expression [{n}] matches an alias, specify the corresponding concrete indices instead.");
-                        return Err(EsError::bad("illegal_argument_exception", m).into());
-                    }
-                    e.index(n).map_or(Ok(()), |i| i.check(blocks::CHANGE))?;
+                    states::check_deletion(e, n)?;
                     match e.delete(n) {
                         Err(_) if self.flag("ignore_unavailable") => {}
                         r => r?,
@@ -1753,24 +1767,22 @@ impl<'a> Call<'a> {
     fn streams(&self, app: &App, expr: &str) -> Result<Reply> {
         let e = &app.engine;
         let mut out = Vec::new();
-        for pat in expr.split(',') {
-            let l: Vec<_> = e.state_list("data_stream").into_iter().filter(|(n, _)| glob(pat, n)).collect();
-            if l.is_empty() && !pat.contains('*') {
-                return Err(EsError::index_not_found(pat).into());
-            }
-            for (n, d) in l {
-                let policy = e.existing_target(&n)?.and_then(|i| lifecycle::policy_of(&i));
-                let list: Vec<Value> = e.stream(&n).unwrap_or_default().iter().map(|i| {
-                    let uuid = e.index(i).map(|i| i.uuid.clone());
-                    json!({"index_name": i, "index_uuid": uuid, "ilm_policy": policy, "prefer_ilm": true, "managed_by": if policy.is_some() { "Index Lifecycle Management" } else { "Unmanaged" }})
-                }).collect();
-                out.push(json!({
-                    "name": n, "timestamp_field": {"name": "@timestamp"}, "indices": list, "generation": d["generation"],
-                    "status": "GREEN", "template": d["template"], "ilm_policy": policy, "lifecycle": d["lifecycle"],
-                    "_meta": d["meta"], "hidden": d["hidden"], "system": false, "allow_custom_routing": false,
-                    "replicated": false, "rollover_on_write": false
-                }));
-            }
+        let all = e.state_list("data_stream");
+        if let Some((_, n)) = parts(expr).find(|(out, n)| !out && !is_pattern(n) && !all.contains_key(*n)) {
+            return Err(EsError::index_not_found(n).into());
+        }
+        for (n, d) in all.into_iter().filter(|(n, _)| has_name(expr, n)) {
+            let policy = e.existing_target(&n)?.and_then(|i| lifecycle::policy_of(&i));
+            let list: Vec<Value> = e.stream(&n).unwrap_or_default().iter().map(|i| {
+                let uuid = e.index(i).map(|i| i.uuid.clone());
+                json!({"index_name": i, "index_uuid": uuid, "ilm_policy": policy, "prefer_ilm": true, "managed_by": if policy.is_some() { "Index Lifecycle Management" } else { "Unmanaged" }})
+            }).collect();
+            out.push(json!({
+                "name": n, "timestamp_field": {"name": "@timestamp"}, "indices": list, "generation": d["generation"],
+                "status": "GREEN", "template": d["template"], "ilm_policy": policy, "lifecycle": d["lifecycle"],
+                "_meta": d["meta"], "hidden": d["hidden"], "system": false, "allow_custom_routing": false,
+                "replicated": false, "rollover_on_write": false
+            }));
         }
         ok(json!({ "data_streams": out }))
     }
@@ -1779,9 +1791,10 @@ impl<'a> Call<'a> {
         let all = self.indices(app, index.unwrap_or(""))?;
         let within = index.map(|_| all);
         let mut o = Map::new();
-        let mut missing: Vec<&str> = alias.split(',').filter(|a| !a.contains('*')).collect();
+        let names = parts(alias).filter(|(out, a)| !out && !is_pattern(a) && has_name(alias, a));
+        let mut missing: Vec<&str> = names.map(|(_, a)| a).collect();
         for (n, t) in app.engine.aliases() {
-            if !alias.split(',').any(|a| a == "_all" || glob(a, &n)) {
+            if !has_name(alias, &n) {
                 continue;
             }
             for (i, opts) in t {
@@ -1795,7 +1808,8 @@ impl<'a> Call<'a> {
             }
         }
         if !missing.is_empty() {
-            let m = format!("alias [{}] missing", missing.join(","));
+            let s = if missing.len() > 1 { "es" } else { "" };
+            let m = format!("alias{s} [{}] missing", missing.join(","));
             o.insert("error".into(), json!(m));
             o.insert("status".into(), json!(404));
             return with(404, Value::Object(o));

@@ -1,7 +1,7 @@
 //! What a node knows about itself and its machine, and what the others say about theirs.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -52,23 +52,47 @@ fn read(p: &str) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
 
-/// How busy the processors were since this was last asked, in percent. At first, since the machine started.
-fn cpu() -> Option<u64> {
-    static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+/// How busy the processors were since this was last asked, and how busy this process kept them, in percent. At
+/// first, since the machine started.
+fn cpu() -> Option<(u64, u64)> {
+    static LAST: Mutex<(u64, u64, u64, (u64, u64))> = Mutex::new((0, 0, 0, (0, 0)));
     let text = read("/proc/stat");
     let l: Vec<u64> =
         text.lines().next()?.split_whitespace().skip(1).filter_map(|n| n.parse().ok()).collect();
     // The time of guests is already in the first two.
     let all: u64 = l.iter().take(8).sum();
     let idle = l.get(3)? + l.get(4).unwrap_or(&0);
+    // The name of a program can have spaces. What follows it starts with the third field.
+    let text = read("/proc/self/stat");
+    let fields = text.rsplit_once(") ").map_or("", |t| t.1).split(' ');
+    let own: u64 = fields.skip(11).take(2).filter_map(|n| n.parse::<u64>().ok()).sum();
     let mut last = LAST.lock();
     let time = all.saturating_sub(last.0);
     // Too little time says nothing.
     if time >= 20 {
         let busy = time.saturating_sub(idle.saturating_sub(last.1));
-        *last = (all, idle, (100 * busy).div_ceil(time).min(100));
+        let share = |n: u64| (100 * n).div_ceil(time).min(100);
+        *last = (all, idle, own, (share(busy), share(own.saturating_sub(last.2))));
     }
-    Some(last.2)
+    Some(last.3)
+}
+
+/// What the machine is. This does not change.
+fn machine() -> &'static Value {
+    static ONE: OnceLock<Value> = OnceLock::new();
+    ONE.get_or_init(|| {
+        let text = read("/etc/os-release");
+        let name = text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|n| n.trim_matches('"'));
+        // As Java calls them.
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            a => a,
+        };
+        json!({
+            "name": read("/proc/sys/kernel/ostype").trim(), "pretty_name": name, "arch": arch,
+            "processors": std::thread::available_parallelism().map_or(1, |n| n.get())
+        })
+    })
 }
 
 /// What `GET /_pudu/node` answers. Walking through all files for their sizes takes longer.
@@ -86,10 +110,12 @@ pub(super) fn about(app: &App, sizes: bool) -> Value {
     let limit = limit.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
     let open = std::fs::read_dir("/proc/self/fd").ok().map(|d| d.count().saturating_sub(1));
     let (all, private) = memory();
+    let threads = std::fs::read_dir("/proc/self/task").ok().map(|d| d.count());
+    let (busy, own) = cpu().unzip();
     let mut v = json!({
         "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
         "uptime": e.started.elapsed().as_millis() as u64,
-        "cpu": cpu(), "load": load, "busy": e.server.busy(),
+        "cpu": busy, "own_cpu": own, "load": load, "busy": e.server.busy(), "os": machine(), "threads": threads,
         "memory": {"resident": all, "private": private, "limit": crate::config::available_memory()},
         "ram": {"total": ram("MemTotal:"), "free": ram("MemFree:"), "available": ram("MemAvailable:")},
         "files": {"open": open, "limit": limit},
@@ -178,12 +204,30 @@ pub(super) fn here(app: &App) -> Facts {
     known(app).into_iter().find(|f| f.here).unwrap_or_else(|| alone(&app.engine))
 }
 
+/// Calls `f` for what is here of some indices: with the index, the number of the part, whether this is its first
+/// copy if it is a part, and with what has the data.
+fn copies_here(e: &Engine, l: &[Arc<Idx>], mut f: impl FnMut(&Idx, usize, Option<bool>, &Idx)) {
+    let groups = e.cluster().and_then(|c| c.shards().map(|s| (s.clone(), s.engines())));
+    for i in l {
+        let Some(parts) = i.groups() else {
+            f(i, 0, None, i);
+            continue;
+        };
+        let Some((shards, engines)) = &groups else { continue };
+        for (at, g) in parts.iter().enumerate() {
+            let data = engines.iter().find(|x| x.0 == *g).and_then(|(_, e)| e.index(&i.uuid));
+            if let Some(d) = data {
+                f(i, at, Some(shards.local(*g).is_some_and(|c| c.leads())), &d);
+            }
+        }
+    }
+}
+
 /// What is in some indices here, segment by segment. Answers `GET /_pudu/node/segments/{names}`.
 pub(super) fn segments_here(e: &Engine, l: &[Arc<Idx>]) -> Value {
-    let groups = e.cluster().and_then(|c| c.shards().map(|s| (s.clone(), s.engines())));
     let version = tantivy::version_string().trim_start_matches("tantivy v").split(',').next();
     let mut out = Vec::new();
-    let mut add = |i: &Idx, part: usize, first: Option<bool>, data: &Idx| {
+    copies_here(e, l, |i, part, first, data| {
         let sizes = data.sizes();
         for (n, s) in data.snapshot().segment_readers().iter().enumerate() {
             let id = s.segment_id().uuid_string();
@@ -193,25 +237,26 @@ pub(super) fn segments_here(e: &Engine, l: &[Arc<Idx>]) -> Value {
                 "version": version,
             }));
         }
-    };
-    for i in l {
-        let Some(parts) = i.groups() else {
-            add(i, 0, None, i);
-            continue;
-        };
-        let Some((shards, engines)) = &groups else { continue };
-        for (at, g) in parts.iter().enumerate() {
-            let data = engines.iter().find(|x| x.0 == *g).and_then(|(_, e)| e.index(&i.uuid));
-            if let Some(d) = data {
-                add(i, at, Some(shards.local(*g).is_some_and(|c| c.leads())), &d);
-            }
-        }
-    }
+    });
     json!(out)
 }
 
-/// The same from all nodes, with whether they lead the cluster.
-pub(super) fn segments(app: &App, l: &[Arc<Idx>]) -> Vec<(String, bool, Value)> {
+/// How some indices came to be open here. Answers `GET /_pudu/node/begun/{names}`.
+pub(super) fn begun_here(e: &Engine, l: &[Arc<Idx>]) -> Value {
+    let mut out = Vec::new();
+    copies_here(e, l, |i, part, _, data| {
+        let b = &data.begun;
+        out.push(json!({
+            "index": i.name, "shard": part, "at": b.at, "took": b.took, "made": b.made, "files": b.files,
+            "bytes": b.bytes, "writes": b.writes,
+        }));
+    });
+    json!(out)
+}
+
+/// Asks all nodes something about some indices. Returns also whether they lead the cluster. Nodes of a version that
+/// does not know this say nothing.
+fn from_all(app: &App, l: &[Arc<Idx>], what: &str, here: fn(&Engine, &[Arc<Idx>]) -> Value) -> Said {
     if l.is_empty() {
         return vec![];
     }
@@ -219,11 +264,22 @@ pub(super) fn segments(app: &App, l: &[Arc<Idx>]) -> Vec<(String, bool, Value)> 
     let up = known(app).into_iter().filter(|f| f.up || f.here).collect();
     parallel(up, |f| {
         let v = match f.here {
-            true => segments_here(&app.engine, l),
-            false => ask(app, &f.name, &["_pudu", "node", "segments", &names], false).unwrap_or_default(),
+            true => here(&app.engine, l),
+            false => ask(app, &f.name, &["_pudu", "node", what, &names], false).unwrap_or_default(),
         };
         (f.name, f.leads, v)
     })
+}
+
+/// What nodes have said: their names, whether they lead, and that.
+type Said = Vec<(String, bool, Value)>;
+
+pub(super) fn segments(app: &App, l: &[Arc<Idx>]) -> Said {
+    from_all(app, l, "segments", segments_here)
+}
+
+pub(super) fn begun(app: &App, l: &[Arc<Idx>]) -> Said {
+    from_all(app, l, "begun", begun_here)
 }
 
 /// How many copies of a part there are, and how they are doing.

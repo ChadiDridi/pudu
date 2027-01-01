@@ -83,6 +83,11 @@ impl Idx {
             || setting(&s, RESTORED).and_then(Value::as_i64).is_some_and(|t| now - t < DAY)
     }
 
+    /// When it was restored, if that is known.
+    pub fn restored(&self) -> Option<i64> {
+        setting(&self.settings.read(), RESTORED).and_then(Value::as_i64)
+    }
+
     fn restored_by(&self) -> Option<String> {
         setting(&self.settings.read(), RESTORING)?["id"].as_str().map(str::to_string)
     }

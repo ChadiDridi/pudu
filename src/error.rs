@@ -53,7 +53,14 @@ impl EsError {
         if name.contains(':') && !name.starts_with('<') {
             return Self::abroad(name);
         }
-        Self::new(404, "index_not_found_exception", format!("no such index [{name}]"))
+        let hint = match name.starts_with('-') {
+            true => {
+                " and if you intended to exclude this index, ensure that you use wildcards that include it before \
+                 explicitly excluding it"
+            }
+            false => "",
+        };
+        Self::new(404, "index_not_found_exception", format!("no such index [{name}]{hint}"))
     }
 
     /// Something that can only be done with the indices of this cluster.

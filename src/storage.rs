@@ -449,7 +449,22 @@ pub struct Idx {
     stamps: Mutex<HashMap<SegmentId, Arc<Stamps>>>,
     /// Who searches it.
     pub crew: Crew,
+    pub begun: Begun,
     cfg: Arc<Config>,
+}
+
+/// How an index came to be open here.
+#[derive(Clone, Default, Debug)]
+pub struct Begun {
+    /// When, in milliseconds since 1970, and how many it took.
+    pub at: i64,
+    pub took: u64,
+    /// Whether it was made then, and not read from its files. These were as many, and as large.
+    pub made: bool,
+    pub files: usize,
+    pub bytes: u64,
+    /// How many writes came from its log. Nobody has counted those of parts.
+    pub writes: Option<usize>,
 }
 
 /// Two merges wanted the same segments, and the other one was faster. Nothing is lost.
@@ -523,6 +538,8 @@ pub(crate) fn private_dir(p: &Path) -> Result<()> {
 
 impl Idx {
     fn open(dir: PathBuf, name: &str, create: Option<New>, cfg: Arc<Config>, crew: Crew) -> Result<Idx> {
+        let mut begun = Begun { at: crate::dates::now_ms(), made: create.is_some(), ..Begun::default() };
+        let t = Instant::now();
         let (schema, fields) = schema();
         let tdir = dir.join("index");
         let meta_path = dir.join("meta.json");
@@ -575,8 +592,11 @@ impl Idx {
         // Documents in the log are read when something needs them. But what they added to the mapping can be asked
         // without them, and decides what may be added now. A part has all of it, see `WriteState::learned`.
         let mut learned = false;
+        begun.writes = (wal.len == 0 || part.is_none()).then_some(0);
         if wal.len > 0 && part.is_none() {
-            for r in wal.replay()? {
+            let records = wal.replay()?;
+            begun.writes = Some(records.iter().filter(|r| !matches!(r, Record::Mark(_))).count());
+            for r in records {
                 let Record::Index { id, source, routing, .. } = r else { continue };
                 let doc: Map<String, Value> = serde_json::from_str(&source).unwrap_or_default();
                 // If one does not fit, that is said when it is read for good.
@@ -592,6 +612,11 @@ impl Idx {
         let next_seq = next_seq
             .unwrap_or_else(|| reader.searcher().segment_readers().iter().map(|s| s.max_doc() as u64).sum());
         let base = part.map(|_| Arc::new(mapping.clone()));
+        if !begun.made {
+            let sizes = std::fs::read_dir(&tdir)?.flatten().map(|f| f.metadata().map_or(0, |m| m.len()));
+            (begun.files, begun.bytes) = sizes.fold((0, 0), |a, b| (a.0 + 1, a.1 + b));
+        }
+        begun.took = t.elapsed().as_millis() as u64;
         Ok(Idx {
             part,
             abroad: None,
@@ -632,6 +657,7 @@ impl Idx {
             }),
             last_commit: Mutex::new(Instant::now() - Duration::from_secs(3600)),
             crew,
+            begun,
             cfg,
         })
     }
@@ -1981,6 +2007,8 @@ pub struct Engine {
     /// What it works on, and whether it should go on.
     pub server: Arc<crate::halt::Server>,
     pub started: Instant,
+    /// The same in seconds since 1970.
+    since: u64,
     indices: RwLock<BTreeMap<String, Arc<Idx>>>,
     /// Serializes creating and deleting indices.
     admin: Mutex<()>,
@@ -2056,7 +2084,7 @@ const ALTERED: &str = "altered";
 const TMP: &str = ".tmp-";
 const DEL: &str = ".del-";
 
-fn check_name(name: &str) -> Result<()> {
+pub fn check_name(name: &str) -> Result<()> {
     const NOT: &str = "\"<*?>|,/\\ ";
     let why = match name {
         "" => "must not be empty",
@@ -2077,6 +2105,54 @@ fn check_name(name: &str) -> Result<()> {
     let mut more = Map::new();
     more.insert("index".into(), json!(name));
     Err(e.with(more).into())
+}
+
+/// No index has a name like this, and nobody should get fewer of them without hearing that.
+pub fn check_start(name: &str) -> Result<(), EsError> {
+    if !name.starts_with('_') {
+        return Ok(());
+    }
+    let m = format!("Invalid index name [{name}], must not start with '_'.");
+    let more = Map::from_iter([("index".to_string(), json!(name))]);
+    Err(EsError::bad("invalid_index_name_exception", m).with(more))
+}
+
+/// The names and patterns of a list like `a*,-ab`, and whether each is to be left out of what those before it stand
+/// for. Only something that follows a pattern can be.
+pub fn parts(list: &str) -> impl Iterator<Item = (bool, &str)> {
+    let mut patterns = false;
+    list.split(',').map(str::trim).filter(|p| !p.is_empty()).map(move |p| {
+        let out = p.strip_prefix('-').filter(|_| patterns);
+        patterns |= is_pattern(p);
+        (out.is_some(), out.unwrap_or(p))
+    })
+}
+
+pub fn is_pattern(name: &str) -> bool {
+    name.contains('*') || name == "_all"
+}
+
+/// Whether such a list stands for a name.
+pub fn has_name(list: &str, name: &str) -> bool {
+    parts(list).fold(false, |found, (out, p)| match p == "_all" || glob(p, name) {
+        true => !out,
+        false => found,
+    })
+}
+
+/// What `Engine::look` refuses, but does not when it carries out a log. So this has to be asked before something gets
+/// into that.
+pub fn check_list(expr: &str, scope: Scope) -> Result<(), EsError> {
+    let mut patterns = false;
+    for part in expr.split(',').map(str::trim).filter(|_| expr != "_all") {
+        check_start(part)?;
+        let wild = part.contains('*') && (scope.open || scope.closed);
+        if part.starts_with('-') && !patterns && !wild && !scope.lenient {
+            return Err(EsError::index_not_found(part));
+        }
+        patterns |= wild;
+    }
+    Ok(())
 }
 
 fn names(v: &Value) -> Vec<String> {
@@ -2187,6 +2263,7 @@ impl Engine {
             cfg,
             server: Default::default(),
             started: Instant::now(),
+            since: crate::dates::now_ms() as u64 / 1000,
             indices: RwLock::new(indices),
             admin: Mutex::new(()),
             roll: Mutex::new(()),
@@ -2303,11 +2380,29 @@ impl Engine {
     }
 
     fn save_state(&self, s: &ClusterState) -> Result<()> {
+        abroad::turn();
         if entry::index() > 0 {
             self.changed.store(true, Ordering::Relaxed);
             return Ok(());
         }
         write_atomic(&self.cfg.data.join("state.json"), &serde_json::to_vec(&s.sections)?)
+    }
+
+    /// A number that is larger after each change of anything but documents.
+    pub fn version(&self) -> u64 {
+        match self.cluster() {
+            Some(c) => c.applied(),
+            // After a restart it goes on with a larger one: nobody makes more than one change per second all the time.
+            None => self.since + abroad::turns(),
+        }
+    }
+
+    /// The same for the settings and the mapping of one index.
+    pub fn version_of(&self, i: &Idx) -> u64 {
+        match self.cluster() {
+            Some(_) => i.version().max(1),
+            None => self.since + i.turn.load(Ordering::Acquire),
+        }
     }
 
     /// An entry of the cluster log is applied. What it changed besides documents gets valid on disk
@@ -2513,14 +2608,21 @@ impl Engine {
         let mut out: BTreeMap<String, (Arc<Idx>, Vec<Sight>)> = BTreeMap::new();
         // The routing that each of these ways has.
         let mut ways: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+        // Something can only be left out of what a pattern stands for. The log means it like older versions.
+        let logged = entry::index() > 0;
+        let mut patterns = logged;
         for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            if let Some(ex) = part.strip_prefix('-') {
+            if !logged {
+                check_start(part)?;
+            }
+            if let Some(ex) = part.strip_prefix('-').filter(|_| patterns) {
                 let behind = self.shown_streams(ex, true);
                 out.retain(|n, _| !glob(ex, n) && !behind.contains(n));
                 continue;
             }
             let part = &*date_name(part)?;
             let wild = part.contains('*') && expands;
+            patterns |= wild;
             if scope.own
                 && !wild
                 && aliases.contains_key(part)
@@ -3077,6 +3179,7 @@ impl Engine {
         let Some(idx) = self.indices.write().remove(name) else {
             return Err(EsError::index_not_found(name).into());
         };
+        abroad::turn();
         drop(named);
         {
             let mut w = idx.write.lock();

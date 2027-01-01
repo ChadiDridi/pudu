@@ -95,12 +95,19 @@ curl -XPOST localhost:9200/_aliases -H 'Content-Type: application/json' -d '{"ac
 | | |
 | --- | --- |
 | `logs-1,logs-2` | these. It is an error if one does not exist or is closed |
-| `logs-*`, `_all`, `*,-logs-1` | those that fit and are open, without hidden ones (`index.hidden`) |
+| `logs-*`, `_all`, `*,-logs-1` | those that fit and are open, without hidden ones (`index.hidden`). Only what follows a pattern can be left out: `logs-1,-logs-2` is an error, because no index has the name `-logs-2` |
 | `?ignore_unavailable=true` | leaves out what does not exist or is closed |
 | `?allow_no_indices=false` | a pattern that fits nothing is an error |
 | `?expand_wildcards=` | what patterns stand for: `open`, `closed`, `hidden`, several of them with commas, or `all`. With `none`, a pattern is only a name that does not exist |
 
-Changes of settings, mappings and aliases, and `_cat/indices`, take closed ones as well.
+Changes of settings, mappings and aliases, `_cat/indices` and `_recovery` take closed ones as well. `_cluster/state` leaves out what
+does not exist, unless it has `?ignore_unavailable=false`.
+
+`DELETE /logs-1,logs-2` deletes both or none. Before version 0.26, it deleted those before the first one that was missing or
+blocked, and an index after a `-` was left out without a pattern too.
+
+A name can have a date in it, also where an index is made or deleted: `<logs-{now/d}>`, in a path `%3Clogs-%7Bnow%2Fd%7D%3E`, is
+`logs-2027.01.01` on that day.
 
 ## Together with
 
@@ -114,10 +121,9 @@ Changes of settings, mappings and aliases, and `_cat/indices`, take closed ones 
 ## Where the answers differ
 
 [bench/diff_closed.py](../bench/diff_closed.py) sends every kind of request about closed and blocked indices to both, for several ways
-to name them. Of 8,494 requests, 8,172 have the same answer as with Elasticsearch 8.17: the same status, the same error, the same
+to name them. Of 9,220 requests, 9,073 have the same answer as with Elasticsearch 8.17: the same status, the same error, the same
 indices. The others are all of one of these kinds:
 
-- `_cat/recovery` only shows what is going on, not what was done before. These are 175 of them.
 - The error of an `_async_search` is not wrapped in another one. These are 116.
 - With `expand_wildcards` and the block `metadata`, `_cat/indices` in Elasticsearch fails although the blocked index was not
   asked for.

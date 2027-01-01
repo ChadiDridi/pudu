@@ -67,14 +67,14 @@ impl Filled {
         self.from.is_none()
     }
 
-    /// The search that comes out, as the template writes it.
-    fn render(&self, app: &App) -> Result<Value> {
+    /// The template, if there is nothing wrong with it.
+    pub fn template(&self, app: &App) -> Result<Template> {
         let missing = |m: &str| {
             Err(EsError::bad("action_request_validation_exception", format!("Validation Failed: {m}")).into())
         };
         let compile =
             |s: &str, escape| Template::with(s, escape).map_err(|e| EsError::bad("script_exception", e));
-        let t = match &self.from {
+        Ok(match &self.from {
             None => return missing("1: template is missing;2: template's script type is missing;"),
             Some(From::Text(s) | From::Stored(s)) if s.is_empty() => {
                 return missing("1: template is missing;")
@@ -97,8 +97,12 @@ impl Filled {
                 };
                 compile(s["source"].as_str().unwrap_or(""), escape)?
             }
-        };
-        let s = t.render(&self.params).map_err(|e| {
+        })
+    }
+
+    /// The search that comes out, as the template writes it.
+    pub fn render(&self, app: &App) -> Result<Value> {
+        let s = self.template(app)?.render(&self.params).map_err(|e| {
             EsError::bad("general_script_exception", format!("Error running the template: {e}"))
         })?;
         // What comes after the first value does not matter.

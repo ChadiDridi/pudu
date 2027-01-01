@@ -204,6 +204,22 @@ impl Idx {
         l.filter(move |b| b.stops & does > 0 && (!older || b.name == "write"))
     }
 
+    /// Everything that is blocked, as the state of a cluster shows it: by the numbers that the texts of errors have.
+    pub fn shown_blocks(&self) -> Map<String, Value> {
+        const LEVELS: [(u8, &str); 4] =
+            [(READ, "read"), (WRITE, "write"), (SEE, "metadata_read"), (CHANGE, "metadata_write")];
+        let one = |id: &str, text: &str, stops: u8| {
+            let l: Vec<&str> = LEVELS.iter().filter(|l| stops & l.0 > 0).map(|l| l.1).collect();
+            (id.to_string(), json!({"description": text, "retryable": false, "levels": l}))
+        };
+        let shut = self.is_closed().then(|| one("4", "index closed", READ | WRITE));
+        let l = self.blocks(READ | WRITE | SEE | CHANGE).filter_map(|b| {
+            let mut t = b.text.splitn(3, '/').skip(1);
+            Some(one(t.next()?, t.next()?, b.stops))
+        });
+        shut.into_iter().chain(l).collect()
+    }
+
     /// Why nothing can be done with its documents.
     pub fn closed(&self) -> EsError {
         let uuid = if self.part.is_some() { &self.name } else { &self.uuid };

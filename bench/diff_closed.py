@@ -128,7 +128,6 @@ ORDER = [
 # Differences that are fine: part of a request, of the state and of the names, and why.
 FINE = [
     ("async", "", "", "the error of a search is inside of another one there"),
-    ("cat recovery", "", "", "Pudu only tells about what goes on"),
     ("many vectors", "", "P_all", "the same error in other words"),
     ("cat indices", "metadata", "expand_wildcards=", "it asks again for all of them there, however they were named"),
     ("by query", "", "P_", "the parts are changed at the same time there, so there can be more errors"),

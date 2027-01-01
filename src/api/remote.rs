@@ -95,6 +95,7 @@ impl Call<'_> {
                 p.as_str(),
                 "_search"
                     | "_msearch"
+                    | "_rank_eval"
                     | "_async_search"
                     | "_count"
                     | "_pit"

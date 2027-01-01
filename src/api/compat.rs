@@ -15,7 +15,7 @@ use crate::error::EsError;
 use crate::lifecycle;
 use crate::security::rights::index;
 use crate::shards::EXCLUDE;
-use crate::storage::{self, deep_merge, flat_settings, glob, mapping_for, Idx, Scope};
+use crate::storage::{self, deep_merge, flat_settings, glob, is_pattern, mapping_for, Idx, Scope};
 
 /// Finished searches that wait to be picked up take at most this much memory.
 const KEPT_BYTES: usize = 32 << 20;
@@ -178,6 +178,11 @@ impl Call<'_> {
         let e = &app.engine;
         Some(match (m, p) {
             ("GET", ["_cluster", "health", rest @ ..]) => self.health(app, rest.first().copied()),
+            ("GET", ["_cluster", "state"]) => self.cluster_state(app, "_all", None),
+            ("GET", ["_cluster", "state", metrics]) => self.cluster_state(app, metrics, None),
+            ("GET", ["_cluster", "state", metrics, l]) => self.cluster_state(app, metrics, Some(l)),
+            ("GET", ["_cluster", "stats"]) => self.cluster_stats(app, None),
+            ("GET", ["_cluster", "stats", "nodes", l]) => self.cluster_stats(app, Some(l)),
             ("GET", ["_cluster", "settings"]) => {
                 let mut v = json!({"persistent": {}, "transient": {}});
                 if let Some(x) = e.state_get(EXCLUDE.0, EXCLUDE.1) {
@@ -253,10 +258,17 @@ impl Call<'_> {
 
     /// Applies the parameters that change the form of any answer.
     pub(super) fn shaped(&self, r: Reply) -> Result<Reply> {
-        let Some(spec) = self.param("filter_path").filter(|_| r.ctype == "application/json") else {
+        let (spec, readable) = (self.param("filter_path"), self.is_readable());
+        if r.ctype != "application/json" || (spec.is_none() && !readable) {
             return Ok(r);
-        };
-        let v = filter_path(serde_json::from_slice(&r.body)?, spec);
+        }
+        let mut v = serde_json::from_slice(&r.body)?;
+        if readable {
+            super::overview::for_people(&mut v);
+        }
+        if let Some(spec) = spec {
+            v = filter_path(v, spec);
+        }
         Ok(Reply { body: v.to_string().into_bytes(), ..r })
     }
 
@@ -431,7 +443,22 @@ impl Call<'_> {
                 return Err(EsError::index_not_found(p).into());
             }
         }
-        ok(self.resolved(app, expr))
+        storage::check_list(expr, scope)?;
+        let e = &app.engine;
+        for (_, n) in storage::parts(expr).filter(|(out, n)| !out && !is_pattern(n) && !scope.lenient) {
+            if !self.shows(n) && !e.stream_of(n).is_some_and(|s| self.shows(&s)) {
+                return Err(crate::security::forbidden(n).into());
+            }
+            if e.index(n).is_none() && e.stream(n).is_none() && !e.aliases().contains_key(n) {
+                return Err(EsError::index_not_found(n).into());
+            }
+        }
+        let v = self.resolved(app, expr);
+        let none = v.as_object().into_iter().flatten().all(|l| l.1.as_array().is_some_and(Vec::is_empty));
+        if none && self.param("allow_no_indices") == Some("false") {
+            return Err(EsError::index_not_found(expr).into());
+        }
+        ok(v)
     }
 
     /// The names of indices, aliases and data streams that fit, and that somebody may know about.
@@ -451,10 +478,11 @@ impl Call<'_> {
         let fits = |n: &str, hide: bool| {
             let shown = shows(n) || e.stream_of(n).is_some_and(|s| shows(&s));
             shown
-                && expr.split(',').fold(false, |hit, p| match p.strip_prefix('-') {
-                    Some(p) => hit && !glob(p, n),
-                    None => {
-                        hit || (glob(p, n) && (hidden || !hide || !p.contains('*') || p.starts_with('.')))
+                && storage::parts(expr).fold(false, |hit, (out, p)| match out {
+                    true => hit && !glob(p, n),
+                    false => {
+                        let fits = p == "_all" || glob(p, n);
+                        hit || (fits && (hidden || !hide || !is_pattern(p) || p.starts_with('.')))
                     }
                 })
         };
