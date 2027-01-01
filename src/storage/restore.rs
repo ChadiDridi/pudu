@@ -218,7 +218,10 @@ impl Engine {
         if let Some(l) = self.divide(name, &settings)? {
             settings[PARTS] = json!(l);
         }
-        self.words_again(&mut settings)?;
+        if settings.get(WORDS).is_some() {
+            // It goes on with the words it had. At the end it gets those that are here.
+            words::is_known()?;
+        }
         let mut mapping = mapping_for(&self.cfg, name, &settings)?;
         mapping.merge_own(&i["mappings"])?;
         // Nodes of older versions would not know what to do with these.

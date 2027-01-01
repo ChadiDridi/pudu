@@ -226,20 +226,6 @@ impl Engine {
         Ok(())
     }
 
-    /// What an index that comes from a snapshot had is good enough, unless there is a set with the same name here.
-    pub(super) fn words_again(&self, settings: &mut Value) -> Result<()> {
-        if settings.get(WORDS).is_none() {
-            return Ok(());
-        }
-        is_known()?;
-        for s in Wishes::of(settings).sets {
-            if let Some(l) = self.synonyms(&s) {
-                settings[WORDS]["sets"][&s] = lists::together(&l);
-            }
-        }
-        Ok(())
-    }
-
     /// The indices that need a set of synonyms.
     pub fn needing(&self, set: &str) -> Vec<String> {
         let all = self.all().into_iter().filter(|i| i.part.is_none());

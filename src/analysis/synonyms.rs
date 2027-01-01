@@ -662,6 +662,9 @@ mod tests {
         let s = parse(&["a, b b, c"], false).unwrap();
         assert_eq!(of(&s, "a"), want(1, "a", false));
         assert_eq!(of(&s, "b b"), want(2, "a", false));
+        // There is nothing that they could become.
+        assert!(of(&parse(&[" , a, b"], false).unwrap(), "a").is_none());
+        assert_eq!(of(&parse(&[" , a, b"], true).unwrap(), "a"), want(1, "b", true));
         assert!(of(&parse(&[], true).unwrap(), "a").is_none());
     }
 

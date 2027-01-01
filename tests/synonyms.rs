@@ -120,6 +120,29 @@ fn sets() {
 }
 
 #[test]
+fn large_ones_and_many_at_once() {
+    let t = T::new();
+    let long = |c: &str, n: usize| json!({"synonyms": c.repeat(n << 20)});
+    t.ok("PUT", "/_synonyms/s", rules(&[("1", &"a".repeat(15 << 20))]));
+    fails(&t, "PUT", "/_synonyms/s/2", long("b", 1), 400, "cannot be longer than 16777216 bytes");
+    t.ok("PUT", "/_synonyms/s/1", long("b", 14));
+    t.ok("PUT", "/_synonyms/s/2", long("b", 1));
+
+    t.ok("PUT", "/_synonyms/many", rules(&[]));
+    std::thread::scope(|s| {
+        for n in 0..4 {
+            let t = &t;
+            s.spawn(move || {
+                for i in 0..10 {
+                    t.ok("PUT", &format!("/_synonyms/many/{n}-{i}"), json!({"synonyms": "a, b"}));
+                }
+            });
+        }
+    });
+    assert_eq!(t.ok("GET", "/_synonyms/many", NO)["count"], 40);
+}
+
+#[test]
 fn searches_know_the_latest_rules() {
     let d = dir();
     let mut t = T::with(config(&d), d.clone());
@@ -367,6 +390,12 @@ fn words_in_files() {
     assert_eq!(words(&t, "k-000001", "s", "hi"), ["k2", "hi"]);
     assert_eq!(words(&t, "k-000002", "s", "hi"), ["k3", "hi"]);
 
+    let tpl = json!({"index_patterns": ["ds*"], "data_stream": {}, "template": two_ways("syn.txt")});
+    t.ok("PUT", "/_index_template/ds", tpl);
+    put("syn.txt", "hi, ds\n");
+    t.ok("PUT", "/_data_stream/ds1", NO);
+    assert_eq!(words(&t, "ds1", "s", "hi"), ["ds", "hi"]);
+
     // Nothing but the folder is read.
     std::fs::write(d.join("secret.txt"), "secret, hi\n").unwrap();
     std::os::unix::fs::symlink(d.join("secret.txt"), f.join("link.txt")).unwrap();
@@ -417,7 +446,7 @@ fn words_in_files() {
     std::fs::create_dir(&f).unwrap();
     fails(&t, "POST", "/i/_reload_search_analyzers", NO, 400, "IOException");
     t.ok("PUT", "/k4/_doc/1?refresh=true", json!({"t": "x"}));
-    assert_eq!(words(&t, "k4", "s", "hi"), ["k3", "hi"]);
+    assert_eq!(words(&t, "k4", "s", "hi"), ["ds", "hi"]);
     t.stop();
     let t = T::with(config(&d), d);
     assert_eq!(
