@@ -519,7 +519,13 @@ fn with_other_clusters() {
     let places = list(&far.ok("POST", "/i1/_search", json!({"profile": true}))["profile"]["shards"]).len();
     assert!(places > 1);
     let d = dir();
-    let toml = format!("[remote.far]\nurl = \"http://{}\"\n", far.addr);
+    // One that is a single node, where nothing is divided.
+    let lone = T::new();
+    fill(&|m, p, b| lone.ok(m, p, b), "i3", 0, true);
+    let toml = format!(
+        "[remote.far]\nurl = \"http://{}\"\n[remote.lone]\nurl = \"http://{}\"\n",
+        far.addr, lone.addr
+    );
     let cfg = Config { remote: toml::from_str::<Config>(&toml).unwrap().remote, ..config(&d) };
     let t = T::with(cfg, d);
     fill(&|m, p, b| t.ok(m, p, b), "i1", 60, true);
@@ -532,6 +538,17 @@ fn with_other_clusters() {
     assert!(of("node_id").len() > 1);
     let r = t.ok("POST", "/i1,far:i1/_search", several());
     assert_eq!((shown(&r), list(&r["profile"]["shards"]).len()), (25, places + 1), "{r}");
+    // Each part shows its own hits, wherever it is, and says how long that took. Of a few hits all are shown right
+    // away, of many only those that are wanted.
+    let few = json!({"range": {"n": {"gte": 20, "lt": 40}}});
+    for path in ["/i1,far:i1,lone:i3/_search", "/far:i1,lone:i3/_search"] {
+        for (query, size) in [(&few, 20), (&json!({"match_all": {}}), 200)] {
+            let r = t.ok("POST", path, json!({"profile": true, "query": query, "size": size}));
+            let far = list(&r["profile"]["shards"]).iter().filter(|s| s["cluster"] != "(local)");
+            let l: Vec<_> = far.map(|s| s["fetch"]["time_in_nanos"].as_u64() > Some(0)).collect();
+            assert_eq!(l, vec![true; places + 1], "{path} {size}: {r}");
+        }
+    }
 
     let part = json!({"add": {"index": "i1", "alias": "part", "filter": {"term": {"k": "b"}}}});
     far.ok("POST", "/_aliases", json!({"actions": [part]}));
