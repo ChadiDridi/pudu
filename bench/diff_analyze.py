@@ -329,7 +329,7 @@ with ThreadPoolExecutor(10) as pool:
             same.append((name, b, x))
             continue
         said = json.dumps(y[1])
-        if y[0] == 400 and "is not supported" in said and any(m in json.dumps(b) for m in MISSING):
+        if y[0] == 400 and ("is not supported" in said or "this server reads no files" in said) and any(m in json.dumps(b) for m in MISSING):
             known += 1
             continue
         bad += 1

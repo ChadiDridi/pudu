@@ -33,13 +33,12 @@ fn bad(m: impl Into<String>) -> anyhow::Error {
     EsError::bad("illegal_argument_exception", m).into()
 }
 
-/// Fails as long as a node of the cluster may not know what this is.
+/// Why something does not work as long as a node of the cluster may not know what this is.
+const OLDER: &str =
+    "lists of words that can change need all nodes of the cluster to have version 0.24 of Pudu";
+
 pub fn is_known() -> Result<()> {
-    if entry::level() < SINCE {
-        return Err(bad(
-            "lists of words that can change need all nodes of the cluster to have version 0.24 of Pudu",
-        ));
-    }
+    anyhow::ensure!(entry::level() >= SINCE, bad(OLDER));
     Ok(())
 }
 
@@ -154,7 +153,9 @@ impl Engine {
             Answer::Response(r) if r.status < 300 => Ok(()),
             Answer::Response(r) => {
                 let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
-                Err(bad(v["error"]["reason"].as_str().unwrap_or("the files with words cannot be used")))
+                let why = v["error"]["reason"].as_str().unwrap_or("the files with words cannot be used");
+                // One with an older version does not know the request.
+                Err(bad(if why.starts_with("no handler found") { OLDER } else { why }))
             }
             _ => bail!("the leader gave the wrong kind of answer"),
         }
@@ -235,7 +236,7 @@ impl Engine {
         is_known()?;
         for s in Wishes::of(settings).sets {
             if let Some(l) = self.synonyms(&s) {
-                settings[WORDS]["sets"][&s] = json!(l);
+                settings[WORDS]["sets"][&s] = lists::together(&l);
             }
         }
         Ok(())
@@ -290,7 +291,7 @@ impl Engine {
             for n in w.sets.iter().filter(|n| set.is_none_or(|s| s == *n)) {
                 // One that is gone came from a snapshot, and is good as it was.
                 if let Some(l) = self.synonyms(n) {
-                    new["sets"][n] = json!(l);
+                    new["sets"][n] = lists::together(&l);
                 }
             }
             for a in w.files.iter().filter(|a| a.fresh && files && set.is_none()) {

@@ -3,10 +3,12 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 use anyhow::{bail, Result};
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 pub mod chars;
 mod define;
@@ -436,6 +438,9 @@ impl std::fmt::Debug for Analysis {
 /// That of an index that says nothing about it.
 static NOTHING: LazyLock<Arc<Analysis>> = LazyLock::new(Arc::default);
 
+/// Those that are in use, by what the settings say. Many indices say the same, and their lists of words can be long.
+static USED: LazyLock<Mutex<HashMap<[u8; 32], Weak<Analysis>>>> = LazyLock::new(Mutex::default);
+
 /// For texts that nothing is said about. It is not taken for the same as the one of that name.
 static STANDARD: LazyLock<Arc<Analyzer>> = LazyLock::new(|| {
     let a = define::builtin("standard").expect("there is a standard analyzer");
@@ -458,6 +463,16 @@ impl Analysis {
         if !settings.as_object().is_some_and(|o| o.keys().any(|k| own(&k))) {
             return Ok(Analysis::none());
         }
+        let mut h = Sha256::new();
+        // What is a mistake depends on this, see `define::Params::no_file`.
+        h.update([u8::from(crate::entry::level() >= lists::SINCE)]);
+        for x in settings.as_object().into_iter().flatten().filter(|(k, _)| own(k) || *k == lists::WORDS) {
+            serde_json::to_writer(&mut h, &x)?;
+        }
+        let key = h.finalize().into();
+        if let Some(a) = USED.lock().get(&key).and_then(Weak::upgrade) {
+            return Ok(a);
+        }
         let fresh = lists::fresh(settings);
         if let Some(f) = fresh.get("default") {
             bail!(
@@ -466,7 +481,11 @@ impl Analysis {
             );
         }
         let all = define::analysis(&lists::given(settings))?;
-        Ok(Arc::new(Analysis { fresh, ..all }))
+        let new = Arc::new(Analysis { fresh, ..all });
+        let mut used = USED.lock();
+        used.retain(|_, a| a.strong_count() > 0);
+        used.insert(key, Arc::downgrade(&new));
+        Ok(new)
     }
 
     /// The analyzers whose synonyms can change, and what these are.
@@ -512,5 +531,36 @@ impl Analysis {
         rules: lists::Rules<'_>,
     ) -> Result<Analyzer> {
         define::adhoc(&self.parts, body, global, &|p| lists::fill(p, file, rules))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn equal_indices_share_their_analyzers() {
+        let with = |rules: &str, more: Value| {
+            let mut s = json!({
+                "number_of_shards": 1, "analysis.analyzer.a.tokenizer": "standard",
+                "analysis.analyzer.a.filter": ["f"], "analysis.filter.f.type": "synonym",
+                "analysis.filter.f.synonyms_set": "s", "analysis.filter.f.updateable": true,
+            });
+            s[lists::WORDS] = json!({"files": {}, "fresh": {}, "sets": {"s": rules}});
+            s.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Analysis::new(&s).unwrap()
+        };
+        let a = with("x, y", json!({}));
+        assert!(Arc::ptr_eq(&a, &with("x, y", json!({"number_of_shards": 2}))));
+        assert!(!Arc::ptr_eq(&a, &with("x, z", json!({}))));
+        assert!(!Arc::ptr_eq(&a, &with("x, y", json!({"analysis.filter.f.expand": false}))));
+        let words = |a: &Analysis| a.analyzer("a").unwrap().tokens("x");
+        assert_eq!(words(&a), words(&with("x, y", json!({}))));
+        assert_ne!(words(&a), words(&with("x, z", json!({}))));
+        // Nothing stays of those that nobody uses.
+        let w = Arc::downgrade(&a);
+        drop(a);
+        assert!(w.upgrade().is_none());
     }
 }

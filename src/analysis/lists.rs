@@ -151,6 +151,11 @@ fn definitions(settings: &Value) -> BTreeMap<(&str, &str), Params> {
     out
 }
 
+/// The rules of a set as an index keeps them: one text, which needs less memory than a list.
+pub fn together(rules: &[String]) -> Value {
+    Value::String(rules.join("\n"))
+}
+
 /// What an index needs that is not in its settings.
 #[derive(Debug, Default, PartialEq)]
 pub struct Wishes {
@@ -182,7 +187,7 @@ impl Wishes {
             let l = self.files.iter().filter(|a| a.fresh == fresh);
             l.filter_map(|a| Some((a.path.clone(), json!(file(&a.path)?)))).collect()
         };
-        let sets: Map<String, Value> = self.sets.iter().map(|s| (s.clone(), json!(rules(s)))).collect();
+        let sets: Map<String, Value> = self.sets.iter().map(|s| (s.clone(), together(&rules(s)))).collect();
         json!({"files": text(false), "fresh": text(true), "sets": sets})
     }
 }
@@ -195,8 +200,8 @@ pub fn given(settings: &Value) -> Cow<'_, Value> {
         Ok(l.get(&a.path).and_then(Value::as_str).map(str::to_string))
     };
     let rules = |name: &str| {
-        let l = words["sets"].get(name).and_then(Value::as_array);
-        Ok(l.map(|l| l.iter().map(plain).collect()))
+        let l = words["sets"].get(name).and_then(Value::as_str);
+        Ok(l.map(|l| l.lines().map(str::to_string).collect()))
     };
     let mut out: Map<String, Value> = (settings.as_object().into_iter().flatten())
         .filter(|(k, _)| *k != WORDS)

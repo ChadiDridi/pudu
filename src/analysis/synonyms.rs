@@ -10,19 +10,32 @@ use super::{Token, Words, END};
 
 const TYPE: &str = "SYNONYM";
 
-/// What stands for some words that follow each other.
-#[derive(Default, Debug)]
-struct Entry {
-    others: Vec<Vec<String>>,
+/// Between what stands for the same words, in `Place::others`.
+const NEXT: u32 = u32::MAX;
+
+/// How many words all of them can have together that stand for others. Every word of a rule stands for every other one,
+/// so there could be far more of them than in the rules.
+const MOST: usize = 20_000_000;
+
+/// Where some words lead to that follow each other.
+#[derive(Default)]
+struct Place {
+    /// What stands for these words, one after the other.
+    others: Vec<u32>,
     /// Whether the words themselves stay.
     keep: bool,
+    /// Whether they are the beginning of more.
+    more: bool,
 }
 
-#[derive(Default, Debug)]
+/// The words have numbers, and the rules are a tree: it starts at the first place, and every word leads to another one.
 pub struct Synonyms {
-    entries: HashMap<Vec<String>, Entry>,
-    /// The beginnings of those of several words.
-    starts: HashSet<Vec<String>>,
+    numbers: HashMap<Arc<str>, u32>,
+    words: Vec<Arc<str>>,
+    next: HashMap<(u32, u32), u32>,
+    places: Vec<Place>,
+    /// How many words there are in all `others`.
+    size: usize,
 }
 
 /// How rules are written.
@@ -36,7 +49,13 @@ pub struct Style {
 impl Synonyms {
     /// `cut` is what happens to a text before it gets to the filter.
     pub fn parse(rules: &[String], style: &Style, cut: &dyn Fn(&str) -> Vec<Token>) -> Result<Synonyms> {
-        let mut s = Synonyms::default();
+        let mut s = Synonyms {
+            numbers: HashMap::new(),
+            words: vec![],
+            next: HashMap::new(),
+            places: vec![Place::default()],
+            size: 0,
+        };
         let words = |text: &str| -> Result<Option<Vec<String>>> {
             match terms(text.trim(), cut) {
                 Ok(w) => Ok(Some(w)),
@@ -51,13 +70,13 @@ impl Synonyms {
                 let at = || format!("Invalid synonym rule at line {}", i + 1);
                 let id = line.get(2..11).with_context(at)?;
                 if id != last {
-                    s.group(&std::mem::take(&mut set), style.expand);
+                    s.group(&std::mem::take(&mut set), style.expand)?;
                     last = id;
                 }
                 let (Some(a), Some(b)) = (line.find('\''), line.rfind('\'')) else { bail!(at()) };
                 set.push(words(&line.get(a + 1..b).unwrap_or_default().replace("''", "'")).with_context(at)?);
             }
-            s.group(&set, style.expand);
+            s.group(&set, style.expand)?;
         } else {
             for (i, line) in rules.iter().flat_map(|r| r.lines()).enumerate() {
                 if line.is_empty() || line.starts_with('#') {
@@ -65,12 +84,13 @@ impl Synonyms {
                 }
                 let at = || format!("Invalid synonym rule at line {}", i + 1);
                 match &split(line, "=>")[..] {
-                    [_] => s.group(&all(split(line, ",")).with_context(at)?, style.expand),
+                    [_] => s.group(&all(split(line, ",")).with_context(at)?, style.expand)?,
                     [from, to] => {
                         let from = all(split(from, ",")).with_context(at)?;
                         let to = all(split(to, ",")).with_context(at)?;
-                        for f in from.iter().flatten() {
-                            to.iter().flatten().for_each(|t| s.add(f, t, false));
+                        let (from, to) = (s.numbered(&from), s.numbered(&to));
+                        for f in &from {
+                            s.add(f, to.iter(), false)?;
                         }
                     }
                     [] => {}
@@ -78,52 +98,110 @@ impl Synonyms {
                 }
             }
         }
+        s.tidy();
         Ok(s)
     }
 
+    /// The numbers of words, and new ones for those that have none yet.
+    fn numbered(&mut self, l: &[Option<Vec<String>>]) -> Vec<Vec<u32>> {
+        let mut number = |w: &String| {
+            if let Some(n) = self.numbers.get(w.as_str()) {
+                return *n;
+            }
+            let (w, n): (Arc<str>, _) = (w.as_str().into(), self.words.len() as u32);
+            self.words.push(w.clone());
+            self.numbers.insert(w, n);
+            n
+        };
+        l.iter().flatten().map(|l| l.iter().map(&mut number).collect()).collect()
+    }
+
     /// Words that all mean the same.
-    fn group(&mut self, l: &[Option<Vec<String>>], expand: bool) {
-        if !expand {
-            if let Some(Some(first)) = l.first() {
-                l.iter().flatten().for_each(|w| self.add(w, first, false));
-            }
-            return;
-        }
+    fn group(&mut self, l: &[Option<Vec<String>>], expand: bool) -> Result<()> {
+        // All of them become the first one, if that is a word.
+        let first = l.first().is_some_and(Option::is_some);
+        let l = self.numbered(l);
         for (i, a) in l.iter().enumerate() {
-            for (j, b) in l.iter().enumerate() {
-                if let (true, Some(a), Some(b)) = (i != j, a, b) {
-                    self.add(a, b, true);
-                }
+            if expand {
+                let others = l.iter().enumerate().filter(|(j, _)| *j != i).map(|x| x.1);
+                self.add(a, others, true)?;
+            } else if first {
+                self.add(a, l[..1].iter(), false)?;
             }
         }
+        Ok(())
     }
 
-    fn add(&mut self, from: &[String], to: &[String], keep: bool) {
-        for n in 1..from.len() {
-            self.starts.insert(from[..n].to_vec());
+    fn add<'a>(
+        &mut self,
+        from: &[u32],
+        to: impl Iterator<Item = &'a Vec<u32>> + Clone,
+        keep: bool,
+    ) -> Result<()> {
+        let size: usize = to.clone().map(|t| t.len() + 1).sum();
+        if size == 0 {
+            return Ok(());
         }
-        let e = self.entries.entry(from.to_vec()).or_default();
-        e.keep |= keep;
-        if !e.others.iter().any(|o| o == to) {
-            e.others.push(to.to_vec());
+        self.size += size;
+        if self.size > MOST {
+            bail!("the synonyms have too many words that stand for each other, more than [{MOST}]");
         }
+        let mut at = 0;
+        for w in from {
+            at = *self.next.entry((at, *w)).or_insert_with(|| {
+                self.places[at as usize].more = true;
+                self.places.push(Place::default());
+                self.places.len() as u32 - 1
+            });
+        }
+        let p = &mut self.places[at as usize];
+        p.keep |= keep;
+        for t in to {
+            if !p.others.is_empty() {
+                p.others.push(NEXT);
+            }
+            p.others.extend(t);
+        }
+        Ok(())
     }
 
-    /// The longest entry that fits the words `at` gives, and of how many it is.
-    fn longest(&self, mut at: impl FnMut(usize) -> Option<String>) -> Option<(usize, &Entry)> {
-        let (mut words, mut found) = (Vec::new(), None);
-        loop {
-            words.push(at(words.len())?);
-            if let Some(e) = self.entries.get(&words) {
-                found = Some((words.len(), e));
+    /// Leaves out what several rules say, and the memory that is not needed.
+    fn tidy(&mut self) {
+        for p in &mut self.places {
+            let mut seen = HashSet::new();
+            let l: Vec<&[u32]> = p.others.split(|w| *w == NEXT).filter(|o| seen.insert(*o)).collect();
+            p.others = l.join(&NEXT).into_boxed_slice().into_vec();
+        }
+        self.places.shrink_to_fit();
+        self.words.shrink_to_fit();
+        self.next.shrink_to_fit();
+        self.numbers.shrink_to_fit();
+    }
+
+    fn number(&self, word: &str) -> Option<u32> {
+        self.numbers.get(word).copied()
+    }
+
+    /// What stands for the words of a place. Each of them are some words that follow each other.
+    fn others<'a>(&'a self, p: &'a Place) -> impl Iterator<Item = Vec<&'a str>> {
+        let text = |w: &u32| &*self.words[*w as usize];
+        p.others.split(|w| *w == NEXT).map(move |o| o.iter().map(text).collect())
+    }
+
+    /// The place of the longest rule that fits the words `at` gives the numbers of, and how many these are.
+    fn longest(&self, mut at: impl FnMut(usize) -> Option<u32>) -> Option<(usize, &Place)> {
+        let (mut n, mut here, mut found) = (0, 0, None);
+        while let Some(next) = at(n).and_then(|w| self.next.get(&(here, w))) {
+            (n, here) = (n + 1, *next);
+            let p = &self.places[here as usize];
+            if !p.others.is_empty() {
+                found = Some((n, p));
             }
-            if !self.starts.contains(&words) {
-                return found;
-            }
-            if let (Some(f), None) = (found, at(words.len())) {
-                return Some(f);
+            if !p.more {
+                break;
             }
         }
+        found
     }
 }
 
@@ -204,15 +282,15 @@ struct Graph<'a> {
     next: u32,
 }
 
-/// The text of the word that is `i` words ahead.
-fn peek(l: &mut Words, ahead: &mut VecDeque<Token>, i: usize) -> Option<String> {
+/// The word that is `i` words ahead.
+fn peek<'a>(l: &mut Words, ahead: &'a mut VecDeque<Token>, i: usize) -> Option<&'a str> {
     while ahead.len() <= i {
         if ahead.back().is_some_and(|t| t.kind == END) {
             return None;
         }
         ahead.push_back(l.next()?);
     }
-    Some(&ahead[i]).filter(|t| t.kind != END).map(|t| t.text.clone())
+    Some(&ahead[i]).filter(|t| t.kind != END).map(|t| &*t.text)
 }
 
 impl Iterator for Graph<'_> {
@@ -222,8 +300,8 @@ impl Iterator for Graph<'_> {
         if self.out.is_empty() {
             let (l, ahead) = (&mut self.l, &mut self.ahead);
             let s = self.s.clone();
-            if let Some((n, e)) = s.longest(|i| peek(l, ahead, i)) {
-                self.replace(n, e);
+            if let Some((n, p)) = s.longest(|i| s.number(peek(l, ahead, i)?)) {
+                self.replace(n, &s, p);
             }
         }
         if let Some(e) = self.out.pop_front() {
@@ -241,11 +319,11 @@ impl Iterator for Graph<'_> {
 }
 
 impl Graph<'_> {
-    fn replace(&mut self, n: usize, e: &Entry) {
+    fn replace(&mut self, n: usize, s: &Synonyms, p: &Place) {
         let was: Vec<Token> = self.ahead.drain(..n).collect();
         let (start, end) = (was[0].start, was[n - 1].end);
-        let word = |text: &String| Token {
-            text: text.clone(),
+        let word = |text: &str| Token {
+            text: text.to_string(),
             start,
             end,
             inc: 1,
@@ -253,8 +331,8 @@ impl Graph<'_> {
             kind: TYPE,
             keyword: false,
         };
-        let mut paths: Vec<Vec<Token>> = e.others.iter().map(|o| o.iter().map(word).collect()).collect();
-        if e.keep {
+        let mut paths: Vec<Vec<Token>> = s.others(p).map(|o| o.into_iter().map(word).collect()).collect();
+        if p.keep {
             paths.push(was);
         }
         let from = self.next;
@@ -322,7 +400,7 @@ impl Flat<'_> {
         &mut self.slots[i]
     }
 
-    fn word(&mut self, i: usize) -> Option<String> {
+    fn word(&mut self, i: usize) -> Option<&str> {
         while self.read <= i {
             if self.end.is_some() {
                 return None;
@@ -339,7 +417,7 @@ impl Flat<'_> {
             s.token = Some(t);
             self.read += 1;
         }
-        self.slots[i].token.as_ref().map(|t| t.text.clone())
+        self.slots[i].token.as_ref().map(|t| &*t.text)
     }
 
     /// The next one of the others at the first place.
@@ -390,19 +468,19 @@ impl Iterator for Flat<'_> {
                 return self.end.take().inspect(|_| self.l = Box::new(std::iter::empty()));
             }
             let s = self.s.clone();
-            match s.longest(|i| self.word(i)) {
-                Some((n, e)) => {
+            match s.longest(|i| s.number(self.word(i)?)) {
+                Some((n, p)) => {
                     self.skip = n;
                     let end = self.slots[n - 1].end;
-                    for o in &e.others {
+                    for o in s.others(p) {
                         let single = o.len() == 1;
-                        for (i, w) in o.iter().enumerate() {
-                            let len = if single && e.keep { n as u32 } else { 1 };
-                            self.slot(i).others.push_back((w.clone(), single.then_some(end), len));
+                        for (i, w) in o.into_iter().enumerate() {
+                            let len = if single && p.keep { n as u32 } else { 1 };
+                            self.slot(i).others.push_back((w.to_string(), single.then_some(end), len));
                         }
                     }
                     for s in self.slots.iter_mut().take(n) {
-                        s.keep |= e.keep;
+                        s.keep |= p.keep;
                         s.matched = true;
                     }
                 }
@@ -547,4 +625,60 @@ fn flattened(l: Words) -> Vec<Token> {
     }
     result.extend(last);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut(s: &str) -> Vec<Token> {
+        let word = |w: &str| Token { text: w.into(), inc: 1, len: 1, ..Token::default() };
+        s.split_whitespace().map(|w| Token { kind: "word", ..word(w) }).collect()
+    }
+
+    fn parse(rules: &[&str], expand: bool) -> Result<Synonyms> {
+        let l: Vec<String> = rules.iter().map(|r| r.to_string()).collect();
+        Synonyms::parse(&l, &Style { wordnet: false, expand, lenient: true }, &cut)
+    }
+
+    /// What stands for the beginning of a text, how many words it is for, and whether they stay.
+    fn of(s: &Synonyms, text: &str) -> Option<(usize, String, bool)> {
+        let l: Vec<&str> = text.split(' ').collect();
+        let (n, p) = s.longest(|i| s.number(l.get(i)?))?;
+        Some((n, s.others(p).map(|o| o.join(" ")).collect::<Vec<_>>().join("|"), p.keep))
+    }
+
+    #[test]
+    fn rules_as_a_tree() {
+        let s = parse(&["a b c, x", "a, y", "a => z z", "x, a b c, y", "q, q", "a b d => a"], true).unwrap();
+        let want = |n, l: &str, keep| Some((n, l.to_string(), keep));
+        assert_eq!(of(&s, "a b c d"), want(3, "x|y", true));
+        // The longest one that is complete.
+        assert_eq!(of(&s, "a b x"), want(1, "y|z z", true));
+        assert_eq!(of(&s, "a b d"), want(3, "a", false));
+        assert_eq!(of(&s, "x"), want(1, "a b c|y", true));
+        assert_eq!(of(&s, "q"), want(1, "q", true));
+        assert_eq!((of(&s, "b c"), of(&s, "z z"), of(&s, "new")), (None, None, None));
+        let s = parse(&["a, b b, c"], false).unwrap();
+        assert_eq!(of(&s, "a"), want(1, "a", false));
+        assert_eq!(of(&s, "b b"), want(2, "a", false));
+        assert!(of(&parse(&[], true).unwrap(), "a").is_none());
+    }
+
+    /// Nobody can keep the server busy with a few long rules.
+    #[test]
+    fn many_words_in_a_rule() {
+        let list = |n: usize| (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>().join(", ");
+        let s = parse(&[&list(1500)], true).unwrap();
+        assert_eq!(of(&s, "w7").unwrap().1.split('|').count(), 1499);
+        let e = parse(&[&list(50_000)], true).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("too many words that stand for each other"), "{e}");
+        assert!(parse(&[&list(50_000)], false).is_ok());
+        let long = "a ".repeat(200_000);
+        let s = parse(&[&format!("b, {long}")], true).unwrap();
+        assert_eq!(of(&s, long.trim()).map(|x| x.0), Some(200_000));
+        let many: Vec<String> = (0..20_000).map(|i| format!("same, w{i}, same")).collect();
+        let s = parse(&many.iter().map(|s| &**s).collect::<Vec<_>>(), true).unwrap();
+        assert_eq!(of(&s, "same").unwrap().1.split('|').count(), 20_001);
+    }
 }
