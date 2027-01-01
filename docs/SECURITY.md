@@ -133,6 +133,9 @@ cannot execute enrich policies about the index. They can replace whole documents
 what was hidden is gone. Who has `manage` can make a copy of a field with another name in the mapping, so do not give them that. Sizes
 that `monitor` shows are those of the whole index, and an error can say that a value does not fit a hidden field when they write one.
 
+Searches take as long as without it, but each document that is shown has to be read and written again: 1,000 of 400 bytes take
+10 ms instead of 4.
+
 For [other clusters](REMOTE.md#who-may-do-it), `field_security` works in `remote_indices` and in the key that this cluster has
 there. Clusters before 0.20 refuse the first.
 
