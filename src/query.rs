@@ -181,6 +181,15 @@ pub fn with_open(q: &mut Value, open: Vec<String>) {
     remember(q, "open", json!(open));
 }
 
+/// A query with the limits that another one has.
+pub fn within(q: Value, other: Option<&Value>) -> Value {
+    let Some(mut out) = other.filter(|o| outer(o).is_some()).cloned() else { return q };
+    remember(&mut out, "query", q);
+    let name = if out.get(SOME).is_some() { SOME } else { ONLY };
+    out[name].as_object_mut().into_iter().for_each(|o| drop(o.shift_remove("none")));
+    out
+}
+
 /// The indices that `with_open` remembered.
 pub fn opened(q: &Value) -> Vec<String> {
     let l = outer(q).and_then(|o| o["open"].as_array());
@@ -1897,12 +1906,13 @@ impl<'a> Ctx<'a> {
             let m = "failed to create query: [knn] queries are only supported on [dense_vector] fields";
             return Err(EsError::bad("query_shard_exception", m).into());
         };
-        let q = vector::Query::new(
-            vector::parse(&b["query_vector"]).map_err(|e| EsError::parsing(e.to_string()))?,
-        );
+        let q = vector::Query::new(vector::parse(&b["query_vector"]).map_err(|e| {
+            let m = format!("[knn] failed to parse field [query_vector]: {e}");
+            EsError::bad("x_content_parse_exception", m)
+        })?);
         if kind.dims != 0 && q.v.len() != kind.dims {
-            return perr(format!(
-                "the query vector has a different dimension [{}] than the index vectors [{}]",
+            return failed(format!(
+                "The query vector has a different number of dimensions [{}] than the document vectors [{}].",
                 q.v.len(),
                 kind.dims
             ));

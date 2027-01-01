@@ -43,6 +43,51 @@ too, and `slices` is accepted there but does nothing: they are done by one threa
 Each part of a divided index looks at `window_size` of its own hits, as each shard does in Elasticsearch. Several
 of them in a list run one after the other. It cannot be used together with `sort` or `collapse`.
 
+## Several ways to look for the same
+
+Words find what is written in the same way, and vectors find what means the same. Their scores cannot be compared, but the
+places of the documents in both lists can. `rrf` adds them up (reciprocal rank fusion):
+
+```json
+POST notes/_search
+{
+  "size": 5,
+  "retriever": {
+    "rrf": {
+      "retrievers": [
+        { "standard": { "query": { "match": { "text": "no space left" } } } },
+        { "knn": { "field": "meaning", "query_vector": [0.1, 0.7, 0.2], "k": 20, "num_candidates": 50 } }
+      ],
+      "rank_window_size": 20,
+      "rank_constant": 60
+    }
+  }
+}
+```
+
+A document gets `1 / (rank_constant + place)` from each list that has it among its first `rank_window_size`, and the sum is
+its score. So those that are near the top of several lists come first. Before, this was written as `rank` next to `query`
+and `knn`, which still works.
+
+| A `retriever` can be | with |
+| --- | --- |
+| `standard` | `query`, `filter` (does not change scores), `sort`, `search_after`, `min_score`, `collapse`, `terminate_after` |
+| `knn` | `field`, `query_vector`, `k`, `num_candidates`, `filter`, `similarity`, `min_score` |
+| `rrf` | `retrievers` (any of the three), `rank_constant` (60), `rank_window_size` (as many as `size`), `filter` for all of them |
+
+`standard` and `knn` alone are other ways to write an ordinary search, and can do all that one can. With `rrf`:
+
+- `from` and `size` turn the pages of the one list with `rank_window_size` documents. There is nothing after it, and no
+  `scroll`, `slice`, `search_after`, `sort` or `rescore`.
+- Aggregations and the total count all documents that any of the parts matched, also those that are not in the list.
+- Highlighting, `inner_hits` and named queries are about the queries of all parts. `collapse` keeps the best of each
+  group, and its `inner_hits` have the same scores as the list.
+- `"explain": true` shows the places that a document has in the lists, and why it is there. Parts can have a `_name` for
+  that.
+- It takes as long as all parts one after the other, and one more search that counts.
+
+`text_similarity_reranker` and `rule` are refused, as they need a model or stored rules.
+
 ## Which query was it?
 
 Give queries a `_name`, and every hit has a list `matched_queries`, or with `?include_named_queries_score=true` how
@@ -198,7 +243,8 @@ searches, 2,289 had the same hits, numbers and failed indices as in Elasticsearc
 
 [diff_options.py](../bench/diff_options.py) asks Elasticsearch 8.17.4 and Pudu random searches that combine these options
 and compares hits, order, scores, sort values, names, groups, reasons and all pages of scrolls. Of 8,000, 6 differ, for
-the first two reasons in this table. It leaves out most of what is known to differ:
+the first two reasons in this table. With `RETRIEVERS=1`, all of them have a `standard` or `knn` retriever, and 1 of 7,900
+differs, for the first reason. It leaves out most of what is known to differ:
 
 | | Elasticsearch | Pudu |
 | --- | --- | --- |
@@ -209,6 +255,7 @@ the first two reasons in this table. It leaves out most of what is known to diff
 | `explain` with a `filter` | says that it matched | also what it would count |
 | `explain` with a `rescore` by `min` or `max` | knows whether a hit was looked at again | assumes that it was if both scores fit |
 | Several `knn` at once, and vectors with 8 bits | finds other neighbours, because it does not compare all | the closest ones |
+| `min_score` in a `knn` retriever | is ignored | counts |
 | `profile` | where the time went | is accepted and shows nothing |
 | Sorting by a field that some of the indices do not have | these indices count as failed | their hits come last, unless `missing` says otherwise |
 | Sorting by a field that has another type in another index | an error, also for `long` and `double` | works |
@@ -218,11 +265,23 @@ the first two reasons in this table. It leaves out most of what is known to diff
 | `terminate_after` | stops early | is accepted, and everything is looked at |
 | `track_total_hits` with a number | counts up to there | always counts all |
 
+`rrf` needs a paid license in Elasticsearch, so it follows the examples in the documentation of Elasticsearch, and is not
+compared.
+
 [diff_requests.py](../bench/diff_requests.py) sends 931 requests about templates, `_msearch`, weights, versions, names of
 fields and fields such as `_id` to both. 73 answers differ, for reasons that are here or
 [there](MAPPINGS.md#where-the-answers-differ), or because Pudu does not refuse unknown parameters in the URL. 124 more are
 errors in both, with other words. The ones about [routing, joins and scripts](JOINS.md#where-the-answers-differ) and about
 [stored queries](PERCOLATE.md#where-the-answers-differ) are counted there.
+
+## Changes in version 0.21
+
+- There are [retrievers](#several-ways-to-look-for-the-same): `standard`, `knn` and `rrf`.
+- **`collapse` with `inner_hits` showed nothing in them if a search only had `knn`.** Now they have all documents of the
+  group, as in Elasticsearch.
+- `knn` in a search is checked as in Elasticsearch: `k` has to be at least 1 and at most `num_candidates`, which has to be
+  at most 10,000. `k` can be a text, and a vector with one dimension a number. Before, such values were ignored.
+- `search_after` without `sort` is an error, as in Elasticsearch.
 
 ## Changes in version 0.20
 

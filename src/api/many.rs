@@ -108,6 +108,9 @@ impl Call<'_> {
                     let t = if b.is_null() { "null" } else { token(&b) };
                     return Err(EsError::parsing(format!("Expected [START_OBJECT] but found [{t}]")).into());
                 }
+                if let Cow::Owned(other) = unfold(&b)? {
+                    b = other;
+                }
                 call.valid(&b)?;
                 no_name(&b, &index)?;
                 let checked = app.inline_all(&mut b).and_then(|_| match Request::parse(&b) {

@@ -49,6 +49,7 @@ mod collapse;
 mod named;
 pub mod partial;
 mod rescore;
+pub mod retrieve;
 pub mod scroll;
 mod suggest;
 pub mod values;
@@ -59,6 +60,7 @@ pub use named::SCORES as NAMED_SCORES;
 use named::{Named, Names};
 use partial::Broken;
 use rescore::Rescore;
+use retrieve::{Fusion, Known};
 use scroll::{Edge, EDGE};
 pub use suggest::Got;
 use suggest::{Suggest, Suggested};
@@ -455,6 +457,13 @@ pub struct Near {
     score: Score,
 }
 
+impl Near {
+    fn of(h: &Hit) -> Near {
+        let (segment, doc) = (h.addr.segment_ord, h.addr.doc_id);
+        Near { at: h.index, segment, doc, score: h.score.unwrap_or(0.0) }
+    }
+}
+
 /// A parsed search body, independent of any index.
 pub struct Request {
     pub query: Value,
@@ -476,6 +485,10 @@ pub struct Request {
     script_fields: Vec<(String, Program)>,
     runtime: Vec<Arc<Runtime>>,
     knn: Vec<Value>,
+    /// What was found for `knn`, if somebody has looked already.
+    known: Option<Arc<Known>>,
+    /// Several searches that are put together before this one shows what they found.
+    fused: Option<Arc<Fusion>>,
     post_filter: Option<Value>,
     /// More looks at the best hits.
     rescore: Vec<Rescore>,
@@ -539,6 +552,11 @@ impl Request {
         Err(EsError::bad("illegal_argument_exception", m).into())
     }
 
+    /// The same with another body, for which the same documents are found already.
+    fn again(&self, b: &Value) -> Result<Request> {
+        Ok(Request { known: self.known.clone(), ..Request::parse_at(b, self.now)? })
+    }
+
     /// The same as if it had come at some time, in milliseconds.
     pub fn parse_at(b: &Value, now: i64) -> Result<Request> {
         let empty = Map::new();
@@ -552,7 +570,7 @@ impl Request {
                 k.as_str(),
                 "query" | "from" | "size" | "sort" | "search_after" | "aggs" | "aggregations" | "_source" | "highlight"
                     | "fields" | "docvalue_fields" | "min_score" | "pit" | "script_fields" | "runtime_mappings"
-                    | "knn" | "post_filter" | "collapse" | "timeout" | "version" | "track_scores"
+                    | "knn" | "retriever" | "post_filter" | "collapse" | "timeout" | "version" | "track_scores"
                     | "rescore" | "indices_boost" | "slice" | named::SCORES | EDGE
                     // These change nothing here: totals are always exact.
                     | "track_total_hits" | "terminate_after"
@@ -603,6 +621,10 @@ impl Request {
             },
             Some(v) => return perr(format!("Unknown key for a {} in [search_after].", token(v))),
         };
+        if after_values.is_some() && sort.is_empty() {
+            let m = "Sort must contain at least one field.";
+            return Err(EsError::bad("illegal_argument_exception", m).into());
+        }
         // The best first is what happens anyway.
         let explicit_sort = !matches!(&sort[..], [] | [Sort { by: SortBy::Score, desc: true, .. }]);
         if sort.is_empty() {
@@ -721,6 +743,11 @@ impl Request {
             script_fields,
             runtime: Runtime::parse_all(o.get("runtime_mappings"))?,
             knn,
+            known: None,
+            fused: match o.get("retriever") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(retrieve::read(v, size)?),
+            },
             post_filter: o.get("post_filter").filter(|q| !q.is_null()).cloned(),
             rescore,
             slice: match o.get("slice") {
@@ -748,7 +775,9 @@ impl Request {
             suggest: Suggest::parse(o.get("suggest"))?,
             only_suggests: o.contains_key("suggest")
                 && query::has_none(o.get("query"))
-                && !["knn", "aggs", "aggregations"].iter().any(|k| o.get(*k).is_some_and(|v| !v.is_null())),
+                && !["knn", "retriever", "aggs", "aggregations"]
+                    .iter()
+                    .any(|k| o.get(*k).is_some_and(|v| !v.is_null())),
             now,
         })
     }
@@ -1650,6 +1679,8 @@ pub struct Response {
     max_score: Option<f32>,
     /// Rendered hits: `_source` is copied as stored, without parsing it.
     pub hits: Vec<String>,
+    /// Where these are, if somebody wants to say more about them.
+    places: Vec<Hit>,
     pub aggs: Option<Value>,
     pub suggest: Suggested,
     /// Whether the names of suggestions say what kind they are of.
@@ -2736,6 +2767,7 @@ fn run_suggest(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response>
         shards: Shards::new(snap, visit.as_ref())?,
         max_score: None,
         hits: vec![],
+        places: vec![],
         aggs: None,
         suggest,
         typed: false,
@@ -2744,15 +2776,42 @@ fn run_suggest(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response>
     })
 }
 
+/// The closest vectors here and on other nodes.
+fn with_others(
+    v: &mut Visit<'_>,
+    req: &Request,
+    body: &str,
+    mut here: Vec<Vec<Near>>,
+) -> Result<Vec<Vec<Near>>> {
+    for l in v.nearest(body, req.now)? {
+        here.iter_mut().zip(l).for_each(|(a, b)| a.extend(b));
+    }
+    Ok(req.closest(here))
+}
+
+/// The same for a search that does nothing else.
+fn closest_everywhere(snap: &Snapshot, req: &Request, body: &Value) -> Result<Vec<Vec<Near>>> {
+    let here = nearest(snap, req);
+    let Some(far) = &snap.far else { return here };
+    with_others(&mut far.visit(), req, &body.to_string(), here?)
+}
+
 /// Shows only the first hits, and gives back the others.
 fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Result<(Response, Vec<Hit>)> {
+    if let Some(f) = &req.fused {
+        return retrieve::run(f, snap, req, body, first);
+    }
     if req.only_suggests {
         return Ok((run_suggest(snap, req, body)?, vec![]));
     }
     let halt = halt::own();
     let t0 = Instant::now();
     let failure = Failure::new(req.hides());
-    let mut near = if req.knn.is_empty() { vec![] } else { nearest(snap, req)? };
+    let mut near = match &req.known {
+        Some(k) => k.near.clone(),
+        None if req.knn.is_empty() => vec![],
+        None => nearest(snap, req)?,
+    };
     let mut visit = None;
     let (mut out, shown, mut info, text);
     match &snap.far {
@@ -2763,12 +2822,8 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
         Some(far) => {
             text = without_suggest(body).to_string();
             let mut v = far.visit();
-            if !req.knn.is_empty() {
-                let mut all = near;
-                for l in v.nearest(&text, req.now)? {
-                    all.iter_mut().zip(l).for_each(|(a, b)| a.extend(b));
-                }
-                near = req.closest(all);
+            if !req.knn.is_empty() && req.known.is_none() {
+                near = with_others(&mut v, req, &text, near)?;
             }
             // Only what is not divided takes time here.
             let empty = snap.here.iter().all(|p| p.searcher.num_docs() == 0);
@@ -2794,6 +2849,9 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
         }
     }
     out.sort(req);
+    if req.known.as_ref().is_some_and(|k| k.ranked) {
+        out.hits.retain(|h| h.score != Some(0.0));
+    }
     let best = || out.hits.iter().filter_map(|h| h.score).reduce(f32::max);
     // The best of all is only known if they are sorted by their scores, or if it was asked for.
     let max_score = out.best.or_else(|| if req.explicit_sort && !req.track_scores { None } else { best() });
@@ -2803,6 +2861,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
     let own = shown.iter().filter(|x| !snap.is_far(*x.0));
     own.map(|x| x.1).try_for_each(|s| s.prepare(&page))?;
     let (mut hits, mut taken) = texts(snap, req, &text, &mut visit, &shown, &page)?;
+    let places = if req.explain && req.known.is_some() { page.clone() } else { vec![] };
     let broken = match &req.collapse {
         Some(c) => c.expand(snap, (req, body), &page, &mut hits, &mut taken)?,
         None => Broken::default(),
@@ -2829,6 +2888,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
         shards: Shards::new(snap, visit.as_ref())?.without(snap, broken)?,
         max_score,
         hits,
+        places,
         aggs: aggs.map(Value::Object),
         suggest,
         typed: false,
@@ -2849,7 +2909,7 @@ fn unfiltered(snap: &Snapshot, req: &Request, body: &Value) -> Result<u64> {
             )
         });
     }
-    Ok(run_some(snap, &Request::parse_at(&b, req.now)?, &b, 0)?.0.total)
+    Ok(run_some(snap, &req.again(&b)?, &b, 0)?.0.total)
 }
 
 impl Request {

@@ -6,7 +6,7 @@ Elasticsearch and to Pudu, and compares hits, order, scores, names, groups and r
 
 SEED=n makes other searches, SHOW=n shows that many differences of each kind (3). With TYPES=1, all of them are about two
 indices, where some fields of the second one have another type. It cannot do some of what is asked then, which has to be
-noticed in both.
+noticed in both. With RETRIEVERS=1, all of them have a `retriever`, which is `standard` or `knn`.
 """
 import copy
 import json
@@ -37,6 +37,10 @@ OTHER = {
     "n": ["keyword", "text", "date"], "x": ["keyword", "integer", "text"], "d": ["long", "keyword"],
     "ip": ["keyword", "long"], "need": ["keyword"],
 }
+RETRIEVERS = bool(os.environ.get("RETRIEVERS"))
+if RETRIEVERS:
+    A, B = "ret_a", "ret_b"
+    MAPPING["v"] = {"type": "dense_vector", "dims": 3, "similarity": "l2_norm", "index_options": {"type": "flat"}}
 ODD = copy.deepcopy(MAPPING)
 if TYPES:
     for f in rnd.sample(list(OTHER), rnd.randint(1, 4)):
@@ -57,7 +61,13 @@ def doc(n):
     }
     if rnd.random() < 0.9:
         d["g"] = f"g{rnd.randint(0, 6)}"
+    if RETRIEVERS and rnd.random() < 0.9:
+        d["v"] = vector()
     return d
+
+
+def vector():
+    return [round(rnd.uniform(-5, 5), 3) for _ in range(3)]
 
 
 def load():
@@ -170,7 +180,7 @@ def request():
     if on("sort", 0.25):
         b["sort"] = [{rnd.choice(["n", "x", "g", "ip", "_score"]): rnd.choice(["asc", "desc"])}, {"n": "desc"}]
         b["track_scores"] = rnd.random() < 0.5
-    elif on("rescore", 0.3):
+    elif not RETRIEVERS and on("rescore", 0.3):
         one = lambda: {"window_size": rnd.randint(5, 60), "query": {
             "rescore_query": query(1), "query_weight": rnd.choice([0.5, 1, 2]),
             "rescore_query_weight": rnd.choice([0.7, 1, 3]),
@@ -202,6 +212,37 @@ def request():
         modes = [r["query"]["score_mode"] for r in (l if isinstance(l, list) else [l])]
         if not {"min", "max"} & set(modes) and on("explain", 0.4):
             b["explain"] = True
+    return kinds, path, b
+
+
+def retriever():
+    """A search in which the query and what belongs to it are in a `retriever`."""
+    kinds, path, b = request()
+    q = b.pop("query")
+    some = lambda: query(1) if rnd.random() < 0.5 else [query(1) for _ in range(rnd.randint(1, 2))]
+    if rnd.random() < 0.3 and not {"sort", "track_scores"} & b.keys():
+        k = rnd.randint(1, 40)
+        o = {"field": "v", "query_vector": vector(), "k": k, "num_candidates": 300}
+        if rnd.random() < 0.3:
+            o["similarity"] = rnd.randint(2, 6)
+        kinds.append("knn")
+        kind = "knn"
+    else:
+        o, kind = {}, "standard"
+        if rnd.random() < 0.9:
+            o["query"] = q
+        for k in ("sort", "min_score", "collapse"):
+            if k in b and (k == "sort" or rnd.random() < 0.6):
+                o[k] = b.pop(k)
+        # Both are not the same as the one inside alone.
+        if "min_score" in o and rnd.random() < 0.3:
+            b["min_score"] = 1.5
+        if "sort" in o and "scroll" not in path and "collapse" not in {**b, **o} and rnd.random() < 0.3:
+            o["search_after"] = [rnd.choice([3, 100]) if x != "g" and x != "ip" else {"g": "g3", "ip": "10.0.1.5"}[x]
+                                 for s in o["sort"] for x in s]
+    if rnd.random() < 0.3:
+        o["filter"] = some()
+    b["retriever"] = {kind: o}
     return kinds, path, b
 
 
@@ -299,7 +340,7 @@ def where(a, b, said):
 
 
 load()
-wanted = [request() for _ in range(MANY)]
+wanted = [retriever() if RETRIEVERS else request() for _ in range(MANY)]
 with ThreadPoolExecutor(6) as pool:
     answers = list(pool.map(lambda r: (ask(es, *r[1:]), ask(pudu, *r[1:])), wanted))
 same, refused, infinite, by = 0, 0, 0, defaultdict(list)

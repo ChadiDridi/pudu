@@ -85,6 +85,7 @@ impl Collapse {
         if self.inner.is_empty() || page.len() != hits.len() {
             return Ok(broken);
         }
+        let ranked = req.known.as_ref().is_some_and(|k| k.ranked);
         for (h, text) in page.iter().zip(hits) {
             let mut b = Map::new();
             match h.group.as_ref().filter(|g| !matches!(g, SortVal::Null)) {
@@ -92,24 +93,34 @@ impl Collapse {
                 None => b.insert("must_not".into(), json!([{"exists": {"field": self.field}}])),
             };
             // Without a query, nothing counts.
-            if !crate::query::has_none(of.get("query")) || of.get("knn").is_some() {
+            if !crate::query::has_none(of.get("query")) && !ranked {
                 b.insert("must".into(), req.query.clone());
             }
             if let Some(f) = &req.post_filter {
                 let l = b.entry("filter").or_insert_with(|| json!([]));
                 l.as_array_mut().unwrap().push(f.clone());
             }
-            let query = json!({ "bool": b });
-            let query = req.only.as_ref().map_or_else(|| query.clone(), |o| limited(query.clone(), o));
+            let group = json!({ "bool": b });
+            let mut base = Map::new();
+            if ranked {
+                // The same documents have the same scores again, and only those of the group are shown.
+                base.extend(["query", "knn"].map(|k| (k.to_string(), of[k].clone())));
+                base.insert("post_filter".into(), group);
+            } else {
+                let q = req.only.as_ref().map_or_else(|| group.clone(), |o| limited(group.clone(), o));
+                base.insert("query".into(), q);
+            }
             let mut found = Map::new();
             for (name, options) in &self.inner {
                 let mut body = options.clone();
-                body.insert("query".into(), query.clone());
+                body.extend(base.clone());
                 for k in ["runtime_mappings", SCORES] {
                     body.extend(of.get(k).map(|v| (k.to_string(), v.clone())));
                 }
                 let body = Value::Object(body);
-                let (r, not) = run_telling(snap, &Request::parse_at(&body, req.now)?, &body)?;
+                let mut ask = Request::parse_at(&body, req.now)?;
+                ask.known = req.known.clone().filter(|_| ranked);
+                let (r, not) = run_telling(snap, &ask, &body)?;
                 broken.extend(not);
                 found.insert(name.clone(), r.inner()?);
             }

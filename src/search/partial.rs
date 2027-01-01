@@ -187,7 +187,7 @@ pub fn run<T>(
             Err(e) => broken.learn(snap, e)?,
         }
         let b = broken.body(body);
-        r = go(&Request::parse_at(&b, req.now)?, &b);
+        r = go(&req.again(&b)?, &b);
     }
 }
 

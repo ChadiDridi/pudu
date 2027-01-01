@@ -143,7 +143,6 @@ impl Call<'_> {
             return r;
         }
         if self.param("scroll").is_some() {
-            self.valid(&b)?;
             return self.scroll_start(app, index, &b);
         }
         raw(200, self.run_search(app, index, &b)?.0)
@@ -155,7 +154,7 @@ impl Call<'_> {
             f.from = Some(From::Stored(id.into()));
         }
         let b = f.render(app)?;
-        crate::search::Request::parse(&b)?;
+        crate::search::Request::parse(&*crate::search::retrieve::unfold(&b)?)?;
         ok(json!({ "template_output": b }))
     }
 

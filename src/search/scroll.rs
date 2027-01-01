@@ -178,6 +178,7 @@ impl Scroll {
             show: Total::default(),
             max_score: self.best,
             hits,
+            places: vec![],
             aggs: None,
             suggest: self.suggest.clone(),
             typed: false,

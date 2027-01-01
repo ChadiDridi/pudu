@@ -26,6 +26,7 @@ pub use crate::outputs::url_encode;
 use crate::query::slice::Slice;
 use crate::remote::Clusters;
 use crate::room::Taken;
+use crate::search::retrieve::{clash, unfold};
 use crate::search::scroll::Scroll;
 use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
@@ -1296,7 +1297,6 @@ impl<'a> Call<'a> {
         }
         template::no_name(&b, index)?;
         if self.param("scroll").is_some() {
-            self.valid(&b)?;
             return self.scroll_start(app, index, &b);
         }
         raw(200, self.run_search(app, index, &b)?.0)
@@ -1359,6 +1359,7 @@ impl<'a> Call<'a> {
     }
 
     fn run_search(&self, app: &App, index: &str, b: &Value) -> Result<(String, Taken)> {
+        let b = &*unfold(b)?;
         self.valid(b)?;
         let show = self.total(b);
         if let Some(id) = b["pit"]["id"].as_str() {
@@ -1460,6 +1461,7 @@ impl<'a> Call<'a> {
                 wrong.push("[from] parameter must be set to 0 when [search_after] is used");
             }
         }
+        wrong.extend(clash(b, self.param("scroll").is_some()));
         if wrong.is_empty() {
             return Ok(());
         }
@@ -1478,6 +1480,8 @@ impl<'a> Call<'a> {
             return Err(full().into());
         }
         // What is wrong with the request comes first.
+        let b = &*unfold(b)?;
+        self.valid(b)?;
         Request::parse(b)?;
         let Resolved { list, sights, clusters, routes } = self.look(app, index)?;
         let mut snap = search::snapshot(&app.engine, list, &routes)?;

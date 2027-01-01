@@ -374,6 +374,13 @@ fn about(f: &str, v: &Value) -> Vec<Value> {
     .map(|q| json!({"query": q}))
     .collect();
     out.push(json!({"query": {"match": {f: v}}, "explain": true, "highlight": {"fields": {f: {}}}}));
+    let parts = json!([
+        {"standard": {"query": {"match_all": {}}, "sort": [{"n": "desc"}]}},
+        {"standard": {"query": {"match": {f: v}}}},
+        {"knn": {"field": f, "query_vector": v, "k": 5, "num_candidates": 20}},
+    ]);
+    out.extend(parts.as_array().unwrap().iter().map(|r| json!({ "retriever": r })));
+    out.push(json!({"explain": true, "highlight": {"fields": {f: {}}}, "retriever": {"rrf": {"retrievers": parts}}}));
     out.push(json!({"sort": [{f: "asc"}, "n"]}));
     out.push(json!({"sort": [{f: {"order": "desc", "unmapped_type": "long", "missing": "_first"}}, "n"]}));
     out.push(json!({"sort": [{f: "asc"}, "n"], "search_after": [v, 5]}));
@@ -515,6 +522,14 @@ fn general() -> Vec<Value> {
         json!({"query": {"geo_bounding_box": {"h_point": {"top_left": "60,0", "bottom_right": "0,60"}}}}),
         json!({"knn": {"field": "h_dense", "query_vector": [1, 2], "k": 3, "num_candidates": 9}}),
         json!({"knn": {"field": "v_dense", "query_vector": [1, 2], "k": 3, "num_candidates": 9, "filter": {"match": {"h_word": "canary"}}}}),
+        json!({"retriever": {"rrf": {"filter": {"match": {"h_word": "canary"}}, "retrievers": [{"standard": {}}]}}}),
+        json!({"collapse": {"field": "v_word", "inner_hits": {"name": "x"}}, "retriever": {"rrf": {"retrievers": [
+            {"standard": {"query": {"match": {"v_text": "abc"}}}},
+            {"standard": {"query": {"match": {"h_text": "canary"}}}},
+            {"standard": {"query": {"match_all": {}}, "sort": ["h_long", "n"]}},
+            {"knn": {"field": "h_dense", "query_vector": [1, 2], "k": 3, "num_candidates": 9}},
+            {"knn": {"field": "v_dense", "query_vector": [1, 2], "k": 3, "num_candidates": 9}},
+        ]}}}),
     ];
     for q in [
         "abc",
