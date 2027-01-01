@@ -373,6 +373,11 @@ fn words_in_files() {
     std::os::unix::fs::symlink(f.join("syn.txt"), f.join("good.txt")).unwrap();
     put("latin.txt", "x");
     std::fs::write(f.join("latin.txt"), [b'a', 0xff]).unwrap();
+    // Opening this one would take forever.
+    let made = std::process::Command::new("mkfifo").arg(f.join("pipe.txt")).status().unwrap();
+    assert!(made.success());
+    // Nobody has to fill the disk for a long one.
+    std::fs::File::create(f.join("long.txt")).unwrap().set_len((16 << 20) + 1).unwrap();
     let full = d.join("secret.txt");
     for (path, why) in [
         ("../secret.txt", "Access denied trying to read file synonyms_path: ../secret.txt"),
@@ -386,6 +391,8 @@ fn words_in_files() {
         ("sub", "IOException"),
         ("", "IOException"),
         ("latin.txt", "files must be UTF-8 encoded"),
+        ("pipe.txt", "IOException"),
+        ("long.txt", "the file [long.txt] is longer than [16777216] bytes"),
     ] {
         fails(&t, "PUT", "/x", two_ways(path), 400, why);
         let f = json!({"type": "synonym", "synonyms_path": path});

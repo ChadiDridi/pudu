@@ -109,17 +109,18 @@ impl Idx {
 }
 
 impl Engine {
-    /// Reads the files that the settings in some templates or requests are about, if this is not done in the log.
+    /// Reads the files that the settings in some templates or requests are about.
     /// With `must`, it is an error if that does not work. Otherwise what was read before is still good.
     pub fn read_files<'a>(&self, l: impl IntoIterator<Item = &'a Value>, must: bool) -> Result<()> {
-        if entry::index() > 0 {
-            return Ok(());
-        }
         let asked: BTreeSet<Asked> = l.into_iter().flat_map(|t| Wishes::of(&merged([t])).files).collect();
         self.read_these(asked, must)
     }
 
     fn read_these(&self, l: BTreeSet<Asked>, must: bool) -> Result<()> {
+        // Somebody did that before this came into the log.
+        if entry::index() > 0 {
+            return Ok(());
+        }
         let mut new = Map::new();
         for a in l {
             if new.contains_key(&a.path) {
@@ -163,9 +164,6 @@ impl Engine {
 
     /// The same for an index that is about to be made, with its templates.
     pub fn read_files_for(&self, name: &str) -> Result<()> {
-        if entry::index() > 0 {
-            return Ok(());
-        }
         let l = self.matching_templates(&date_name(name)?);
         self.read_these(Wishes::of(&merged(&l)).files, false)
     }
@@ -318,9 +316,6 @@ impl Engine {
 
     /// The files that only searches of some indices need.
     pub fn read_fresh(&self, l: &[Arc<Idx>]) -> Result<()> {
-        if entry::index() > 0 {
-            return Ok(());
-        }
         let all = l.iter().filter(|i| i.settings.read().get(WORDS).is_some());
         let files = all.flat_map(|i| Wishes::of(&i.settings.read()).files).filter(|a| a.fresh).collect();
         self.read_these(files, true)
@@ -363,6 +358,8 @@ mod tests {
         {
             assert_eq!(at(12, &format!("old{n}"), f).is_ok(), old, "{f}");
             assert_eq!(at(13, &format!("new{n}"), f).is_ok(), new, "{f}");
+            // It does not matter that there is one now.
+            assert_eq!(at(12, &format!("again{n}"), f).is_ok(), old, "{f}");
         }
         let has = |i: &str| e.index(i).unwrap().settings.read().get(WORDS).is_some();
         assert_eq!(["old3", "old4", "new0", "new3", "new4"].map(has), [false, false, false, true, true]);
