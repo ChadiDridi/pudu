@@ -20,6 +20,7 @@ pub struct Config {
     /// Lets alerts send mail.
     pub smtp: Option<Smtp>,
     pub snapshots: Snapshots,
+    pub analysis: Words,
     pub cluster: Option<Cluster>,
     /// Other servers and clusters whose indices can be searched from here, by the name that is put in front of
     /// those of their indices.
@@ -38,6 +39,7 @@ impl Default for Config {
             retention: vec![],
             smtp: None,
             snapshots: Snapshots::default(),
+            analysis: Words::default(),
             cluster: None,
             remote: BTreeMap::new(),
         }
@@ -104,6 +106,14 @@ pub struct Tls {
     pub key: Option<PathBuf>,
     /// Refuse clients without a certificate signed by this authority.
     pub client_ca: Option<PathBuf>,
+}
+
+/// Lists of words for analyzers.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Words {
+    /// The folder with the files that settings such as `synonyms_path` may name. Without it, none are read.
+    pub files: Option<PathBuf>,
 }
 
 /// Where snapshots may be kept.
@@ -610,10 +620,30 @@ impl Config {
         let s = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
         let cfg: Config = toml::from_str(&s).with_context(|| format!("in {}", path.display()))?;
         cfg.check()?;
+        // Whoever may make an index can read what is in there.
+        cfg.keeps_out(path, "the configuration")?;
         Ok(cfg)
     }
 
+    /// Fails if something that is not for everybody is in the folder with lists of words.
+    fn keeps_out(&self, path: &Path, what: &str) -> Result<()> {
+        let Some(files) = &self.analysis.files else { return Ok(()) };
+        let real = |p: &Path| p.canonicalize().or_else(|_| std::path::absolute(p));
+        anyhow::ensure!(
+            !real(path)?.starts_with(real(files)?),
+            "analysis.files: {} is in {}, which has to be a folder only for lists of words",
+            what,
+            files.display()
+        );
+        Ok(())
+    }
+
     pub fn check(&self) -> Result<()> {
+        if let Some(d) = &self.analysis.files {
+            anyhow::ensure!(d.is_dir(), "analysis.files: {} is not a folder", d.display());
+            self.keeps_out(&self.data, "the data")?;
+            self.tls.key.iter().try_for_each(|k| self.keeps_out(k, "the key for HTTPS"))?;
+        }
         anyhow::ensure!(
             !(1..15).contains(&self.storage.writer_memory_mb),
             "storage.writer_memory_mb must be at least 15, or 0 to choose automatically"

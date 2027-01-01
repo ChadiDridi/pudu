@@ -61,6 +61,7 @@ fn need(m: &str, p: &[&str]) -> Need {
         ["_settings", ..] if m == "GET" => return Indices(&[VIEW | MONITOR]),
         ["_settings"] if m == "PUT" => return Indices(&[MANAGE]),
         ["_alias" | "_aliases"] | ["_alias" | "_aliases", _] if m == "GET" => return Indices(&[VIEW]),
+        ["_reload_search_analyzers"] if asks && named => return Indices(&[MANAGE]),
         ["_analyze"] if asks && named => return Indices(&[VIEW | MANAGE]),
         ["_analyze"] if asks => return Nobody,
         _ => {}
@@ -93,6 +94,7 @@ fn need(m: &str, p: &[&str]) -> Need {
         (_, ["_query", "async", ..] | ["_sql", "async" | "close" | "translate", ..]) => Nobody,
         ("GET", [] | ["_license"] | ["_xpack", ..] | ["_cat"] | ["_tasks", ..]) => Nobody,
         ("GET", ["_rollup", ..] | ["_remote", "info"] | ["_ml", ..]) => Nobody,
+        (_, ["_synonyms", ..]) => Cluster(c::SYNONYMS),
         ("GET", ["_enrich", ..]) => Cluster(c::ENRICH_READ),
         (_, ["_enrich", ..]) => Cluster(c::ENRICH),
         ("POST", ["_monitoring", "bulk"]) => Nobody,
@@ -831,6 +833,9 @@ mod tests {
         assert_eq!(n("PUT", "a"), Need::Names(CREATE_INDEX));
         assert_eq!(n("GET", "_analyze"), Need::Nobody);
         assert_eq!(n("POST", "a/_analyze"), Need::Indices(&[VIEW | MANAGE]));
+        assert_eq!(n("POST", "a/_reload_search_analyzers"), Need::Indices(&[MANAGE]));
+        assert_eq!(n("POST", "_reload_search_analyzers"), Need::Everything);
+        assert_eq!(n("GET", "_synonyms/a/b"), Need::Cluster(cluster::SYNONYMS));
         assert_eq!(n("PUT", "_snapshot/r/s"), Need::Cluster(cluster::SNAP));
         assert_eq!(n("PUT", "_snapshot/r"), Need::Cluster(cluster::MANAGE));
         assert_eq!(n("DELETE", "_snapshot/r/s"), Need::Cluster(cluster::MANAGE));

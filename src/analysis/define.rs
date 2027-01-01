@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use super::chars::{self, CharFilter};
 use super::filters::{self, each, Filter, Parts as WordParts, Set, Shingles};
 use super::languages::{self, stop_words};
+use super::lists;
 use super::regexp::{self, Regexp};
 use super::synonyms::{self, Style, Synonyms};
 use super::tokenizers::{self, Tokenizer};
@@ -77,7 +78,7 @@ impl Params {
         })
     }
 
-    /// A list that could also come from a file, which nobody may read this way.
+    /// A list that could also come from a file. Those that were read are in the place of their paths already.
     fn words(&self, key: &str) -> Result<Option<Vec<String>>> {
         self.no_file(key)?;
         let l = self.list(key);
@@ -88,13 +89,17 @@ impl Params {
     }
 
     fn no_file(&self, key: &str) -> Result<()> {
-        if self.map.contains_key(&format!("{key}_path")) {
-            bail!(
-                "[{key}_path] of [{}] is not supported: files of the server are not read. Give [{key}] instead",
-                self.name
-            );
+        let Some(path) = self.map.get(&format!("{key}_path")) else { return Ok(()) };
+        // Nodes before version 0.24 refuse all of them, and none of them may make an index that others do not.
+        if crate::entry::level() >= lists::SINCE && (path.is_null() || lists::is_idle(&self.map, key)) {
+            return Ok(());
         }
-        Ok(())
+        bail!(
+            "[{key}_path] of [{}] cannot be used: the file [{}] was not read, see analysis.files in \
+             docs/ANALYSIS.md. Give [{key}] instead",
+            self.name,
+            plain(path)
+        );
     }
 
     /// Words, where names such as `_english_` stand for lists.
@@ -571,7 +576,9 @@ fn filter(kind: &str, p: &Params, named: bool, parts: &Parts, chain: &Chain) -> 
             if p.get("enable_position_increments").is_some() {
                 bail!("enable_position_increments is not supported anymore. Please fix your analysis chain");
             }
-            let l = p.words("keep_words")?;
+            // Not both of them.
+            let one = p.get("keep_words_path").is_none() || !lists::is_idle(&p.map, "keep_words");
+            let l = if one { p.words("keep_words")? } else { None };
             let l = l.context("keep requires either `keep_words` or `keep_words_path` to be configured")?;
             let words = Set::new(l, p.on("keep_words_case", false)?);
             filters::keep(move |t| words.has(&t.text))
@@ -809,8 +816,9 @@ fn filter(kind: &str, p: &Params, named: bool, parts: &Parts, chain: &Chain) -> 
             filters::multiplex(lists)
         }
         "synonym" | "synonym_graph" => {
-            if p.get("synonyms_set").is_some() {
-                bail!("[synonyms_set] of [{}] is not supported. Give [synonyms] instead", p.name);
+            if let Some(set) = p.text("synonyms_set") {
+                lists::check_set(&p.map)?;
+                bail!("the synonyms set [{set}] of [{}] cannot be used here", p.name);
             }
             let l = p.words("synonyms")?.with_context(|| {
                 "synonym requires either `synonyms`, `synonyms_set` or `synonyms_path` to be configured"
@@ -1272,8 +1280,13 @@ pub fn analysis(settings: &Value) -> Result<Analysis> {
     Ok(out)
 }
 
-/// An analyzer whose parts are given in a request, by name or with all they need.
-pub fn adhoc(parts: &Parts, body: &Map<String, Value>, global: bool) -> Result<Analyzer> {
+/// An analyzer whose parts are given in a request, by name or with all they need. `fill` gets lists that are elsewhere.
+pub fn adhoc(
+    parts: &Parts,
+    body: &Map<String, Value>,
+    global: bool,
+    fill: &dyn Fn(&mut Map<String, Value>) -> Result<bool>,
+) -> Result<Analyzer> {
     let word = if global { "global " } else { "" };
     let mut own = Parts {
         tokenizers: parts.tokenizers.clone(),
@@ -1288,7 +1301,7 @@ pub fn adhoc(parts: &Parts, body: &Map<String, Value>, global: bool) -> Result<A
     };
     // Those with a definition get a name of their own, which is the one that is shown.
     let mut name = |what: &'static str, v: &Value| -> Result<String> {
-        let map = match v {
+        let mut map = match v {
             Value::String(s) => return Ok(s.clone()),
             Value::Object(o) => o.clone(),
             v => bail!("[{what}] should be a name or an object, but was [{v}]"),
@@ -1307,6 +1320,7 @@ pub fn adhoc(parts: &Parts, body: &Map<String, Value>, global: bool) -> Result<A
         if !known && missing(&kind).is_none() && old_name(what, &kind).is_none() {
             bail!("failed to find {word}{what} under [{kind}]");
         }
+        fill(&mut map)?;
         let to = match what {
             "tokenizer" => &mut own.tokenizers,
             "char_filter" => &mut own.chars,

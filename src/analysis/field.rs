@@ -149,6 +149,15 @@ impl Analysis {
                 bail!("analyzer [{n}] has not been configured in mappings");
             }
         }
+        // What is in the index would no longer fit to what is searched, after a change. Elasticsearch lets these two.
+        let indexes = !matches!(text("type"), Some("completion" | "token_count"));
+        if let Some((n, f)) = text("analyzer").filter(|_| indexes).and_then(|n| Some((n, self.fresh.get(n)?)))
+        {
+            bail!(
+                "analyzer [{n}] contains filters [{}] that are not allowed to run in index time mode.",
+                f.filters.join(", ")
+            );
+        }
         if let Some(n) = text("normalizer").filter(|n| self.normalizer(n).is_none()) {
             bail!("normalizer [{n}] not found for field [{path}]");
         }

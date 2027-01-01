@@ -22,6 +22,7 @@ use crate::ingest::{write, Batch};
 use crate::mapping::Mapping;
 use crate::security::Who;
 use crate::storage::restore::{assemble, Files, DIRECT};
+use crate::storage::words::{self, SETS};
 use crate::storage::{flat_settings, new_id, Op};
 
 /// How many bytes of documents are written at once in a cluster.
@@ -294,12 +295,16 @@ pub fn accept_state(app: &App, state: &Value) -> Result<()> {
         if s == crate::enrich::POLICIES && !crate::enrich::is_known() {
             continue;
         }
+        if s == SETS && words::is_known().is_err() {
+            continue;
+        }
         for (name, v) in state[s].as_object().into_iter().flatten() {
             app.engine.state_put(s, name, Some(v.clone()))?;
         }
     }
     crate::ingest::forget(&app.engine);
-    Ok(())
+    // Other indices that are here may need the same sets.
+    app.engine.renew_all()
 }
 
 impl App {

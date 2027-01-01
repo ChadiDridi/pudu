@@ -660,6 +660,16 @@ fn run(engine: &Engine, pipes: &Pipes, index: &str, ops: Vec<Op>) -> (Vec<Op>, P
 
 /// Writes documents as they are, in a cluster on all nodes.
 fn store(engine: &Engine, docs: Vec<Docs>) -> Result<Vec<Written>> {
+    if engine.cfg.analysis.files.is_some() {
+        // An index that is made for these takes the words in files as they are now.
+        for (i, d) in docs.iter().enumerate() {
+            let first = !docs[..i].iter().any(|o| o.index == d.index);
+            if first && matches!(engine.find_target(&d.index), Ok(None)) {
+                // The documents are worth more than that.
+                engine.read_files_for(&d.index).unwrap_or_else(|e| eprintln!("error: {e:#}"));
+            }
+        }
+    }
     match engine.cluster() {
         Some(c) => match c.shards().filter(|s| s.is_on() || engine.plan().is_some()) {
             Some(s) => s.store(&c, docs),

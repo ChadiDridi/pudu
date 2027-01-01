@@ -92,6 +92,11 @@ session_hours = 12
 # max_age = "30d"
 # max_size_mb = 2000
 
+# A folder with lists of words that analyzers may name, such as synonyms_path, see docs/ANALYSIS.md. Nothing else should be in
+# there, because who may make an index can read them.
+# [analysis]
+# files = "/etc/pudu/words"
+
 # Several servers that work together, see docs/CLUSTER.md.
 # [cluster]
 # name = "a"                         # which of the nodes this is

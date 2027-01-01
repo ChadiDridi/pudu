@@ -125,7 +125,9 @@ impl Call<'_> {
                 .ok_or_else(|| wrong(format!("failed to find normalizer under [{n}]")))?;
             (n, f.analyzer())
         } else if o.contains_key("tokenizer") || parts {
-            let a = analysis.custom(o, idx.is_none()).map_err(|e| wrong(format!("{e:#}")))?;
+            let (file, rules) = (|a: &_| self.file_now(app, a), |s: &str| self.rules_now(app, s));
+            let a = analysis.custom(o, idx.is_none(), &file, &rules);
+            let a = a.map_err(|e| if e.is::<EsError>() { e } else { wrong(format!("{e:#}")) })?;
             ("", a)
         } else if let Some(n) = analyzer {
             let a =

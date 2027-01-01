@@ -46,14 +46,81 @@ store nothing, and searches answer the same with and without them. What `term_ve
 An analyzer that cannot be made is an error when the index or the template is stored, not later when a document
 comes.
 
+## Synonyms that change
+
+What an index has on disk was cut with its analyzers, so these stay as they are. But searches may have a list of synonyms
+that changes while the index is used. Since version 0.24:
+
+```sh
+curl -XPUT localhost:9200/_synonyms/products -H 'Content-Type: application/json' -d '{
+  "synonyms_set": [
+    {"id": "db", "synonyms": "db, database"},
+    {"id": "k8s", "synonyms": "k8s => kubernetes"}
+  ]}'
+curl -XPUT localhost:9200/shop -H 'Content-Type: application/json' -d '{
+  "settings": {"analysis": {
+    "filter": {"same": {"type": "synonym_graph", "synonyms_set": "products", "updateable": true}},
+    "analyzer": {"asked": {"tokenizer": "standard", "filter": ["lowercase", "same"]}}
+  }},
+  "mappings": {"properties": {"name": {"type": "text", "search_analyzer": "asked"}}}
+}'
+curl -XPUT localhost:9200/_synonyms/products/phone -H 'Content-Type: application/json' -d '{"synonyms": "phone, mobile"}'
+```
+
+The next search knows the new rule, in all indices that use the set and on all nodes. The answer comes when that is done.
+
+| | |
+| --- | --- |
+| `PUT _synonyms/{set}` | puts a list in the place of the old one. A rule without an `id` gets one |
+| `GET _synonyms/{set}`, `GET _synonyms` | its rules, in the order of their ids; all sets and how many rules they have. `from` and `size` turn the pages |
+| `PUT`, `GET`, `DELETE _synonyms/{set}/{id}` | one rule |
+| `DELETE _synonyms/{set}` | refused as long as an index uses it |
+
+- An analyzer with such a filter can only be a `search_analyzer` or `search_quote_analyzer`, or be named in a query. As the
+  `analyzer` of a field it is an error.
+- If an index is made before its set, it has no synonyms until the set is there.
+- A rule that the analyzer can make nothing of, for example because its words are stop words, is left out. With
+  `"lenient": false` in the filter it is an error: a new index is refused, and one that is there goes on with the rules
+  it had. The answer then counts it in `_shards.failed`, and the reason is in the log.
+- A set can have 100,000 rules and 16 MB, and the same goes for each file below.
+- The sets are in [snapshots](SNAPSHOTS.md) with the global state. An index that is restored without them still has the
+  rules from that time.
+- Who changes sets needs [`manage_search_synonyms`](SECURITY.md#roles), which `manage` contains.
+
+## Words in files
+
+Long lists can also be files on the server, one word or rule per line, in UTF-8. Lines that begin with `#` are left out. Since
+whoever may make an index can read these files in this way, they have to be in a folder that is only for them, and
+`pudu.toml` has to name it:
+
+```toml
+[analysis]
+files = "/etc/pudu/words"
+```
+
+```json
+{"type": "stop", "stopwords_path": "stop/products.txt"}
+```
+
+This is for `articles_path`, `common_words_path`, `keep_words_path`, `keywords_path`, `mappings_path`, `protected_words_path`,
+`rules_path`, `stem_exclusion_path`, `stopwords_path`, `synonyms_path`, `type_table_path` and `word_list_path`. Paths are those in
+the folder. Anything outside of it is refused, also through links.
+
+- The files are read when an index is made, and the index keeps what was in them. So it can still be opened when they are gone,
+  on another node or from a snapshot, and its words do not change when they do.
+- Files of `synonym` and `synonym_graph` filters with `"updateable": true` are read again with
+  `POST shop/_reload_search_analyzers`. Searches then use them, as with sets.
+- Of several nodes, the one that gets the request reads the files and tells the others. For a file that a request names, it
+  has to have it. For those of templates, all nodes should have the same files. If one is missing there when an index is made, the
+  words that were read before are used.
+- `_analyze` reads them every time.
+
 ## What there is not
 
 These are errors, never silently something else:
 
-- **Files.** Nothing with `_path` is read (`synonyms_path`, `stopwords_path` ...), since whoever may make an index
-  could then read files of the server. Write the words into the settings. The same goes for the filters `hunspell`
-  and `hyphenation_decompounder`, which are nothing without files.
-- `synonyms_set`, and the API for it.
+- Files, as long as `pudu.toml` names no [folder for them](#words-in-files).
+- The filters `hunspell` and `hyphenation_decompounder`, which need dictionaries with a format of their own.
 - The filters `condition` and `predicate_token_filter`, which need a script, and `kstem` and `min_hash`. The
   tokenizers `classic`, `uax_url_email` and `thai`. The stemmers `light_english` and `dutch_kp`.
 - The similarities `DFR`, `DFI`, `IB`, `LMDirichlet`, `LMJelinekMercer` and `scripted`.
@@ -148,8 +215,8 @@ nearly always the better idea.
 A text with a word of any length is taken, and those longer than 255 characters are cut into parts as
 in Elasticsearch, unless the analyzer says something else. A word of more than 32,766 bytes, which can come from the
 `keyword` tokenizer, is refused with its document. `_analyze` stops with an error at 10,000 words
-(`index.analyze.max_token_count`). A list of synonyms is made into words once, when an index is opened, and kept
-in memory.
+(`index.analyze.max_token_count`). A list of synonyms is made into words once, when an index is opened or the list changes,
+and kept in memory.
 
 ## Indices from before 0.10
 
@@ -193,6 +260,18 @@ do, half of them because Elasticsearch fails. The reasons are in the scripts. Th
 | Highlighting of runtime fields, `no_match_size` with a `constant_keyword` or `flattened` | works | nothing is shown |
 | `rare_terms` on a text with `fielddata` | counts some words wrongly | counts them |
 | `_field_caps` with `include_empty_fields=false` | leaves them out | shows them |
+
+[Sets of synonyms](#synonyms-that-change) are compared by [diff_synonyms.py](../bench/diff_synonyms.py), which changes them at
+random. After 1,500 changes, 9,000 texts were cut into the same words, and 9,000 searches had the same hits and scores. What
+differs is known:
+
+| Synonyms | Elasticsearch | Pudu |
+| --- | --- | --- |
+| A `synonym_graph` before another filter with synonyms | rules of the second one with words that the first one knows are an error, or left out with `lenient` | the rules of both count |
+| `"lenient": false`, and a new index whose set has a rule that does not work | the index is made and cannot be used | it is refused |
+| Rules in a set | 10,000 | 100,000 |
+| Files | in the folder of the configuration | in the folder `analysis.files` |
+| `reloaded_analyzers` in the answers | not those that have the filter within a `multiplexer` | all |
 
 The [words of documents](#the-words-of-a-document) are compared by [diff_vectors.py](../bench/diff_vectors.py), with other
 fields and documents for every seed. In 16,500 requests none differed, but these things are left out of them:

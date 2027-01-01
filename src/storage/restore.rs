@@ -218,6 +218,7 @@ impl Engine {
         if let Some(l) = self.divide(name, &settings)? {
             settings[PARTS] = json!(l);
         }
+        self.words_again(&mut settings)?;
         let mut mapping = mapping_for(&self.cfg, name, &settings)?;
         mapping.merge_own(&i["mappings"])?;
         // Nodes of older versions would not know what to do with these.

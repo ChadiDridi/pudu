@@ -221,7 +221,7 @@ impl Call<'_> {
             [] => "",
         };
         if m == "GET" {
-            return matches!(api, "_refresh" | "_flush");
+            return matches!(api, "_refresh" | "_flush" | "_reload_search_analyzers");
         }
         let alone = match api {
             "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"

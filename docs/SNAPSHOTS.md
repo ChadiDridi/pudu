@@ -82,8 +82,8 @@ curl -XPOST 'localhost:9200/_snapshot/backup/first/_restore?wait_for_completion=
 - An index is not replaced. Delete it first, or restore under another name as above.
 - Until it is complete, a restored index does not show up in searches for patterns, and nobody can write to
   it. If something fails, nothing of it stays.
-- `"include_global_state": true` also brings back templates, pipelines, policies, scripts, dashboards,
-  saved searches and alert rules. Those that have the same name now are replaced, others stay.
+- `"include_global_state": true` also brings back templates, pipelines, policies, scripts, sets of
+  synonyms, dashboards, saved searches and alert rules. Those that have the same name now are replaced, others stay.
 - Lifecycle policies and retention rules leave a restored index alone for a day. After that, they
   delete it if it is too old. Remove the policy with `"ignore_index_settings": ["index.lifecycle.*"]`.
 

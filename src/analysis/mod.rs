@@ -14,6 +14,7 @@ mod field;
 pub mod filters;
 pub mod java;
 mod languages;
+pub mod lists;
 pub mod pack;
 mod porter;
 pub mod regexp;
@@ -422,6 +423,8 @@ pub struct Analysis {
     similarities: BTreeMap<String, Similarity>,
     plain: Arc<TextField>,
     parts: define::Parts,
+    /// Those that are only for searches, with their filters that can change.
+    fresh: BTreeMap<String, lists::Fresh>,
 }
 
 impl std::fmt::Debug for Analysis {
@@ -455,7 +458,20 @@ impl Analysis {
         if !settings.as_object().is_some_and(|o| o.keys().any(|k| own(&k))) {
             return Ok(Analysis::none());
         }
-        define::analysis(settings).map(Arc::new)
+        let fresh = lists::fresh(settings);
+        if let Some(f) = fresh.get("default") {
+            bail!(
+                "analyzer [default] contains filters [{}] that are not allowed to run in all mode.",
+                f.filters.join(", ")
+            );
+        }
+        let all = define::analysis(&lists::given(settings))?;
+        Ok(Arc::new(Analysis { fresh, ..all }))
+    }
+
+    /// The analyzers whose synonyms can change, and what these are.
+    pub fn fresh(&self) -> &BTreeMap<String, lists::Fresh> {
+        &self.fresh
     }
 
     pub fn analyzer(&self, name: &str) -> Option<Arc<Analyzer>> {
@@ -487,8 +503,14 @@ impl Analysis {
         self.analyzers.contains_key(name)
     }
 
-    /// An analyzer from a request, whose parts can be names or definitions.
-    pub fn custom(&self, body: &Map<String, Value>, global: bool) -> Result<Analyzer> {
-        define::adhoc(&self.parts, body, global)
+    /// An analyzer from a request, whose parts can be names or definitions. Its lists can be elsewhere.
+    pub fn custom(
+        &self,
+        body: &Map<String, Value>,
+        global: bool,
+        file: lists::File<'_>,
+        rules: lists::Rules<'_>,
+    ) -> Result<Analyzer> {
+        define::adhoc(&self.parts, body, global, &|p| lists::fill(p, file, rules))
     }
 }

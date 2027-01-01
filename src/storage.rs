@@ -24,6 +24,7 @@ use tantivy::{
     TantivyDocument, Term, TERMINATED,
 };
 
+use crate::analysis::lists::WORDS;
 use crate::analysis::pack::{unpack, Cut, Cuts, Texts};
 pub use crate::analysis::pack::{LENGTH, MORE};
 use crate::analysis::Analysis;
@@ -49,6 +50,7 @@ pub mod loose;
 pub mod restore;
 mod routes;
 pub mod row;
+pub mod words;
 
 /// Tantivy fields, the same in every index. See `mapping` for what goes where.
 #[derive(Clone, Copy)]
@@ -386,7 +388,7 @@ const PARTS: &str = "pudu.parts";
 /// do not have it, and go on as they were.
 const READS: &str = "pudu.reads";
 /// Settings that nobody can change from outside.
-const OWN: [&str; 2] = [PARTS, READS];
+const OWN: [&str; 3] = [PARTS, READS, WORDS];
 
 /// What is known about an index when it is created.
 struct New {
@@ -2142,6 +2144,10 @@ impl Engine {
             _lock: lock,
         };
         e.save_state(&e.state.read())?;
+        if e.cfg.cluster.is_none() {
+            // A crash may have come between a set of synonyms and the indices that need it.
+            e.renew_all()?;
+        }
         Ok(e)
     }
 
@@ -2698,8 +2704,9 @@ impl Engine {
             settings[PARTS] = json!(l);
         }
         let asked = body.get("settings").map(flat_settings).unwrap_or_default();
-        let is_analysis = |k: &String| k == "analysis" || k.starts_with("analysis.");
-        let mut mapping = match mapping_for(&self.cfg, name, &settings) {
+        let is_analysis = |k: &String| k == "analysis" || k == WORDS || k.starts_with("analysis.");
+        let first = self.add_words(&mut settings).and_then(|_| mapping_for(&self.cfg, name, &settings));
+        let mut mapping = match first {
             Err(e) if !asked.as_object().is_some_and(|o| o.keys().any(is_analysis)) => {
                 // Older versions took any template, and did nothing with this. Documents that come are worth
                 // more than how their texts are cut.
@@ -2865,7 +2872,8 @@ impl Engine {
         for s in parts.iter().filter_map(|t| t.get("settings")) {
             deep_merge(&mut settings, &flat_settings(s));
         }
-        let all = || {
+        let mut all = || {
+            self.add_words(&mut settings)?;
             let mut m = mapping_for(&self.cfg, "", &settings)?;
             for x in parts.iter().filter_map(|t| t.get("mappings")) {
                 m.check_analyzers(x)?;

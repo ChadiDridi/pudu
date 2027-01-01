@@ -147,6 +147,8 @@ impl Idx {
     /// What another cluster has to know about this index to search it.
     pub fn tell(&self) -> String {
         let s = flat_settings(&self.settings.read());
+        // It may be of an older version, and has other files and sets.
+        let s = crate::analysis::lists::given(&s);
         let mut s: Map<String, Value> = s
             .as_object()
             .into_iter()

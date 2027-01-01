@@ -58,6 +58,7 @@ curl -u admin -XPUT localhost:9200/_security/user/ann -H 'Content-Type: applicat
 | `monitor`, `manage` | see the state; change settings, templates, pipelines, policies, scripts and repositories |
 | `manage_index_templates`, `manage_pipeline`, `manage_ilm`, `manage_slm` | each of these alone, and `read_pipeline`, `read_ilm`, `read_slm` to only see them |
 | `create_snapshot`, `monitor_snapshot` | make snapshots; see them |
+| `manage_search_synonyms` | see and change [sets of synonyms](ANALYSIS.md#synonyms-that-change) |
 | `manage_enrich`, `monitor_enrich` | make and execute [enrich policies](ENRICH.md#who-may-do-it); see them and use them in ES\|QL |
 | `manage_watcher`, `monitor_watcher` | change alert rules; see them |
 | `manage_dashboards` | change dashboards. Everybody who is logged in sees them, but only the data they may see |
@@ -79,6 +80,8 @@ name it.
 - Who may update documents (`write`, `index`) but not read them is not told why an update failed. They can
   still learn something: a script can change a document only if it contains a certain word, and the answer
   says whether it did. Give programs that only send data `create_doc`.
+- Who may make an index, or ask `_analyze`, can read the files in the folder `analysis.files`, if there is one. It is only for
+  [lists of words](ANALYSIS.md#words-in-files).
 - Restoring snapshots needs `all`. Snapshots contain neither users nor roles nor keys: keep a copy
   of `pudu.toml`, and make others again after a disaster.
 

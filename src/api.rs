@@ -51,6 +51,7 @@ mod remote;
 mod scripts;
 mod security;
 mod snapshot;
+mod synonyms;
 mod table;
 mod template;
 mod vectors;
@@ -109,6 +110,8 @@ pub struct App {
     lasts: Mutex<crate::alerts::Lasts>,
     /// Held while the state of a rule is read, changed and stored.
     alerting: Mutex<()>,
+    /// The same for a set of synonyms.
+    synonyms: Mutex<()>,
     /// Large bodies being processed at once are what could exhaust memory.
     slots: tokio::sync::Semaphore,
     /// In a cluster, writes may have to wait for other nodes. Some slots are left for the rest.
@@ -148,6 +151,7 @@ impl App {
             running: Default::default(),
             lasts: Mutex::default(),
             alerting: Mutex::default(),
+            synonyms: Mutex::default(),
             slots: tokio::sync::Semaphore::new(16),
             writes: tokio::sync::Semaphore::new(12),
             visits: tokio::sync::Semaphore::new(16),
@@ -698,6 +702,7 @@ impl<'a> Call<'a> {
     /// Does what a request asks for, after it is clear that it may.
     fn carry_out(&self, app: &App, m: &str, p: &[&str]) -> Result<Reply> {
         self.may_enrich(app, m, p)?;
+        self.read_files(app, m, p)?;
         if let Some(c) = app.engine.cluster() {
             if let Some(r) = self.everywhere(app, &c, m, p) {
                 return r;
@@ -707,7 +712,7 @@ impl<'a> Call<'a> {
         }
         let r = self.compat(app, m, p).or_else(|| self.snapshots(app, m, p));
         let r = r.or_else(|| self.tables(app, m, p)).or_else(|| self.enrich(app, m, p));
-        if let Some(r) = r.or_else(|| self.security(app, m, p)) {
+        if let Some(r) = r.or_else(|| self.security(app, m, p)).or_else(|| self.synonyms(app, m, p)) {
             return r;
         }
         let e = &app.engine;

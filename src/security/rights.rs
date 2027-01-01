@@ -93,13 +93,18 @@ pub mod cluster {
     pub const ENRICH: Set = 1 << 18;
     /// See them, and what they copied.
     pub const ENRICH_READ: Set = 1 << 19;
-    pub const ALL: Set = (1 << 20) - 1;
+    /// Sets of synonyms.
+    pub const SYNONYMS: Set = 1 << 20;
+    pub const ALL: Set = (1 << 21) - 1;
 
     const READS: Set = ILM_READ | PIPES_READ | SLM_READ | SNAPS_READ | ENRICH_READ;
-    pub const NAMES: [(&str, Set); 28] = [
+    pub const NAMES: [(&str, Set); 29] = [
         ("all", ALL),
         ("monitor", MONITOR),
-        ("manage", MONITOR | TEMPLATES | READS | ILM | PIPES | SLM | SNAP | MANAGE | SAVED | ENRICH),
+        (
+            "manage",
+            MONITOR | TEMPLATES | READS | ILM | PIPES | SLM | SNAP | MANAGE | SAVED | ENRICH | SYNONYMS,
+        ),
         ("manage_index_templates", TEMPLATES),
         ("manage_ilm", ILM | ILM_READ),
         ("read_ilm", ILM_READ),
@@ -110,6 +115,7 @@ pub mod cluster {
         ("read_pipeline", PIPES_READ),
         ("manage_enrich", ENRICH | ENRICH_READ),
         ("monitor_enrich", ENRICH_READ),
+        ("manage_search_synonyms", SYNONYMS),
         ("create_snapshot", SNAP | SNAPS_READ),
         ("monitor_snapshot", SNAPS_READ),
         ("manage_watcher", WATCH | WATCH_READ),
