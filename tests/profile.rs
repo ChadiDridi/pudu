@@ -421,6 +421,13 @@ fn what_it_looks_like() {
         "StoredFieldsPhase",
     ];
     assert_eq!(phases(&r["profile"]["shards"][0]["fetch"]), own);
+    // What comes from the columns is a phase of its own, and that is also where the groups have their values from.
+    for columns in [json!({"docvalue_fields": ["n"]}), json!({"collapse": {"field": "k"}})] {
+        let mut b = json!({"profile": true, "size": 2, "_source": false});
+        b.as_object_mut().unwrap().extend(columns.as_object().unwrap().clone());
+        let own = ["FetchDocValuesPhase", "FetchFieldsPhase", "StoredFieldsPhase"];
+        assert_eq!(phases(&find(b)["profile"]["shards"][0]["fetch"]), own);
+    }
     assert!(find(json!({"size": 0, "profile": true}))["profile"]["shards"][0].get("fetch").is_none());
 
     // The closest vectors.
