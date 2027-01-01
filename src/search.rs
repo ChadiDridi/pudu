@@ -32,6 +32,7 @@ use crate::halt::{self, Halt};
 use crate::highlight::{self, Highlight};
 use crate::lazy::{self, Sift, Sifted};
 use crate::mapping::{FieldType, Mapping, Span, Target, IGNORED};
+use crate::profile::{self, Collected, Fetched, Gauge, Lap, Phase, Sheet, Sheets};
 use crate::query::percolate::Asking;
 use crate::query::slice::{self, Slice};
 use crate::query::why::{self, Why};
@@ -123,6 +124,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Says on a sheet where it is from.
+    fn sign(&self, p: &Place, mut s: Sheet) -> Sheet {
+        (s.node, s.shard) = (self.node.clone(), p.number);
+        s
+    }
+
     /// The names of the indices.
     pub fn indices(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(|n| n.0.as_str())
@@ -515,6 +522,8 @@ pub struct Request {
     suggest: Suggest,
     /// Whether nothing but suggestions is asked for, so that nothing has to be searched.
     only_suggests: bool,
+    /// Where to write down how long everything takes, if that is asked for.
+    profile: Option<Arc<Sheets>>,
     now: i64,
 }
 
@@ -532,6 +541,11 @@ fn perr<T>(m: impl Into<String>) -> Result<T> {
 }
 
 impl Request {
+    /// Writes down how long everything takes, or does not, whatever its body says.
+    pub fn measure(&mut self, to: Option<&Arc<Sheets>>) {
+        self.profile = to.cloned();
+    }
+
     /// Whether some documents are hidden from those who ask.
     fn hides(&self) -> bool {
         query::hides(self.only.as_ref())
@@ -777,8 +791,39 @@ impl Request {
                 && !["knn", "retriever", "aggs", "aggregations"]
                     .iter()
                     .any(|k| o.get(*k).is_some_and(|v| !v.is_null())),
+            profile: profiled(o.get("profile"))?.then(Arc::default),
             now,
         })
+    }
+}
+
+/// Whether everything is to be measured.
+fn profiled(v: Option<&Value>) -> Result<bool> {
+    let text = match v {
+        None => return Ok(false),
+        Some(Value::Bool(b)) => return Ok(*b),
+        Some(Value::String(s)) => s,
+        Some(v @ Value::Number(_)) => {
+            let m = format!("Failed to parse: Current token ({}) not of boolean type", number_token(v));
+            return Err(EsError::bad("x_content_parse_exception", m).into());
+        }
+        Some(v) => return perr(format!("Unknown key for a {} in [profile].", token(v))),
+    };
+    match text.as_str() {
+        "true" => Ok(true),
+        "false" | "" => Ok(false),
+        v => {
+            let m = format!("Failed to parse value [{v}] as only [true] or [false] are allowed.");
+            Err(EsError::bad("illegal_argument_exception", m).into())
+        }
+    }
+}
+
+fn number_token(v: &Value) -> &'static str {
+    if v.is_f64() {
+        "VALUE_NUMBER_FLOAT"
+    } else {
+        "VALUE_NUMBER_INT"
     }
 }
 
@@ -842,7 +887,9 @@ fn ctx_of<'a>(
 ) -> Ctx<'a> {
     let mut c = Ctx::new(idx.fields, mapping, s, &req.runtime, req.now, failure.clone());
     c.only = req.only.as_ref();
-    c.tell = req.tell;
+    // What is measured is shown with what Lucene calls it.
+    c.tell = req.tell || req.profile.is_some();
+    c.timed = req.profile.is_some();
     c
 }
 
@@ -1197,6 +1244,8 @@ struct Main {
     collapse: Option<Target>,
     halt: Arc<Halt>,
     track_scores: bool,
+    /// Only for a search with `profile`.
+    taken: Option<Arc<Collected>>,
 }
 
 #[derive(Clone)]
@@ -1239,6 +1288,7 @@ struct SegMain {
     docs: Vec<DocId>,
     scores: Vec<Score>,
     keys: Vec<RankKey>,
+    taken: Option<Arc<Collected>>,
 }
 
 /// What was found in a segment, an index or several of them.
@@ -1460,6 +1510,7 @@ impl Main {
             collapse: None,
             halt: halt::own(),
             track_scores: false,
+            taken: None,
         }
     }
 }
@@ -1508,6 +1559,7 @@ impl Collector for Main {
             docs: Vec::with_capacity(64),
             scores: Vec::with_capacity(64),
             keys: vec![],
+            taken: self.taken.clone(),
         })
     }
 
@@ -1533,8 +1585,20 @@ impl SegMain {
             return;
         }
         if !self.aggs.is_empty() {
+            let begin = Instant::now();
             self.aggs.collect(docs, scores);
+            if let Some(t) = &self.taken {
+                t.aggs.add(begin, docs.len() as u64);
+            }
         }
+        let Some(t) = self.taken.clone() else { return self.pick(docs, scores) };
+        let begin = Instant::now();
+        self.pick(docs, scores);
+        t.hits.add(begin, docs.len() as u64);
+    }
+
+    /// Keeps the best of some documents.
+    fn pick(&mut self, docs: &[DocId], scores: &[Score]) {
         let (mut kept, mut kept_scores) = (vec![], vec![]);
         let (docs, scores) = match &self.post {
             Some(b) => {
@@ -1688,6 +1752,8 @@ pub struct Response {
     pub clusters: Option<Clusters>,
     /// What these need.
     pub taken: Taken,
+    /// How long everything took, if that was asked for.
+    profile: Option<String>,
 }
 
 /// How many places were searched, how many of them could not be, and why.
@@ -1843,6 +1909,18 @@ pub enum Total {
 }
 
 impl Response {
+    /// Adds what was measured.
+    fn measured(mut self, snap: &Snapshot, req: &Request) -> Result<Response> {
+        // Without an index, or with nothing but suggestions, there is nothing that could be.
+        if let Some(p) = req.profile.as_ref().filter(|_| !snap.is_empty() && !req.only_suggests) {
+            let name = |at| Some(snap.names.get(snap.index_of(at))?.0.clone());
+            let text = p.json(name).to_string();
+            self.taken.add(text.len())?;
+            self.profile = Some(text);
+        }
+        Ok(self)
+    }
+
     /// Says that some indices were left out.
     fn without(mut self, snap: &Snapshot, broken: Broken) -> Result<Response> {
         self.shards = self.shards.without(snap, broken)?;
@@ -1926,6 +2004,10 @@ impl Response {
         }
         if !self.suggest.is_empty() {
             s.push('}');
+        }
+        if let Some(p) = self.profile {
+            s.push_str(",\"profile\":");
+            s.push_str(&p);
         }
         s.push('}');
         (s, self.taken)
@@ -2187,6 +2269,8 @@ struct Shown<'a> {
     percolates: Vec<Arc<Asking>>,
     /// Only if hits are to be explained.
     reasons: Option<Reasons>,
+    /// Only for a search with `profile`.
+    taken: Option<Fetched>,
 }
 
 /// Where the scores of hits come from.
@@ -2329,8 +2413,15 @@ pub fn nearest(snap: &Snapshot, req: &Request) -> Result<Vec<Vec<Near>>> {
         for p in snap.asked(req.only.as_ref()) {
             let m = p.idx.mapping.read();
             let ctx = ctx_of(&p.idx, &m, &p.searcher, req, &failure);
-            match ctx.nearest(b, k, 0).and_then(|l| failure.take().map(|_| l)) {
+            let measured = req.profile.as_ref().filter(|_| !snap.is_far(p.at) && ctx.may_measure());
+            let gauge = measured.map(|_| Gauge::begin());
+            let found = profile::during(gauge.as_ref(), || ctx.nearest(b, k, 0));
+            match found.and_then(|l| failure.take().map(|_| l)) {
                 Ok(l) => {
+                    if let (Some(g), Some(sheets)) = (&gauge, measured) {
+                        let field = fields::text(&b["field"]);
+                        sheets.add(p.at, snap.sign(p, g.nearest((&field, k), ctx.compared.get())));
+                    }
                     let near = l.into_iter();
                     all.extend(near.map(|(segment, doc, score)| Near { at: p.at, segment, doc, score }));
                 }
@@ -2413,9 +2504,14 @@ fn look_at<'a>(
     Look { fruit: out, shown, info }: &mut Look<'a>,
 ) -> Result<()> {
     let Place { at, idx, searcher: s, part, .. } = p;
-    let (main, q, again) = {
+    let mut gauge = req.profile.as_ref().map(|_| Gauge::begin());
+    let (main, q, again, global) = {
         let m = idx.mapping.read();
         let ctx = ctx_of(idx, &m, s, req, failure);
+        if snap.is_far(*at) || !ctx.may_measure() {
+            gauge = None;
+        }
+        let gauge = gauge.as_ref();
         let Asks { query: mut q, post, again, inner, names, percolates } = asks(&ctx, req)?;
         let reasons = req.tell.then(|| Reasons::new(snap, p, req, &q, &again));
         if !near.is_empty() {
@@ -2434,7 +2530,7 @@ fn look_at<'a>(
         if let Some((part, still)) = &req.slice {
             q = ctx.only_slice(q, part, *still)?;
         }
-        let post = post.map(|p| Sift::new(&*p, s)).transpose()?;
+        let post = post.map(|p| profile::during(gauge, || Sift::new(&*p, s))).transpose()?;
         let mut sort = Vec::new();
         for s in &req.sort {
             sort.push(plan_sort(&ctx, s, idx.fields.names)?);
@@ -2447,10 +2543,18 @@ fn look_at<'a>(
             Some(After::Hit(e)) => (Some(e.sort.clone()), Some((e.index, e.rank, e.doc))),
             None => (None, None),
         };
-        let plans = aggs::plan(&req.aggs, &ctx, info)?;
+        let mut plans = aggs::plan(&req.aggs, &ctx, info)?;
+        if gauge.is_some() {
+            aggs::measure(&mut plans);
+        }
+        let mut global = Arc::default();
         if !req.globals.is_empty() {
-            let plans = aggs::plan(&req.globals, &ctx, info)?;
-            let all = Main { aggs: Arc::new(plans), ..Main::plain(*at) };
+            let mut plans = aggs::plan(&req.globals, &ctx, info)?;
+            if gauge.is_some() {
+                aggs::measure(&mut plans);
+            }
+            let taken = gauge.map(|g| g.taken.clone());
+            let all = Main { aggs: Arc::new(plans), taken, ..Main::plain(*at) };
             let f = idx.crew.search(s, &ctx.visible(ctx.whole(Box::new(AllQuery)))?, &all);
             halt::check()?;
             let mut f = f?;
@@ -2458,6 +2562,7 @@ fn look_at<'a>(
             halt::check()?;
             out.late |= f.late;
             aggs::merge(&mut out.globals, f.aggs);
+            global = all.aggs;
         }
         let main = Main {
             index: *at,
@@ -2492,20 +2597,34 @@ fn look_at<'a>(
             },
             halt: halt::own(),
             track_scores: req.track_scores,
+            taken: gauge.map(|g| g.taken.clone()),
         };
         let mut own = Shown::new(&ctx, (*at, idx, s), req, q.box_clone(), (inner, names))?;
         own.percolate(&percolates);
         own.name(req.names);
         own.explain(reasons);
+        own.measure(gauge.is_some());
         shown.insert(*at, own);
-        (main, ctx.visible(q)?, again)
+        (main, ctx.visible(q)?, again, global)
     };
+    let gauge = gauge.as_ref();
+    if let Some(g) = gauge {
+        g.ready();
+    }
     if req.size == 0 && req.aggs.is_empty() && req.min_score.is_none() && main.post.is_none() {
-        let n = q.count(s)? as u64;
+        let n = match gauge {
+            Some(_) => {
+                let w = profile::weigh(gauge, &*q, EnableScoring::disabled_from_searcher(s))?;
+                let each = s.segment_readers().iter().map(|r| Ok(u64::from(w.count(r)?)));
+                each.sum::<tantivy::Result<u64>>()?
+            }
+            None => q.count(s)? as u64,
+        };
         match halt::own().is_over() {
             true => out.late = true,
             false => out.count += n,
         }
+        write_down(req, (snap, p), gauge, &main, &global);
         return Ok(());
     }
     if main.edge.is_some() && req.in_order() {
@@ -2515,7 +2634,7 @@ fn look_at<'a>(
         }
         return Ok(());
     }
-    let f = idx.crew.search(s, &q, &main);
+    let f = idx.crew.search_by(s, &main, |how| profile::weigh(gauge, &*q, how));
     halt::check()?;
     let mut f = f?;
     aggs::settle(&main.aggs, vec![&mut f.aggs], (*at, &main.ranks))?;
@@ -2524,10 +2643,11 @@ fn look_at<'a>(
         f.sort(req);
         f.hits.truncate(req.top());
         for (r, q) in req.rescore.iter().zip(&again) {
-            r.run(&mut f.hits, &**q, s)?;
+            r.run(&mut f.hits, s, |how| profile::weigh(gauge, &**q, how))?;
         }
         f.best = None;
     }
+    write_down(req, (snap, p), gauge, &main, &global);
     name_vectors(&mut f.hits, near, &req.knn);
     out.add(f);
     // With many indices this can be a lot of hits, of which few are needed.
@@ -2536,6 +2656,27 @@ fn look_at<'a>(
         out.hits.truncate(req.top());
     }
     Ok(())
+}
+
+/// Keeps what was measured in a place.
+fn write_down(
+    req: &Request,
+    (snap, p): (&Snapshot, &Place),
+    g: Option<&Gauge>,
+    main: &Main,
+    global: &[Plan],
+) {
+    let (Some(g), Some(sheets)) = (g, &req.profile) else { return };
+    let hits = match main {
+        m if m.top == 0 => profile::COUNTS,
+        m if m.collapse.is_some() && !req.explicit_sort => "MultiCollector",
+        m if m.collapse.is_some() => "SinglePassGroupingCollector",
+        _ if req.explicit_sort => "SimpleFieldCollector",
+        _ => "SimpleTopScoreDocCollector",
+    };
+    let names = [aggs::names(&main.aggs), aggs::names(global)].concat();
+    let told = [aggs::told(&main.aggs), aggs::told(global)].concat();
+    sheets.add(p.at, snap.sign(p, g.sheet(hits, &names, told)));
 }
 
 /// Searches what is on this node for another one. The hits are the best ones, in order, and shown
@@ -2558,6 +2699,7 @@ pub fn run_part(
         for h in &fruit.hits {
             texts.push(render_hit(shown.get(&h.index), req, h, &mut taken)?);
         }
+        fetched(snap, req, &shown);
     }
     failure.check()?;
     Ok((fruit, texts))
@@ -2575,8 +2717,19 @@ pub fn show(snap: &Snapshot, req: &Request, top: Option<usize>, hits: Vec<Hit>) 
     let mut taken = snap.room.start();
     let one = |h: &Hit| render_hit(shown.get(&h.index), req, h, &mut taken);
     let l = hits.iter().map(one).collect::<Result<_>>()?;
+    fetched(snap, req, &shown);
     failure.check()?;
     Ok(l)
+}
+
+/// Keeps what it took to show hits.
+fn fetched(snap: &Snapshot, req: &Request, shown: &BTreeMap<usize, Shown<'_>>) {
+    let Some(sheets) = &req.profile else { return };
+    for (at, own) in shown {
+        if let (Some(p), Some(s)) = (snap.place(*at), own.taken.as_ref().and_then(Fetched::sheet)) {
+            sheets.add(*at, snap.sign(p, s));
+        }
+    }
 }
 
 /// What it takes to show those of some hits that are on this node.
@@ -2596,6 +2749,7 @@ fn showing<'a>(
         own.percolate(&a.percolates);
         own.name(req.names);
         own.explain(reasons);
+        own.measure(req.profile.is_some() && ctx.may_measure());
         own.prepare(hits)?;
         shown.insert(p.at, own);
     }
@@ -2673,7 +2827,7 @@ fn check_window(snap: &Snapshot, req: &Request) -> Result<()> {
 /// Runs a request, whose body has to be given again for other nodes.
 pub fn run(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response> {
     let (r, broken) = run_telling(snap, req, body)?;
-    r.without(snap, broken)
+    r.without(snap, broken)?.measured(snap, req)
 }
 
 /// The same, with the indices that could not do it, which the answer does not know about.
@@ -2772,6 +2926,7 @@ fn run_suggest(snap: &Snapshot, req: &Request, body: &Value) -> Result<Response>
         typed: false,
         clusters: None,
         taken,
+        profile: None,
     })
 }
 
@@ -2792,7 +2947,9 @@ fn with_others(
 fn closest_everywhere(snap: &Snapshot, req: &Request, body: &Value) -> Result<Vec<Vec<Near>>> {
     let here = nearest(snap, req);
     let Some(far) = &snap.far else { return here };
-    with_others(&mut far.visit(), req, &body.to_string(), here?)
+    let mut v = far.visit();
+    v.measure(req.profile.as_ref());
+    with_others(&mut v, req, &body.to_string(), here?)
 }
 
 /// Shows only the first hits, and gives back the others.
@@ -2821,6 +2978,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
         Some(far) => {
             text = without_suggest(body).to_string();
             let mut v = far.visit();
+            v.measure(req.profile.as_ref());
             if !req.knn.is_empty() && req.known.is_none() {
                 near = with_others(&mut v, req, &text, near)?;
             }
@@ -2860,6 +3018,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
     let own = shown.iter().filter(|x| !snap.is_far(*x.0));
     own.map(|x| x.1).try_for_each(|s| s.prepare(&page))?;
     let (mut hits, mut taken) = texts(snap, req, &text, &mut visit, &shown, &page)?;
+    fetched(snap, req, &shown);
     let places = if req.explain && req.known.is_some() { page.clone() } else { vec![] };
     let broken = match &req.collapse {
         Some(c) => c.expand(snap, (req, body), &page, &mut hits, &mut taken)?,
@@ -2893,6 +3052,7 @@ fn run_some(snap: &Snapshot, req: &Request, body: &Value, first: usize) -> Resul
         typed: false,
         clusters: None,
         taken,
+        profile: None,
     };
     Ok((r, left))
 }
@@ -2954,7 +3114,9 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
         taken.add_value(&o)?;
         return Ok(o.to_string());
     }
+    let mut lap = Lap::new(on.taken.as_ref(), h.addr.segment_ord);
     let (id, src) = stored(s, &on.mapping, h.addr)?;
+    lap.done(Phase::Stored, true);
     let score = h.score.map_or(Value::Null, fields::score_of);
     let mut o = String::from("{");
     if let Some(r) = on.reasons.as_ref().filter(|_| req.explain && !h.is_suggested()) {
@@ -2970,15 +3132,18 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
         let st = idx.stamp(s, h.addr)?;
         if req.version {
             let _ = write!(o, ",\"_version\":{}", st.version);
+            lap.done(Phase::Version, true);
         }
         if req.seq_no {
             let _ = write!(o, ",\"_seq_no\":{},\"_primary_term\":1", st.seq);
+            lap.done(Phase::Number, true);
         }
     }
     let routing = idx.routing(s, h.addr)?;
     if let Some(r) = routing.as_ref().filter(|_| !req.bare) {
         let _ = write!(o, ",\"_routing\":{}", json!(r));
     }
+    lap.done(Phase::Metadata, true);
     let parse = req.highlight.is_some()
         || !req.fields.is_empty()
         || !on.inner.is_empty()
@@ -2994,6 +3159,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
             let _ = write!(o, ",\"_source\":{src}");
         }
     }
+    lap.done(Phase::Source, req.source != SourceFilter::None);
     let mut fields = Map::new();
     if let (Some(v), false) = (&parsed, req.fields.is_empty()) {
         let of = |p: Whence| req.fields.iter().filter(|w| w.from == p).collect::<Vec<_>>();
@@ -3004,6 +3170,10 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
             let own = own.map(|s| source_of(&s)).transpose()?;
             on.stored(own.as_ref().unwrap_or(v), &stored, &mut fields);
         }
+    }
+    let columns = req.collapse.is_some() || req.fields.iter().any(|w| w.from == Whence::Column);
+    if columns {
+        lap.done(Phase::Fields, true);
     }
     let ignored = on.computed(h, &req.fields, &mut fields)?;
     for w in req.fields.iter().filter(|w| w.name.starts_with('_') && w.from != Whence::Stored) {
@@ -3030,6 +3200,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
     if let (Some(c), Some(g)) = (&req.collapse, h.group.as_ref().filter(|g| !matches!(g, SortVal::Null))) {
         fields.entry(c.field.as_str()).or_insert_with(|| json!([g.json()]));
     }
+    lap.done(if columns { Phase::Columns } else { Phase::Fields }, true);
     let mut marks = match (&parsed, &req.highlight) {
         (Some(v), Some(hl)) => on.highlighted(hl, h.addr, v, "")?,
         _ => Map::new(),
@@ -3041,6 +3212,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
     if !marks.is_empty() {
         let _ = write!(o, ",\"highlight\":{}", Value::Object(marks));
     }
+    lap.done(Phase::Highlight, req.highlight.is_some());
     if let Some(v) = &parsed {
         if !on.inner.is_empty() {
             let r = on.searcher.segment_reader(h.addr.segment_ord);
@@ -3048,18 +3220,21 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
             let _ = write!(o, ",\"inner_hits\":{}", on.inner_hits(h, first, (h.addr.doc_id, &id, v))?);
         }
     }
+    lap.done(Phase::InnerHits, !on.inner.is_empty());
     if req.explicit_sort && !h.is_suggested() {
         let _ = write!(o, ",\"sort\":{}", req.shown_sort(h, &on.nanos));
     }
     if let Some(l) = on.names.show.show(on.names_of(h)) {
         let _ = write!(o, ",\"matched_queries\":{l}");
     }
+    lap.done(Phase::Names, !on.names.is_empty());
     if let Some(w) = if req.explain && !h.is_suggested() { on.why(req, h)? } else { None } {
         if on.reasons.as_ref().is_some_and(|r| r.query.as_ref().is_some_and(|q| why::is_about_one(&**q))) {
             let _ = write!(o, ",\"matched\":{}", w.matched);
         }
         let _ = write!(o, ",\"_explanation\":{}", w.json());
     }
+    lap.done(Phase::Explain, req.explain);
     o.push('}');
     // Many of them wait for the others.
     o.shrink_to_fit();
@@ -3246,7 +3421,13 @@ impl<'a> Shown<'a> {
             names: Named::new(names),
             percolates: vec![],
             reasons: None,
+            taken: None,
         })
+    }
+
+    /// Whether to measure how long it takes to show the hits.
+    fn measure(&mut self, on: bool) {
+        self.taken = on.then(Fetched::default);
     }
 
     /// Lets hits know what it takes to explain them, also the objects inside.
@@ -3301,7 +3482,12 @@ impl<'a> Shown<'a> {
 
     /// Has to be called with the hits that are to be shown.
     fn prepare(&self, hits: &[Hit]) -> Result<()> {
-        self.names.look(self.at, self.searcher, hits)
+        let begin = Instant::now();
+        self.names.look(self.at, self.searcher, hits)?;
+        if let Some(t) = &self.taken {
+            t.before(Phase::Names, begin);
+        }
+        Ok(())
     }
 
     /// Which queries match, and what they count.
@@ -3817,6 +4003,7 @@ pub fn all_hits(snap: &Snapshot, req: &Request, limit: usize) -> Result<Vec<Hit>
             collapse: None,
             halt: halt::own(),
             track_scores: false,
+            taken: None,
         };
         let f = p.idx.crew.search(&p.searcher, &q, &c);
         halt::check()?;

@@ -81,6 +81,11 @@ pub fn check_query(q: &Value) -> Result<()> {
     ctx.parse(q).map(|_| ())
 }
 
+/// Those of every index.
+pub fn fields() -> Fields {
+    schema().1
+}
+
 fn schema() -> (Schema, Fields) {
     let mut b = Schema::builder();
     let raw =

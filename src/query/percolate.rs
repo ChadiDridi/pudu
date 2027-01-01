@@ -33,6 +33,7 @@ use crate::error::{token, EsError};
 use crate::halt::{self, Halt};
 use crate::lazy::{Late, Slow, MUCH};
 use crate::mapping::{push, Flat, Mapping, Target};
+use crate::profile;
 use crate::scan::{Nested, Numbers, Rescore};
 use crate::score::{AnyOf, Bool, Boosted, Combined, Constant, DisMax, Every, Phrase};
 use crate::sketch::hash_bytes;
@@ -538,7 +539,7 @@ impl Asking {
             true => EnableScoring::enabled_from_searcher(s),
             false => EnableScoring::disabled_from_searcher(s),
         };
-        let w = q.weight(how)?;
+        let w = profile::silent(|| q.weight(how))?;
         let mut out = Vec::new();
         for r in s.segment_readers() {
             let mut l = w.scorer(r, 1.0)?;

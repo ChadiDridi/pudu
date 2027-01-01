@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::BinaryHeap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use indexmap::IndexSet;
@@ -37,7 +38,10 @@ use crate::shape::{Middle, MOST};
 use crate::sketch::{hash_bytes, mix, Distinct, Quantiles};
 use crate::version::Version;
 
+mod gauge;
 mod kin;
+use gauge::Clock;
+pub use gauge::{measure, names, told};
 pub use kin::settle;
 use kin::Sides;
 
@@ -72,6 +76,8 @@ pub struct Plan {
     /// Who the parents or children are that it is about.
     sides: Option<Sides>,
     subs: Vec<Plan>,
+    /// Only for a search with `profile`.
+    clock: Option<Arc<Clock>>,
 }
 
 impl Plan {
@@ -487,6 +493,7 @@ pub fn plan(aggs: &[Agg], ctx: &Ctx<'_>, info: &mut super::Info) -> Result<Vec<P
                 _ => None,
             },
             subs: plan(&a.subs, &inside, info)?,
+            clock: None,
         });
     }
     Ok(out)
@@ -1016,6 +1023,7 @@ struct Node {
     docs: Vec<DocId>,
     buckets: Vec<u32>,
     scores: Scores,
+    clock: Option<Arc<Clock>>,
 }
 
 /// Raw key of the bucket for documents without a value.
@@ -1120,6 +1128,7 @@ fn hand_on(subs: &mut [Node], scores: &Scores, mut l: Vec<(DocId, u32, Score)>) 
 
 impl Node {
     fn open(p: &Plan, r: &SegmentReader, root: bool, at: At, scores: &Scores) -> tantivy::Result<Node> {
+        let begin = Instant::now();
         let missing = p.missing.as_ref();
         let special = matches!(
             p.agg.kind,
@@ -1343,7 +1352,7 @@ impl Node {
                 }
             }
         };
-        Ok(Node {
+        let node = Node {
             work,
             slots: Slots::default(),
             subs: p
@@ -1354,11 +1363,20 @@ impl Node {
             docs: vec![],
             buckets: vec![],
             scores: scores.clone(),
-        })
+            clock: None,
+        };
+        Ok(node.timed(p, begin))
     }
 
     fn collect(&mut self, docs: &[DocId], parents: &[u32]) {
-        let Node { work, slots, subs, docs: out_docs, buckets: out, scores } = self;
+        let Some(c) = self.clock.clone() else { return self.take(docs, parents) };
+        let t = Instant::now();
+        self.take(docs, parents);
+        c.collected(t, docs.len());
+    }
+
+    fn take(&mut self, docs: &[DocId], parents: &[u32]) {
+        let Node { work, slots, subs, docs: out_docs, buckets: out, scores, .. } = self;
         let nest = !subs.is_empty();
         out_docs.clear();
         out.clear();
@@ -1959,13 +1977,12 @@ impl Node {
         hand_on(subs, scores, later);
     }
 
-    /// One result per parent bucket.
-    fn finish(mut self, p: &Plan, parents: usize, at: At) -> tantivy::Result<Vec<Partial>> {
+    /// What comes out, after `wake`.
+    fn build(self, p: &Plan, parents: usize, at: At) -> tantivy::Result<Vec<Partial>> {
         fn wrap<T: Default>(mut v: Vec<T>, n: usize, f: impl Fn(T) -> Partial) -> Vec<Partial> {
             v.resize_with(n, T::default);
             v.into_iter().map(f).collect()
         }
-        self.wake();
         let mut work = match self.work {
             Work::Texts { col, missing, seen, none } => {
                 let mut out: Vec<Texts> = none

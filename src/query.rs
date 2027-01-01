@@ -26,6 +26,7 @@ use crate::fields::{self, Moment, Rules};
 use crate::formats::DateFormat;
 use crate::lazy::{self, Sift};
 use crate::mapping::{Mapping, Span, Target, CHILD, OWN, VERSION};
+use crate::profile::{self, Part};
 use crate::qstring::{self, Ast, Leaf};
 use crate::scan::{
     Check, Found, Join, Judge, Judged, Level, Nested, Numbers, Open, OpenJudge, Picks, Rescore, Scan,
@@ -95,6 +96,10 @@ pub struct Ctx<'a> {
     pub alone: bool,
     /// Every `percolate`, unless what it finds is left out.
     pub percolates: Rc<RefCell<Vec<Arc<percolate::Asking>>>>,
+    /// Whether filters inside of other queries get a clock.
+    pub timed: bool,
+    /// How many vectors were compared with one that was asked for.
+    pub compared: Rc<Cell<u64>>,
 }
 
 /// The only key of a query that says which documents of which index may be seen.
@@ -575,10 +580,12 @@ impl<'a> Ctx<'a> {
             stored: false,
             lenient: false,
             tell: false,
+            timed: false,
             left: Rc::new(Cell::new(text::MOST_CLAUSES)),
             keeping: None,
             alone: false,
             percolates: Rc::default(),
+            compared: Rc::default(),
         }
     }
 
@@ -600,6 +607,7 @@ impl<'a> Ctx<'a> {
             stored: true,
             lenient: false,
             tell: false,
+            timed: false,
             env: OnceCell::new(),
             zone: Zone::UTC,
             path: None,
@@ -624,7 +632,13 @@ impl<'a> Ctx<'a> {
         self.only.is_some() && self.limit() != Some(&Value::Null)
     }
 
-    /// The same for whole documents, where a mistake in the filter was or will be told elsewhere.
+    /// Whether it may be told how long something takes here, and how often it is done. Both would say how many documents
+    /// there are that must not be seen. Hidden objects are documents as well.
+    pub fn may_measure(&self) -> bool {
+        !self.is_limited() && self.mapping.hidden_objects().is_empty()
+    }
+
+    /// What may be seen of whole documents, where a mistake in the filter was or will be told elsewhere.
     fn seen(&self) -> Option<Q> {
         self.only.filter(|_| self.path.is_none())?;
         self.sight().unwrap_or_else(|_| Some(none()))
@@ -1248,12 +1262,13 @@ impl<'a> Ctx<'a> {
                 let negative = self.parse_at(n, depth + 1)?;
                 let shown = if self.tell { why::shown(&*negative) } else { String::new() };
                 let after = || format!(", scored by boost(({shown})^{x:?}))");
-                let set = self.sets(&negative)?;
+                let (set, asks) = self.asks(&negative)?;
                 let (own, text) = (set.clone(), format!("matched boosting query ({shown})"));
                 let told = self.judged("FunctionScoreQuery(", after, None, move |r, d, _| {
                     let part = own.open(r)?.contains(d).then(|| Why::real(x as f32, &text));
                     Ok(("product of:".into(), part.into_iter().collect()))
                 });
+                let told = told.map(|t| Judged { asks, ..t });
                 let judge = move |r: &SegmentReader| {
                     let set = set.open(r)?;
                     Ok(Box::new(move |d, s| Some(if set.contains(d) { s * x as f32 } else { s })) as Judge)
@@ -1384,19 +1399,12 @@ impl<'a> Ctx<'a> {
             + Send
             + Sync
             + 'static,
-    ) -> Option<Arc<Judged>> {
+    ) -> Option<Judged> {
         let around = || (before.to_string(), after());
-        self.tell.then(|| Arc::new(Judged { around: around(), tells: Box::new(tells), min }))
+        self.tell.then(|| Judged { around: around(), tells: Box::new(tells), min, asks: vec![] })
     }
 
-    fn rescore(
-        &self,
-        inner: Q,
-        min: Option<f64>,
-        judge: OpenJudge,
-        under: bool,
-        told: Option<Arc<Judged>>,
-    ) -> Q {
+    fn rescore(&self, inner: Q, min: Option<f64>, judge: OpenJudge, under: bool, told: Option<Judged>) -> Q {
         // Other queries next to this one can lead to documents that are left out only later.
         let inner = match self.seen() {
             Some(_) => self.visible(inner).unwrap_or_else(|_| none()),
@@ -1416,7 +1424,7 @@ impl<'a> Ctx<'a> {
                 }) as Judge)
             }),
         };
-        Box::new(Rescore { inner, judge, picks, under, told })
+        Box::new(Rescore { inner, judge, picks, under, told: told.map(Arc::new) })
     }
 
     /// Which documents functions can be asked about. It is nobody's business what they make of one that is of
@@ -1457,6 +1465,15 @@ impl<'a> Ctx<'a> {
     /// Which documents of a segment a query matches.
     fn sets(&self, q: &Q) -> Result<Sift> {
         Ok(Sift::new(&**q, self.searcher)?)
+    }
+
+    /// The same for a query inside of another one, with the clocks that the other one has to take.
+    fn asks(&self, q: &Q) -> Result<(Sift, Vec<Arc<Part>>)> {
+        if !self.timed {
+            return Ok((self.sets(q)?, vec![]));
+        }
+        let (set, parts) = profile::apart(|| self.sets(q));
+        Ok((set?, parts))
     }
 
     /// The field and what is said about it, among options of the query.
@@ -1610,7 +1627,7 @@ impl<'a> Ctx<'a> {
         let own = json!([b]);
         let list = b.get("functions").unwrap_or(&own).as_array().cloned().unwrap_or_default();
         let mut functions = Vec::new();
-        let mut names = Vec::new();
+        let (mut names, mut asks) = (Vec::new(), Vec::new());
         for f in &list {
             let o = f.as_object().cloned().unwrap_or_default();
             if f.get("filter").is_some() || !std::ptr::eq(b, f) && b.get("functions").is_some() {
@@ -1625,7 +1642,11 @@ impl<'a> Ctx<'a> {
                 None => return perr("an entry in functions list is missing a function."),
             };
             let filter = match f.get("filter") {
-                Some(q) => Some(self.sets(&self.parse_at(q, depth + 1)?)?),
+                Some(q) => {
+                    let (set, l) = self.asks(&self.parse_at(q, depth + 1)?)?;
+                    asks.extend(l);
+                    Some(set)
+                }
                 None => None,
             };
             functions.push((filter, run, weight));
@@ -1681,6 +1702,7 @@ impl<'a> Ctx<'a> {
                 },
             )
         };
+        let told = told.map(|t| Judged { asks, ..t });
         let failure = self.failure.clone();
         let (field, hidden) = (self.fields.names, self.mapping.hidden_objects());
         let judge = move |r: &SegmentReader| {
@@ -1962,6 +1984,7 @@ impl<'a> Ctx<'a> {
                     top.push(e);
                 }
             };
+            let mut compared = 0;
             for d in 0..r.max_doc() {
                 if r.is_deleted(d) {
                     continue;
@@ -1981,6 +2004,7 @@ impl<'a> Ctx<'a> {
                 }
                 let Some((v, norm)) = vectors.get(d) else { continue };
                 let s = kind.score(&q, v, norm);
+                compared += 1;
                 if level.is_none() {
                     offer(d, s);
                 } else if let Some((p, best)) = &mut last {
@@ -1994,6 +2018,7 @@ impl<'a> Ctx<'a> {
                     last = Some((at, s));
                 }
             }
+            self.compared.set(self.compared.get() + compared);
             if let Some((p, s)) = last {
                 offer(p, s);
             }

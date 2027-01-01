@@ -15,6 +15,7 @@ use tantivy::{
 use super::words::{explained, AnyOf};
 use super::Q;
 use crate::lazy::{self, go, waits, Late, Slow};
+use crate::profile;
 
 type Weights = Vec<Box<dyn Weight>>;
 
@@ -23,7 +24,7 @@ fn copies(l: &[Q]) -> Vec<Q> {
 }
 
 fn weights(l: &[Q], scoring: EnableScoring<'_>) -> tantivy::Result<Weights> {
-    l.iter().map(|q| q.weight(scoring)).collect()
+    l.iter().map(|q| profile::weight(&**q, scoring)).collect()
 }
 
 /// The same without scores.
@@ -83,7 +84,7 @@ impl fmt::Debug for Boosted {
 
 impl Query for Boosted {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(BoostedWeight(self.0.weight(scoring)?, self.1)))
+        Ok(Box::new(BoostedWeight(profile::same(&*self.0, scoring)?, self.1)))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -122,7 +123,7 @@ impl fmt::Debug for Constant {
 
 impl Query for Constant {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let inner = self.0.weight(silent(scoring))?;
+        let inner = profile::weight(&*self.0, silent(scoring))?;
         Ok(match scoring {
             EnableScoring::Enabled { .. } => Box::new(ConstantWeight(inner)),
             _ => inner,
@@ -311,14 +312,14 @@ impl Query for Bool {
         if !scoring.is_scoring_enabled() && !late {
             let mut l = Vec::new();
             for q in self.must.iter().chain(&self.filter) {
-                l.push((Occur::Must, q.weight(quiet)?));
+                l.push((Occur::Must, profile::weight(&**q, quiet)?));
             }
             // Those that do not have to match make no difference.
             for q in self.should.iter().filter(|_| needed > 0) {
-                l.push((Occur::Should, q.weight(quiet)?));
+                l.push((Occur::Should, profile::weight(&**q, quiet)?));
             }
             for q in &self.not {
-                l.push((Occur::MustNot, q.weight(quiet)?));
+                l.push((Occur::MustNot, profile::weight(&**q, quiet)?));
             }
             let none = Box::new(SumCombiner::default);
             return Ok(Box::new(BooleanWeight::with_minimum_number_should_match(l, needed, false, none)));
@@ -708,7 +709,7 @@ impl fmt::Debug for DisMax {
 impl Query for DisMax {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         if let [q] = &self.list[..] {
-            return q.weight(scoring);
+            return profile::weight(&**q, scoring);
         }
         if !scoring.is_scoring_enabled() || self.tie == 1.0 {
             return Bool { should: copies(&self.list), ..Bool::default() }.weight(scoring);

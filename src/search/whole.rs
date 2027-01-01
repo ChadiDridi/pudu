@@ -155,19 +155,41 @@ fn no_place() -> EsError {
 
 /// A question of another cluster, about indices that belong together.
 pub struct Whole<'a> {
-    pub snap: &'a Snapshot,
+    snap: &'a Snapshot,
     pub visit: Option<Visit<'a>>,
-    pub sees: &'a Sees,
+    sees: &'a Sees,
+    /// Where to write down how long everything takes, if that is asked for.
+    sheets: Option<Arc<Sheets>>,
 }
 
-impl Whole<'_> {
+impl<'a> Whole<'a> {
+    pub fn new(snap: &'a Snapshot, sees: &'a Sees) -> Whole<'a> {
+        Whole { snap, visit: snap.visit(), sees, sheets: None }
+    }
+
+    /// Reads the body of a search.
+    fn parse(&self, body: &Value, now: i64) -> Result<Request> {
+        let mut r = Request::parse_at(body, now)?;
+        r.measure(self.sheets.as_ref());
+        Ok(r)
+    }
+
     pub fn answer(&mut self, wish: &Wish) -> Result<Found> {
         let snap = self.snap;
         Ok(match wish {
             Wish::Nothing => Found::Nothing,
+            Wish::Measured(w) => {
+                let own = Arc::default();
+                self.sheets = Some(Arc::clone(&own));
+                if let Some(v) = &mut self.visit {
+                    v.measure(Some(&own));
+                }
+                let found = self.answer(&w.clone().into())?;
+                Found::Measured(Box::new(found), own.pack())
+            }
             Wish::Near(body, now) => {
                 let body = self.sees.body(body)?;
-                let req = Request::parse_at(&body, *now)?;
+                let req = self.parse(&body, *now)?;
                 let mut all = nearest(snap, &req)?;
                 if let Some(v) = &mut self.visit {
                     for l in v.nearest(&body.to_string(), *now)? {
@@ -246,7 +268,7 @@ impl Whole<'_> {
     fn search(&mut self, body: &str, now: i64, near: &[Vec<Near>], show: bool) -> Result<Found> {
         let snap = self.snap;
         let body = self.sees.body(body)?;
-        let req = Request::parse_at(&body, now)?;
+        let req = self.parse(&body, now)?;
         let here = |x: &(usize, DocAddress)| !snap.is_far(x.0) && snap.place(x.0).is_some();
         exist(snap, near.iter().flatten().map(Near::place).filter(here))?;
         let failure = Failure::new(req.only.is_some());
@@ -273,6 +295,7 @@ impl Whole<'_> {
             let own = shown.iter().filter(|x| !snap.is_far(*x.0));
             own.map(|x| x.1).try_for_each(|s| s.prepare(&fruit.hits))?;
             l = texts(snap, &req, &text, &mut self.visit, &shown, &fruit.hits)?.0;
+            fetched(snap, &req, &shown);
             if l.len() < fruit.hits.len() {
                 return Err(gone().into());
             }
@@ -297,7 +320,7 @@ impl Whole<'_> {
     fn show(&mut self, body: &str, now: i64, top: Option<usize>, hits: &[Hit]) -> Result<Found> {
         self.check(&hits.iter().map(|h| (h.index, h.addr)).collect::<Vec<_>>())?;
         let body = self.sees.body(body)?;
-        let req = Request::parse_at(&body, now)?;
+        let req = self.parse(&body, now)?;
         let far = |h: &&Hit| self.snap.is_far(h.index);
         let (there, own): (Vec<_>, Vec<_>) = hits.iter().partition(far);
         let mut own = show(self.snap, &req, top, own.into_iter().cloned().collect())?.into_iter();

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use parking_lot::Mutex;
 use tantivy::collector::Collector;
-use tantivy::query::{EnableScoring, Query};
+use tantivy::query::{EnableScoring, Query, Weight};
 use tantivy::{Searcher, TantivyError};
 
 /// By default there is nobody who helps.
@@ -92,11 +92,20 @@ impl Crew {
 
     /// The same as `Searcher::search`.
     pub fn search<C: Collector>(&self, s: &Searcher, q: &dyn Query, c: &C) -> tantivy::Result<C::Fruit> {
-        let scoring = match c.requires_scoring() {
+        self.search_by(s, c, |scoring| q.weight(scoring))
+    }
+
+    /// The same where somebody else makes the weight of the query.
+    pub fn search_by<C: Collector>(
+        &self,
+        s: &Searcher,
+        c: &C,
+        weigh: impl FnOnce(EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>>,
+    ) -> tantivy::Result<C::Fruit> {
+        let w = weigh(match c.requires_scoring() {
             true => EnableScoring::enabled_from_searcher(s),
             false => EnableScoring::disabled_from_searcher(s),
-        };
-        let w = q.weight(scoring)?;
+        })?;
         c.check_schema(s.schema())?;
         let l = s.segment_readers();
         c.merge_fruits(self.map(l.len(), |n| c.collect_segment(&*w, n as u32, &l[n]))?)

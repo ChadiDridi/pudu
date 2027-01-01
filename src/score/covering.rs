@@ -12,6 +12,7 @@ use tantivy::{DocId, Score, SegmentReader, Term, TERMINATED};
 use super::Q;
 use crate::halt::{self, Halt};
 use crate::lazy::{go, Late, Slow, MUCH};
+use crate::profile;
 
 /// How many a document has to have. `None` if it does not match whatever it has.
 pub type Least = Box<dyn FnMut(DocId) -> Option<i64>>;
@@ -36,7 +37,7 @@ impl fmt::Debug for Covering {
 
 impl Query for Covering {
     fn weight(&self, s: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let list = self.list.iter().map(|q| q.weight(s)).collect::<tantivy::Result<_>>()?;
+        let list = self.list.iter().map(|q| profile::weight(&**q, s)).collect::<tantivy::Result<_>>()?;
         Ok(Box::new(CoveringWeight { list, least: self.least.clone(), halt: halt::own() }))
     }
 

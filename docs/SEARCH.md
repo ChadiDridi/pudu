@@ -104,6 +104,36 @@ If you may only see some of the documents (by a role or an alias), numbers such 
 word are about all of them, as in Elasticsearch. Which words others have is not shown: queries that would tell, such as
 prefixes, are explained as they were written.
 
+## Where does the time go?
+
+`"profile": true` shows how long the parts of a search take, in nanoseconds, for every index and every part of a divided one:
+
+```sh
+curl 'localhost:9200/logs/_search' -H 'Content-Type: application/json' -d '{"profile": true,
+  "query": {"bool": {"must": {"match": {"message": "timeout"}}, "filter": {"script": {"script": "doc['"'"'ms'"'"'].value > 9"}}}}}'
+```
+
+| `profile.shards[]` | |
+| --- | --- |
+| `id`, `node_id`, `shard_id`, `index`, `cluster` | where it was |
+| `searches[].query` | each query with those inside of it (`children`), as [`explain`](#which-query-was-it) writes them. `breakdown` says what it did and how often: `score_count` is how many documents got a score, `next_doc_count` and `advance_count` how often it went on to the next one |
+| `searches[].collector` | what it took to keep the best hits, and all aggregations together |
+| `aggregations` | the same for each aggregation. Every segment has its own buckets, so `total_buckets` is the sum of them |
+| `dfs.knn` | the comparing of vectors, how many there were (`vector_operations_count`), and the `filter` |
+| `fetch` | the showing of hits, by `_source`, highlighting, `fields` and so on. Without hits it is not there |
+
+The time of a query has the time of its children in it. Reading a clock for every document costs time as well: a search that
+finds 37,000 of 60,000 lines takes 11 ms with `profile` and 2 ms without. So the times are good to compare the parts with each
+other, and not with a search that is not measured. The hits are the same.
+
+The names are those of Elasticsearch, so what shows its profiles can show these. What this server does not do takes no time
+there, such as `set_min_competitive_score`. Queries have the parts that they were written with: Elasticsearch writes some of them
+in another way before it looks. Suggestions, `top_hits`, `inner_hits` of `collapse` and the queries that
+[`percolate`](PERCOLATE.md) asks are not taken apart.
+
+An index is missing in there if you may only see some of its documents, by a role or the `filter` of an alias, or not all of
+its `nested` fields: times and numbers would tell about what is hidden.
+
 ## Values that begin with something
 
 `POST /logs/_terms_enum` with `{"field": "host.name", "string": "web"}` lists the values of a `keyword` and similar
@@ -256,7 +286,7 @@ differs, for the first reason. It leaves out most of what is known to differ:
 | `explain` with a `rescore` by `min` or `max` | knows whether a hit was looked at again | assumes that it was if both scores fit |
 | Several `knn` at once, and vectors with 8 bits | finds other neighbours, because it does not compare all | the closest ones |
 | `min_score` in a `knn` retriever | is ignored | counts |
-| `profile` | where the time went | is accepted and shows nothing |
+| [`profile`](#where-does-the-time-go) | has the queries as they were after writing them in another way | has them as they were written, and says less in `debug` |
 | Sorting by a field that some of the indices do not have | these indices count as failed | their hits come last, unless `missing` says otherwise |
 | Sorting by a field that has another type in another index | an error, also for `long` and `double` | works |
 | Aggregations over a number here and a date there | show numbers or dates, whichever index is first | show both |
@@ -273,6 +303,17 @@ fields and fields such as `_id` to both. 73 answers differ, for reasons that are
 [there](MAPPINGS.md#where-the-answers-differ), or because Pudu does not refuse unknown parameters in the URL. 124 more are
 errors in both, with other words. The ones about [routing, joins and scripts](JOINS.md#where-the-answers-differ) and about
 [stored queries](PERCOLATE.md#where-the-answers-differ) are counted there.
+
+[diff_profile.py](../bench/diff_profile.py) sends 4,500 random searches with `profile` to both and compares everything but the
+times. Places, collectors, aggregations, the phases of showing hits and the comparing of vectors are always the same. In 4,345,
+all kinds of queries that Elasticsearch shows are here as well. In nearly all others, the query is `combined_fields`: here its
+words are measured together and not one by one.
+
+## Changes in version 0.23
+
+- [`profile`](#where-does-the-time-go) shows where the time of a search goes. Before, it was accepted and showed nothing. A value
+  that is not `true` or `false` is an error, as in Elasticsearch.
+- **`explain` with highlighting** lost the highlights if the index had a `nested` field.
 
 ## Changes in version 0.22
 

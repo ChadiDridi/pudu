@@ -80,7 +80,7 @@ pub struct Scroll {
 }
 
 /// What only the first page has.
-const ONCE: [&str; 4] = ["aggs", "aggregations", "timeout", "suggest"];
+const ONCE: [&str; 5] = ["aggs", "aggregations", "timeout", "suggest", "profile"];
 /// What only matters when hits are shown.
 const SHOWN: [&str; 9] = [
     "highlight",
@@ -129,7 +129,7 @@ impl Scroll {
         if let Cow::Owned(Value::Object(b)) = broken.body(&first) {
             o = b;
         }
-        let r = r.without(&snap, broken.clone())?;
+        let r = r.without(&snap, broken.clone())?.measured(&snap, &asked)?;
         complete(&r.shards)?;
         ONCE.iter().for_each(|k| drop(o.shift_remove(*k)));
         let body = Value::Object(o.clone());
@@ -184,6 +184,7 @@ impl Scroll {
             typed: false,
             clusters: None,
             taken,
+            profile: None,
         })
     }
 

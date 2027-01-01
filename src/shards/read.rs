@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::DocAddress;
 
-use super::abroad::Open;
+use super::abroad::{self, Open};
 use super::write::{parallel, unavailable};
 use super::Shards;
 use crate::aggs::Key;
@@ -19,6 +19,7 @@ use crate::cluster::wire::{known, pack, unpack};
 use crate::cluster::{Cluster, Fresh};
 use crate::error::EsError;
 use crate::halt::{self, Halt};
+use crate::profile::{Packed, Sheets};
 use crate::search::partial::Broken;
 use crate::search::vectors::{self, Asking, Common};
 use crate::search::{self, whole, Fruit, Got, Hit, Near, OfOne, Request, Snapshot};
@@ -62,7 +63,7 @@ pub struct Question {
     name: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum On {
     /// The parts as they are now, but not before the node knows everything about indices up to this
     /// entry. They are kept for some milliseconds, if that is not 0.
@@ -77,7 +78,7 @@ pub(crate) enum On {
 }
 
 /// A search body is sent as text, with the time that it was received.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum What {
     Nothing,
     /// The vectors that are closest.
@@ -120,6 +121,20 @@ pub(crate) enum What {
     GetRouted(Vec<(usize, String)>),
     /// How common words are. Since 0.22.
     Common(Asking),
+    /// The same as another question, and how long it takes. Since 0.23.
+    Measured(Box<What>),
+}
+
+impl What {
+    /// Whether there is something in it that `profile` tells about.
+    fn takes_time(&self) -> bool {
+        match self {
+            What::Near(..) | What::Search { .. } => true,
+            // Not those of `top_hits`.
+            What::Show { top, .. } => top.is_none(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +166,7 @@ pub enum Found {
     /// Documents, and the routing of each.
     Routed(Vec<Option<Row>>, Vec<Option<String>>),
     Common(Vec<Common>),
+    Measured(Box<Found>, Packed),
 }
 
 impl Found {
@@ -292,6 +308,24 @@ impl Group {
             Home::Nodes(s, number) => s.ask(*number, node, on, what).map(|(n, a)| (n, a, None)),
             Home::Abroad(o, first) => o.ask(first, node, on, what),
         }
+    }
+
+    /// Asks how long it takes as well. Older nodes do not know that, and then it is not known of them.
+    fn measure(&self, node: Option<&str>, on: On, what: What, to: &Sheets) -> Heard {
+        let (again, plain) = (on.clone(), what.clone());
+        let (node, a, missing) = match self.ask(node, on, What::Measured(Box::new(what))) {
+            Err(e) if e.reason.ends_with(STRANGE) || e.reason.ends_with(abroad::STRANGE) => {
+                return self.ask(node, again, plain)
+            }
+            r => r?,
+        };
+        Ok(match a.found {
+            Found::Measured(f, l) => {
+                to.unpack(l);
+                (node, Answer { found: *f, ..a }, missing)
+            }
+            _ => (node, a, missing),
+        })
     }
 
     /// The name of the cluster that it is.
@@ -447,6 +481,7 @@ impl Far {
             late: vec![false; self.groups.len()],
             shown: HashMap::new(),
             docs: 0,
+            sheets: None,
         }
     }
 
@@ -471,9 +506,16 @@ pub struct Visit<'a> {
     shown: HashMap<(usize, DocAddress), String>,
     /// How many documents there are in all parts.
     docs: u64,
+    /// Where to write down how long everything takes, if that is asked for.
+    sheets: Option<Arc<Sheets>>,
 }
 
 impl Visit<'_> {
+    /// From now on it is written down how long everything takes.
+    pub fn measure(&mut self, to: Option<&Arc<Sheets>>) {
+        self.sheets = to.cloned();
+    }
+
     /// Asks groups at the same time. Those that have no node to answer are left out from then on.
     /// With `again`, there will be more questions.
     fn ask(&mut self, l: Vec<(usize, What)>, again: bool) -> Result<Vec<(usize, Found)>> {
@@ -490,7 +532,12 @@ impl Visit<'_> {
                 None => (None, me.far.now(group, moment)),
             };
             let begin = Instant::now();
-            (g, group.ask(node, on, what), begin.elapsed().as_millis())
+            let measured = me.sheets.as_ref().filter(|_| what.takes_time());
+            let a = match measured {
+                Some(s) => group.measure(node, on, what, s),
+                None => group.ask(node, on, what),
+            };
+            (g, a, begin.elapsed().as_millis())
         });
         let mut out = Vec::new();
         let mut broken = Broken::default();
@@ -997,8 +1044,21 @@ impl Shards {
 
 /// Answers a question about parts on this node.
 fn find(snap: &Snapshot, what: &What) -> Result<Found> {
-    let parse = |body: &str, now: i64| Request::parse_at(&serde_json::from_str(body)?, now);
+    find_with(snap, what, None)
+}
+
+fn find_with(snap: &Snapshot, what: &What, sheets: Option<&Arc<Sheets>>) -> Result<Found> {
+    let parse = |body: &str, now: i64| {
+        let mut r = Request::parse_at(&serde_json::from_str(body)?, now)?;
+        r.measure(sheets);
+        anyhow::Ok(r)
+    };
     Ok(match what {
+        What::Measured(w) => {
+            let own = Arc::default();
+            let found = find_with(snap, w, Some(&own))?;
+            Found::Measured(Box::new(found), own.pack())
+        }
         What::Nothing => Found::Nothing,
         What::Near(body, now) => Found::Near(search::nearest(snap, &parse(body, *now)?)?),
         What::Search { body, now, near, show } => {

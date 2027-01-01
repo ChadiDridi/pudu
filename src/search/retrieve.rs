@@ -453,6 +453,7 @@ impl Run<'_> {
         b.insert("query".into(), q);
         let b = Value::Object(b);
         let mut req = Request::parse_at(&b, self.req.now)?;
+        req.measure(self.req.profile.as_ref());
         check_window(self.snap, &req)?;
         if let Some(own) = leaf.get("knn") {
             let mut near = closest_everywhere(self.snap, &req, &b)?;
@@ -549,6 +550,7 @@ pub fn run(
     b.insert("knn".into(), json!(knn));
     let b = Value::Object(b);
     let mut last = Request::parse_at(&b, req.now)?;
+    last.measure(req.profile.as_ref());
     last.known = Some(Arc::new(Known { near, ranked: true }));
     let (mut r, left) = run_some(snap, &last, &b, first)?;
     if req.explain {

@@ -40,7 +40,8 @@ curl 'localhost:9200/_resolve/cluster/berlin:logs-*'
 
 If the other cluster only lets in who has a certificate (`tls.client_ca`), this server shows its own, that of `tls.cert`.
 
-Both sides need Pudu 0.15 or later. Clusters of Elasticsearch cannot be asked, and cannot ask Pudu: they talk to each
+Both sides need Pudu 0.15 or later. What is new only works if both have it: [`profile`](SEARCH.md#where-does-the-time-go) says
+nothing about a cluster before 0.23. Clusters of Elasticsearch cannot be asked, and cannot ask Pudu: they talk to each
 other in a language of their own. To get data out of Elasticsearch, use the input `elasticsearch`.
 
 ## Use it

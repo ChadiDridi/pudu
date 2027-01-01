@@ -219,7 +219,8 @@ that is made before that stays like [those of older versions](JOINS.md#what-indi
 for [`percolator`](PERCOLATE.md) fields and for names with dots below `nested`, with 0.19 for
 [`geo_shape`](SHAPES.md) fields, enrich policies about them, and the processors `circle` and `geo_grid`, and with 0.20 for roles that
 [hide fields](SECURITY.md#some-fields-only). Do not add an older node after that. With 0.22, `_termvectors` of a divided index
-can be an error until all nodes have it, unless it is asked without statistics.
+can be an error until all nodes have it, unless it is asked without statistics. With 0.23, [`profile`](SEARCH.md#where-does-the-time-go)
+says nothing about what older nodes search.
 
 Up to 0.16, a node that came back with an empty disk could write what it was asked in the first second as an old version
 would. An index that was made like that does not know everything that others do. Copy it with `_reindex` if, for example, it

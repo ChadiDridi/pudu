@@ -39,6 +39,7 @@ pub mod mustache;
 pub mod net;
 pub mod outputs;
 pub mod pipeline;
+pub mod profile;
 pub mod qstring;
 pub mod query;
 pub mod relations;

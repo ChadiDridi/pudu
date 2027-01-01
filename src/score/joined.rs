@@ -15,6 +15,7 @@ use super::Q;
 use crate::columns::Col;
 use crate::halt::{self, Halt};
 use crate::mapping::Target;
+use crate::profile;
 use crate::query::str_term;
 use crate::scan::{Join, Listed};
 
@@ -86,7 +87,7 @@ impl Joined {
             Join::None => EnableScoring::disabled_from_searcher(&self.searcher),
             _ => EnableScoring::enabled_from_searcher(&self.searcher),
         };
-        let w = self.others.weight(scoring)?;
+        let w = profile::weight(&*self.others, scoring)?;
         let cols = Numbers::open(&self.searcher, &self.column)?;
         let (mut ords, mut kin) = (Vec::new(), Vec::new());
         for (r, col) in self.searcher.segment_readers().iter().zip(&cols) {
@@ -216,10 +217,11 @@ impl fmt::Debug for Joined {
 
 impl Query for Joined {
     fn weight(&self, s: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let own = self.own.weight(match s {
+        let quiet = match s {
             EnableScoring::Enabled { searcher, .. } => EnableScoring::disabled_from_searcher(searcher),
             s => s,
-        })?;
+        };
+        let own = profile::weight(&*self.own, quiet)?;
         Ok(Box::new(JoinedWeight { known: self.known()?, own, q: self.clone(), halt: halt::own() }))
     }
 

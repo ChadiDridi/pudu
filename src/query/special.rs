@@ -83,6 +83,7 @@ impl Ctx<'_> {
         // A boost of everything also comes before the limit.
         let judge = |_: &SegmentReader| Ok(Box::new(|_, s: Score| Some(s.min(ORGANIC))) as Judge);
         let told = self.judged("CappedScore(", || ")".into(), None, |_, _, _| Ok(("capped:".into(), vec![])));
+        let told = told.map(Arc::new);
         let picks = Picks::All;
         let mut all: Vec<Q> =
             vec![Box::new(Rescore { inner: organic, judge: Arc::new(judge), picks, under: true, told })];

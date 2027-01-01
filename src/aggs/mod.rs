@@ -31,7 +31,7 @@ use sums::Compared;
 
 pub use crate::asked::Key;
 pub use render::{finish, Info, More};
-pub use run::{merge, plan, settle, Partial, Plan, Run};
+pub use run::{measure, merge, names, plan, settle, told, Partial, Plan, Run};
 pub use typed::{typed, Kind as Named};
 
 /// Collects all `top_hits` among some aggregations.

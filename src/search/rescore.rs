@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use serde_json::{Map, Value};
-use tantivy::query::{EnableScoring, Query, Weight};
+use tantivy::query::{EnableScoring, Weight};
 use tantivy::{Score, Searcher, SeekDangerResult};
 
 use super::{Hit, SortVal};
@@ -177,14 +177,19 @@ impl Rescore {
     }
 
     /// Changes the scores and the order of the hits of one place, which have to be in order.
-    pub fn run(&self, hits: &mut [Hit], q: &dyn Query, s: &Searcher) -> Result<()> {
+    pub fn run(
+        &self,
+        hits: &mut [Hit],
+        s: &Searcher,
+        weigh: impl FnOnce(EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>>,
+    ) -> Result<()> {
         if self.window == 0 || hits.is_empty() {
             return Ok(());
         }
         let n = hits.len().min(self.window);
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_unstable_by_key(|&i| hits[i].addr);
-        let now = scores(&*q.weight(EnableScoring::enabled_from_searcher(s))?, s, &order, hits)?;
+        let now = scores(&*weigh(EnableScoring::enabled_from_searcher(s))?, s, &order, hits)?;
         for (i, now) in order.into_iter().zip(now) {
             set(&mut hits[i], |s| self.combine(s, now));
         }

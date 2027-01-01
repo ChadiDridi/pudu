@@ -35,6 +35,8 @@ type Seen = (Arc<Idx>, Vec<String>);
 
 /// The first byte of every question. Goes up when an old question means something else than before.
 const LEVEL: u8 = 1;
+/// What is said about a question that only later versions ask.
+pub const STRANGE: &str = "the question cannot be read, is the other cluster of another version?";
 /// The largest answer that is taken.
 const LARGE: usize = 1 << 30;
 
@@ -119,6 +121,26 @@ pub enum Wish {
     Table(String, String),
     /// Since 0.17, see `Idx::knows`.
     ReadRouted(Vec<(usize, DocAddress)>),
+    /// How long something takes as well. Since 0.23.
+    Measured(Timed),
+}
+
+/// What can be measured. It is not just any question, because that could be nested without end.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Timed {
+    Near(String, i64),
+    Search { body: String, now: i64, near: Vec<Vec<Near>>, show: bool },
+    Show { body: String, now: i64, top: Option<usize>, hits: Vec<Hit> },
+}
+
+impl From<Timed> for Wish {
+    fn from(t: Timed) -> Wish {
+        match t {
+            Timed::Near(b, now) => Wish::Near(b, now),
+            Timed::Search { body, now, near, show } => Wish::Search { body, now, near, show },
+            Timed::Show { body, now, top, hits } => Wish::Show { body, now, top, hits },
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +167,14 @@ impl Wish {
             What::Read(l) => Wish::Read(l),
             What::ReadRouted(l) => Wish::ReadRouted(l),
             What::Suggest(b, now) => Wish::Suggest(b, now),
+            What::Measured(w) => match *w {
+                What::Near(b, now) => Wish::Measured(Timed::Near(b, now)),
+                What::Search { body, now, near, show } => {
+                    Wish::Measured(Timed::Search { body, now, near, show })
+                }
+                What::Show { body, now, top, hits } => Wish::Measured(Timed::Show { body, now, top, hits }),
+                w => Wish::new(w)?,
+            },
             What::Table(p, q) => {
                 Wish::Table(serde_json::to_string(&p).map_err(|e| EsError::parsing(e.to_string()))?, q)
             }
@@ -280,10 +310,7 @@ pub struct Guest {
 
 /// Reads a question.
 pub fn read(b: &[u8], most: usize) -> Result<Letter, EsError> {
-    let odd = || {
-        let m = "the question cannot be read, is the other cluster of another version?";
-        EsError::bad("illegal_argument_exception", m)
-    };
+    let odd = || EsError::bad("illegal_argument_exception", STRANGE);
     let Some((&LEVEL, b)) = b.split_first() else { return Err(odd()) };
     let b = unpack_most(b, most).map_err(|_| odd())?;
     postcard::from_bytes(&b).map_err(|_| odd())
@@ -384,7 +411,7 @@ impl Guest {
     /// Answers a question. If there will be more, other nodes keep what they were asked about.
     pub fn first(&mut self, wish: &Wish, more: bool) -> Result<(Found, Option<(usize, EsError)>)> {
         let (found, missing, kept) = {
-            let mut w = Whole { snap: &self.snap, visit: self.snap.visit(), sees: &self.sees };
+            let mut w = Whole::new(&self.snap, &self.sees);
             let found = w.answer(wish)?;
             let kept = w.visit.as_ref().map(|v| v.held());
             (found, w.visit.and_then(|v| v.failures()), kept)
@@ -396,7 +423,7 @@ impl Guest {
     }
 
     pub fn again(snap: &Snapshot, sees: &Sees, wish: &Wish) -> Result<(Found, Option<(usize, EsError)>)> {
-        let mut w = Whole { snap, visit: snap.visit(), sees };
+        let mut w = Whole::new(snap, sees);
         let found = w.answer(wish)?;
         Ok((found, w.visit.and_then(|v| v.failures())))
     }

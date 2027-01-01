@@ -187,7 +187,12 @@ pub fn run<T>(
             Err(e) => broken.learn(snap, e)?,
         }
         let b = broken.body(body);
-        r = go(&req.again(&b)?, &b);
+        let mut again = req.again(&b)?;
+        if let Some(p) = &req.profile {
+            p.clear();
+        }
+        again.measure(req.profile.as_ref());
+        r = go(&again, &b);
     }
 }
 

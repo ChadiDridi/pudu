@@ -89,6 +89,10 @@ impl Named {
         Ok(())
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     /// The names of the queries that match a hit that `look` has seen.
     pub fn of(&self, a: DocAddress) -> Vec<(String, Score)> {
         let found = self.found.borrow();

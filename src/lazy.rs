@@ -8,7 +8,9 @@ use tantivy::query::{BooleanQuery, EnableScoring, Query, Scorer, Weight};
 use tantivy::schema::Field;
 use tantivy::{BitSet, DocId, DocSet, Score, Searcher, SeekDangerResult, SegmentReader, TERMINATED};
 
+use crate::profile::{self, Timed};
 use crate::query::percolate::Percolate;
+use crate::query::why::{About, Said};
 use crate::scan::{Level, Nested, Picks, Rescore, Scan};
 use crate::score::covering::Covering;
 use crate::score::{Bool, Boosted, Constant, DisMax, Maybe, Same};
@@ -141,6 +143,7 @@ pub fn waits(s: &dyn Scorer) -> bool {
     s.downcast_ref::<Late>().is_some_and(Late::waits)
         || s.downcast_ref::<Same>().is_some_and(|s| waits(&*s.of))
         || s.downcast_ref::<Maybe>().is_some_and(|s| waits(&*s.must))
+        || s.downcast_ref::<Timed>().is_some_and(|s| waits(&*s.of))
 }
 
 /// Whether there is a query in this one that looks at each document on its own.
@@ -160,6 +163,10 @@ pub fn slow(q: &dyn Query) -> bool {
         r.picks != Picks::All || slow(&*r.inner)
     } else if let Some(b) = q.downcast_ref::<BooleanQuery>() {
         b.clauses().iter().any(|c| slow(&*c.1))
+    } else if let Some(s) = q.downcast_ref::<Said>() {
+        slow(&*s.query)
+    } else if let Some(a) = q.downcast_ref::<About>() {
+        slow(&*a.only)
     } else {
         q.is::<Scan>() || q.is::<Covering>() || q.is::<Percolate>()
     }
@@ -200,7 +207,7 @@ pub struct Sift {
 
 impl Sift {
     pub fn new(q: &dyn Query, s: &Searcher) -> tantivy::Result<Sift> {
-        let weight = q.weight(EnableScoring::disabled_from_searcher(s))?;
+        let weight = profile::weight(q, EnableScoring::disabled_from_searcher(s))?;
         Ok(Sift { weight: Some(weight.into()), slow: slow(q), level: None })
     }
 

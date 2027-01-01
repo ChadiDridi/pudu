@@ -6,22 +6,29 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tantivy::query::{BooleanQuery, EmptyQuery, EnableScoring, Occur, Query, Weight};
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, EnableScoring,
+    ExistsQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, RangeQuery, TermQuery,
+    TermSetQuery, Weight,
+};
 use tantivy::{DocId, DocSet, Score, Searcher, SeekDangerResult, SegmentReader, Term};
 
 use super::percolate::Percolate;
-use super::{End, Found, MultiTerm, Told};
+use super::{term_word, End, Found, MultiTerm, Told};
 use crate::analysis::Similarity;
 use crate::fields;
 use crate::halt;
 use crate::lazy;
-use crate::scan::{Join, Level, Nested, Numbers, Rescore};
+use crate::mapping::CHILD;
+use crate::profile;
+use crate::scan::{Join, Level, Nested, Numbers, Rescore, Scan};
 use crate::score::covering::Covering;
 use crate::score::feature::{Feature, Function, Weighted};
 use crate::score::{
     frequency, gathered, length, rarity, rounded, AnyOf, Bool, Boosted, Combined, Constant, DisMax, Every,
     Intervals, Joined, Nothing, Phrase, Place, Spans, Totals, Q,
 };
+use crate::storage;
 
 /// More of a text about a query is not shown.
 const LONGEST: usize = 4000;
@@ -117,6 +124,186 @@ pub fn shown(q: &dyn Query) -> String {
     // The only error is that there is more.
     let _ = write!(s, "{q:?}");
     s.0
+}
+
+/// What Lucene calls such a query, and how it writes it.
+pub fn named(q: &dyn Query) -> (String, String) {
+    let mut s = Short(String::new());
+    let _ = put(q, &mut s);
+    (kind(q), s.0)
+}
+
+/// Writes a query, also those of Tantivy and those that only leave something out, which `explain` says nothing about.
+fn put(q: &dyn Query, s: &mut Short) -> fmt::Result {
+    if let Some(a) = q.downcast_ref::<About>() {
+        put(&*a.only, s)
+    } else if let Some(b) = q.downcast_ref::<Bool>() {
+        let least = if b.least == 0 { None } else { Some(b.least) };
+        put_all(
+            [("+", refs(&b.must)), ("-", refs(&b.not)), ("", refs(&b.should)), ("#", refs(&b.filter))],
+            least,
+            s,
+        )
+    } else if let Some(b) = q.downcast_ref::<BooleanQuery>() {
+        let of = |o: Occur| b.clauses().iter().filter(move |c| c.0 == o).map(|c| &*c.1).collect();
+        let least = Some(b.get_minimum_number_should_match()).filter(|n| *n > 1);
+        put_all(
+            [("+", of(Occur::Must)), ("-", of(Occur::MustNot)), ("", of(Occur::Should)), ("#", vec![])],
+            least,
+            s,
+        )
+    } else if let Some(b) = q.downcast_ref::<Boosted>() {
+        s.write_str("(")?;
+        put(&*b.0, s)?;
+        write!(s, ")^{:?}", b.1)
+    } else if let Some(c) = q.downcast_ref::<Constant>() {
+        s.write_str("ConstantScore(")?;
+        put(&*c.0, s)?;
+        s.write_str(")")
+    } else if let Some(n) = q.downcast_ref::<Nested>() {
+        s.write_str("ToParentBlockJoinQuery (")?;
+        put(&*n.query, s)?;
+        s.write_str(")")
+    } else if let Some((r, t)) = q.downcast_ref::<Rescore>().and_then(|r| Some((r, r.told.as_ref()?))) {
+        s.write_str(&t.around.0)?;
+        put(&*r.inner, s)?;
+        s.write_str(&t.around.1)
+    } else if let Some(t) = q.downcast_ref::<TermQuery>() {
+        put_term(t.term(), s)
+    } else if q.is::<AllQuery>() {
+        put(&Every, s)
+    } else {
+        write!(s, "{q:?}")
+    }
+}
+
+fn refs(l: &[Q]) -> Vec<&dyn Query> {
+    l.iter().map(|q| &**q).collect()
+}
+
+fn put_all(parts: [(&str, Vec<&dyn Query>); 4], least: Option<usize>, s: &mut Short) -> fmt::Result {
+    s.write_str(if least.is_some() { "(" } else { "" })?;
+    let all = parts.into_iter().flat_map(|(sign, l)| l.into_iter().map(move |q| (sign, q)));
+    for (n, (sign, q)) in all.enumerate() {
+        let inner = q.is::<Bool>() || q.is::<BooleanQuery>();
+        write!(s, "{}{sign}{}", if n > 0 { " " } else { "" }, if inner { "(" } else { "" })?;
+        put(q, s)?;
+        s.write_str(if inner { ")" } else { "" })?;
+    }
+    least.map_or(Ok(()), |n| write!(s, ")~{n}"))
+}
+
+/// A word that Tantivy looks for itself, which may be about fields and not in one of them.
+fn put_term(t: &Term, s: &mut Short) -> fmt::Result {
+    let f = storage::fields();
+    let word = || t.value().as_str().unwrap_or("?").to_string();
+    match t.field() {
+        x if x == f.id => write!(s, "_id:{}", word()),
+        x if x == f.names => match word().strip_prefix(CHILD) {
+            Some("") => s.write_str("_nested_path:*"),
+            Some(path) => write!(s, "_nested_path:{path}"),
+            None => write!(s, "FieldExistsQuery [field={}]", word()),
+        },
+        _ => {
+            let b = t.serialized_value_bytes();
+            let path = b.split(|b| *b == 0).next().map(String::from_utf8_lossy).unwrap_or_default();
+            let word = number(t).map(|n| n.to_string()).or_else(|| term_word(t).map(str::to_string));
+            write!(s, "{}:{}", path.replace('\u{1}', "."), word.unwrap_or_default())
+        }
+    }
+}
+
+/// Queries that Lucene does not have are called what others say about them.
+fn kind(q: &dyn Query) -> String {
+    let name = if let Some(s) = q.downcast_ref::<Said>() {
+        return match s.query.is::<Scan>() || s.query.is::<Rescore>() {
+            true => called(&s.text).unwrap_or_else(|| kind(&*s.query)),
+            false => kind(&*s.query),
+        };
+    } else if let Some(a) = q.downcast_ref::<About>() {
+        return kind(&*a.only);
+    } else if let Some(r) = q.downcast_ref::<Rescore>() {
+        let own = r.told.as_ref().and_then(|t| called(&t.around.0));
+        return own.unwrap_or_else(|| "FunctionScoreQuery".into());
+    } else if let Some(s) = q.downcast_ref::<Scan>() {
+        return camel(s.name);
+    } else if let Some(s) = q.downcast_ref::<Spans>() {
+        return called(&shown(s)).unwrap_or_else(|| "SpanTermQuery".into());
+    } else if let Some(a) = q.downcast_ref::<AnyOf>() {
+        if a.words.len() == 1 {
+            "TermQuery"
+        } else {
+            "SynonymQuery"
+        }
+    } else if q.is::<Bool>() || q.is::<BooleanQuery>() {
+        "BooleanQuery"
+    } else if q.is::<TermQuery>() {
+        "TermQuery"
+    } else if q.is::<Every>() || q.is::<AllQuery>() {
+        "MatchAllDocsQuery"
+    } else if q.is::<Nothing>() || q.is::<Never>() || q.is::<EmptyQuery>() {
+        "MatchNoDocsQuery"
+    } else if q.is::<Boosted>() || q.is::<BoostQuery>() {
+        "BoostQuery"
+    } else if q.is::<Constant>() || q.is::<ConstScoreQuery>() {
+        "ConstantScoreQuery"
+    } else if q.is::<DisMax>() || q.is::<DisjunctionMaxQuery>() {
+        "DisjunctionMaxQuery"
+    } else if q.is::<Phrase>() || q.is::<PhraseQuery>() {
+        "PhraseQuery"
+    } else if q.is::<PhrasePrefixQuery>() {
+        "MultiPhrasePrefixQuery"
+    } else if q.is::<RangeQuery>() {
+        "PointRangeQuery"
+    } else if q.is::<MultiTerm>() || q.is::<Told>() || q.is::<TermSetQuery>() {
+        "MultiTermQueryConstantScoreBlendedWrapper"
+    } else if q.is::<FuzzyTermQuery>() {
+        "FuzzyQuery"
+    } else if q.is::<ExistsQuery>() {
+        "FieldExistsQuery"
+    } else if q.is::<Combined>() {
+        "CombinedFieldQuery"
+    } else if q.is::<Intervals>() {
+        "IntervalQuery"
+    } else if q.is::<Nested>() {
+        "ESToParentBlockJoinQuery"
+    } else if q.is::<Joined>() {
+        "LateParsingQuery"
+    } else if q.is::<Covering>() {
+        "CoveringQuery"
+    } else if q.is::<Percolate>() {
+        "PercolateQuery"
+    } else if q.is::<Feature>() {
+        "FeatureQuery"
+    } else if q.is::<Weighted>() {
+        "SparseVectorQuery"
+    } else if q.is::<Found>() {
+        "KnnScoreDocQuery"
+    } else {
+        "Query"
+    };
+    name.into()
+}
+
+/// The name in front of what a query is made of, such as `script(...)`.
+fn called(text: &str) -> Option<String> {
+    let name = text.split(['(', '{', '[']).next()?.trim();
+    let whole = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ' ';
+    (!name.is_empty() && name.len() < text.len() && name.chars().all(whole)).then(|| camel(name))
+}
+
+/// `geo_distance` is `GeoDistanceQuery`.
+fn camel(name: &str) -> String {
+    let word = |w: &str| {
+        let mut c = w.chars();
+        c.next().map(|first| first.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
+    };
+    let all: String = name.split(['_', ' ']).map(word).collect();
+    if all.ends_with("Query") {
+        all
+    } else {
+        all + "Query"
+    }
 }
 
 pub fn cut(text: String) -> String {
@@ -234,7 +421,7 @@ impl fmt::Debug for Said {
 
 impl Query for Said {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        self.query.weight(scoring)
+        profile::same(&*self.query, scoring)
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -270,7 +457,7 @@ impl fmt::Debug for About {
 
 impl Query for About {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        self.only.weight(scoring)
+        profile::same(&*self.only, scoring)
     }
 }
 

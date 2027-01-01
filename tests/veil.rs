@@ -291,6 +291,12 @@ fn plain(s: &str, ids: &[String; 2]) -> Value {
     v
 }
 
+/// Without what a search measured.
+fn timeless(mut v: Value) -> Value {
+    v.as_object_mut().map(|o| o.remove("profile"));
+    v
+}
+
 fn sourceless(v: &mut Value) {
     match v {
         Value::Object(o) => {
@@ -632,6 +638,9 @@ fn compare(p: &People, short: bool) {
             }
         }
     }
+    for o in jobs.iter_mut().flat_map(|j| j.1.iter_mut().step_by(3)).filter_map(Value::as_object_mut) {
+        o.entry("profile").or_insert(json!(true));
+    }
     let bad = std::sync::Mutex::new(Vec::new());
     // For each field, how many requests there were, and how many would have shown something hidden.
     let noticed = std::sync::Mutex::new(BTreeMap::new());
@@ -645,8 +654,10 @@ fn compare(p: &People, short: bool) {
                 for (n, (who, at)) in p.some.iter().enumerate() {
                     never = many(who, &format!("{at}idx_c"), l, ids);
                     let got = many(who, &format!("{at}idx_a"), l, ids);
-                    for ((q, a), c) in l.iter().zip(&got).zip(&never) {
-                        if let Some(d) = differs(a, c, "") {
+                    for ((q, a), c) in l.iter().zip(got).zip(&never) {
+                        // How long that took, and how often something was done, tells about hidden objects.
+                        let told = a.pointer("/profile/shards/0").map(|s| format!("measured: {s}"));
+                        if let Some(d) = told.or_else(|| differs(&timeless(a), &timeless(c.clone()), "")) {
                             bad.lock().unwrap().push(format!("{n} {f} {q}\n    {d}"));
                         }
                     }
@@ -654,6 +665,7 @@ fn compare(p: &People, short: bool) {
                 let mut all = many(&p.root.0, &format!("{}idx_a", p.root.1), l, ids);
                 // That whole documents show more is not worth much as a proof.
                 all.iter_mut().chain(&mut never).for_each(sourceless);
+                let [all, never] = [all, never].map(|l| l.into_iter().map(timeless).collect::<Vec<_>>());
                 let shown = all.iter().zip(&never).filter(|(a, c)| differs(a, c, "").is_some()).count();
                 noticed.lock().unwrap().insert(f.clone(), (l.len(), shown));
             });

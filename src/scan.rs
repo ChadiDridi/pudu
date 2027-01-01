@@ -13,6 +13,7 @@ use tantivy::{BitSet, DocId, DocSet, Score, SeekDangerResult, SegmentReader, Ter
 use crate::halt::{self, Halt};
 use crate::lazy::{self, Late, Slow};
 use crate::mapping::{child_of, CHILD};
+use crate::profile::{self, Part};
 use crate::query::why::Why;
 
 /// After how many documents to look whether somebody still waits.
@@ -152,6 +153,8 @@ pub struct Judged {
     pub tells: Tells,
     /// Lower scores do not count.
     pub min: Option<f64>,
+    /// What is asked about the documents, if it has clocks.
+    pub asks: Vec<Arc<Part>>,
 }
 
 impl Clone for Rescore {
@@ -178,8 +181,10 @@ impl Query for Rescore {
             (s, _) => s,
         };
         let on = matches!(scores, EnableScoring::Enabled { .. });
+        let inner = profile::weight(&*self.inner, scores)?;
+        self.told.iter().for_each(|t| profile::take(&t.asks));
         Ok(Box::new(RescoreWeight {
-            inner: self.inner.weight(scores)?,
+            inner,
             judge: self.judge.clone(),
             picks: self.picks,
             under: self.under,
@@ -534,7 +539,8 @@ impl Query for Nested {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let on = matches!(scoring, EnableScoring::Enabled { .. }) && self.join != Join::None;
         let slow = lazy::slow(&*self.query);
-        Ok(Box::new(NestedWeight { q: self.clone(), inner: self.query.weight(scoring)?, on, slow }))
+        let inner = profile::weight(&*self.query, scoring)?;
+        Ok(Box::new(NestedWeight { q: self.clone(), inner, on, slow }))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {

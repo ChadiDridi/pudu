@@ -89,12 +89,12 @@ aggregations, highlights, scripts, single documents and copies. If one of their 
 of an index, they see all. The query is about the fields as they were stored. A runtime field of the same name,
 in a request or in the mapping, does not change that.
 
-To keep this so, a few things are refused for them: updating documents (the old one would show) and `knn`
-within `nested`. `significant_terms` and `significant_text` compare with the documents they may see, not
-with all of them. [`_termvectors`](ANALYSIS.md#the-words-of-a-document) refuses `term_statistics` and `filter`, and
-leaves out the statistics of fields. How many documents an index has can still be seen with `monitor`, the names of fields
-with `view_index_metadata` or `read`, and scores depend a little on how frequent words are in all
-documents.
+To keep this so, a few things are refused for them: updating documents (the old one would show) and `knn` within
+`nested`. `significant_terms` and `significant_text` compare with the documents they may see, not with all of them.
+[`_termvectors`](ANALYSIS.md#the-words-of-a-document) refuses `term_statistics` and `filter`, and leaves out the
+statistics of fields, and [`profile`](SEARCH.md#where-does-the-time-go) leaves out the whole index. How many documents
+an index has can still be seen with `monitor`, the names of fields with `view_index_metadata` or `read`, and scores
+depend a little on how frequent words are in all documents.
 
 Aliases can have a `filter` as well. That is for convenience: who may read the index itself is not held
 back by it.
@@ -124,6 +124,8 @@ SQL and copies, and not in mappings. A search for them finds nothing, as for a n
   searched, because everything in it is found by its name as well.
 - What comes from `copy_to`, or from a script that ran when the document was written, is a field like any other. Hide the copy too.
 - Names that begin with `_` are always seen. `_ignored` has the names of fields with values that did not fit, also of hidden ones.
+- If a `nested` field is hidden, [`profile`](SEARCH.md#where-does-the-time-go) leaves out the index: its numbers would tell how
+  many objects there are.
 
 If somebody has several roles for an index, they see what any of them shows: **documents and fields add up on their own**, as in
 Elasticsearch. One role that shows all fields of some documents, and one that shows some fields of all documents, together
