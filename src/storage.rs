@@ -14,8 +14,8 @@ use tantivy::index::SegmentId;
 use tantivy::indexer::{IndexWriterOptions, LogMergePolicy, NoMergePolicy, UserOperation};
 use tantivy::schema::document::{ReferenceValue, ReferenceValueLeaf};
 use tantivy::schema::{
-    Document, Field, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema, TextFieldIndexing, Value as _,
-    STORED, STRING,
+    Document, Field, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema, TextFieldIndexing, STORED,
+    STRING,
 };
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer};
@@ -42,11 +42,13 @@ use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
 use crate::{dates, enrich, entry, error::EsError, security};
 pub use routes::Routes;
+use row::Row;
 
 pub mod abroad;
 pub mod loose;
 pub mod restore;
 mod routes;
+pub mod row;
 
 /// Tantivy fields, the same in every index. See `mapping` for what goes where.
 #[derive(Clone, Copy)]
@@ -1132,7 +1134,7 @@ impl Idx {
     }
 
     fn doc(&self, s: &Searcher, a: DocAddress) -> Result<Doc> {
-        let (source, stamp) = (stored(s, &self.fields, &self.mapping.read(), a)?.1, self.stamp(s, a)?);
+        let (source, stamp) = (stored(s, &self.mapping.read(), a)?.1, self.stamp(s, a)?);
         Ok(Doc { source, stamp, routing: self.routing(s, a)? })
     }
 
@@ -1270,7 +1272,7 @@ impl Idx {
         if n > 0 {
             let writer = w.writer.as_ref().unwrap();
             for a in found {
-                let id = stored_id(&s, &self.fields, a)?;
+                let id = stored_id(&s, a)?;
                 writer.delete_term(Term::from_field_text(self.fields.id, &id));
             }
             if !by_id {
@@ -1655,9 +1657,8 @@ fn find_id(s: &Searcher, field: Field, id: &str) -> Result<Option<DocAddress>> {
     Ok(None)
 }
 
-fn stored_id(s: &Searcher, f: &Fields, a: DocAddress) -> Result<String> {
-    let d: TantivyDocument = s.doc(a)?;
-    Ok(d.get_first(f.id).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default())
+fn stored_id(s: &Searcher, a: DocAddress) -> Result<String> {
+    Ok(s.doc::<Row>(a)?.id.unwrap_or_default())
 }
 
 /// Whether a query only uses the inverted index and the columns, not a script.
@@ -1667,18 +1668,16 @@ fn simple(q: &dyn tantivy::query::Query) -> bool {
 }
 
 /// The fields that are kept beside the source, if that does not have everything. Only those that `m` has.
-pub fn kept(s: &Searcher, f: &Fields, m: &Mapping, a: DocAddress) -> Result<Option<String>> {
-    let d: TantivyDocument = s.doc(a)?;
-    let own = d.get_all(f.source).nth(1).and_then(|v| v.as_bytes().map(<[u8]>::to_vec));
+pub fn kept(s: &Searcher, m: &Mapping, a: DocAddress) -> Result<Option<String>> {
+    let own = s.doc::<Row>(a)?.sources.into_iter().nth(1);
     Ok(own.map(String::from_utf8).transpose()?.map(|s| m.source_seen(s)))
 }
 
 /// The id and the source of a stored document, as whoever has this mapping may see it.
-pub fn stored(s: &Searcher, f: &Fields, m: &Mapping, a: DocAddress) -> Result<(String, String)> {
-    let d: TantivyDocument = s.doc(a)?;
-    let id = d.get_first(f.id).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-    let src = d.get_first(f.source).and_then(|v| v.as_bytes().map(<[u8]>::to_vec)).unwrap_or_default();
-    Ok((id, m.source_seen(String::from_utf8(src)?)))
+pub fn stored(s: &Searcher, m: &Mapping, a: DocAddress) -> Result<(String, String)> {
+    let mut d: Row = s.doc(a)?;
+    let id = d.id.take().unwrap_or_default();
+    Ok((id, m.source_seen(String::from_utf8(d.source().unwrap_or_default())?)))
 }
 
 impl Fresh {

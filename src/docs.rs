@@ -12,9 +12,8 @@ use anyhow::Result;
 use indexmap::IndexSet;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
-use tantivy::schema::Value as _;
 use tantivy::store::StoreReader;
-use tantivy::{DocId, SegmentReader, TantivyDocument};
+use tantivy::{DocId, SegmentReader};
 
 use crate::columns::Col;
 use crate::dates::{self, Zone};
@@ -24,6 +23,7 @@ use crate::mapping::{Mapping, Target};
 use crate::query::shapes::Drawings;
 use crate::scan::Numbers;
 use crate::script::{self, event::given, Host, Script, V};
+use crate::storage::row::Row;
 use crate::storage::Fields;
 use crate::{geo, vector};
 
@@ -314,8 +314,7 @@ pub struct DocHost {
 fn root_of(r: &SegmentReader, env: &Env, store: &StoreReader, d: DocId) -> Option<Value> {
     // Only the root has one, and it comes after the objects in it.
     (d..r.max_doc()).take(100_000).find_map(|d| {
-        let doc: TantivyDocument = store.get(d).ok()?;
-        let b = doc.get_first(env.fields.source)?.as_bytes()?.to_vec();
+        let b = store.get::<Row>(d).ok()?.source()?;
         // An index may not keep it.
         let v = if b.is_empty() { json!({}) } else { serde_json::from_slice(&b).unwrap_or_default() };
         Some(env.mapping.value_seen(v))

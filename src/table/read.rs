@@ -409,7 +409,7 @@ impl Loader<'_> {
                 }
                 if last.as_ref().is_none_or(|l| l.0 != *d) {
                     let at = DocAddress::new(self.segment, *d);
-                    let (id, src) = stored(self.searcher, &self.fields, &self.mapping, at)?;
+                    let (id, src) = stored(self.searcher, &self.mapping, at)?;
                     last = Some((*d, id, src));
                 }
                 let Some((_, id, src)) = &last else { continue };

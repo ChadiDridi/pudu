@@ -106,13 +106,11 @@ impl Idx {
             let r = s.segment_reader(ord);
             let store = r.get_store_reader(2)?;
             for d in r.doc_ids_alive() {
-                let doc: TantivyDocument = store.get(d)?;
+                let mut doc: Row = store.get(d)?;
+                let id = doc.id.take();
                 // The objects of nested fields have no source of their own.
-                let Some(source) = doc.get_first(self.fields.source).and_then(|v| v.as_bytes()) else {
-                    continue;
-                };
-                let source = String::from_utf8(source.to_vec())?;
-                let id = doc.get_first(self.fields.id).and_then(|v| v.as_str().map(str::to_string));
+                let Some(source) = doc.source() else { continue };
+                let source = String::from_utf8(source)?;
                 let at = DocAddress::new(ord, d);
                 let (version, routing) = (self.stamp(&s, at)?.version, self.routing(&s, at)?);
                 let check = Check { seq: None, external: Some((version, true)) };

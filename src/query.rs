@@ -2004,7 +2004,7 @@ impl<'a> Ctx<'a> {
         if !kind.exact && !join && self.path.is_none() {
             for (seg, d, s) in &mut out {
                 let at = tantivy::DocAddress::new(*seg, *d);
-                let (_, src) = crate::storage::stored(self.searcher, &self.fields, self.mapping, at)?;
+                let (_, src) = crate::storage::stored(self.searcher, self.mapping, at)?;
                 let mut v = crate::search::source_of(&src)?;
                 let direct = v.get_mut(&path).map(Value::take);
                 let v = direct.unwrap_or_else(|| path.split('.').fold(v, |mut v, k| v[k].take()));

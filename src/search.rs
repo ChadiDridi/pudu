@@ -96,10 +96,8 @@ impl Place {
     }
 
     pub fn row(&self, a: DocAddress) -> Result<Row> {
-        let ((id, source), st) = (
-            stored(&self.searcher, &self.idx.fields, &self.idx.mapping.read(), a)?,
-            self.data().stamp(&self.searcher, a)?,
-        );
+        let ((id, source), st) =
+            (stored(&self.searcher, &self.idx.mapping.read(), a)?, self.data().stamp(&self.searcher, a)?);
         let routing = self.data().routing(&self.searcher, a)?;
         Ok(Row { id, source, seq: st.seq, version: st.version, routing })
     }
@@ -2955,7 +2953,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
         taken.add_value(&o)?;
         return Ok(o.to_string());
     }
-    let (id, src) = stored(s, &idx.fields, &on.mapping, h.addr)?;
+    let (id, src) = stored(s, &on.mapping, h.addr)?;
     let score = h.score.map_or(Value::Null, fields::score_of);
     let mut o = String::from("{");
     if let Some(r) = on.reasons.as_ref().filter(|_| req.explain && !h.is_suggested()) {
@@ -3001,7 +2999,7 @@ fn render_hit(on: Option<&Shown<'_>>, req: &Request, h: &Hit, taken: &mut Taken)
         on.fields(v, &of(Whence::Source), &mut fields);
         let stored = of(Whence::Stored);
         if !stored.is_empty() {
-            let own = crate::storage::kept(s, &idx.fields, &on.mapping, h.addr)?;
+            let own = crate::storage::kept(s, &on.mapping, h.addr)?;
             let own = own.map(|s| source_of(&s)).transpose()?;
             on.stored(own.as_ref().unwrap_or(v), &stored, &mut fields);
         }
@@ -3323,7 +3321,7 @@ impl<'a> Shown<'a> {
         let whole = Level::open(r, self.idx.fields.names, None)?;
         let Some(root) = whole.around(d, r.max_doc()).filter(|root| *root != d) else { return Ok(None) };
         let at = DocAddress::new(h.addr.segment_ord, root);
-        let (id, src) = stored(self.searcher, &self.idx.fields, &m, at)?;
+        let (id, src) = stored(self.searcher, &m, at)?;
         for path in m.nested_paths() {
             if Level::open(r, self.idx.fields.names, Some(&path))?.contains(d) {
                 let mut o = self.object_hit(req, h, &path, (root, &id, &source_of(&src)?))?;
