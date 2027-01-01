@@ -31,7 +31,9 @@ use crate::search::scroll::Scroll;
 use crate::search::{self, Request, Snapshot, SourceFilter};
 use crate::security::{self as access, audit, rights, Users, Who};
 use crate::shards;
-use crate::storage::{glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved, Routes};
+use crate::storage::{
+    blocks, glob, AliasAction, Check, Done, Engine, Idx, Op, Outcome, Resolved, Routes, Scope,
+};
 use crate::{ingest, lifecycle, pipeline};
 
 mod alert;
@@ -51,6 +53,7 @@ mod remote;
 mod scripts;
 mod security;
 mod snapshot;
+mod states;
 mod synonyms;
 mod table;
 mod template;
@@ -702,6 +705,9 @@ impl<'a> Call<'a> {
     /// Does what a request asks for, after it is clear that it may.
     fn carry_out(&self, app: &App, m: &str, p: &[&str]) -> Result<Reply> {
         self.may_enrich(app, m, p)?;
+        if crate::entry::index() == 0 {
+            self.check_names(app, m, p)?;
+        }
         self.read_files(app, m, p)?;
         if let Some(c) = app.engine.cluster() {
             if let Some(r) = self.everywhere(app, &c, m, p) {
@@ -712,7 +718,8 @@ impl<'a> Call<'a> {
         }
         let r = self.compat(app, m, p).or_else(|| self.snapshots(app, m, p));
         let r = r.or_else(|| self.tables(app, m, p)).or_else(|| self.enrich(app, m, p));
-        if let Some(r) = r.or_else(|| self.security(app, m, p)).or_else(|| self.synonyms(app, m, p)) {
+        let r = r.or_else(|| self.security(app, m, p)).or_else(|| self.synonyms(app, m, p));
+        if let Some(r) = r.or_else(|| self.states(app, m, p)) {
             return r;
         }
         let e = &app.engine;
@@ -819,9 +826,6 @@ impl<'a> Call<'a> {
                 self.one(app, i, op)
             }
             ("DELETE", [i, "_doc", id]) => {
-                if e.resolve(i, true)?.is_empty() {
-                    return Err(EsError::index_not_found(i).into());
-                }
                 let (check, routing) = (self.check()?, self.routing());
                 self.one(app, i, Op::Delete { id: id.to_string(), check, routing })
             }
@@ -912,6 +916,8 @@ impl<'a> Call<'a> {
             ("POST" | "GET", [i, "_refresh"]) => self.each_index(app, i, Idx::refresh),
             ("POST" | "GET", ["_flush"]) => self.each_index(app, "*", Idx::refresh),
             ("POST" | "GET", [i, "_flush"]) => self.each_index(app, i, Idx::refresh),
+            ("POST", ["_cache", "clear"]) => self.each_index(app, "*", Idx::forget),
+            ("POST", [i, "_cache", "clear"]) => self.each_index(app, i, Idx::forget),
             ("POST", ["_forcemerge"]) => self.force_merge(app, "*"),
             ("POST", [i, "_forcemerge"]) => self.force_merge(app, i),
             ("GET", ["_stats", ..]) => self.stats(app, ""),
@@ -930,13 +936,6 @@ impl<'a> Call<'a> {
             ("GET", [i, "_settings", ..]) => self.settings(app, i),
             ("PUT", ["_settings"]) => self.put_settings(app, "*"),
             ("PUT", [i, "_settings"]) => self.put_settings(app, i),
-            ("PUT", [i, "_block", b @ ("write" | "read_only" | "metadata" | "read")]) => {
-                let l = self.indices(app, i)?;
-                let on = json!({format!("blocks.{b}"): true});
-                l.iter().try_for_each(|x| x.put_settings(&on))?;
-                let l: Vec<Value> = l.iter().map(|x| json!({"name": x.name, "blocked": true})).collect();
-                ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": l}))
-            }
             ("GET" | "POST", ["_field_caps"]) => self.field_caps(app, "*"),
             ("GET" | "POST", [i, "_field_caps"]) => self.field_caps(app, i),
             ("GET" | "POST", ["_analyze"]) => self.analyze(app, None),
@@ -950,14 +949,24 @@ impl<'a> Call<'a> {
                 let o = self.json()?;
                 let add = |x: &Arc<Idx>| AliasAction::Add(a.to_string(), x.name.clone(), o.clone());
                 e.alias_all(&self.indices(app, i)?.iter().map(add).collect::<Vec<_>>())?;
-                acknowledged()
+                ok(json!({"acknowledged": true, "errors": false}))
             }
             ("DELETE", [i, "_alias" | "_aliases", a]) => {
-                let remove = |x: &Arc<Idx>| AliasAction::Remove(a.to_string(), x.name.clone());
-                e.alias_all(&self.indices(app, i)?.iter().map(remove).collect::<Vec<_>>())?;
-                acknowledged()
+                let l = self.indices(app, i)?;
+                if !blocks::are_known() {
+                    let remove = |x: &Arc<Idx>| AliasAction::Remove(a.to_string(), x.name.clone());
+                    e.alias_all(&l.iter().map(remove).collect::<Vec<_>>())?;
+                    return acknowledged();
+                }
+                self.change_aliases(app, &alias_removal(&l, a))
             }
-            ("POST", ["_aliases"]) => self.change_aliases(app),
+            ("POST", ["_aliases"]) => {
+                let b = self.json()?;
+                if alias_actions(&b).next().is_none() && blocks::are_known() {
+                    return Err(EsError::bad("illegal_argument_exception", "No action specified").into());
+                }
+                self.change_aliases(app, &b)
+            }
 
             (_, ["_index_template", rest @ ..]) => {
                 self.stored(app, m, "index_template", "index_templates", rest)
@@ -1018,9 +1027,8 @@ impl<'a> Call<'a> {
             ("PUT" | "DELETE", ["_data_stream", name, "_lifecycle"]) => {
                 let new = if m == "PUT" { self.json()? } else { Value::Null };
                 lifecycle::check_retention(&new)?;
-                for (n, mut d) in e.state_list("data_stream").into_iter().filter(|(n, _)| glob(name, n)) {
-                    d["lifecycle"] = new.clone();
-                    e.state_put("data_stream", &n, Some(d))?;
+                for n in e.state_list("data_stream").into_keys().filter(|n| glob(name, n)) {
+                    e.state_edit("data_stream", &n, |d| d["lifecycle"] = new.clone())?;
                 }
                 acknowledged()
             }
@@ -1067,6 +1075,7 @@ impl<'a> Call<'a> {
                         let m = format!("The provided expression [{n}] matches an alias, specify the corresponding concrete indices instead.");
                         return Err(EsError::bad("illegal_argument_exception", m).into());
                     }
+                    e.index(n).map_or(Ok(()), |i| i.check(blocks::CHANGE))?;
                     match e.delete(n) {
                         Err(_) if self.flag("ignore_unavailable") => {}
                         r => r?,
@@ -1094,16 +1103,23 @@ impl<'a> Call<'a> {
         name: &str,
         may: &dyn Fn(&str) -> Option<rights::Sight>,
     ) -> Result<(Arc<Idx>, Option<Value>)> {
-        let Resolved { mut list, sights, .. } = app.engine.look(name, false, false, may)?;
-        match list.len() {
-            1 => Ok((list.pop().unwrap(), sights)),
-            0 => Err(EsError::index_not_found(name).into()),
-            _ => {
-                let m = "unable to return a single index as the index and options provided got resolved to \
-                         multiple indices";
-                Err(EsError::bad("illegal_argument_exception", m).into())
-            }
+        // Patterns are names here, and what is blocked matters for one index only.
+        let scope = Scope { open: false, closed: false, ..Scope::all(false, false) };
+        let Resolved { mut list, sights, .. } = match name.contains(',') {
+            true => Resolved::new(vec![], None),
+            false => app.engine.look(name, scope, may)?,
+        };
+        if list.len() > 1 {
+            let l = Vec::from_iter(list.iter().map(|i| i.name.as_str())).join(", ");
+            let what = if app.engine.stream(name).is_some() { "data stream" } else { "alias" };
+            let m = format!(
+                "{what} [{name}] has more than one index associated with it [{l}], can't execute a single index op"
+            );
+            return Err(EsError::bad("illegal_argument_exception", m).into());
         }
+        let i = list.pop().ok_or_else(|| EsError::index_not_found(name))?;
+        i.check(blocks::READ | blocks::OPEN)?;
+        Ok((i, sights))
     }
 
     /// Reads documents by their ids. Those that may not be seen are not there.
@@ -1663,7 +1679,8 @@ impl<'a> Call<'a> {
     /// The definitions of some fields, without the objects around them.
     fn field_mappings(&self, app: &App, expr: &str, wanted: &str) -> Result<Reply> {
         let mut out = Map::new();
-        for i in self.indices(app, expr)? {
+        for i in self.indices(app, expr)?.into_iter().filter(|i| i.check(blocks::SEE | blocks::OPEN).is_ok())
+        {
             let mut l = Map::new();
             for (name, def) in i.mapping.read().definitions() {
                 if wanted.split(',').any(|w| glob(w, &name)) {
@@ -1673,7 +1690,7 @@ impl<'a> Call<'a> {
             }
             out.insert(i.name.clone(), json!({"mappings": l}));
         }
-        ok(out.into())
+        with(if out.is_empty() { 404 } else { 200 }, out.into())
     }
 
     fn settings(&self, app: &App, expr: &str) -> Result<Reply> {
@@ -1685,9 +1702,13 @@ impl<'a> Call<'a> {
     }
 
     fn put_settings(&self, app: &App, expr: &str) -> Result<Reply> {
+        if self.body.is_empty() && blocks::are_known() {
+            return Err(EsError::bad("parse_exception", "request body is required").into());
+        }
         let b = self.json()?;
         let b = b.get("settings").unwrap_or(&b);
-        self.indices(app, expr)?.iter().try_for_each(|x| x.put_settings(b))?;
+        let l = self.indices(app, expr)?;
+        app.engine.put_settings(&l, b, self.flag("reopen"), self.flag("preserve_existing"))?;
         acknowledged()
     }
 
@@ -1697,6 +1718,7 @@ impl<'a> Call<'a> {
         let Some(idx) = e.existing_target(target)? else {
             return Err(EsError::index_not_found(target).into());
         };
+        idx.check(blocks::CHANGE)?;
         let conditions = b.get("conditions").cloned().unwrap_or_else(|| json!({}));
         // Whoever sent this through the log has decided already.
         let stat = match conditions.as_object().is_some_and(|c| !c.is_empty()) {
@@ -1754,10 +1776,8 @@ impl<'a> Call<'a> {
     }
 
     fn alias_named(&self, app: &App, index: Option<&str>, alias: &str) -> Result<Reply> {
-        let within = match index {
-            Some(i) => Some(self.indices(app, i)?),
-            None => None,
-        };
+        let all = self.indices(app, index.unwrap_or(""))?;
+        let within = index.map(|_| all);
         let mut o = Map::new();
         let mut missing: Vec<&str> = alias.split(',').filter(|a| !a.contains('*')).collect();
         for (n, t) in app.engine.aliases() {
@@ -1783,30 +1803,45 @@ impl<'a> Call<'a> {
         ok(Value::Object(o))
     }
 
-    fn change_aliases(&self, app: &App) -> Result<Reply> {
+    fn change_aliases(&self, app: &App, b: &Value) -> Result<Reply> {
         let e = &app.engine;
-        let b = self.json()?;
+        let l = alias_changes(e, b)?;
+        let missing = l.iter().filter(|c| c.is_missing()).count();
+        if missing == l.len() && missing > 0 {
+            return Err(no_aliases(l.iter().flat_map(|c| &c.aliases)).into());
+        }
+        // What becomes of each action. This is only told if one was for nothing.
+        let results = l.iter().map(|c| {
+            let about = json!({"type": c.kind, "indices": c.indices, "aliases": c.aliases});
+            match c.is_missing() {
+                false => json!({"action": about, "status": 200}),
+                true => json!({"action": about, "status": 404, "error": no_aliases(&c.aliases).json()}),
+            }
+        });
+        let results: Vec<Value> = results.filter(|_| missing > 0).collect();
         let (mut actions, mut gone) = (Vec::new(), Vec::new());
-        let mut l = alias_changes(e, &b)?.into_iter();
-        for act in alias_actions(&b) {
-            let mut opts = act.1.clone();
+        for (c, (_, about)) in l.into_iter().zip(alias_actions(b)) {
+            let mut opts = about.clone();
             for k in ["index", "indices", "alias", "aliases", "must_exist"] {
                 opts.as_object_mut().map(|o| o.shift_remove(k));
             }
-            // Those that came from this action.
-            for (kind, index, alias) in l.by_ref() {
-                match (kind.as_str(), alias) {
-                    ("add", Some(a)) => actions.push(AliasAction::Add(a, index, opts.clone())),
-                    ("remove", Some(a)) => actions.push(AliasAction::Remove(a, index)),
-                    ("remove_index", _) => gone.push(index),
-                    _ => break,
-                }
+            if c.kind == "remove_index" {
+                gone.extend(c.indices);
+                continue;
             }
+            actions.extend(c.pairs.into_iter().map(|(index, a)| match c.kind.as_str() {
+                "add" => AliasAction::Add(a, index, opts.clone()),
+                _ => AliasAction::Remove(a, index),
+            }));
         }
         // An index can make way for an alias of its name.
         gone.iter().try_for_each(|i| e.delete(i))?;
         e.alias_all(&actions)?;
-        ok(json!({"acknowledged": true, "errors": false}))
+        let mut v = json!({"acknowledged": true, "errors": !results.is_empty()});
+        if !results.is_empty() {
+            v["action_results"] = results.into();
+        }
+        ok(v)
     }
 
     fn aliases(&self, app: &App, expr: &str) -> Result<Reply> {
@@ -2113,10 +2148,43 @@ fn alias_actions(b: &Value) -> impl Iterator<Item = (&String, &Value)> {
     b["actions"].as_array().into_iter().flatten().filter_map(|a| a.as_object()?.iter().next())
 }
 
-/// One change for each index and alias that an `_aliases` request is about: what to do, the index and
-/// the alias. An empty one ends each action.
-fn alias_changes(e: &Engine, b: &Value) -> Result<Vec<(String, String, Option<String>)>> {
+/// What one action of an `_aliases` request changes.
+struct AliasChange {
+    kind: String,
+    indices: Vec<String>,
+    /// As they were asked for.
+    aliases: Vec<String>,
+    /// Each index with each alias that it gets or loses.
+    pairs: Vec<(String, String)>,
+}
+
+impl AliasChange {
+    /// Whether it should remove what is not there.
+    fn is_missing(&self) -> bool {
+        self.kind == "remove" && self.pairs.is_empty() && blocks::are_known()
+    }
+}
+
+fn no_aliases<'a>(l: impl IntoIterator<Item = &'a String>) -> EsError {
+    let l = Vec::from_iter(l);
+    let names = l.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
+    let more =
+        json!({"resource.type": "aliases", "resource.id": if l.len() == 1 { json!(l[0]) } else { json!(l) }});
+    EsError::new(404, "aliases_not_found_exception", format!("aliases [{names}] missing"))
+        .with(more.as_object().cloned().unwrap_or_default())
+}
+
+/// The `_aliases` request for `DELETE /index/_alias/name`.
+fn alias_removal(l: &[Arc<Idx>], aliases: &str) -> Value {
+    let indices: Vec<&str> = l.iter().map(|i| i.name.as_str()).collect();
+    let aliases: Vec<&str> = aliases.split(',').collect();
+    json!({"actions": [{"remove": {"indices": indices, "aliases": aliases}}]})
+}
+
+/// What each action of an `_aliases` request changes.
+fn alias_changes(e: &Engine, b: &Value) -> Result<Vec<AliasChange>> {
     let mut out = Vec::new();
+    let there = e.aliases();
     for (k, v) in alias_actions(b) {
         let names = |one: &str, many: &str| -> Vec<String> {
             match v.get(one).or_else(|| v.get(many)) {
@@ -2128,29 +2196,37 @@ fn alias_changes(e: &Engine, b: &Value) -> Result<Vec<(String, String, Option<St
         if !matches!(k.as_str(), "add" | "remove" | "remove_index") {
             return Err(EsError::parsing(format!("alias action [{k}] is not supported")).into());
         }
+        let known = blocks::are_known();
+        let mut c = AliasChange {
+            kind: k.clone(),
+            indices: vec![],
+            aliases: names("alias", "aliases"),
+            pairs: vec![],
+        };
         for i in names("index", "indices") {
-            for x in e.resolve(&i, false)? {
-                if k == "remove_index" {
-                    out.push((k.clone(), x.name.clone(), None));
+            let scope = Scope { own: known, does: blocks::CHANGE, ..Scope::all(false, false) };
+            let l = e.look(&i, scope, &|_| Some(rights::Sight::default()))?.list;
+            c.indices.extend(l.iter().map(|i| i.name.clone()));
+        }
+        for x in c.indices.iter().filter(|_| k != "remove_index") {
+            for a in &c.aliases {
+                if k == "add" {
+                    c.pairs.push((x.clone(), a.clone()));
                     continue;
                 }
-                for a in names("alias", "aliases") {
-                    if k == "add" {
-                        out.push((k.clone(), x.name.clone(), Some(a)));
-                        continue;
-                    }
-                    let there = e.aliases();
-                    let hits = there.iter().filter(|(n, t)| glob(&a, n) && t.contains_key(&x.name));
-                    let hits: Vec<&String> = hits.map(|(n, _)| n).collect();
-                    if hits.is_empty() && v["must_exist"] != false && !a.contains('*') {
-                        let m = format!("aliases [{a}] missing");
-                        return Err(EsError::new(404, "aliases_not_found_exception", m).into());
-                    }
-                    out.extend(hits.into_iter().map(|h| (k.clone(), x.name.clone(), Some(h.clone()))));
+                let fits = |n: &str| glob(a, n) || known && a == "_all";
+                let hits = there.iter().filter(|(n, t)| fits(n) && t.contains_key(x)).map(|(n, _)| n);
+                let before = c.pairs.len();
+                c.pairs.extend(hits.map(|h| (x.clone(), h.clone())));
+                if !known && c.pairs.len() == before && v["must_exist"] != false && !a.contains('*') {
+                    return Err(no_aliases([a]).into());
                 }
             }
         }
-        out.push(Default::default());
+        if c.is_missing() && v["must_exist"] == true {
+            return Err(no_aliases(&c.aliases).into());
+        }
+        out.push(c);
     }
     Ok(out)
 }
@@ -2218,7 +2294,15 @@ fn shown_settings(settings: &Value, i: Option<&Idx>, flat: bool) -> Value {
     }
     let fixed = ["number_of_shards", "number_of_replicas", "uuid", "creation_date"];
     for (k, v) in settings.as_object().into_iter().flatten() {
-        if !k.starts_with("pudu.") && !fixed.contains(&k.as_str()) {
+        // Somebody may have set it before there were closed indices.
+        let k = if k == blocks::CLOSED {
+            blocks::VERIFIED
+        } else if k == blocks::VERIFIED {
+            continue;
+        } else {
+            k
+        };
+        if !k.starts_with("pudu.") && !fixed.contains(&k) {
             all[k] = match v {
                 Value::Array(a) => a.iter().map(|v| json!(crate::event::display(v))).collect(),
                 v => json!(crate::event::display(v)),

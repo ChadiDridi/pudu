@@ -1078,7 +1078,7 @@ fn suggestions_of_hidden_documents() {
     assert_eq!(root.ok("POST", "/x/_search", b)["suggest"]["x"][0]["options"].as_array().unwrap().len(), 5);
     // Fields are only told about to those who may see what an index is like.
     let ann = of(&t, "ann");
-    assert_eq!(ann.ok("GET", "/_mapping/field/m", Value::Null), json!({}));
+    assert_eq!(ann.req("GET", "/_mapping/field/m", Value::Null), (404, json!({})));
     ann.no("GET", "/open/_mapping/field/m", Value::Null);
     add(&t, "bob", json!({"indices": [{"names": ["open"], "privileges": ["view_index_metadata"]}]}));
     let bob = of(&t, "bob");

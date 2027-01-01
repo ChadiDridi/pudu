@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,10 +42,12 @@ use crate::security::rights::{self, Sight};
 use crate::shards::plan::Plan;
 use crate::wal::{Record, Stamp, Wal, OP_DELETE, OP_FRESH, OP_INDEX};
 use crate::{dates, enrich, entry, error::EsError, security};
+pub use blocks::Scope;
 pub use routes::Routes;
 use row::Row;
 
 pub mod abroad;
+pub mod blocks;
 pub mod loose;
 pub mod restore;
 mod routes;
@@ -388,7 +390,7 @@ const PARTS: &str = "pudu.parts";
 /// do not have it, and go on as they were.
 const READS: &str = "pudu.reads";
 /// Settings that nobody can change from outside.
-const OWN: [&str; 3] = [PARTS, READS, WORDS];
+const OWN: [&str; 4] = [PARTS, READS, WORDS, blocks::CLOSED];
 
 /// What is known about an index when it is created.
 struct New {
@@ -422,6 +424,12 @@ pub struct Idx {
     pub whole: Option<Arc<Idx>>,
     /// The last entry of the cluster log that changed the settings or the mapping.
     version: AtomicU64,
+    /// The last entry of the log with changes of the settings or the mapping that `meta.json` has, see `Engine::stamp`.
+    saved: AtomicU64,
+    /// What `meta.json` has to say as long as an entry that changes them is not done. After a crash it is carried out again,
+    /// and those before it may be as well. They must not meet what came after them: somebody who was told that
+    /// an index is blocked would have changed it.
+    before: Mutex<Option<Value>>,
     /// Another one whenever the settings or the mapping change, see `abroad::turn`.
     turn: AtomicU64,
     /// What `mark` said, and when.
@@ -435,8 +443,8 @@ pub struct Idx {
     write: Mutex<WriteState>,
     dirty: AtomicBool,
     last_commit: Mutex<Instant>,
-    /// `index.blocks.write`.
-    blocked: AtomicBool,
+    /// Whether it is closed, and what is blocked, see `blocks::of`.
+    blocked: AtomicU8,
     /// Sequence numbers and versions, by segment.
     stamps: Mutex<HashMap<SegmentId, Arc<Stamps>>>,
     /// Who searches it.
@@ -519,6 +527,7 @@ impl Idx {
         let tdir = dir.join("index");
         let meta_path = dir.join("meta.json");
         let (index, mut mapping, settings, uuid, created, version, part);
+        let mut saved = 0;
         if let Some(n) = create {
             // Built aside and renamed, so that a crash cannot leave half an index.
             let tmp = dir.with_file_name(format!("{TMP}{name}"));
@@ -537,7 +546,7 @@ impl Idx {
             (mapping, settings, uuid, created) = (n.mapping, n.settings, n.uuid, n.created);
             (version, part) = (n.version, n.part);
             let meta = meta_json(&mapping, &settings, &uuid, created, version, part);
-            write_atomic(&tmp.join("meta.json"), &meta)?;
+            write_atomic(&tmp.join("meta.json"), meta.to_string().as_bytes())?;
             std::fs::rename(&tmp, &dir)?;
             index = Index::open_in_dir(&tdir)?;
         } else {
@@ -547,6 +556,7 @@ impl Idx {
             uuid = meta["uuid"].as_str().unwrap_or_default().to_string();
             created = meta["created"].as_i64().unwrap_or(0);
             version = meta["version"].as_u64().unwrap_or(0);
+            saved = meta["saved"].as_u64().unwrap_or(0);
             part = meta["part"].as_u64().map(|p| p as u32);
             mapping = {
                 let mut m = mapping_for(&cfg, meta["name"].as_str().unwrap_or(name), &settings)?;
@@ -589,7 +599,9 @@ impl Idx {
             turn: AtomicU64::new(abroad::turn()),
             told: Mutex::default(),
             version: AtomicU64::new(version),
-            blocked: AtomicBool::new(is_on(setting(&settings, "blocks.write"))),
+            saved: AtomicU64::new(saved),
+            before: Mutex::default(),
+            blocked: AtomicU8::new(blocks::of(&settings)),
             stamps: Default::default(),
             name: name.to_string(),
             uuid,
@@ -629,10 +641,60 @@ impl Idx {
         self.whole.as_deref().unwrap_or(self)
     }
 
-    fn save_meta(&self) -> Result<()> {
+    /// What `meta.json` says about it.
+    fn meta(&self) -> Value {
         let (m, s) = (self.mapping.read(), self.settings.read());
-        let b = meta_json(&m, &s, &self.uuid, self.created, self.version(), self.part);
-        write_atomic(&self.dir.join("meta.json"), &b)
+        let mut b = meta_json(&m, &s, &self.uuid, self.created, self.version(), self.part);
+        match self.saved.load(Ordering::Acquire) {
+            0 => {}
+            n => b["saved"] = json!(n),
+        }
+        b
+    }
+
+    fn save_meta(&self) -> Result<()> {
+        let before = self.before.lock();
+        let b = before.as_ref().map_or_else(|| self.meta(), Value::clone);
+        write_atomic(&self.dir.join("meta.json"), b.to_string().as_bytes())
+    }
+
+    /// To be called before a request changes the settings or the mapping, and `save` after that.
+    fn prepare(&self, w: &mut WriteState) -> Result<()> {
+        // What was written before this has to be on disk first.
+        w.wal.sync()?;
+        if entry::index() > 0 {
+            self.before.lock().get_or_insert_with(|| self.meta());
+            entry::alter();
+        }
+        Ok(())
+    }
+
+    /// Saves what somebody changed, or leaves that to `Engine::stamp`.
+    fn save(&self) -> Result<()> {
+        self.changed();
+        if entry::index() > 0 {
+            return Ok(());
+        }
+        self.save_meta()
+    }
+
+    /// To be called when the state has on disk what an entry changed.
+    fn settle(&self) -> Result<()> {
+        let mut before = self.before.lock();
+        *before = None;
+        write_atomic(&self.dir.join("meta.json"), self.meta().to_string().as_bytes())
+    }
+
+    /// Brings `meta.json` to where the state is, if a crash came between them.
+    fn repair(dir: &Path, new: &Value) -> Result<()> {
+        let p = dir.join("meta.json");
+        let old: Value =
+            serde_json::from_slice(&std::fs::read(&p)?).with_context(|| format!("{}", p.display()))?;
+        if old["saved"] == new["saved"] {
+            // What documents added to the mapping since then is only there.
+            return Ok(());
+        }
+        write_atomic(&p, new.to_string().as_bytes())
     }
 
     /// Changes with the settings and the mapping.
@@ -669,13 +731,12 @@ impl Idx {
         let Some(mut l) = self.groups().filter(|l| l.contains(&from)) else { return Ok(()) };
         guard(&self.cfg)?;
         let mut w = self.write.lock();
-        w.wal.sync()?;
+        self.prepare(&mut w)?;
         l.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
         if let Some(o) = self.settings.write().as_object_mut() {
             o.insert(PARTS.into(), json!(l));
         }
-        self.changed();
-        self.save_meta()
+        self.save()
     }
 
     /// How many parts the index has, and on how many nodes each of them is. One that is not divided
@@ -880,11 +941,7 @@ impl Idx {
 
     /// Whether writes are allowed.
     pub fn check_blocks(&self) -> Result<()> {
-        if self.data().blocked.load(Ordering::Relaxed) {
-            let m = format!("index [{}] blocked by: [FORBIDDEN/8/index write (api)];", self.title());
-            return Err(EsError::new(403, "cluster_block_exception", m).into());
-        }
-        Ok(())
+        Ok(self.check(blocks::WRITE | blocks::OPEN)?)
     }
 
     /// The same as `apply` for a part. With `last` it learns about new fields by itself, because
@@ -916,7 +973,7 @@ impl Idx {
         w.wal.sync()?;
         let s = flat_settings(&about["settings"]);
         let m = part_mapping(&self.cfg, about)?;
-        self.blocked.store(is_on(setting(&s, "blocks.write")), Ordering::Relaxed);
+        self.blocked.store(blocks::of(&s), Ordering::Relaxed);
         w.base = Some(Arc::new(m.clone()));
         *self.settings.write() = s;
         *self.mapping.write() = m;
@@ -1204,6 +1261,12 @@ impl Idx {
         Ok(())
     }
 
+    /// Drops what is only kept to be faster.
+    pub fn forget(&self) -> Result<()> {
+        self.data().stamps.lock().clear();
+        Ok(())
+    }
+
     /// Makes all acknowledged writes visible to searches.
     pub fn refresh(&self) -> Result<()> {
         if let Some(w) = &self.whole {
@@ -1267,6 +1330,9 @@ impl Idx {
         // This finds whatever is there, also by fields that somebody may not see.
         ensure!(self.whole.is_none(), "[{}] is only a part of an index", self.name);
         guard(&self.cfg)?;
+        if blocks::are_known() {
+            self.check_blocks()?;
+        }
         let mut w = self.write.lock();
         self.ensure_writer(&mut w)?;
         if entry::index() > 0 && entry::index() <= w.applied {
@@ -1391,8 +1457,7 @@ impl Idx {
         }
         guard(&self.cfg)?;
         let mut w = self.write.lock();
-        // What was written before this has to be on disk first.
-        w.wal.sync()?;
+        self.prepare(&mut w)?;
         let new = flat_settings(new);
         if self.mapping.read().analyzed {
             // The words that are in the index already were made with these.
@@ -1415,17 +1480,8 @@ impl Idx {
         }
         {
             let mut s = self.settings.write();
-            let Some(o) = s.as_object_mut() else { return Ok(()) };
-            for (k, v) in
-                new.as_object().into_iter().flatten().filter(|(k, _)| !OWN.contains(&String::as_str(k)))
-            {
-                if v.is_null() {
-                    o.shift_remove(k);
-                } else {
-                    o.insert(k.clone(), v.clone());
-                }
-            }
-            self.blocked.store(is_on(setting(&s, "blocks.write")), Ordering::Relaxed);
+            blocks::change(&mut s, new.as_object().unwrap_or(&Map::new()));
+            self.blocked.store(blocks::of(&s), Ordering::Relaxed);
             let m = mapping_for(&self.cfg, &self.name, &s)?;
             let mut cur = self.mapping.write();
             cur.max_fields = m.max_fields;
@@ -1434,8 +1490,7 @@ impl Idx {
             cur.coerce = m.coerce;
             (cur.usual, cur.lenient) = (m.usual, m.lenient);
         }
-        self.changed();
-        self.save_meta()
+        self.save()
     }
 
     pub fn put_mapping(&self, m: &Value) -> Result<()> {
@@ -1445,13 +1500,11 @@ impl Idx {
         guard(&self.cfg)?;
         // Same order as in `apply`: the writer lock first.
         let mut w = self.write.lock();
-        // What was written before this has to be on disk first.
-        w.wal.sync()?;
+        self.prepare(&mut w)?;
         self.mapping.write().merge_json(m).map_err(|e| {
             e.downcast().unwrap_or_else(|e| EsError::bad("illegal_argument_exception", e.to_string()))
         })?;
-        self.changed();
-        self.save_meta()
+        self.save()
     }
 
     /// Size on disk.
@@ -1589,7 +1642,7 @@ fn meta_json(
     created: i64,
     version: u64,
     part: Option<u32>,
-) -> Vec<u8> {
+) -> Value {
     let mut o = json!({"uuid": uuid, "created": created, "settings": settings, "mappings": m.to_json()});
     if version > 0 {
         o["version"] = json!(version);
@@ -1598,7 +1651,7 @@ fn meta_json(
         o["part"] = json!(p);
         o["name"] = json!(m.index);
     }
-    o.to_string().into_bytes()
+    o
 }
 
 /// The mapping of a part, from what its index says.
@@ -1933,6 +1986,8 @@ pub struct Engine {
     admin: Mutex<()>,
     /// Serializes giving a data stream or alias its next index. Taken before `admin`.
     roll: Mutex<()>,
+    /// Held while aliases change, because all of them are written at once. Taken last.
+    naming: Mutex<()>,
     state: RwLock<ClusterState>,
     /// What the state says about the groups of nodes, as it was last looked at.
     plan: Mutex<Option<Arc<Plan>>>,
@@ -1995,6 +2050,8 @@ fn uuids(l: &BTreeMap<String, Arc<Idx>>) -> Value {
     l.iter().map(|(n, i)| (n.clone(), json!(i.uuid))).collect::<Map<_, _>>().into()
 }
 
+/// The indices that the last entry changed, in the state on disk.
+const ALTERED: &str = "altered";
 /// Directories of indices being created or deleted.
 const TMP: &str = ".tmp-";
 const DEL: &str = ".del-";
@@ -2111,7 +2168,7 @@ impl Engine {
         }
         let cfg = Arc::new(cfg);
         let mut state = Self::load_state(&cfg)?;
-        let indices = Self::load_indices(&cfg, &state, &crew)?;
+        let indices = Self::load_indices(&cfg, &mut state, &crew)?;
         if cfg.cluster.is_some() {
             // So that a crash in the very first entry can be told from what was there before it.
             let about = state.sections.entry("cluster".into()).or_default();
@@ -2133,6 +2190,7 @@ impl Engine {
             indices: RwLock::new(indices),
             admin: Mutex::new(()),
             roll: Mutex::new(()),
+            naming: Mutex::new(()),
             state: RwLock::new(state),
             plan: Default::default(),
             crew,
@@ -2169,9 +2227,10 @@ impl Engine {
 
     fn load_indices(
         cfg: &Arc<Config>,
-        state: &ClusterState,
+        state: &mut ClusterState,
         crew: &Crew,
     ) -> Result<BTreeMap<String, Arc<Idx>>> {
+        let altered = state.sections.get_mut("cluster").and_then(|a| a.remove(ALTERED)).unwrap_or_default();
         let known = state.sections["cluster"].get("indices");
         let mut indices = BTreeMap::new();
         for e in std::fs::read_dir(cfg.data.join("indices"))? {
@@ -2181,6 +2240,9 @@ impl Engine {
             if name.starts_with(TMP) || name.starts_with(DEL) || half {
                 std::fs::remove_dir_all(e.path())?; // left over from a crash
                 continue;
+            }
+            if let Some(m) = altered.get(&name) {
+                Idx::repair(&e.path(), m)?;
             }
             let idx = Idx::open(e.path(), &name, None, cfg.clone(), crew.clone())
                 .with_context(|| format!("cannot open index {name}"))?;
@@ -2251,7 +2313,7 @@ impl Engine {
     /// An entry of the cluster log is applied. What it changed besides documents gets valid on disk
     /// in one step, so a crash leaves all of it or nothing.
     pub fn finish(&self, index: u64) -> Result<()> {
-        if self.changed.swap(false, Ordering::Relaxed) {
+        if entry::altered() | self.changed.swap(false, Ordering::Relaxed) {
             self.stamp(index)?;
         }
         for d in std::mem::take(&mut *self.doomed.lock()) {
@@ -2265,11 +2327,25 @@ impl Engine {
     fn stamp(&self, index: u64) -> Result<()> {
         self.sync()?;
         let list = uuids(&self.indices.read());
+        let altered: Vec<_> = self.all().into_iter().filter(|i| i.before.lock().is_some()).collect();
+        let of = |i: &Arc<Idx>| {
+            i.saved.store(index, Ordering::Release);
+            (i.name.clone(), i.meta())
+        };
+        let new: Map<String, Value> = altered.iter().map(of).collect();
         let mut s = self.state.write();
         let about = s.sections.entry("cluster".into()).or_default();
         about.insert("indices".into(), list);
         about.insert("applied".into(), json!(index));
-        write_atomic(&self.cfg.data.join("state.json"), &serde_json::to_vec(&s.sections)?)
+        if !new.is_empty() {
+            about.insert(ALTERED.into(), new.into());
+        }
+        let all = serde_json::to_vec(&s.sections)?;
+        // As soon as the indices have it, it does not matter here.
+        s.sections.get_mut("cluster").map(|a| a.remove(ALTERED));
+        write_atomic(&self.cfg.data.join("state.json"), &all)?;
+        drop(s);
+        altered.iter().try_for_each(|i| i.settle())
     }
 
     /// Makes a copy of everything as it is after entry `index`. The files are shared, so this
@@ -2304,8 +2380,8 @@ impl Engine {
         let _g = self.admin.lock();
         self.abandon();
         Self::adopt(&self.cfg.data, from)?;
-        let state = Self::load_state(&self.cfg)?;
-        *self.indices.write() = Self::load_indices(&self.cfg, &state, &self.crew)?;
+        let mut state = Self::load_state(&self.cfg)?;
+        *self.indices.write() = Self::load_indices(&self.cfg, &mut state, &self.crew)?;
         *self.state.write() = state;
         self.access.fetch_add(1, Ordering::Release);
         self.changed.store(false, Ordering::Relaxed);
@@ -2337,6 +2413,15 @@ impl Engine {
         }
         self.save_state(&s)?;
         Ok(existed)
+    }
+
+    /// Changes something in the state if it is there. Nobody else can change it meanwhile.
+    pub fn state_edit(&self, section: &str, name: &str, f: impl FnOnce(&mut Value)) -> Result<()> {
+        guard(&self.cfg)?;
+        let mut s = self.state.write();
+        let Some(v) = s.sections.get_mut(section).and_then(|s| s.get_mut(name)) else { return Ok(()) };
+        f(v);
+        self.save_state(&s)
     }
 
     pub fn all(&self) -> Vec<Arc<Idx>> {
@@ -2389,29 +2474,37 @@ impl Engine {
 
     /// Wildcards leave out what is hidden, unless they start with a dot or `hidden` is set.
     pub fn resolve_with(&self, expr: &str, ignore_missing: bool, hidden: bool) -> Result<Vec<Arc<Idx>>> {
-        Ok(self.look(expr, ignore_missing, hidden, &|_| Some(Sight::default()))?.list)
+        Ok(self.look(expr, Scope::all(ignore_missing, hidden), &|_| Some(Sight::default()))?.list)
     }
 
     /// The same for somebody who may not do everything. Wildcards leave out what they may not use,
     /// other names of that are an error. What is behind an alias or a data stream needs no
     /// permission of its own.
-    pub fn look(
-        &self,
-        expr: &str,
-        ignore_missing: bool,
-        hidden: bool,
-        may: &dyn Fn(&str) -> Option<Sight>,
-    ) -> Result<Resolved> {
+    pub fn look(&self, expr: &str, scope: Scope, may: &dyn Fn(&str) -> Option<Sight>) -> Result<Resolved> {
         let map = self.indices.read();
+        let hidden = scope.hidden;
         let shown = |i: &Idx| hidden || !i.hidden();
-        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
+        // Everything that there is of no kind is nothing. Other patterns are names then.
+        let (every, expands) = (expr.is_empty() || expr == "_all", scope.open || scope.closed);
+        if every && !expands {
+            return Ok(Resolved::new(vec![], None));
+        }
+        let expr = if every { "*" } else { expr };
         // What enrich policies copied is not meant by a role about all indices.
         let all = |n: &str| may(n).is_some_and(|s| s.is_all());
         let sees_all = || all("*") && (!hidden || all(enrich::PREFIX));
-        if expr == "*" && sees_all() {
+        if expr == "*" && expands && sees_all() {
             // The indices behind a data stream are hidden, the stream is not.
             let behind = self.shown_streams("*", hidden);
-            let list = map.values().filter(|i| shown(i) || behind.contains(&i.name)).cloned().collect();
+            let meant = |i: &&Arc<Idx>| scope.means(i) && (shown(i) || behind.contains(&i.name));
+            let mut list: Vec<Arc<Idx>> = map.values().filter(meant).cloned().collect();
+            if scope.does & blocks::OPEN > 0 {
+                match list.iter().find(|i| i.is_closed()) {
+                    Some(i) if !scope.lenient => return Err(i.closed().into()),
+                    _ => list.retain(|i| !i.is_closed()),
+                }
+            }
+            blocks::check(list.iter().map(|i| &**i), scope.does)?;
             return Ok(Resolved::new(list, None));
         }
         let aliases = self.aliases();
@@ -2427,9 +2520,24 @@ impl Engine {
                 continue;
             }
             let part = &*date_name(part)?;
-            let wild = part.contains('*');
-            let (mut hit, mut denied) = (wild, false);
+            let wild = part.contains('*') && expands;
+            if scope.own
+                && !wild
+                && aliases.contains_key(part)
+                && !map.contains_key(part)
+                && may(part).is_some()
+            {
+                let m = format!("The provided expression [{part}] matches an alias, specify the corresponding concrete indices instead.");
+                return Err(EsError::bad("illegal_argument_exception", m).into());
+            }
+            // A change of aliases is about something, others can be about nothing.
+            let (mut hit, mut denied, mut closed) = (wild && !scope.own, false, None);
             let mut add = |n: &str, sight: Option<Sight>, routing: Option<&str>| match (map.get(n), sight) {
+                (Some(i), Some(_)) if wild && !scope.means(i) => {}
+                (Some(i), Some(_)) if scope.does & blocks::OPEN > 0 && i.is_closed() => {
+                    hit = true;
+                    closed = closed.take().or(Some(i.closed()));
+                }
                 (Some(i), Some(s)) => {
                     ways.entry(n.to_string()).or_default().push(routing.map(str::to_string));
                     out.entry(n.to_string()).or_insert_with(|| (i.clone(), vec![])).1.push(s);
@@ -2438,14 +2546,15 @@ impl Engine {
                 (Some(_), None) => denied = true,
                 (None, _) => {}
             };
-            for (n, i) in map.iter().filter(|(n, _)| glob(part, n)) {
+            let fits = |n: &str| if wild { glob(part, n) } else { part == n };
+            for (n, i) in map.iter().filter(|(n, _)| fits(n)) {
                 if !wild || part.starts_with('.') || shown(i) {
                     let own = streams.iter().filter(|(_, d)| d.0.contains(n)).map(|(s, _)| may(s));
                     let ways: Vec<Sight> = own.chain([may(n)]).flatten().collect();
                     add(n, rights::any(ways), None);
                 }
             }
-            for (a, t) in aliases.iter().filter(|(a, _)| glob(part, a)) {
+            for (a, t) in aliases.iter().filter(|(a, _)| !scope.own && fits(a)) {
                 let way = may(a);
                 for (n, o) in t {
                     if !wild || hidden || part.starts_with('.') || o["is_hidden"] != true {
@@ -2461,14 +2570,17 @@ impl Engine {
                     }
                 }
             }
-            for (s, (l, hide)) in streams.iter().filter(|(s, _)| glob(part, s)) {
+            for (s, (l, hide)) in streams.iter().filter(|(s, _)| fits(s)) {
                 let shown = hidden || !wild || part.starts_with('.') || !hide && !s.starts_with('.');
                 if shown {
                     let way = may(s);
                     l.iter().for_each(|n| add(n, way.clone(), None));
                 }
             }
-            if !hit && !ignore_missing {
+            if let Some(e) = closed.filter(|_| !scope.lenient) {
+                return Err(e.into());
+            }
+            if !hit && !scope.lenient {
                 // Nor is it said whether something is there.
                 if denied || may(part).is_none() {
                     return Err(security::forbidden(part).into());
@@ -2476,6 +2588,7 @@ impl Engine {
                 return Err(EsError::index_not_found(part).into());
             }
         }
+        blocks::check(out.values().map(|(i, _)| &**i), scope.does)?;
         let (mut list, mut sights) = (Vec::with_capacity(out.len()), Map::new());
         for (n, (i, ways)) in out {
             let sight = rights::any(ways).unwrap_or_default();
@@ -2561,9 +2674,11 @@ impl Engine {
             match (writes, t.len()) {
                 (Some((i, _)), _) => Some(i.clone()),
                 (None, 1) => t.keys().next().cloned(),
-                (None, n) => {
+                (None, _) => {
                     let msg = format!(
-                        "alias [{name}] points to {n} indices, cannot write to it: no write index is defined"
+                        "no write index is defined for alias [{name}]. The write index may be explicitly disabled \
+                         using is_write_index=false or the alias points to multiple indices without one being \
+                         designated as a write index"
                     );
                     return Err(EsError::bad("illegal_argument_exception", msg).into());
                 }
@@ -2599,11 +2714,19 @@ impl Engine {
         let index = format!(".ds-{name}-{day}-{generation:06}");
         let time = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}}}});
         let i = self.create_from(&index, &time, name, true)?;
-        d["generation"] = json!(generation);
-        if let Some(l) = d["indices"].as_array_mut() {
-            l.push(json!(index));
+        let add = |d: &mut Value| {
+            d["generation"] = json!(generation);
+            if let Some(l) = d["indices"].as_array_mut() {
+                l.push(json!(index));
+            }
+        };
+        if self.stream(name).is_some() {
+            // Something else about it may have changed meanwhile.
+            self.state_edit("data_stream", name, add)?;
+        } else {
+            add(&mut d);
+            self.state_put("data_stream", name, Some(d))?;
         }
-        self.state_put("data_stream", name, Some(d))?;
         Ok(i)
     }
 
@@ -2630,13 +2753,14 @@ impl Engine {
             self.mark_rolled(&old)?;
             return Ok((old.name.clone(), new.name.clone()));
         }
-        let mut aliases = self.aliases();
-        let Some(mut t) = aliases.remove(target) else {
+        if !self.aliases().contains_key(target) {
             let m = format!("rollover target [{target}] is not an alias or data stream");
             return Err(EsError::bad("illegal_argument_exception", m).into());
-        };
+        }
         let name = new.map_or_else(|| self.next_name(&old.name), |n| Ok(n.to_string()))?;
         self.create(&name, body)?;
+        let named = self.naming.lock();
+        let mut t = self.aliases().remove(target).unwrap_or_default();
         let keeps = t.get(&old.name).is_some_and(|o| o.get("is_write_index").is_some());
         if keeps {
             t[&old.name]["is_write_index"] = json!(false);
@@ -2646,6 +2770,7 @@ impl Engine {
             t.insert(name.clone(), json!({}));
         }
         self.state_put("aliases", target, Some(Value::Object(t)))?;
+        drop(named);
         self.mark_rolled(&old)?;
         Ok((old.name.clone(), name))
     }
@@ -2676,8 +2801,10 @@ impl Engine {
         check_name(name)?;
         let _g = self.admin.lock();
         if let Some(i) = self.index(name) {
+            i.check(blocks::CHANGE)?;
             let msg = format!("index [{name}/{}] already exists", i.uuid);
-            return Err(EsError::bad("resource_already_exists_exception", msg).into());
+            let more = json!({"index_uuid": i.uuid, "index": name}).as_object().cloned().unwrap_or_default();
+            return Err(EsError::bad("resource_already_exists_exception", msg).with(more).into());
         }
         if self.aliases().contains_key(name) || self.stream(name).is_some() {
             let msg = format!("index [{name}] already exists as alias or data stream");
@@ -2704,6 +2831,7 @@ impl Engine {
             settings[PARTS] = json!(l);
         }
         let asked = body.get("settings").map(flat_settings).unwrap_or_default();
+        blocks::check_values(&asked)?;
         let is_analysis = |k: &String| k == "analysis" || k == WORDS || k.starts_with("analysis.");
         let first = self.add_words(&mut settings).and_then(|_| mapping_for(&self.cfg, name, &settings));
         let mut mapping = match first {
@@ -2828,7 +2956,15 @@ impl Engine {
         };
         match about {
             _ if i.version() >= version => {}
-            Some(a) => i.update(version, a)?,
+            Some(a) => {
+                // It has to be on disk before documents are that need it. What came before this entry must not meet it
+                // after a crash, and if only this one is carried out again, it finds all as it was.
+                let n = entry::index().saturating_sub(1);
+                if n > self.applied() {
+                    self.stamp(n)?;
+                }
+                i.update(version, a)?
+            }
             None => return Ok(None),
         }
         Ok(Some(i))
@@ -2921,24 +3057,27 @@ impl Engine {
                 return Err(EsError::bad("illegal_argument_exception", m).into());
             }
         }
-        // The names go first: an index nobody refers to is better than a name for nothing.
+        // The names go first: an index nobody refers to is better than a name for nothing. It gets no new ones until it
+        // is gone.
+        let named = self.naming.lock();
         let mut actions = Vec::new();
         for (a, t) in self.aliases() {
             if t.contains_key(name) {
                 actions.push(AliasAction::Remove(a, name.to_string()));
             }
         }
-        self.alias_all(&actions)?;
+        self.rename(&actions)?;
         if let Some(s) = stream {
-            let mut d = self.state_get("data_stream", &s).unwrap_or_default();
-            if let Some(l) = d["indices"].as_array_mut() {
-                l.retain(|i| i != name);
-            }
-            self.state_put("data_stream", &s, Some(d))?;
+            self.state_edit("data_stream", &s, |d| {
+                if let Some(l) = d["indices"].as_array_mut() {
+                    l.retain(|i| i != name);
+                }
+            })?;
         }
         let Some(idx) = self.indices.write().remove(name) else {
             return Err(EsError::index_not_found(name).into());
         };
+        drop(named);
         {
             let mut w = idx.write.lock();
             w.deleted = true;
@@ -2959,6 +3098,12 @@ impl Engine {
 
     /// Changes aliases: all of them, or none if one is wrong.
     pub fn alias_all(&self, actions: &[AliasAction]) -> Result<()> {
+        let _n = self.naming.lock();
+        self.rename(actions)
+    }
+
+    /// The same for who holds `naming`.
+    fn rename(&self, actions: &[AliasAction]) -> Result<()> {
         if actions.is_empty() {
             return Ok(());
         }
@@ -2966,6 +3111,10 @@ impl Engine {
         for a in actions {
             match a {
                 AliasAction::Add(alias, index, o) => {
+                    if entry::index() == 0 && self.index(index).is_none() {
+                        // Somebody was faster to delete it.
+                        return Err(EsError::index_not_found(index).into());
+                    }
                     check_name(alias)?;
                     if self.index(alias).is_some() || self.stream(alias).is_some() {
                         let msg = format!(

@@ -158,7 +158,12 @@ fn plan<'a>(m: &'a Manifest, ask: &Ask, clustered: bool) -> Result<(Vec<(String,
         s.extend(ask.settings.clone());
         json!({"name": name, "created": i.created, "settings": s, "mappings": i.mappings, "parts": i.parts.len()})
     });
-    let what = json!({"indices": indices.collect::<Vec<_>>(), "aliases": aliases, "streams": new_streams});
+    let mut what =
+        json!({"indices": indices.collect::<Vec<_>>(), "aliases": aliases, "streams": new_streams});
+    if !ask.aliases {
+        // Then those of a closed index in its place stay.
+        what["keep_aliases"] = json!(true);
+    }
     Ok((chosen, what))
 }
 

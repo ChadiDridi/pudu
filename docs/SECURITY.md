@@ -50,7 +50,7 @@ curl -u admin -XPUT localhost:9200/_security/user/ann -H 'Content-Type: applicat
 | `delete` | delete documents |
 | `auto_configure`, `create_index`, `delete_index` | create an index by writing to it; also with settings; delete it |
 | `view_index_metadata`, `monitor` | see mappings, settings and aliases; see sizes and numbers |
-| `maintenance`, `manage`, `manage_ilm` | refresh and merge; change settings, mappings and aliases; lifecycle |
+| `maintenance`, `manage`, `manage_ilm` | refresh and merge; change settings, mappings and aliases, [close and block](INDICES.md); lifecycle |
 | `all` | everything |
 
 | On the cluster | |

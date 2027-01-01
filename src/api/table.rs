@@ -17,7 +17,7 @@ use crate::mapping::family;
 use crate::search::{self, Snapshot};
 use crate::security::denied;
 use crate::security::rights::cluster;
-use crate::storage::{Idx, Resolved};
+use crate::storage::{blocks, Idx, Resolved, Scope};
 use crate::table::bind::{self, Other, Policy, Seen, World};
 use crate::table::funcs::{self, Cx};
 use crate::table::lex::Param;
@@ -61,6 +61,7 @@ impl Here<'_> {
         let r = self.call.look(self.app, names).map_err(|e| match EsError::of(&e) {
             // One of several is told like anywhere else.
             e if e.kind == "index_not_found_exception" && !names.contains(',') => unknown(names),
+            e if e.kind == "index_closed_exception" => self.closed(names).unwrap_or(e),
             e => e,
         })?;
         // Nobody would see that something is missing in a table.
@@ -75,6 +76,13 @@ impl Here<'_> {
             return Err(unknown(names));
         }
         Ok(r)
+    }
+
+    /// Why nothing can be read if one of some indices is closed. Here, that is like a block.
+    fn closed(&self, names: &str) -> Option<EsError> {
+        let scope = self.call.scope();
+        let l = self.call.look_as(self.app, names, Scope { does: 0, ..scope }).ok()?.list;
+        blocks::check_closed(l.iter().map(|i| &**i), scope.does).err()
     }
 
     /// Some columns of an index that is small enough.

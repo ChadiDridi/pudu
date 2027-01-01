@@ -15,7 +15,7 @@ use crate::error::EsError;
 use crate::lifecycle;
 use crate::security::rights::index;
 use crate::shards::EXCLUDE;
-use crate::storage::{self, deep_merge, flat_settings, glob, mapping_for, Idx};
+use crate::storage::{self, deep_merge, flat_settings, glob, mapping_for, Idx, Scope};
 
 /// Finished searches that wait to be picked up take at most this much memory.
 const KEPT_BYTES: usize = 32 << 20;
@@ -289,6 +289,7 @@ impl Call<'_> {
         loop {
             let found = match expr {
                 None => Some(app.engine.all()),
+                Some(x) if self.is_nothing(x) => Some(vec![]),
                 Some(x) => match self.indices(app, x) {
                     Ok(l) => Some(l),
                     Err(e) if EsError::of(&e).kind == "index_not_found_exception" => None,
@@ -423,12 +424,19 @@ impl Call<'_> {
     }
 
     fn resolve_index(&self, app: &App, expr: &str) -> Result<Reply> {
+        let scope = self.scope();
+        if !scope.open && !scope.closed && !scope.lenient {
+            // Then a pattern is the name of something that there is not.
+            if let Some(p) = expr.split(',').find(|p| p.contains('*')) {
+                return Err(EsError::index_not_found(p).into());
+            }
+        }
         ok(self.resolved(app, expr))
     }
 
     /// The names of indices, aliases and data streams that fit, and that somebody may know about.
     pub(super) fn resolved(&self, app: &App, expr: &str) -> Value {
-        self.resolved_for(app, expr, self.wants_hidden(), &|n| self.shows(n))
+        self.resolved_for(app, expr, self.scope(), &|n| self.shows(n))
     }
 
     /// The same for somebody who may see some names.
@@ -436,10 +444,10 @@ impl Call<'_> {
         &self,
         app: &App,
         expr: &str,
-        hidden: bool,
+        scope: Scope,
         shows: &dyn Fn(&str) -> bool,
     ) -> Value {
-        let e = &app.engine;
+        let (e, hidden) = (&app.engine, scope.hidden);
         let fits = |n: &str, hide: bool| {
             let shown = shows(n) || e.stream_of(n).is_some_and(|s| shows(&s));
             shown
@@ -456,8 +464,13 @@ impl Call<'_> {
             t.keys().for_each(|i| of.entry(i.clone()).or_default().push(a.clone()));
         }
         let mut indices = Vec::new();
-        for i in e.all().into_iter().filter(|i| fits(&i.name, i.hidden())) {
-            let mut v = json!({"name": i.name, "attributes": if i.hidden() { vec!["hidden", "open"] } else { vec!["open"] }});
+        // Only patterns leave out what is closed or open.
+        let named = |n: &str| expr.split(',').any(|p| p == n);
+        let meant = |i: &Idx| if i.is_closed() { scope.closed } else { scope.open } || named(&i.name);
+        for i in e.all().into_iter().filter(|i| fits(&i.name, i.hidden()) && meant(i)) {
+            let state = if i.is_closed() { "closed" } else { "open" };
+            let about = if i.hidden() { vec!["hidden", state] } else { vec![state] };
+            let mut v = json!({"name": i.name, "attributes": about});
             if let Some(a) = of.get(&i.name) {
                 v["aliases"] = json!(a);
             }
@@ -588,10 +601,6 @@ impl Call<'_> {
             .into()),
             None => Ok(()),
         }
-    }
-
-    pub(super) fn wants_hidden(&self) -> bool {
-        self.param("expand_wildcards").is_some_and(|w| w.contains("hidden") || w.contains("all"))
     }
 
     /// `GET /index`: everything about indexes.

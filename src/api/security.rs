@@ -12,7 +12,7 @@ use crate::dates::{now_ms, parse_duration};
 use crate::error::EsError;
 use crate::security::rights::{self, builtin, cluster, index, texts, Rights, Set, Sight, BUILTIN};
 use crate::security::{forbidden, secret, sha, KEYS, ROLES, USERS};
-use crate::storage::{date_name, glob, Resolved};
+use crate::storage::{date_name, glob, Resolved, Scope};
 
 /// What a request needs. For what is not known here, that is everything.
 #[derive(Debug, PartialEq)]
@@ -80,6 +80,7 @@ fn need(m: &str, p: &[&str]) -> Need {
             ("POST", ["_delete_by_query"]) => Indices(&[DELETE, READ]),
             ("POST", ["_update_by_query"]) => Indices(&[INDEX | UPDATE, READ]),
             ("PUT" | "POST", ["_mapping" | "_mappings"]) | ("PUT", ["_block", _]) => Indices(&[MANAGE]),
+            ("POST", ["_close" | "_open"] | ["_cache", "clear"]) => Indices(&[MANAGE]),
             ("PUT" | "POST" | "DELETE", ["_alias" | "_aliases", _]) => Indices(&[MANAGE]),
             ("GET", ["_ilm", "explain"]) => Indices(&[VIEW | LIFECYCLE]),
             ("POST", ["_ilm", "remove" | "retry"]) => Indices(&[LIFECYCLE]),
@@ -211,6 +212,10 @@ impl Call<'_> {
 
     /// The indices that an expression in the request stands for, as far as they are allowed.
     pub(super) fn look(&self, app: &App, expr: &str) -> Result<Resolved> {
+        self.look_as(app, expr, self.scope())
+    }
+
+    pub(super) fn look_as(&self, app: &App, expr: &str, scope: Scope) -> Result<Resolved> {
         self.wildcards()?;
         let mut r = if super::remote::is_abroad(expr) {
             let r = self.look_abroad(app, expr, false)?;
@@ -219,20 +224,20 @@ impl Call<'_> {
             }
             r
         } else {
-            self.look_here(app, expr)?
+            self.look_here(app, expr, scope)?
         };
         r.routes = r.routes.asked(self.param("routing"));
         Ok(r)
     }
 
     /// The same for the indices of this cluster.
-    pub(super) fn look_here(&self, app: &App, expr: &str) -> Result<Resolved> {
+    pub(super) fn look_here(&self, app: &App, expr: &str, scope: Scope) -> Result<Resolved> {
         let may = |n: &str| self.may(n);
         // Without a name, what is not about documents is about the hidden ones too.
         if expr.is_empty() {
-            return app.engine.look("*", true, true, &may);
+            return app.engine.look("", Scope { hidden: true, ..scope }, &may);
         }
-        let r = app.engine.look(expr, self.flag("ignore_unavailable"), self.wants_hidden(), &may)?;
+        let r = app.engine.look(expr, scope, &may)?;
         if r.list.is_empty() && self.param("allow_no_indices") == Some("false") {
             return Err(EsError::index_not_found(expr).into());
         }
@@ -263,13 +268,15 @@ impl Call<'_> {
         let need = match need(m, p) {
             Need::Names(n) => n,
             Need::Body if p == ["_aliases"] => {
-                let l = super::alias_changes(e, &self.json()?)?;
-                for (kind, i, a) in l.into_iter().filter(|x| !x.0.is_empty()) {
-                    must(&i, if kind == "remove_index" { index::DELETE_INDEX } else { index::MANAGE })?;
-                    if let Some(a) = a {
-                        must(&a, index::MANAGE)?;
-                        if kind == "add" {
-                            self.no_way_around(&a, &i)?;
+                for c in super::alias_changes(e, &self.json()?)? {
+                    let gone = c.kind == "remove_index";
+                    for i in &c.indices {
+                        must(i, if gone { index::DELETE_INDEX } else { index::MANAGE })?;
+                    }
+                    for (i, a) in &c.pairs {
+                        must(a, index::MANAGE)?;
+                        if c.kind == "add" {
+                            self.no_way_around(a, i)?;
                         }
                     }
                 }
@@ -277,11 +284,18 @@ impl Call<'_> {
             }
             // The index is looked up like any other.
             Need::Indices(&[index::MANAGE]) if matches!(p, [_, "_alias" | "_aliases", _]) => {
-                must(p[2], index::MANAGE)?;
-                let add = m != "DELETE";
-                for i in self.look(app, p[0])?.list.iter().filter(|_| add) {
-                    self.no_way_around(p[2], &i.name)?;
+                let l = self.look(app, p[0])?.list;
+                if m == "DELETE" {
+                    // Several names are not one, and those that a pattern stands for matter.
+                    p[2].split(',')
+                        .filter(|a| !a.contains('*') && *a != "_all")
+                        .try_for_each(|a| must(a, index::MANAGE))?;
+                    let l = super::alias_changes(e, &super::alias_removal(&l, p[2]))?;
+                    l.iter().flat_map(|c| &c.pairs).try_for_each(|(_, a)| must(a, index::MANAGE))?;
+                    return Ok(Gate::Go);
                 }
+                must(p[2], index::MANAGE)?;
+                l.iter().try_for_each(|i| self.no_way_around(p[2], &i.name))?;
                 return Ok(Gate::Go);
             }
             _ => return Ok(Gate::Go),

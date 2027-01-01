@@ -451,7 +451,7 @@ impl Call<'_> {
         if super::remote::is_abroad(&expr) {
             return self.look_abroad(app, &expr, true);
         }
-        app.engine.look(&expr, true, self.wants_hidden() || pit.is_some(), &read)
+        app.engine.look(&expr, Scope::docs(true, self.scope().hidden || pit.is_some()), &read)
     }
 }
 

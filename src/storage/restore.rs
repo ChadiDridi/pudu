@@ -3,6 +3,8 @@
 //! First they are created, empty, together with their aliases and data streams, so that nobody else
 //! takes the names. While they are filled, nobody else can write to them. In the end that is over,
 //! or all of it is deleted again. In a cluster, the first and the last step are entries of its log.
+//!
+//! A closed index makes way for one with its name, for good.
 
 use super::*;
 use crate::mapping::FieldType;
@@ -60,8 +62,8 @@ pub fn assemble(dir: &Path, parts: &[Files]) -> Result<()> {
 
 fn taken(name: &str, what: &str) -> anyhow::Error {
     let m = format!(
-        "cannot restore [{name}] because there is {what} with that name already. Delete it, or restore under \
-         another name with [rename_pattern] and [rename_replacement]"
+        "cannot restore [{name}] because there is {what} with that name already. Close or delete it, or restore \
+         under another name with [rename_pattern] and [rename_replacement]"
     );
     EsError::new(500, "snapshot_restore_exception", m).into()
 }
@@ -89,7 +91,7 @@ impl Idx {
     pub fn definition(&self) -> (Value, Value) {
         let mut s = self.settings.read().clone();
         if let Some(o) = s.as_object_mut() {
-            [PARTS, RESTORED].iter().for_each(|k| drop(o.shift_remove(*k)));
+            [PARTS, RESTORED, blocks::CLOSED].iter().for_each(|k| drop(o.shift_remove(*k)));
         }
         (s, self.mapping.read().to_json())
     }
@@ -149,11 +151,19 @@ impl Engine {
         let map = |k: &str| what[k].as_object().cloned().unwrap_or_default();
         let (indices, streams, aliases) = (list("indices"), map("streams"), map("aliases"));
         let name = |i: &Value| i["name"].as_str().unwrap_or_default().to_string();
-        let old = self.aliases();
+        let mut old = self.aliases();
+        // Closed ones that make way, with their aliases.
+        let mut gone: Vec<Arc<Idx>> = Vec::new();
+        let mut kept = Vec::new();
         for n in indices.iter().map(&name).chain(streams.keys().cloned()) {
             check_name(&n)?;
-            if self.index(&n).is_some() {
-                return Err(taken(&n, "an index"));
+            match self.index(&n) {
+                Some(_) if self.stream_of(&n).is_some() => {
+                    return Err(taken(&n, "an index of a data stream"))
+                }
+                Some(i) if i.is_closed() && !streams.contains_key(&n) => gone.push(i),
+                Some(_) => return Err(taken(&n, "an open index")),
+                None => {}
             }
             if self.stream(&n).is_some() {
                 return Err(taken(&n, "a data stream"));
@@ -167,18 +177,27 @@ impl Engine {
                 return Err(taken(n, "an index or data stream"));
             }
         }
+        for i in &gone {
+            for (a, l) in &mut old {
+                kept.extend(l.shift_remove(&i.name).map(|o| AliasAction::Add(a.clone(), i.name.clone(), o)));
+            }
+        }
+        if what["keep_aliases"] != true {
+            kept.clear();
+        }
         // Before anything else, so that it is known what to delete after a crash.
         let names: Vec<String> = indices.iter().map(&name).collect();
         let about = json!({"indices": names, "streams": streams.keys().collect::<Vec<_>>()});
         self.state_put(SECTION, id, Some(about))?;
         let make = || -> Result<Value> {
+            gone.iter().try_for_each(|i| self.delete(&i.name))?;
             let mut uuids = Map::new();
             for i in &indices {
                 let _g = self.admin.lock();
                 let x = self.create_empty(id, &name(i), i)?;
                 uuids.insert(x.name.clone(), json!(x.uuid));
             }
-            let mut actions = Vec::new();
+            let mut actions = kept;
             for (alias, l) in &aliases {
                 // An alias that is written to somewhere already goes on like that.
                 let busy = old.get(alias).is_some_and(|l| l.values().any(|o| o["is_write_index"] == true));
@@ -206,7 +225,7 @@ impl Engine {
     fn create_empty(&self, id: &str, name: &str, i: &Value) -> Result<Arc<Idx>> {
         let mut settings = flat_settings(&i["settings"]);
         let o = settings.as_object_mut().context("settings")?;
-        [PARTS, RESTORING, RESTORED].iter().for_each(|k| drop(o.shift_remove(*k)));
+        [PARTS, RESTORING, RESTORED, blocks::CLOSED].iter().for_each(|k| drop(o.shift_remove(*k)));
         // They would keep its documents out.
         let blocks: Vec<String> = o.keys().filter(|k| k.starts_with("blocks.")).cloned().collect();
         let blocks: Map<String, Value> =

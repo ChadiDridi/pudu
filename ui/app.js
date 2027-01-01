@@ -545,9 +545,13 @@ async function manage(p, id, alive) {
     st.cluster?.groups?.length > 0 && groups(st.cluster),
     h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Indices')), h('div', { class: 'scroll' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, 'Name'), h('th', { class: 'num' }, 'Documents'), h('th', { class: 'num' }, 'Disk'), h('th', { class: 'num' }, 'Bytes per document'), h('th', {}))),
-      h('tbody', {}, list.map((i) => h('tr', {}, h('td', {}, h('a', { href: link('discover', { i: i.index, from: '' }) }, i.index)), h('td', { class: 'num' }, num(Number(i['docs.count']))), h('td', { class: 'num' }, bytes(Number(i['store.size']))),
-        h('td', { class: 'num' }, Number(i['docs.count']) ? num(Math.round(i['store.size'] / i['docs.count'])) : '–'),
-        h('td', { class: 'num' }, act(i.index, 'Merge', async () => { await api('POST', `/${enc(i.index)}/_forcemerge`); route(); }),
+      h('tbody', {}, list.map((i) => h('tr', {}, ...(i.status === 'close' ? [h('td', {}, i.index), h('td', { class: 'num muted', colspan: 3 }, 'closed')] : [
+        h('td', {}, h('a', { href: link('discover', { i: i.index, from: '' }) }, i.index)), h('td', { class: 'num' }, num(Number(i['docs.count']))), h('td', { class: 'num' }, bytes(Number(i['store.size']))),
+        h('td', { class: 'num' }, Number(i['docs.count']) ? num(Math.round(i['store.size'] / i['docs.count'])) : '–')]),
+        h('td', { class: 'num' }, i.status === 'close'
+          ? act(i.index, 'Open', async () => { await api('POST', `/${enc(i.index)}/_open`); route(); })
+          : [act(i.index, 'Merge', async () => { await api('POST', `/${enc(i.index)}/_forcemerge`); route(); }),
+            act(i.index, 'Close', async () => { if (confirm(`Close ${i.index}? Nobody can search it or write to it until it is opened again.`)) { await api('POST', `/${enc(i.index)}/_close`); route(); } })],
           act(i.index, 'Delete', async () => { if (prompt(`This deletes all documents of ${i.index} for good. Type its name to confirm.`) === i.index) { await api('DELETE', `/${enc(i.index)}`); route(); } }, 'danger')))))))),
     saved, who,
     h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Pipelines')), st.pipelines.length

@@ -44,10 +44,7 @@ impl Call<'_> {
         let Some(q) = b.get("query").filter(|q| !q.is_null()) else {
             return Err(invalid("query is missing"));
         };
-        let Resolved { mut list, sights, .. } = self.look(app, index)?;
-        let Some(idx) = list.pop().filter(|_| list.is_empty()) else {
-            return Err(EsError::index_not_found(index).into());
-        };
+        let (idx, sights) = self.single(app, index)?;
         let routing = Self::routing_of(app, index, &idx, id, self.param("routing"))?;
         let at = Routes::to(idx.place_of(id, routing.as_deref()));
         let asked = Asked { idx: idx.clone(), id, routing, sights: sights.clone() };

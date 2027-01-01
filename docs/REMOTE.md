@@ -81,6 +81,8 @@ The search goes on without it, and says so:
 With `skip_unavailable = false` it fails instead. SQL, ES|QL and `_reindex` always fail, because their answers have no
 place to say that something is missing.
 
+The same happens when the indices that are asked for are [closed or blocked](INDICES.md) there.
+
 A cluster that refuses connections is noticed at once. One that is silent holds a search up for at most
 `timeout_secs`, five minutes by default. If a client hangs up, the search ends in all clusters.
 

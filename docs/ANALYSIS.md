@@ -115,6 +115,11 @@ the folder. Anything outside of it is refused, also through links.
   words that were read before are used.
 - `_analyze` reads them every time.
 
+## Other analyzers for an index that is there
+
+An index that is [closed](INDICES.md#change-what-cannot-be-changed) takes other analyzers, filters and similarities. Documents that are
+there already keep the words they have, until they are written again.
+
 ## What there is not
 
 These are errors, never silently something else:
@@ -125,8 +130,6 @@ These are errors, never silently something else:
   tokenizers `classic`, `uax_url_email` and `thai`. The stemmers `light_english` and `dutch_kp`.
 - The similarities `DFR`, `DFI`, `IB`, `LMDirichlet`, `LMJelinekMercer` and `scripted`.
 - Plugins, such as `icu_analyzer`, `kuromoji`, `nori`, `smartcn` and `phonetic`.
-- `_close` and `_open`. Analyzers of an index cannot be changed. Make a new index and copy the documents with
-  `_reindex`.
 
 ## Asking where words are
 

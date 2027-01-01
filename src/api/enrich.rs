@@ -14,7 +14,7 @@ use crate::ingest;
 use crate::outputs::url_encode;
 use crate::search::{Pages, SourceFilter};
 use crate::security::rights::index::{READ, VIEW};
-use crate::storage::{Check, Idx, Op, Resolved, Routes};
+use crate::storage::{Check, Idx, Op, Resolved, Routes, Scope};
 
 /// How many documents are copied at once.
 const PAGE: usize = 1000;
@@ -110,7 +110,7 @@ impl Call<'_> {
             return Ok(vec![]);
         }
         let may = |n: &str| self.who.on(n, VIEW).and_then(|_| self.who.on(n, READ));
-        let Resolved { mut list, sights, .. } = app.engine.look(&expr, false, false, &may)?;
+        let Resolved { mut list, sights, .. } = app.engine.look(&expr, Scope::docs(false, false), &may)?;
         if sights.is_some() || list.iter().any(|i| i.whole.is_some()) {
             let m = format!("policy [{}] would show more of [{expr}] than this user may see", p.name);
             return Err(EsError::new(403, "security_exception", m).into());
@@ -219,7 +219,7 @@ impl App {
                 continue;
             }
             // One that came out of a snapshot may belong to a policy that is not here.
-            if e.state_get(POLICIES, policy).is_none() && is_blocked(&i) {
+            if e.state_get(POLICIES, policy).is_none() && i.has_block("write") {
                 continue;
             }
             eprintln!("enrich: deleting {}, which was never finished", i.name);
@@ -228,10 +228,4 @@ impl App {
             }
         }
     }
-}
-
-/// Whether nothing can be written to an index, as in all copies that were in use once.
-fn is_blocked(i: &Idx) -> bool {
-    let s = i.settings.read();
-    crate::storage::setting(&s, "blocks.write").is_some_and(|v| *v == true || v == "true")
 }

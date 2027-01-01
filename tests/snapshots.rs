@@ -706,7 +706,7 @@ fn in_a_cluster() {
         500,
         "snapshot_restore_exception",
     );
-    assert!(e.contains("there is an index with that name"), "{e}");
+    assert!(e.contains("there is an open index with that name"), "{e}");
 }
 
 #[test]

@@ -56,8 +56,8 @@ fn alias_options() {
     t.ok("POST", "/_aliases", json!({"actions": [add("l-000001", false), add("l-000002", true)]}));
     assert_eq!(t.ok("POST", "/l/_doc?refresh=true", json!({"n": 1}))["_index"], "l-000002");
     assert_eq!(t.find("l", json!({"match_all": {}})), [1]);
-    // All or nothing.
-    let two = json!({"actions": [{"remove": {"index": "l-000002", "alias": "l"}}, {"remove": {"index": "l-000001", "alias": "nope"}}]});
+    // All or nothing, if somebody wants that.
+    let two = json!({"actions": [{"remove": {"index": "l-000002", "alias": "l"}}, {"remove": {"index": "l-000001", "alias": "nope", "must_exist": true}}]});
     assert_eq!(t.req("POST", "/_aliases", two).0, 404);
     assert_eq!(t.ok("GET", "/_alias/l", Value::Null).as_object().unwrap().len(), 2);
     let f = json!({"actions": [{"add": {"index": "l-000001", "alias": "f", "filter": {"term": {"n": 1}}}}]});

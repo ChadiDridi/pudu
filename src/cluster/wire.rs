@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::raft::{Ballot, Entry, Members, Msg, Reply};
 use crate::entry::LEVEL;
 use crate::error::EsError;
-use crate::storage::{Check, Done, Op, Outcome};
+use crate::storage::{blocks, Check, Done, Op, Outcome};
 use crate::wal::Stamp;
 
 /// What an entry does. An entry without data does nothing.
@@ -50,6 +50,8 @@ pub enum Work {
     Merge,
     /// The index is gone.
     Drop,
+    /// It was closed, or something was blocked. The part has nothing to do but to know that from now on.
+    Know,
 }
 
 pub struct Learn {
@@ -407,6 +409,8 @@ impl Change {
                         Work::Refresh => o.u8(3),
                         Work::Merge => o.u8(4),
                         Work::Drop => o.u8(5),
+                        // Older ones would not understand it. They just wait for what came before.
+                        Work::Know => o.u8(if level < blocks::SINCE { 3 } else { 6 }),
                     }
                 }
             }
@@ -449,6 +453,7 @@ impl Change {
                         3 => Work::Refresh,
                         4 => Work::Merge,
                         5 => Work::Drop,
+                        6 => Work::Know,
                         f => bail!("unknown work {f}: is this node older than the leader?"),
                     },
                 })
@@ -787,6 +792,7 @@ mod tests {
             part(Work::Refresh, None),
             part(Work::Merge, None),
             part(Work::Drop, None),
+            part(Work::Know, None),
         ]);
         let (Change::Parts(l), LEVEL) = Change::decode(&c.encode(LEVEL)).unwrap() else { panic!() };
         assert!(l.iter().all(|p| (p.uuid.as_str(), p.part, p.version) == ("u", 3, 1 << 35)));
@@ -798,6 +804,9 @@ mod tests {
             matches!(&l[1], PartWork { about: None, work: Work::Delete(q), .. } if q["match_all"].is_object())
         );
         assert!(matches!([&l[2].work, &l[3].work, &l[4].work], [Work::Refresh, Work::Merge, Work::Drop]));
+        assert!(matches!(l[5].work, Work::Know));
+        let (Change::Parts(l), _) = Change::decode(&c.encode(blocks::SINCE - 1)).unwrap() else { panic!() };
+        assert!(matches!(l[5].work, Work::Refresh));
 
         let fields = vec![("a.b".to_string(), json!({"type": "long"}))];
         let c = Change::Learn(vec![Learn { index: "i".into(), uuid: "u".into(), fields: fields.clone() }]);

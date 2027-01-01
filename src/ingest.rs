@@ -660,6 +660,31 @@ fn run(engine: &Engine, pipes: &Pipes, index: &str, ops: Vec<Op>) -> (Vec<Op>, P
 
 /// Writes documents as they are, in a cluster on all nodes.
 fn store(engine: &Engine, docs: Vec<Docs>) -> Result<Vec<Written>> {
+    // Nothing is made only to delete something from it.
+    let nowhere = |d: &Docs| {
+        let only = |o: &Op| matches!(o, Op::Delete { check, .. } if check.external.is_none());
+        let nothing = !d.ops.is_empty() && d.ops.iter().all(only);
+        let n = date_name(&d.index).ok().filter(|_| nothing)?;
+        matches!(engine.existing_target(&n), Ok(None)).then(|| EsError::index_not_found(&n))
+    };
+    let missing: Vec<Option<EsError>> = docs.iter().map(nowhere).collect();
+    let names: Vec<String> = docs.iter().map(|d| d.index.clone()).collect();
+    let rest: Vec<Docs> =
+        docs.into_iter().zip(&missing).filter(|(_, e)| e.is_none()).map(|(d, _)| d).collect();
+    let mut done = if rest.is_empty() { vec![] } else { store_all(engine, rest)? }.into_iter();
+    let out = missing.into_iter().zip(names).map(|(e, name)| match e {
+        Some(e) => Err(e),
+        None => done.next().unwrap_or_else(|| Err(EsError::index_not_found(&name))).map_err(|e| {
+            // Other nodes only told what was wrong.
+            let closed = e.kind == "index_closed_exception" && e.more.is_none();
+            let i = if closed { engine.find_target(&name).ok().flatten() } else { None };
+            i.map_or(e, |i| i.closed())
+        }),
+    });
+    Ok(out.collect())
+}
+
+fn store_all(engine: &Engine, docs: Vec<Docs>) -> Result<Vec<Written>> {
     if engine.cfg.analysis.files.is_some() {
         // An index that is made for these takes the words in files as they are now.
         for (i, d) in docs.iter().enumerate() {

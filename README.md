@@ -92,6 +92,7 @@ totals, documents, order and every bucket with Elasticsearch 8.17:
 | Aggregations ([diff_aggs.py](bench/diff_aggs.py)), also with an index divided over three nodes | 8,951 | 8,744 | 207, [explained](docs/AGGREGATIONS.md#where-the-answers-differ) |
 | The words of documents, `_termvectors` ([diff_vectors.py](bench/diff_vectors.py)) | 16,500 | all | what is left out is [listed](docs/ANALYSIS.md#where-the-answers-differ) |
 | Sets of synonyms that change, and the searches after each change ([diff_synonyms.py](bench/diff_synonyms.py)) | 18,000 | all | what differs is [listed](docs/ANALYSIS.md#where-the-answers-differ) |
+| Indices that are closed or blocked, and all ways to name them ([diff_closed.py](bench/diff_closed.py)) | 8,494 | 8,172 | 322, [explained](docs/INDICES.md#where-the-answers-differ) |
 | Where the time of a search goes, `profile` without the times ([diff_profile.py](bench/diff_profile.py)) | 4,500 | 4,345 | 155, [explained](docs/SEARCH.md#where-the-answers-differ) |
 | ES\|QL and SQL ([diff_table.py](bench/diff_table.py)) | 1,417 | 1,383 | 34, [explained](docs/SQL.md#what-works) |
 | Mappings: 751 of them, and what documents and searches make of them ([diff_mapping.py](bench/diff_mapping.py), [diff_values.py](bench/diff_values.py)) | 104,728 | 102,660 | 2,068, [explained](docs/MAPPINGS.md#where-the-answers-differ) |
@@ -112,7 +113,7 @@ Percentiles of many values and large distinct counts are estimates in both and m
 | Aggregations into buckets | `terms`, `multi_terms`, `rare_terms`, `significant_terms`, `significant_text`, `composite`, `date_histogram`, `auto_date_histogram`, `histogram`, `range`, `date_range`, `ip_range`, `geo_distance`, `geohash_grid`, `geotile_grid`, `geohex_grid`, `ip_prefix`, `variable_width_histogram`, `categorize_text`, `filter`, `filters`, `adjacency_matrix`, `missing`, `global`, `nested`, `reverse_nested`, `children`, `parent`, `sampler`, `diversified_sampler`, `random_sampler`; [details](docs/AGGREGATIONS.md) |
 | Aggregations into numbers | `avg`, `sum`, `min`, `max`, `stats`, `extended_stats`, `value_count`, `cardinality`, `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `boxplot`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `geo_line`, `weighted_avg`, `geo_bounds`, `geo_centroid`, `top_hits`, `top_metrics`, `scripted_metric` |
 | Pipeline aggregations | `derivative`, `cumulative_sum`, `serial_diff`, `moving_fn`, `normalize`, `bucket_script`, `bucket_selector`, `bucket_sort`, and `avg_`, `sum_`, `min_`, `max_`, `stats_`, `extended_stats_` and `percentiles_bucket` |
-| Indices | dynamic and explicit mappings, index and component templates, aliases with write indices and filters, data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, [`_cat`](docs/MONITORING.md), `_stats` |
+| Indices | dynamic and explicit mappings, index and component templates, aliases with write indices and filters, [`_close`, `_open`, `_block`](docs/INDICES.md), data streams, rollover, lifecycle policies (ILM), `_field_caps`, `_analyze`, [`_cat`](docs/MONITORING.md), `_stats` |
 | [Ingest pipelines](docs/PIPELINES.md#ingest-pipelines) | `append`, `bytes`, `circle`, `community_id`, `convert`, `csv`, `date`, `date_index_name`, `dissect`, `dot_expander`, `drop`, [`enrich`](docs/ENRICH.md), `fail`, `fingerprint`, `foreach`, `geo_grid`, `geoip`, `grok`, `gsub`, `html_strip`, `ip_location`, `join`, `json`, `kv`, `lowercase`, `network_direction`, `pipeline`, `redact`, `registered_domain`, `remove`, `rename`, `reroute`, `script`, `set`, `sort`, `split`, `terminate`, `trim`, `uppercase`, `uri_parts`, `urldecode`, `user_agent`; `if`, `on_failure`, templates, default and final pipelines, `_simulate` |
 | Scripts | [a subset of Painless](docs/SCRIPTS.md) in searches, aggregations, updates and ingest pipelines; stored scripts |
 | Logstash inputs | [`beats`, `elasticsearch`, `exec`, `file`, `generator`, `heartbeat`, `http`, `http_poller`, `jdbc` (PostgreSQL, MySQL, MariaDB), `kafka`, `redis`, `s3`, `stdin`, `syslog`, `tcp`, `udp`](docs/PIPELINES.md#inputs); codecs `plain`, `line`, `json`, `json_lines`, `multiline` |
@@ -133,6 +134,7 @@ something else. The exception are settings of indices.
 
 - For [ES|QL and SQL](docs/SQL.md#what-is-missing): what came after 8.17, and drivers for JDBC and ODBC.
 - In searches: queries and retrievers that need a model.
+- The requests `_rank_eval`, `_segments`, `_recovery`, `_cluster/state` and `_cluster/stats`.
 - Machine learning, APM, Fleet and Elastic's security solution.
 - Inputs: `gelf`, `jdbc` with other databases, and all that is not in the list above.
 - SAML and Kerberos.
@@ -205,7 +207,8 @@ curl -XPUT localhost:9200/_ilm/policy/filebeat -H 'Content-Type: application/jso
               "delete": {"min_age": "14d", "actions": {"delete": {}}}}}}'
 ```
 
-Policies can roll over, delete, merge (`forcemerge`) and make indices read-only. Actions that move
+Policies can roll over, delete, merge (`forcemerge`) and make indices read-only. They leave those alone that somebody has
+[blocked](docs/INDICES.md#block-some-things-only). Actions that move
 data between kinds of machines do nothing here. A user whose role is `write` cannot install
 templates and policies (`manage_index_templates` and `manage_ilm` can). Let an admin run `filebeat setup` once, or use one index per day:
 

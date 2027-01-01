@@ -343,7 +343,7 @@ impl Find {
             let m = format!("[{}] is asked for indices of other clusters", self.name);
             return Err(EsError::bad("illegal_argument_exception", m).into());
         }
-        e.look(&self.expr, self.lenient, self.hidden, &self.may(own))
+        e.look(&self.expr, crate::storage::Scope::docs(self.lenient, self.hidden), &self.may(own))
     }
 
     pub fn there(&self, e: &Engine, own: &dyn Fn(&str, u32) -> Option<Sight>) -> Result<Vec<There>> {

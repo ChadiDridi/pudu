@@ -15,6 +15,7 @@ struct Entry {
 thread_local! {
     static CURRENT: Cell<Option<Entry>> = const { Cell::new(None) };
     static FAILED: RefCell<Option<Failure>> = const { RefCell::new(None) };
+    static ALTERED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What this version understands. Every entry says what all nodes did when it was written, and is carried
@@ -23,9 +24,10 @@ thread_local! {
 /// since 5 pipelines are checked and run as in Elasticsearch, since 7 it counts whether somebody chose the
 /// type `long`, since 8 there are `rank_feature`, `rank_features` and `sparse_vector`, and versions are in
 /// their own order, since 9 documents keep their routing, and there is the field type `join`, since 10
-/// there is `percolator`, since 11 `geo_shape`, since 12 roles can hide fields, and since 13 synonyms can change, see
-/// `storage::words`. 6 was only about searches, see `cluster::levels`.
-pub const LEVEL: u64 = 13;
+/// there is `percolator`, since 11 `geo_shape`, since 12 roles can hide fields, since 13 synonyms can change, see
+/// `storage::words`, and since 14 indices can be closed, see `storage::blocks`. 6 was only about searches, see
+/// `cluster::levels`.
+pub const LEVEL: u64 = 14;
 
 /// Runs `f` as the application of log entry `index`, written at `now` for nodes that understand
 /// `level`. An error means that this node could not do what the others did.
@@ -62,6 +64,17 @@ pub fn reads() -> u64 {
         8 => 4,
         _ => crate::mapping::READS,
     }
+}
+
+/// The entry being applied changes the settings or the mapping of an index. They get valid on disk when it is done, see
+/// `Engine::finish`.
+pub fn alter() {
+    ALTERED.set(true);
+}
+
+/// Whether one did that since this was asked last.
+pub fn altered() -> bool {
+    ALTERED.take()
 }
 
 pub fn now() -> Option<i64> {

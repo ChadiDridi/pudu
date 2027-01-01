@@ -486,6 +486,12 @@ pub fn work(engine: &Engine, w: PartWork) -> PartAnswer {
                 Ok(PartAnswer::Wrote { done: done.collect(), news: r.news })
             })
         }
+        // One that is not there yet has to be made for that. Otherwise a write that is behind would make it, and get in.
+        (Work::Know, _) => match engine.part(&w.uuid, w.part, w.version, w.about.as_ref()) {
+            Ok(Some(_)) => Ok(PartAnswer::Count(1)),
+            Ok(None) => return PartAnswer::Stale,
+            Err(e) => Err(e),
+        },
         (_, None) => return PartAnswer::Count(0),
         (Work::Delete(q), Some(_)) => match engine.part(&w.uuid, w.part, w.version, w.about.as_ref()) {
             Ok(Some(p)) => p.delete_by_query(&q).map(|n| PartAnswer::Count(n as u64)),

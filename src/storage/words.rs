@@ -25,7 +25,7 @@ pub struct Renewed {
     pub parts: usize,
     /// Of these, how many go on with the old list.
     pub failed: usize,
-    /// The indices with their analyzers.
+    /// The indices with those of their analyzers that did.
     pub done: Vec<(String, Vec<String>)>,
 }
 
@@ -95,16 +95,14 @@ impl Idx {
     fn renew(&self, words: Value) -> Result<()> {
         guard(&self.cfg)?;
         let mut w = self.write.lock();
-        // What was written before this has to be on disk first.
-        w.wal.sync()?;
+        self.prepare(&mut w)?;
         let mut s = self.settings.read().clone();
         s[WORDS] = words;
         let mut m = mapping_for(&self.cfg, &self.title(), &s)?;
         m.merge_saved(&self.mapping.read().to_json())?;
         *self.settings.write() = s;
         *self.mapping.write() = m;
-        self.changed();
-        self.save_meta()
+        self.save()
     }
 }
 
@@ -208,6 +206,11 @@ impl Engine {
 
     /// Adds the lists that a new index needs to its settings.
     pub fn add_words(&self, settings: &mut Value) -> Result<()> {
+        self.add_words_to(settings, &Value::Null)
+    }
+
+    /// The same for one that had lists before, which are still good where nothing newer is known.
+    pub(super) fn add_words_to(&self, settings: &mut Value, old: &Value) -> Result<()> {
         if is_known().is_err() {
             return Ok(());
         }
@@ -216,13 +219,16 @@ impl Engine {
         if w.is_empty() {
             return Ok(());
         }
+        let text = |v: &Value| v.as_str().map(str::to_string);
         let rules = |s: &str| {
-            self.synonyms(s).unwrap_or_else(|| {
+            let had = || text(&old["sets"][s]).map(|l| l.lines().map(str::to_string).collect());
+            self.synonyms(s).or_else(had).unwrap_or_else(|| {
                 eprintln!("an index needs the synonyms set [{s}], which is not there yet");
                 vec![]
             })
         };
-        settings[WORDS] = w.words(|p| self.file(p), rules);
+        let had = |p: &str| text(&old["files"][p]).or_else(|| text(&old["fresh"][p]));
+        settings[WORDS] = w.words(|p| self.file(p).or_else(|| had(p)), rules);
         Ok(())
     }
 
@@ -268,6 +274,9 @@ impl Engine {
             let is_meant = |sets: &BTreeSet<String>| set.is_none_or(|n| sets.contains(n));
             let (Some(old), true) = (s.get(WORDS), set.is_none() || is_meant(&Wishes::of(&s).sets)) else {
                 out.parts += if set.is_none() || files { i.spread().0 } else { 0 };
+                if set.is_none() {
+                    out.done.push((i.name.clone(), vec![]));
+                }
                 continue;
             };
             out.parts += i.spread().0;
@@ -293,11 +302,32 @@ impl Engine {
             }
             let names = fresh(&s).into_iter().filter(|(_, f)| is_meant(&f.sets)).map(|x| x.0);
             let names: Vec<String> = names.collect();
-            if !names.is_empty() {
+            if set.is_none() || !names.is_empty() {
                 out.done.push((i.name.clone(), names));
             }
         }
         Ok(out)
+    }
+
+    /// The files that some indices need after a change of their settings.
+    pub fn read_files_with(&self, l: &[Arc<Idx>], new: &Value) -> Result<()> {
+        let new = flat_settings(new);
+        let Some(new) = new.as_object().filter(|o| o.keys().any(|k| k.starts_with("analysis."))) else {
+            return Ok(());
+        };
+        let mut files = BTreeSet::new();
+        for i in l {
+            let mut s = i.settings.read().clone();
+            blocks::change(&mut s, new);
+            files.extend(Wishes::of(&s).files);
+        }
+        self.read_these(files, true)
+    }
+
+    /// The files of some indices that are opened again. What cannot be read now is as it was.
+    pub fn read_again(&self, l: &[Arc<Idx>]) -> Result<()> {
+        let all = l.iter().filter(|i| i.is_closed() && i.settings.read().get(WORDS).is_some());
+        self.read_these(all.flat_map(|i| Wishes::of(&i.settings.read()).files).collect(), false)
     }
 
     /// The files that only searches of some indices need.

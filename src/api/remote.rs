@@ -79,7 +79,7 @@ impl Split {
 
 /// Whether a search may go on without a cluster that says this. What is wrong with the request is not among it.
 fn is_missing(e: &EsError) -> bool {
-    e.status >= 500 || matches!(e.status, 403 | 404 | 429)
+    e.status >= 500 || matches!(e.status, 403 | 404 | 429) || e.kind == "index_closed_exception"
 }
 
 fn no_roles(r: &Remote) -> EsError {
@@ -115,7 +115,7 @@ impl Call<'_> {
             crate::security::denied(&format!("{}:{expr}", r.name));
             return Err(no_roles(r));
         }
-        Ok(Find { name: r.name.clone(), expr, lenient, hidden: self.wants_hidden(), fields, roles })
+        Ok(Find { name: r.name.clone(), expr, lenient, hidden: self.scope().hidden, fields, roles })
     }
 
     /// Like `look`, if some of the names are those of other clusters.
@@ -128,7 +128,7 @@ impl Call<'_> {
         if is_abroad(expr) {
             return self.look_for(app, expr, true, false);
         }
-        app.engine.look(expr, true, true, &|n| self.who.on(n, rights::index::READ))
+        app.engine.look(expr, Scope::docs(true, true), &|n| self.who.on(n, rights::index::READ))
     }
 
     /// `fields` if only the names and types of the fields matter.
@@ -142,8 +142,8 @@ impl Call<'_> {
         let mut out = Resolved::new(vec![], None);
         if let Some(e) = &s.here {
             out = match lenient {
-                true => app.engine.look(e, true, true, &|n| self.may(n))?,
-                false => self.look_here(app, e)?,
+                true => app.engine.look(e, Scope::docs(true, true), &|n| self.may(n))?,
+                false => self.look_here(app, e, self.scope())?,
             };
             clusters.add(None, e.clone(), None);
         }
@@ -265,7 +265,7 @@ impl Call<'_> {
     fn names_for(&self, app: &App, f: &Find) -> Value {
         let own = |n: &str, need| self.who.on(n, need);
         let may = f.may(&own);
-        self.resolved_for(app, &f.expr, f.hidden, &|n| may(n).is_some())
+        self.resolved_for(app, &f.expr, Scope::docs(f.lenient, f.hidden), &|n| may(n).is_some())
     }
 
     /// `_resolve/index` with names of other clusters.
@@ -316,10 +316,7 @@ impl Call<'_> {
                 "connected": true, "skip_unavailable": false, "matching_indices": false, "version": version
             });
             if let Some(e) = &s.here {
-                match app
-                    .engine
-                    .look(e, self.flag("ignore_unavailable"), self.wants_hidden(), &|n| self.may(n))
-                {
+                match app.engine.look(e, self.scope(), &|n| self.may(n)) {
                     Ok(l) => o["matching_indices"] = json!(!l.list.is_empty()),
                     Err(e) => {
                         let e = EsError::of(&e).reason;

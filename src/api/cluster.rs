@@ -57,7 +57,9 @@ pub(super) fn reply(r: Response) -> Result<Reply> {
         // An error like any other here, for those who look at them.
         let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
         if let (Some(kind), Some(reason)) = (v["error"]["type"].as_str(), v["error"]["reason"].as_str()) {
-            return Err(EsError::new(r.status, crate::cluster::wire::known(kind), reason).into());
+            let mut more = v["error"].as_object().cloned().unwrap_or_default();
+            more.retain(|k, _| !matches!(k.as_str(), "type" | "reason" | "root_cause"));
+            return Err(EsError::new(r.status, crate::cluster::wire::known(kind), reason).with(more).into());
         }
         if r.status >= 500 {
             return Err(anyhow::anyhow!("a bug made this request fail, see the log of the leader"));
@@ -145,8 +147,12 @@ impl Call<'_> {
         };
         if !one {
             // All nodes agree on changes, so it does not matter what this one knows. But it may matter
-            // for whether somebody may do that.
-            let decided = who.is_all() && self.is_shared(m, p);
+            // for whether somebody may do that, or if it looks for the files of some indices first.
+            let looks = matches!(
+                p,
+                [.., "_settings" | "_open" | "_close" | "_reload_search_analyzers" | "_delete_by_query"]
+            ) || matches!(p, [_, "_block", _]);
+            let decided = who.is_all() && self.is_shared(m, p) && !looks;
             if about_itself || decided || c.fresh() {
                 return None;
             }
@@ -226,7 +232,7 @@ impl Call<'_> {
         let alone = match api {
             "_search" | "_msearch" | "_count" | "_mget" | "_field_caps" | "_analyze" | "_pit"
             | "_async_search" | "_query" | "_sql" | "_explain" | "_validate" | "_terms_enum" | "_render"
-            | "_search_shards" | "_termvectors" | "_mtermvectors" => true,
+            | "_search_shards" | "_termvectors" | "_mtermvectors" | "_cache" => true,
             "_bulk" | "_doc" | "_create" | "_update" | "_update_by_query" | "_reindex" | "_rollover" => true,
             "_monitoring" | "_tasks" | "_security" => true,
             "_cluster" => p != ["_cluster", "settings"],
@@ -262,7 +268,14 @@ impl Call<'_> {
         };
         let kind =
             Some(api).filter(|a| matches!(*a, "_refresh" | "_flush" | "_forcemerge" | "_delete_by_query"));
-        let Some(api) = kind else { return share(c, r) };
+        let Some(api) = kind else {
+            let a = share(c, r)?;
+            if matches!(p, [_, "_close" | "_block", ..]) {
+                c.fresh();
+                self.tell_parts(app, p[0])?;
+            }
+            return Ok(a);
+        };
         c.fresh();
         let l = self.look(app, expr)?.list;
         // All parts have to delete the same.

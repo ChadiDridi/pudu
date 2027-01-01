@@ -733,6 +733,8 @@ impl Call<'_> {
                 vec![vec![epoch, time, (search::count(&s, &q, None)?.0 as u64).into()]]
             }
             "aliases" => {
+                // Like `_alias`, this fails if somebody has blocked that for one of them.
+                self.indices(app, "")?;
                 let l = e.aliases().into_iter().flat_map(|(a, t)| {
                     t.into_iter().map(move |(i, about)| (a.clone(), i, about)).collect::<Vec<_>>()
                 });
@@ -834,22 +836,24 @@ impl Call<'_> {
             }
             let (parts, copies) = i.spread();
             let created = i.created;
+            // Elasticsearch does not count what is in a closed one.
+            let count = |c: Cell| if i.is_closed() { Cell::No } else { c };
             out.push(vec![
                 state.into(),
-                "open".into(),
+                if i.is_closed() { "close" } else { "open" }.into(),
                 i.name.clone().into(),
                 i.uuid.clone().into(),
                 parts.into(),
                 (copies - 1).into(),
-                s.docs.into(),
-                s.deleted.into(),
+                count(s.docs.into()),
+                count(s.deleted.into()),
                 created.to_string().into(),
                 format_ms(created).into(),
-                Cell::Bytes(s.bytes * copies as u64),
-                Cell::Bytes(s.bytes),
-                Cell::Bytes(s.bytes),
-                (s.segments * copies).into(),
-                s.segments.into(),
+                count(Cell::Bytes(s.bytes * copies as u64)),
+                count(Cell::Bytes(s.bytes)),
+                count(Cell::Bytes(s.bytes)),
+                count((s.segments * copies).into()),
+                count(s.segments.into()),
             ]);
         }
         Ok(out)
@@ -1123,7 +1127,10 @@ impl Places {
 impl Call<'_> {
     /// Which copies of which parts a search would ask.
     pub(super) fn search_shards(&self, app: &App, expr: &str) -> Result<Reply> {
-        let Resolved { list, routes, .. } = self.look(app, expr)?;
+        let mut scope = self.scope();
+        // As in Elasticsearch, nothing is missing then.
+        scope.lenient |= !scope.open && !scope.closed;
+        let Resolved { list, routes, .. } = self.look_as(app, expr, scope)?;
         let at = Places::new(app);
         let (mut nodes, mut indices) = (Map::new(), Map::new());
         let mut shards: Vec<((String, usize), Vec<Value>)> = Vec::new();

@@ -79,7 +79,9 @@ curl -XPOST 'localhost:9200/_snapshot/backup/first/_restore?wait_for_completion=
 }'
 ```
 
-- An index is not replaced. Delete it first, or restore under another name as above.
+- An index that is open is not replaced. [Close](INDICES.md#close-an-index) or delete it first, or restore under another name as above.
+  A closed one is gone when the restored one takes its place, and that is open. Its aliases are replaced too, unless
+  `include_aliases` is `false`.
 - Until it is complete, a restored index does not show up in searches for patterns, and nobody can write to
   it. If something fails, nothing of it stays.
 - `"include_global_state": true` also brings back templates, pipelines, policies, scripts, sets of

@@ -147,6 +147,8 @@ impl Remote {
         // It can be about many indices.
         let reason = text(&e["reason"], if kind == partial::KIND { 4 << 20 } else { 2000 });
         match status {
+            // Somebody there has blocked it for everybody.
+            403 | 429 if kind == "cluster_block_exception" => EsError::new(status, known(&kind), reason),
             401 | 403 => EsError::new(
                 403,
                 "security_exception",
@@ -161,7 +163,11 @@ impl Remote {
                 let m = format!("[{}] answered with the status {status}", self.name);
                 EsError::new(502, "remote_transport_exception", m)
             }
-            _ => EsError::new(status, known(&kind), reason),
+            _ => {
+                let names = ["index", "index_uuid"].into_iter().filter(|k| e[k].is_string());
+                let more = names.map(|k| (k.to_string(), text(&e[k], 300).into())).collect();
+                EsError::new(status, known(&kind), reason).with(more)
+            }
         }
     }
 

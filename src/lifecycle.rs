@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use crate::dates::{self, parse_duration};
 use crate::error::EsError;
 use crate::shards::read::{stats, Stat};
-use crate::storage::{glob, setting, Engine, Idx};
+use crate::storage::{blocks, glob, setting, Engine, Idx};
 
 /// A request to make, and why.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +115,8 @@ fn step(e: &Engine, i: &Arc<Idx>, name: &str, now: i64) -> Result<Vec<Job>, Stri
     let Some(policy) = e.state_get("ilm_policy", name) else {
         return Err(format!("policy [{name}] does not exist"));
     };
+    // Somebody wants that it stays as it is.
+    i.check(blocks::CHANGE).map_err(|e| e.reason)?;
     let phases = &policy["policy"]["phases"];
     let mut p = progress(i);
     let stream = e.stream_of(&i.name);
@@ -160,6 +162,9 @@ fn step(e: &Engine, i: &Arc<Idx>, name: &str, now: i64) -> Result<Vec<Job>, Stri
                     }
                     return Ok(vec![job("DELETE", format!("/{}", i.name), Value::Null, &why)]);
                 }
+                // Not as long as something writes to it, or nobody can read it.
+                "readonly" if stream.as_deref().is_some_and(is_target) => continue,
+                "forcemerge" if i.is_closed() => continue,
                 "readonly" => out.push(job("PUT", format!("/{}/_block/write", i.name), Value::Null, &why)),
                 "forcemerge" => {
                     let n = o["max_num_segments"].as_u64().unwrap_or(1);
@@ -232,13 +237,15 @@ pub fn jobs(e: &Engine, now: i64) -> Result<Vec<Job>> {
         let Some((last, older)) = list.split_last().filter(|(l, _)| ours(l)) else {
             continue;
         };
+        let stays = |i: &Idx| i.is_spared(now) || i.check(blocks::CHANGE).is_err();
         let keep = l["data_retention"].as_str().and_then(parse_duration);
         let st = one(e, last)?;
-        if st.docs > 0 && fulfilled(&conditions(last, &st, &auto_rollover(keep))?) {
+        let free = last.check(blocks::CHANGE).is_ok();
+        if free && st.docs > 0 && fulfilled(&conditions(last, &st, &auto_rollover(keep))?) {
             let why = "data stream lifecycle".to_string();
             out.push(Job { method: "POST", path: format!("/{name}/_rollover"), body: json!({}), why });
         }
-        for i in older.iter().filter(|i| !i.is_spared(now)) {
+        for i in older.iter().filter(|i| !stays(i)) {
             if keep.is_some_and(|k| now - birth(i, &progress(i)) > k) {
                 let why = format!("data stream {name} keeps {}", l["data_retention"]);
                 out.push(Job { method: "DELETE", path: format!("/{}", i.name), body: Value::Null, why });
@@ -263,7 +270,8 @@ fn retention(e: &Engine, now: i64, out: &mut Vec<Job>) -> Result<()> {
         let mut list = Vec::new();
         let max_age = r.max_age.as_deref().and_then(parse_duration);
         let fits = |i: &Arc<Idx>| glob(&r.pattern, e.stream_of(&i.name).as_deref().unwrap_or(&i.name));
-        let all: Vec<Arc<Idx>> = e.all().into_iter().filter(|i| fits(i) && !i.is_spared(now)).collect();
+        let stays = |i: &Idx| i.is_spared(now) || i.check(blocks::CHANGE).is_err();
+        let all: Vec<Arc<Idx>> = e.all().into_iter().filter(|i| fits(i) && !stays(i)).collect();
         for (st, i) in stats(e, &all)?.into_iter().zip(all) {
             let stream = e.stream_of(&i.name);
             // What a data stream writes to cannot be deleted, so it is replaced early enough.
@@ -317,6 +325,12 @@ fn show_age(ms: i64) -> String {
     format!("{ms}ms")
 }
 
+/// Whether a policy wants that something else is written to at some time.
+fn rolls(e: &Engine, policy: &str) -> bool {
+    let p = e.state_get("ilm_policy", policy).unwrap_or_default();
+    p["policy"]["phases"]["hot"]["actions"].get("rollover").is_some()
+}
+
 /// The answer of `_ilm/explain` for one index.
 pub fn explain(e: &Engine, i: &Arc<Idx>) -> Value {
     let Some(name) = policy_of(i) else {
@@ -337,7 +351,7 @@ pub fn explain(e: &Engine, i: &Arc<Idx>) -> Value {
             ("rollover", "ERROR")
         }
         Ok(j) if !j.is_empty() => ("pending", "pending"),
-        Ok(_) if p.get("rolled").is_none() => ("rollover", "check-rollover-ready"),
+        Ok(_) if p.get("rolled").is_none() && rolls(e, &name) => ("rollover", "check-rollover-ready"),
         Ok(_) => ("complete", "complete"),
     };
     o["action"] = json!(action);

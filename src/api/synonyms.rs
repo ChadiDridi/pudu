@@ -340,6 +340,13 @@ impl Call<'_> {
                 let next = new.first().map(|n| n.to_string()).or_else(|| e.next_name(&old.name).ok());
                 next.map_or(Ok(()), |n| e.read_files_for(&n))
             }
+            ("POST", [i, "_open"]) => e.read_again(&self.indices(app, i)?),
+            ("PUT", ["_settings"] | [_, "_settings"]) => {
+                let b = self.json()?;
+                let l = self.indices(app, if p.len() > 1 { p[0] } else { "*" })?;
+                let l: Vec<_> = l.into_iter().filter(|i| i.is_closed() || self.flag("reopen")).collect();
+                e.read_files_with(&l, b.get("settings").unwrap_or(&b))
+            }
             ("GET" | "POST", [i, "_reload_search_analyzers"]) if self.param("resource").is_none() => {
                 e.read_fresh(&self.indices(app, i)?)
             }
