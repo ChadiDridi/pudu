@@ -222,7 +222,7 @@ out, so a template shows nobody more than a search.
 An answer has at most 10,000 hits (`index.max_result_window`), which can still be a lot if documents are large. All
 answers that are put together at the same time share a quarter of the memory of the machine or container, or what
 `storage.search_memory_mb` says. What needs more is refused with the status 429 and `circuit_breaking_exception`. The
-same goes for `_msearch`, `_mget`, `top_hits` and `inner_hits`. Pages of a scroll with a smaller `size`, or only the
+same goes for `_msearch`, `_mget`, `_mtermvectors`, `top_hits` and `inner_hits`. Pages of a scroll with a smaller `size`, or only the
 fields that are needed with `_source`, are the way out.
 
 ## Several indices that differ
@@ -273,6 +273,10 @@ fields and fields such as `_id` to both. 73 answers differ, for reasons that are
 [there](MAPPINGS.md#where-the-answers-differ), or because Pudu does not refuse unknown parameters in the URL. 124 more are
 errors in both, with other words. The ones about [routing, joins and scripts](JOINS.md#where-the-answers-differ) and about
 [stored queries](PERCOLATE.md#where-the-answers-differ) are counted there.
+
+## Changes in version 0.22
+
+- `_termvectors` and `_mtermvectors` show [the words of documents](ANALYSIS.md#the-words-of-a-document).
 
 ## Changes in version 0.21
 

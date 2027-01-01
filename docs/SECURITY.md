@@ -91,7 +91,8 @@ in a request or in the mapping, does not change that.
 
 To keep this so, a few things are refused for them: updating documents (the old one would show) and `knn`
 within `nested`. `significant_terms` and `significant_text` compare with the documents they may see, not
-with all of them. How many documents an index has can still be seen with `monitor`, the names of fields
+with all of them. [`_termvectors`](ANALYSIS.md#the-words-of-a-document) refuses `term_statistics` and `filter`, and
+leaves out the statistics of fields. How many documents an index has can still be seen with `monitor`, the names of fields
 with `view_index_metadata` or `read`, and scores depend a little on how frequent words are in all
 documents.
 

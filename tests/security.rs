@@ -457,6 +457,7 @@ fn hidden_documents() {
     let ids: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
     for r in [
         ann.raw("POST", "/people/_mget", json!({"ids": ids})),
+        ann.raw("POST", "/people/_mtermvectors", json!({"ids": ids, "parameters": {"fields": ["*"]}})),
         ann.raw(
             "POST",
             "/_mget",

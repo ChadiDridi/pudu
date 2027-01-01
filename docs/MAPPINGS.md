@@ -45,7 +45,8 @@ These work as in Elasticsearch, for all types that have them there: `format`, `n
 `date_detection`, `dynamic_date_formats`, `numeric_detection`, `runtime`, `_source` with `enabled`, `includes`
 and `excludes`, and [`_routing`](JOINS.md#routing) with `required`.
 
-`term_vector` and `eager_global_ordinals` are kept and shown. They would change no answers.
+`term_vector` and `eager_global_ordinals` are kept and shown. They change no answers, except which fields
+[`_termvectors`](ANALYSIS.md#the-words-of-a-document) shows if it is not told.
 
 A parameter that a type does not have is an error, as is a value that makes no sense.
 

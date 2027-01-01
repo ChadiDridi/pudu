@@ -20,6 +20,7 @@ use crate::cluster::{Cluster, Fresh};
 use crate::error::EsError;
 use crate::halt::{self, Halt};
 use crate::search::partial::Broken;
+use crate::search::vectors::{self, Asking, Common};
 use crate::search::{self, whole, Fruit, Got, Hit, Near, OfOne, Request, Snapshot};
 use crate::storage::{part_of, Doc, Engine, Idx};
 use crate::table::plan::Plan;
@@ -33,6 +34,8 @@ pub const ROUTED: u64 = 9;
 const MOMENT: Duration = Duration::from_secs(10);
 /// The most snapshots kept for others.
 const MAX_KEPT: usize = 10_000;
+/// What a node says about a question that only later versions ask.
+const STRANGE: &str = "it does not understand the question, is it of another version?";
 /// Up to this many hits are sent by every group right away. With more, only those are that will
 /// be shown, after they have been compared.
 const FEW: usize = 20;
@@ -115,6 +118,8 @@ pub(crate) enum What {
     /// The same as `Read` and `Get`, with the routings. Since 0.17.
     ReadRouted(Vec<(usize, DocAddress)>),
     GetRouted(Vec<(usize, String)>),
+    /// How common words are. Since 0.22.
+    Common(Asking),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +150,7 @@ pub enum Found {
     Tables(Vec<Rows>),
     /// Documents, and the routing of each.
     Routed(Vec<Option<Row>>, Vec<Option<String>>),
+    Common(Vec<Common>),
 }
 
 impl Found {
@@ -690,6 +696,18 @@ impl Visit<'_> {
         Ok(out)
     }
 
+    /// How common some words are. Fails if that is not known of all parts.
+    pub fn common(&mut self, a: &Asking) -> Result<Vec<Common>> {
+        let mut out = vec![Common::default(); a.fields.len()];
+        for (_, f) in self.all(|| What::Common(a.clone()), false)? {
+            if let Found::Common(l) = f {
+                out.iter_mut().zip(l).for_each(|(a, b)| a.add(b));
+            }
+        }
+        self.complete()?;
+        Ok(out)
+    }
+
     /// How many documents match, in each part. `again` says whether more will be asked after this.
     pub fn count(
         &mut self,
@@ -771,7 +789,8 @@ impl Shards {
                 self.alone.lock().remove(&group);
             }
             let Err(e) = r else { return r };
-            if e.status != 503 || q.alone {
+            // Waiting does not teach an older version anything.
+            if e.status != 503 || q.alone || e.reason.ends_with(STRANGE) {
                 return Err(e);
             }
             // There may be another leader in a moment. If not, something old is better than nothing.
@@ -787,7 +806,7 @@ impl Shards {
 
     /// Asks one node after the other until one answers.
     fn ask_all(&self, hub: &Cluster, nodes: Vec<String>, q: &Question) -> Result<(String, Answer), EsError> {
-        let mut why = format!("no node with data of group {} answers", q.group);
+        let mut why = String::new();
         let mut bytes = None;
         let several = nodes.len() > 1;
         for n in nodes {
@@ -818,12 +837,21 @@ impl Shards {
                         Err(e) => why = format!("{n}: {e:#}"),
                     }
                 }
-                Ok((_, m)) => why = format!("{n}: {}", String::from_utf8_lossy(&m)),
+                Ok((_, m)) => {
+                    let m = String::from_utf8_lossy(&m);
+                    // That is only the reason if all of them say so.
+                    if m != STRANGE || why.is_empty() || why.ends_with(STRANGE) {
+                        why = format!("{n}: {m}");
+                    }
+                }
                 Err(_) => {
                     self.seen.lock().insert(n.clone(), Err(Instant::now()));
                     why = format!("{n} does not answer");
                 }
             }
+        }
+        if why.is_empty() {
+            why = format!("no node with data of group {} answers", q.group);
         }
         Err(unavailable(why))
     }
@@ -858,9 +886,8 @@ impl Shards {
     /// Answers another node.
     pub fn answer(&self, b: &[u8]) -> Result<Vec<u8>, String> {
         let hub = self.hub.upgrade().ok_or("is stopping")?;
-        let q: Question = unpack(b)
-            .and_then(|b| Ok(postcard::from_bytes(&b)?))
-            .map_err(|_| "it does not understand the question, is it of another version?".to_string())?;
+        let q: Question =
+            unpack(b).and_then(|b| Ok(postcard::from_bytes(&b)?)).map_err(|_| STRANGE.to_string())?;
         let halt = Halt::new(&self.engine.server);
         let a = self.running.during(q.name.clone(), &halt, || halt.work(|| self.serve(&hub, &q)));
         Ok(pack(postcard::to_stdvec(&a?).map_err(|e| e.to_string())?))
@@ -1015,6 +1042,7 @@ fn find(snap: &Snapshot, what: &What) -> Result<Found> {
             }
             Found::rows(out, matches!(what, What::GetRouted(_)))
         }
+        What::Common(a) => Found::Common(vectors::common(snap, a)?),
         What::Suggest(body, now) => Found::Suggest(search::suggestions(snap, &parse(body, *now)?)?),
         What::Table(plan, q) => Found::Table(table::find(snap, plan, &serde_json::from_str(q)?)?),
         What::Stats => {

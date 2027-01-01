@@ -63,7 +63,7 @@ point in time), `_msearch`, `_async_search`, `_count`, `_field_caps`, `_terms_en
 place, including scores and the exact values of aggregations. In SQL, names with a cluster are written as
 `berlin:"logs-web"` or `"berlin:logs-*"`.
 
-Nothing can be written to another cluster, and single documents (`_doc`, `_mget`) cannot be read from there. Such
+Nothing can be written to another cluster, and single documents (`_doc`, `_mget`, `_termvectors`) cannot be read from there. Such
 requests are errors.
 
 ## When a cluster does not answer

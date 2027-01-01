@@ -39,8 +39,9 @@ letters small.
 | Similarities | `BM25` with `k1`, `b` and `discount_overlaps`, and `boolean` |
 | In mappings | `analyzer`, `search_analyzer`, `search_quote_analyzer`, `normalizer`, `similarity`, `norms`, `index_options`, `index_prefixes`, `index_phrases`, `position_increment_gap`, `fielddata` with `fielddata_frequency_filter` |
 
-`term_vector` and `eager_global_ordinals` are kept and shown. They make some things faster in Elasticsearch, but
-change no answers.
+`term_vector` and `eager_global_ordinals` are kept and shown. In Elasticsearch they make some things faster. Here they
+store nothing, and searches answer the same with and without them. What `term_vector` says decides what
+[`_termvectors`](#the-words-of-a-document) shows.
 
 An analyzer that cannot be made is an error when the index or the template is stored, not later when a document
 comes.
@@ -88,6 +89,52 @@ paths, take 65,536 values from each, and 32 MB in all.
 This works in everything that searches: `_search`, `_msearch`, `_count`, `_async_search`, `_delete_by_query`,
 `_update_by_query`, `_reindex`, and the `filter` of SQL and ES|QL. It is an error in what is stored and asked later
 without a user: the filters of aliases and roles, and the queries of alerts if there are users.
+
+## The words of a document
+
+`_termvectors` shows which words a document has in the index, where they are, and how common they are. That helps to see
+why a search finds a document or not. Since version 0.22:
+
+```sh
+curl 'localhost:9200/tickets/_termvectors/7?fields=title&term_statistics=true'
+```
+
+```json
+"term_vectors": {
+  "title": {
+    "field_statistics": {"sum_doc_freq": 5, "doc_count": 2, "sum_ttf": 6},
+    "terms": {
+      "login": {"doc_freq": 2, "ttf": 3, "term_freq": 1, "tokens": [{"position": 1, "start_offset": 5, "end_offset": 10}]},
+      "slow": {"doc_freq": 1, "ttf": 1, "term_freq": 1, "tokens": [{"position": 0, "start_offset": 0, "end_offset": 4}]}
+    }
+  }
+}
+```
+
+- `term_freq` is how often the word is in the document, `doc_freq` how many documents have it, and `ttf` how often it is in
+  all of them. For a field, `doc_count` is the number of documents with a value, and the other two are the sums over all
+  words.
+- `fields` names the fields, also as patterns (`title*`). Without it, those with a `term_vector` in the mapping are shown,
+  and of a document that is in no index, all. It can be texts, `keyword`, `match_only_text` and `search_as_you_type`.
+- `offsets`, `positions` and `field_statistics` can be turned off, `term_statistics` turned on.
+- `"doc": {...}` in place of the id shows the words of a document that is in no index, cut as this index would do it, and
+  `per_field_analyzer` cuts them in another way.
+- `filter` chooses the words that say most about the document: those that are often in it, but rare elsewhere. They come with a
+  `score`. `max_num_terms` (25), `min_term_freq`, `max_term_freq`, `min_doc_freq`, `max_doc_freq`, `min_word_length` and
+  `max_word_length` say which.
+
+`_mtermvectors` does this for many documents, with `docs`, or with `ids` and `parameters`:
+
+```sh
+curl localhost:9200/tickets/_mtermvectors -H 'Content-Type: application/json' -d '{
+  "ids": ["7", "8"], "parameters": {"fields": ["title"], "filter": {"max_num_terms": 5}}}'
+```
+
+The words are not stored, but cut again from the document, which is usually done in less than a millisecond. The first
+request for `field_statistics` reads the list of all words in the index: 0.3 seconds for 200,000 texts of 40 words. After
+changes only the lists of what is new are read.
+The statistics are about the whole index, on however many nodes it is. Who may see
+[only some documents](SECURITY.md#some-documents-only) gets none.
 
 ## Counting words of a text
 
@@ -146,6 +193,21 @@ do, half of them because Elasticsearch fails. The reasons are in the scripts. Th
 | Highlighting of runtime fields, `no_match_size` with a `constant_keyword` or `flattened` | works | nothing is shown |
 | `rare_terms` on a text with `fielddata` | counts some words wrongly | counts them |
 | `_field_caps` with `include_empty_fields=false` | leaves them out | shows them |
+
+The [words of documents](#the-words-of-a-document) are compared by [diff_vectors.py](../bench/diff_vectors.py), with other
+fields and documents for every seed. In 16,500 requests none differed, but these things are left out of them:
+
+| `_termvectors` | Elasticsearch | Pudu |
+| --- | --- | --- |
+| Places in a text with several values, if one of them ends with stop words or has no words, and there is no `term_vector` | not where they are in the index, later words move to the front | where they are in the index |
+| Words in no document, with `filter` | the score of some other word | left out, unless `min_doc_freq` is 0 |
+| Texts of `nested` objects | not if there is a `term_vector`, or if the document is in no index | always shown |
+| `null_value`, and a `keyword` longer than `ignore_above` | the second | the first, as in the index |
+| `flattened` fields | with statistics that make no sense | not shown |
+| `payloads` | shown | never, there are none in the index |
+| Statistics | of the shard where the document is | of the whole index |
+| `ids` in `_mtermvectors` | answered in any order | in the order they were asked |
+| `per_field_analyzer` without `fields`, and some other requests | an internal error | an answer |
 
 Scores depend on how many documents there are where a document is, so they differ between an index with one shard
 and one with several, in both. `search_type` is accepted and makes no difference.

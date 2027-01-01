@@ -653,6 +653,10 @@ fn answers_have_a_limit() {
             refused("/l/_search", top(100));
             refused("/l/_search", deep.clone());
             refused("/l/_mget", json!({"ids": ids}));
+            refused("/l/_mtermvectors", json!({"ids": ids[..20], "parameters": {"fields": ["t"]}}));
+            // The answer is short, but all places of the words are in memory.
+            let many = json!({"doc": {"t": "word ".repeat(100_000)}, "fields": ["t"], "offsets": false, "positions": false});
+            refused("/l/_termvectors", many);
             refused(
                 "/l/_search",
                 json!({"size": 2, "collapse": {"field": "k", "inner_hits": {"name": "i", "size": 80}}}),
@@ -665,6 +669,8 @@ fn answers_have_a_limit() {
                 t.ok("POST", "/l/_mget", json!({"ids": ids[..50]}))["docs"].as_array().unwrap().len(),
                 50
             );
+            let r = t.ok("GET", "/l/_termvectors/1?fields=t", Value::Null);
+            assert_eq!(r["term_vectors"]["t"]["terms"]["word"]["term_freq"], 2000);
             let one = "{}\n{\"size\": 60}\n";
             let r = t.ok("POST", "/l/_msearch", json!(one.repeat(3)));
             let l: Vec<&Value> = r["responses"].as_array().unwrap().iter().map(|r| &r["status"]).collect();

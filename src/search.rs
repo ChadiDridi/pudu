@@ -53,6 +53,7 @@ pub mod retrieve;
 pub mod scroll;
 mod suggest;
 pub mod values;
+pub mod vectors;
 pub mod whole;
 
 use collapse::Collapse;

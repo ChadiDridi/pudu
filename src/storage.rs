@@ -777,10 +777,7 @@ impl Idx {
                 }
                 _ => {}
             }
-            r.map_err(|e| match e.downcast::<EsError>() {
-                Ok(e) => e,
-                Err(e) => EsError::bad("document_parsing_exception", e.to_string()),
-            })?
+            r.map_err(mapping::unfit)?
         };
         w.meta_dirty |= changed;
         if changed {

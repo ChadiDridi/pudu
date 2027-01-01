@@ -2196,6 +2196,14 @@ impl Flat {
     }
 }
 
+/// What `Mapping::flatten` says about a document that does not fit, for those who sent it.
+pub fn unfit(e: anyhow::Error) -> EsError {
+    match e.downcast::<EsError>() {
+        Ok(e) => e,
+        Err(e) => EsError::bad("document_parsing_exception", e.to_string()),
+    }
+}
+
 pub fn push(list: &mut Vec<(String, OwnedValue)>, path: &str, v: OwnedValue) {
     // Values of one path usually arrive together, so the last entry is the one to look at first.
     let at = match list.last() {

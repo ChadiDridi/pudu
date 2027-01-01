@@ -2,7 +2,7 @@
 //! built-in UI use.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -53,6 +53,7 @@ mod security;
 mod snapshot;
 mod table;
 mod template;
+mod vectors;
 
 use security::{limited, Gate};
 
@@ -469,6 +470,8 @@ fn only_reads(path: &str) -> bool {
                     | "_knn_search"
                     | "_count"
                     | "_mget"
+                    | "_termvectors"
+                    | "_mtermvectors"
                     | "_pit"
                     | "_field_caps"
                     | "_explain"
@@ -857,6 +860,10 @@ impl<'a> Call<'a> {
             }
             ("GET" | "POST", ["_mget"]) => self.mget(app, None),
             ("GET" | "POST", [i, "_mget"]) => self.mget(app, Some(i)),
+            ("GET" | "POST", [i, "_termvectors"]) => self.vectors(app, i, None),
+            ("GET" | "POST", [i, "_termvectors", id]) => self.vectors(app, i, Some(id)),
+            ("GET" | "POST", ["_mtermvectors"]) => self.many_vectors(app, None),
+            ("GET" | "POST", [i, "_mtermvectors"]) => self.many_vectors(app, Some(i)),
 
             ("GET", ["_cat", rest @ ..]) => self.cat(app, rest),
             ("GET", ["_pudu", "status"]) => self.status(app),

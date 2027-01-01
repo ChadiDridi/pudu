@@ -312,8 +312,26 @@ impl Analyzer {
     /// The words of several texts as those of one field: `start` and `end` go on from one to the next,
     /// counted like Java does. `inc` is the place of each word. None if there are more than `most`.
     pub fn all(&self, texts: &[String], most: usize) -> Option<Vec<Token>> {
-        let (mut out, mut place, mut before) = (Vec::new(), -1i64, 0);
-        for text in texts {
+        let mut out = Vec::new();
+        let all = self.walk(texts, |t, inc, (start, end)| {
+            let fits = out.len() < most;
+            if fits {
+                out.push(Token { start, end, inc, ..t.clone() });
+            }
+            fits
+        });
+        all.then_some(out)
+    }
+
+    /// Calls `f` for each of them, with its place and where it starts and ends, until `f` has had enough. Returns
+    /// whether it was called for all.
+    pub fn walk<S: AsRef<str>>(
+        &self,
+        texts: &[S],
+        mut f: impl FnMut(&Token, u32, (usize, usize)) -> bool,
+    ) -> bool {
+        let (mut place, mut before) = (-1i64, 0);
+        for text in texts.iter().map(AsRef::as_ref) {
             // Where the last word was, in bytes and in the units of Java.
             let (mut byte, mut unit) = (0, 0);
             let mut count = |at: usize| {
@@ -326,23 +344,22 @@ impl Analyzer {
                 byte = at;
                 before + unit
             };
-            let mut fits = true;
+            let mut more = true;
             self.while_wanted(text, |t| {
                 place += i64::from(t.inc);
                 if t.kind != END {
-                    fits = out.len() < most;
-                    let (start, end) = (count(t.start), count(t.end));
-                    out.push(Token { start, end, inc: place as u32, ..t.clone() });
+                    let range = (count(t.start), count(t.end));
+                    more = f(t, place as u32, range);
                 }
-                fits
+                more
             });
-            if !fits {
-                return None;
+            if !more {
+                return false;
             }
             place += i64::from(self.gap);
             before += units(text) + 1;
         }
-        Some(out)
+        true
     }
 }
 

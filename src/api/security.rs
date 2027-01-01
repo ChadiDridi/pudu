@@ -47,6 +47,7 @@ fn need(m: &str, p: &[&str]) -> Need {
     let rest = if named { &p[1..] } else { p };
     match rest {
         ["_search" | "_msearch" | "_count" | "_mget" | "_async_search"] if asks => return Indices(&[READ]),
+        ["_mtermvectors"] if asks => return Indices(&[READ]),
         ["_validate", "query"] | ["_search" | "_msearch", "template"] if asks => return Indices(&[READ]),
         ["_field_caps"] if asks => return Indices(&[READ | VIEW]),
         ["_search_shards"] if asks => return Indices(&[VIEW]),
@@ -72,6 +73,7 @@ fn need(m: &str, p: &[&str]) -> Need {
             ("POST", ["_pit"]) => Indices(&[READ]),
             ("GET", ["_doc" | "_source", _]) => Indices(&[READ]),
             ("GET" | "POST", ["_explain", _] | ["_terms_enum"]) => Indices(&[READ]),
+            ("GET" | "POST", ["_termvectors"] | ["_termvectors", _]) => Indices(&[READ]),
             ("PUT" | "POST", ["_doc" | "_create", _]) | ("POST", ["_doc"] | ["_update", _]) => Body,
             ("DELETE", ["_doc", _]) => Body,
             ("POST", ["_delete_by_query"]) => Indices(&[DELETE, READ]),

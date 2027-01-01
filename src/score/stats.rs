@@ -230,10 +230,12 @@ impl Place {
     }
 }
 
-/// The words of a field: how many different ones there are, and how often there is any of them.
+/// The words of a field: how many different ones there are, how many of them each document has, all of those together,
+/// and how often there is any of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vocabulary {
     pub words: u64,
+    pub pairs: u64,
     pub times: u64,
 }
 
@@ -272,8 +274,10 @@ impl Place {
         let index = r.inverted_index(self.field)?;
         let mut l = index.terms().range().ge(&start).into_stream()?;
         while l.advance() && l.key().starts_with(&start) {
+            let docs = u64::from(l.value().doc_freq);
             v.words += 1;
-            v.times += if freqs { sum(&index, l.value())? } else { l.value().doc_freq.into() };
+            v.pairs += docs;
+            v.times += if freqs { sum(&index, l.value())? } else { docs };
             if v.words % 1024 == 0 {
                 crate::halt::check()?;
             }

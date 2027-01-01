@@ -148,7 +148,12 @@ impl Wish {
             What::Table(p, q) => {
                 Wish::Table(serde_json::to_string(&p).map_err(|e| EsError::parsing(e.to_string()))?, q)
             }
-            What::All(..) | What::Get(_) | What::GetRouted(_) | What::Stats | What::Seen(..) => {
+            What::All(..)
+            | What::Get(_)
+            | What::GetRouted(_)
+            | What::Stats
+            | What::Seen(..)
+            | What::Common(_) => {
                 return Err(EsError::bad("illegal_argument_exception", "another cluster is not asked this"))
             }
         })

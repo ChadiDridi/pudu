@@ -696,6 +696,9 @@ fn others() -> Vec<(&'static str, String, Value)> {
             get(&format!("/idx_a/_doc/{id}{how}"));
             get(&format!("/idx_a/_source/{id}{how}"));
         }
+        for f in ["*", "h_*", "h_word,secret.a,v_word", "v_all,v_text*", "nest.*", "mix.*", ""] {
+            get(&format!("/idx_a/_termvectors/{id}?fields={f}&term_statistics=true"));
+        }
         get(&format!("/idx_a/_explain/{id}?q=h_word:canary"));
         get(&format!("/idx_a/_explain/{id}?q=v_word:abc&_source=true&stored_fields=h_word"));
         get(&format!("/idx_a/_explain/{id}?q=canary"));
@@ -761,6 +764,18 @@ fn others() -> Vec<(&'static str, String, Value)> {
         post("/idx_a/_validate/query?explain=true", json!({"query": q}));
         post("/idx_a/_validate/query?rewrite=true", json!({"query": {"match": {f: "canary"}}}));
         post("/idx_a/_explain/5", json!({"query": q}));
+        post(
+            "/idx_a/_termvectors",
+            json!({"doc": {"v_word": "abc", f: "canary"}, "term_statistics": true, "fields": [f, "v_*"]}),
+        );
+        let analyzers = json!({f: "keyword", "v_text": "keyword"});
+        post(
+            "/idx_a/_mtermvectors",
+            json!({"docs": [
+                {"_id": "4", "fields": [f], "filter": {}},
+                {"_id": "5", "fields": [f, "v_text"], "per_field_analyzer": analyzers},
+            ]}),
+        );
         post("/idx_a/_terms_enum", json!({"field": "v_word", "string": "", "index_filter": q}));
         post(
             "/idx_a/_search/template",
@@ -856,7 +871,7 @@ fn others() -> Vec<(&'static str, String, Value)> {
 
 /// Asks what is not a search about both indices.
 fn compare_others(p: &People) {
-    let (all, mut bad, mut noticed) = (others(), Vec::new(), 0);
+    let (all, mut bad, mut noticed, mut refused) = (others(), Vec::new(), 0, 0);
     for (m, path, b) in &all {
         let ask = |(who, at): &(As, &str), i: &str| {
             let i = format!("{at}{i}");
@@ -878,7 +893,10 @@ fn compare_others(p: &People) {
             };
             bad.extend(d.map(|d| format!("{n} {m} {path} {b}\n    {d}")));
         }
-        noticed += (ask(&p.root, "idx_a").1 != never) as usize;
+        let (s, got) = ask(&p.root, "idx_a");
+        noticed += (got != never) as usize;
+        // What another cluster is not asked tells nobody anything.
+        refused += (s >= 400) as usize;
     }
     // Page after page, also in the order in which the documents lie there.
     let pages = |(who, at): &(As, &str), i: &str, b: Value| {
@@ -912,10 +930,14 @@ fn compare_others(p: &People) {
             bad.extend(d.map(|d| format!("{n} pages {b}\n    {d}")));
         }
     }
-    println!("{} requests, {noticed} would show something, {} differ", all.len(), bad.len());
+    println!(
+        "{} requests, {refused} refused, {noticed} would show something, {} differ",
+        all.len(),
+        bad.len()
+    );
     bad.iter().take(60).for_each(|b| println!("{b}"));
     assert!(bad.is_empty());
-    assert!(noticed * 2 > all.len());
+    assert!(noticed * 2 > all.len() - refused);
 }
 
 #[test]
