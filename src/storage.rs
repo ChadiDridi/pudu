@@ -516,7 +516,7 @@ impl Idx {
         let (schema, fields) = schema();
         let tdir = dir.join("index");
         let meta_path = dir.join("meta.json");
-        let (index, mapping, settings, uuid, created, version, part);
+        let (index, mut mapping, settings, uuid, created, version, part);
         if let Some(n) = create {
             // Built aside and renamed, so that a crash cannot leave half an index.
             let tmp = dir.with_file_name(format!("{TMP}{name}"));
@@ -559,7 +559,18 @@ impl Idx {
         let mut numbers = payload.split(':').map(|p| p.parse::<u64>().ok());
         let mut next = || numbers.next().flatten();
         let (committed, next_seq, applied) = (next(), next(), next().unwrap_or(0));
-        let wal = Wal::open(&dir, committed)?;
+        let mut wal = Wal::open(&dir, committed)?;
+        // Documents in the log are read when something needs them. But what they added to the mapping can be asked
+        // without them, and decides what may be added now. A part has all of it, see `WriteState::learned`.
+        let mut learned = false;
+        if wal.len > 0 && part.is_none() {
+            for r in wal.replay()? {
+                let Record::Index { id, source, routing, .. } = r else { continue };
+                let doc: Map<String, Value> = serde_json::from_str(&source).unwrap_or_default();
+                // If one does not fit, that is said when it is read for good.
+                learned |= mapping.flatten(&doc, &mut Flat::of(&id, routing.as_deref())).unwrap_or(false);
+            }
+        }
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -599,7 +610,7 @@ impl Idx {
                 applied,
                 dirty_since: replay.then(Instant::now),
                 last_use: Instant::now(),
-                meta_dirty: false,
+                meta_dirty: learned,
                 deleted: false,
                 busy: false,
                 base,

@@ -503,6 +503,52 @@ fn mappings_survive_a_restart() {
     assert_eq!(asked(&t), before);
 }
 
+/// A server with the files as they are now, which is what another one leaves that ends without warning.
+fn after_a_crash(t: &T) -> T {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let to = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
+    }
+    let d = dir();
+    copy(&t.dir.join("data"), &d.join("data"));
+    T::with(config(&d), d)
+}
+
+/// What documents added is known before one of them is read from the log.
+#[test]
+fn new_fields_survive_a_crash() {
+    let t = T::new();
+    t.ok("PUT", "/other", json!({"mappings": {"properties": {"d": {"type": "date"}}}}));
+    t.ok("PUT", "/new/_doc/1", json!({"gone": 1, "o": {"deep": "a"}}));
+    t.ok("PUT", "/new/_doc/1", json!({"n": 1.5}));
+    t.ok("PUT", "/new/_doc/2", json!({"late": "2026-01-02"}));
+    t.ok("DELETE", "/new/_doc/2", Value::Null);
+    t.ok("PUT", "/other/_doc/1", json!({"d": "never", "x": true}));
+    // Only this, since most other requests write everything to disk.
+    let all = |t: &T| t.ok("GET", "/_mapping", Value::Null);
+    let was = all(&t);
+    for f in ["gone", "o", "n", "late"] {
+        assert!(was["new"]["mappings"]["properties"].get(f).is_some(), "{f}");
+    }
+    let t = after_a_crash(&t);
+    assert_eq!(all(&t), was);
+    // Nobody may say now that it is something else.
+    let other = json!({"properties": {"late": {"type": "long"}}});
+    assert_eq!(t.req("PUT", "/new/_mapping", other).0, 400);
+    let t = after_a_crash(&t);
+    assert_eq!(sql(&t, "SELECT late, n FROM new"), json!([[null, 1.5]]));
+    // Now it is on disk.
+    t.ok("POST", "/_forcemerge", Value::Null);
+    assert_eq!(all(&after_a_crash(&t)), was);
+}
+
 /// In indices of version 0.8 and older most of a mapping was only written down.
 #[test]
 fn older_indices_stay_as_they_were() {
