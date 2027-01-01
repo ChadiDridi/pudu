@@ -657,3 +657,31 @@ fn on_several_nodes() {
     all(&l, "i", "hi", "abce");
     all(&l, "f", "hi", "bd");
 }
+
+/// All nodes write each document, and each has other files with the same names.
+#[test]
+fn nodes_with_other_files() {
+    fn own(c: &mut Config) {
+        let d = c.data.parent().unwrap().join(format!("words-{}", c.cluster.as_ref().unwrap().name));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["syn.txt", "sub/stop.txt"] {
+            std::fs::write(d.join(f), format!("hi, {}\n", c.cluster.as_ref().unwrap().name)).unwrap();
+        }
+        c.analysis.files = Some(d);
+    }
+    let l = Nodes::with(3, own);
+    l[0].ok("PUT", "/_index_template/k", json!({"index_patterns": ["k*"], "template": two_ways("syn.txt")}));
+    for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+        let index = format!("k{i}");
+        l[i].ok("PUT", &format!("/{index}/_doc/1?refresh=true"), json!({"t": "x"}));
+        same(&l);
+        for t in l.up() {
+            assert_eq!(words(t, &index, "s", "hi"), [name, "hi"], "{index}");
+        }
+    }
+    l[1].ok("POST", "/k0/_reload_search_analyzers", NO);
+    same(&l);
+    for t in l.up() {
+        assert_eq!(words(t, "k0", "s", "hi"), ["b", "hi"]);
+    }
+}
